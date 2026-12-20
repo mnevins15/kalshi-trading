@@ -1,4 +1,4 @@
-"""Production connectivity check: one owner-specified IOC order on an unrelated non-crypto market.
+"""Stage B: one owner-specified, manually authorized IOC order on an unrelated non-crypto production market.
 
 Isolation: this module must not import the strategy, replay, shadow, pilot,
 measurement or importer modules, and it never reads research data or BTC
@@ -19,6 +19,7 @@ import uuid
 from decimal import Decimal
 
 from .. import guards, reconcile
+from . import prodread
 from .. import ledger as L
 from ..engine import Engine, Signal, WritePermit
 from ..fees import FeeBook
@@ -83,6 +84,10 @@ def preview(api, ledger: L.Ledger, fees: FeeBook, *, ticker, side, count, limit,
         raise CheckRefused("the production check does not run against the demo environment")
     if ledger.intents():
         raise CheckRefused("this check ledger already contains an order; a second check needs a fresh ledger file")
+    try:
+        prodread.require_stage_a(ledger, env=api.env, account=account)
+    except prodread.StageARequired as e:
+        raise CheckRefused(str(e)) from e
     p = _terms(api, fees, ticker, side, count, limit)
     run_id = "pc-" + uuid.uuid4().hex[:16]
     p.update(run_id=run_id, env=api.env, account=account, expires_ts=ledger.now() + ttl_ms)
@@ -100,6 +105,10 @@ def execute(api, ledger: L.Ledger, fees: FeeBook, *, run_id: str, approval: str,
     stored = json.loads(row["preview"])
     if approval.strip() != phrase(run_id, row["preview_hash"]) or _hash(stored) != row["preview_hash"]:
         raise CheckRefused("approval does not match this exact preview")
+    try:
+        stage_a = prodread.require_stage_a(ledger, env=api.env, account=account)
+    except prodread.StageARequired as e:
+        raise CheckRefused(str(e)) from e
     fresh = _terms(api, fees, stored["ticker"], stored["side"], stored["count"], stored["economic_limit"])
     if any(fresh[k] != stored[k] for k in fresh):
         raise CheckRefused("market terms changed since the preview; run a new preview")
@@ -112,6 +121,7 @@ def execute(api, ledger: L.Ledger, fees: FeeBook, *, run_id: str, approval: str,
                          authorization_run_id=run_id)
     if hasattr(api, "bind_permit"):
         api.bind_permit(permit)
+        api.open_write_gate(stage_a, ledger.now())      # schema gate: recent read-only verification of this account
     try:
         engine = Engine(ledger=ledger, api=api, mode="prodcheck", account=account, fees=fees,
                         scopes={SCOPE: HARD_CEILING}, permit=permit, stop_file=stop_file, run_id=run_id,
@@ -120,7 +130,13 @@ def execute(api, ledger: L.Ledger, fees: FeeBook, *, run_id: str, approval: str,
                                    dec(stored["economic_limit"]), ledger.now()))
     finally:
         ledger.revoke_authorizations()          # durable disarm after the attempt, whatever happened
-    return dict(outcome(ledger, run_id), engine_status=out.status, reason=out.reason)
+    res = dict(outcome(ledger, run_id), engine_status=out.status, reason=out.reason)
+    try:
+        res["position_reconciled"] = api.get_position(stored["ticker"]) == engine.expected_position(stored["ticker"])
+    except Exception as e:  # noqa: BLE001
+        res["position_reconciled"] = False
+        res["position_note"] = f"could not read position: {type(e).__name__}"
+    return res
 
 
 def outcome(ledger: L.Ledger, run_id: str) -> dict:
@@ -140,6 +156,39 @@ def outcome(ledger: L.Ledger, run_id: str) -> dict:
                 submitted=submitted, fill_confirmed=filled, settlement_reconciled=settled_ok,
                 filled=r["filled_count"], cost=r["actual_cost"], fee=r["actual_fee"], net_pnl=econ["net_pnl"], note=note,
                 excluded_from_strategy_metrics=True)
+
+
+def follow_up_exchange_only(api, order_id: str) -> dict:
+    """Read-only follow-up when the local ledger is gone (e.g. an ephemeral machine was reclaimed)."""
+    o = api.get_order(order_id)
+    if o is None:
+        raise CheckRefused("order not found on the exchange")
+    if guards.is_crypto_ticker(o.ticker):
+        raise CheckRefused("that order is on a crypto market; this command only reports the connectivity check")
+    fills, cursor, seen = {}, None, set()
+    while True:
+        page, cursor = api.get_fills(order_id=order_id, cursor=cursor)
+        fills.update({f.fill_id: f for f in page})
+        if not cursor or cursor in seen:
+            break
+        seen.add(cursor)
+    filled = sum((f.count for f in fills.values()), ZERO)
+    cost = sum((f.count * f.price for f in fills.values()), ZERO)
+    fee = sum((f.fee for f in fills.values()), ZERO)
+    st = api.get_settlement(o.ticker)
+    return dict(source="exchange only (no local ledger)", order_id=order_id, ticker=o.ticker, order_status=o.status,
+                submitted=True, fill_confirmed=bool(filled > ZERO and filled == o.filled and o.status != "resting"),
+                filled=str(filled), cost=str(cost), fee=str(fee), settled=bool(st),
+                result=st["result"] if st else None, payout=str(st["payout"]) if st else None,
+                net_pnl=str(dec(st["payout"]) - cost - fee) if st else None,
+                settlement_reconciled=False, excluded_from_strategy_metrics=True,
+                note="settlement_reconciled needs the local ledger; payout shown is the exchange's figure")
+
+
+def stage_b_passed(ledger: L.Ledger) -> bool:
+    """A reconciled, exchange-confirmed real execution is on record in this check ledger."""
+    return any(r["status"] in (L.FILLED, L.PARTIAL) and r["env"] == "prod" for r in ledger.intents()) \
+        and not ledger.unresolved() and not ledger.halted()
 
 
 def follow_up(api, ledger: L.Ledger, order_id: str) -> dict:

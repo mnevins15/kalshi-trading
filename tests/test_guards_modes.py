@@ -16,7 +16,7 @@ from kalshi_trading.engine import Health
 from kalshi_trading.exchange import MockExchange
 from kalshi_trading.fees import FeeBook, FeeSchedule, FeeScheduleMissing
 from kalshi_trading.health import FeedMonitor, combined
-from kalshi_trading.modes import demo, pilot, prodcheck, shadow
+from kalshi_trading.modes import demo, pilot, prodcheck, prodread, shadow
 from kalshi_trading.modes.pilot_core import PilotSession
 from kalshi_trading.strategy import Decision, ModelNotAvailable, load_strategy
 
@@ -173,14 +173,20 @@ def test_feed_monitor_staleness_gaps_order_and_warmup():
 PC = "KXHIGHNY-TEST-1"
 
 
-def _pc(tmp_path, clock=None, fees=True):
+def _pc(tmp_path, clock=None, fees=True, stage_a=True):
     clock = clock or Clock()
     ex = MockExchange(clock=clock)
     ex.add_market(PC, category="Climate and Weather", title="Highest temperature in NYC today?")
     ex.set_book(PC, yes_asks=[(D("0.10"), D("5"))])
     led = L.Ledger(str(tmp_path / "prodcheck.db"), writer=True, clock=clock)
     book = FeeBook([FeeSchedule("KXHIGHNY", D("0.07"), "t", "n/a")] if fees else [])
+    if stage_a:
+        assert _stage_a(ex, led, book)["passed"]
     return ex, led, book, clock
+
+
+def _stage_a(ex, led, book, account="acct", ticker=PC, **kw):
+    return prodread.read_check(ex, led, book, account=account, ticker=ticker, sleep=lambda s: None, **kw)
 
 
 def test_prodcheck_preview_then_single_execution(tmp_path):

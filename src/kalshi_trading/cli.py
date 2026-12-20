@@ -1,8 +1,10 @@
 """Operator CLI. `kt --help`.
 
-Nothing here trades by default. Commands that can move real money are
-`prodcheck execute` only, and it needs: production enabled in a local config,
-production-only credentials, a fresh preview, and the exact approval phrase.
+Nothing here trades by default. Production is reached in stages:
+  Stage A  `prod read-check`      authenticated, READ-ONLY (needs production.read_enabled)
+  Stage B  `prodcheck execute`    the only command that can move real money: needs prodcheck.enabled,
+                                  a passing Stage A within 24h, a fresh preview and the exact approval phrase
+  Stage C  the BTC pilot          blocked until release, import, parity, shadow and a reconciled Stage B
 """
 from __future__ import annotations
 
@@ -23,7 +25,7 @@ DEFAULT_FIXTURE = os.path.join(os.path.dirname(__file__), "..", "..", "fixtures"
 
 def _cfg(path):
     cfg = {"state_dir": "state", "artifacts_dir": "artifacts", "fees": [], "fee_schedule": {}, "account": {},
-           "prodcheck": {"enabled": False}}
+           "prodcheck": {"enabled": False}, "production": {"read_enabled": False}}
     if path:
         with open(path, "rb") as fh:
             cfg.update(tomllib.load(fh, parse_float=Decimal))
@@ -101,9 +103,12 @@ def cmd_status(a, cfg):
     control = _db(cfg, "control.db")
     out["release_acknowledged"] = bool(control.get_meta("release_ack"))
     out["shadow"] = shadow.readiness(control, cfg["artifacts_dir"])["blockers"]
-    out["pilot_blockers"] = pilot.gates(control, cfg["artifacts_dir"])
-    out["production_check_enabled_in_config"] = bool(cfg["prodcheck"].get("enabled"))
-    out["order_wire_schema_verified"] = kalshi_client.WIRE_SCHEMA_VERIFIED
+    out["pilot_blockers"] = pilot.gates(control, cfg["artifacts_dir"], stage_b_passed=_stage_b(cfg))
+    out["stage_a_read_enabled_in_config"] = bool(cfg["production"].get("read_enabled"))
+    out["stage_b_order_enabled_in_config"] = bool(cfg["prodcheck"].get("enabled"))
+    out["stage_a_last_result"] = _stage_a(cfg)
+    out["stage_b_reconciled_execution_on_record"] = _stage_b(cfg)
+    out["order_schema_docs_read_on"] = kalshi_client.SCHEMA_CHECKED_ON
     out["fee_schedule"] = dict(version=cfg["fee_schedule"].get("version", "unversioned"),
                                membership=cfg["fee_schedule"].get("membership", "direct"),
                                membership_confirmed=bool(cfg["fee_schedule"].get("membership_confirmed", False)),
@@ -204,6 +209,8 @@ def cmd_demo(a, cfg):
         for r in res:
             print(f"[{'PASS' if r['passed'] else 'FAIL'}] {r['scenario']}: {r['detail']}   <{r['label']}>")
         return 0 if all(r["passed"] for r in res) else 1
+    print("NOTE: the Kalshi demo host is not part of the readiness path (owner decision 2026-12-20). "
+          "Orders to it are refused by the write gate; use the production stages instead.")
     api = _connect(cfg, "demo")
     led = _db(cfg, "demo.db", writer=True)
     if a.demo_cmd == "order":
@@ -215,10 +222,62 @@ def cmd_demo(a, cfg):
     return 0 if rep["reconciled"] else 1
 
 
+def _check_ledger(cfg):
+    path = os.path.join(cfg["state_dir"], "prodcheck.db")
+    return Ledger(path, readonly=True) if os.path.exists(path) else None
+
+
+def _stage_a(cfg):
+    from .modes import prodread
+    led = _check_ledger(cfg)
+    if led is None:
+        return None
+    try:
+        rec = prodread.latest(led)
+        return rec and dict(passed=rec["passed"], ts=rec["ts"], account=rec["account"], latency_ms=rec.get("latency_ms"))
+    finally:
+        led.close()
+
+
+def _stage_b(cfg):
+    from .modes import prodcheck
+    led = _check_ledger(cfg)
+    if led is None:
+        return False
+    try:
+        return prodcheck.stage_b_passed(led)
+    finally:
+        led.close()
+
+
+def cmd_prod(a, cfg):
+    """Stage A. Read-only: no write permit is ever bound to this client."""
+    from .modes import prodread
+    if not cfg["production"].get("read_enabled"):
+        print("REFUSED: production read access is disabled (production.read_enabled is false in config).")
+        return 2
+    api = _connect(cfg, "prod")
+    led = _db(cfg, "prodcheck.db", writer=True)
+    r = prodread.read_check(api, led, _fees(cfg), account=api.account, ticker=a.ticker,
+                            expected_user_id=cfg["account"].get("expected_user_id"))
+    for c in r["checks"]:
+        print(f"[{'ok' if c['ok'] else 'FAIL'}] {c['check']}: {c['detail']}")
+    print(f"balance: ${r['info'].get('balance', 'not read')}   (shown here only; not stored or logged)")
+    print(f"account binding: {r['account']}\n{r['note']}")
+    print("STAGE A: " + ("PASSED (read-only; 0 writes attempted; valid 24h for Stage B)" if r["passed"] else "FAILED"))
+    return 0 if r["passed"] else 1
+
+
 def cmd_prodcheck(a, cfg):
     from .modes import prodcheck
+    if a.pc_cmd == "status" and (_check_ledger(cfg) is None or not cfg["prodcheck"].get("enabled")):
+        if not cfg["production"].get("read_enabled") and not cfg["prodcheck"].get("enabled"):
+            print("REFUSED: production access is disabled in config.")
+            return 2
+        _p(prodcheck.follow_up_exchange_only(_connect(cfg, "prod"), a.order_id))     # read-only
+        return 0
     if not cfg["prodcheck"].get("enabled"):
-        print("REFUSED: the production connectivity check is disabled (prodcheck.enabled is false in config).")
+        print("REFUSED: the Stage B production order test is disabled (prodcheck.enabled is false in config).")
         return 2
     api = _connect(cfg, "prod")
     fees = _fees(cfg)
@@ -231,10 +290,17 @@ def cmd_prodcheck(a, cfg):
               f"  kt --config <cfg> prodcheck execute --run-id {p['run_id']} --approve \"{p['approval_phrase']}\"")
     elif a.pc_cmd == "execute":
         led = _db(cfg, "prodcheck.db", writer=True)
-        _p(prodcheck.execute(api, led, fees, run_id=a.run_id, approval=a.approve, account=api.account,
-                             stop_file=_stop_file(cfg)))
+        r = prodcheck.execute(api, led, fees, run_id=a.run_id, approval=a.approve, account=api.account,
+                              stop_file=_stop_file(cfg))
+        _p(r)
+        print("\nRECEIPT: keep this order id. If this machine is lost, settlement can still be read with\n"
+              f"  kt --config <cfg> prodcheck status --order-id {r.get('order_id')}")
     else:
-        _p(prodcheck.follow_up(api, _db(cfg, "prodcheck.db"), a.order_id))
+        led = _db(cfg, "prodcheck.db")
+        try:
+            _p(prodcheck.follow_up(api, led, a.order_id))
+        except prodcheck.CheckRefused:
+            _p(prodcheck.follow_up_exchange_only(api, a.order_id))
     return 0
 
 
@@ -248,7 +314,7 @@ def cmd_shadow(a, cfg):
 
 def cmd_pilot(a, cfg):
     from .modes import pilot
-    blockers = pilot.gates(_db(cfg, "control.db"), cfg["artifacts_dir"])
+    blockers = pilot.gates(_db(cfg, "control.db"), cfg["artifacts_dir"], stage_b_passed=_stage_b(cfg))
     print("PILOT: BLOCKED, disarmed" if blockers else "PILOT: gates met; live loop still requires the verified wrapper and a separate owner arm")
     for b in blockers:
         print("  - " + b)
@@ -319,7 +385,12 @@ def main(argv=None):
         o.add_argument("--" + n, required=True)
     d.add_parser("reconcile", help="read-only reconcile against the demo host")
     s.set_defaults(fn=cmd_demo)
-    s = sub.add_parser("prodcheck", help="production connectivity check (unrelated market, one IOC, $5 ceiling)")
+    s = sub.add_parser("prod", help="Stage A: authenticated READ-ONLY production connectivity check")
+    d = s.add_subparsers(dest="prod_cmd", required=True)
+    o = d.add_parser("read-check", help="READ-ONLY: auth, balance, one unrelated market's metadata, latency")
+    o.add_argument("--ticker", required=True, help="one unrelated, non-crypto market you chose")
+    s.set_defaults(fn=cmd_prod)
+    s = sub.add_parser("prodcheck", help="Stage B: one real IOC on an unrelated market, $5 ceiling incl. fees")
     d = s.add_subparsers(dest="pc_cmd", required=True)
     o = d.add_parser("preview", help="READ-ONLY preview of the exact order")
     for n in ("ticker", "side", "count", "limit"):

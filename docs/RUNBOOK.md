@@ -19,7 +19,7 @@ A halt is durable: it survives restarts and is cleared only by
 ### UNKNOWN orders (never resent)
 
 An `UNKNOWN` intent keeps its full reservation and halts the engine. First try plain reconciliation
-(`kt demo reconcile`, `kt prodcheck status --order-id ...`): if the order turns up it resolves itself.
+(`kt prodcheck status --order-id ...`): if the order turns up it resolves itself.
 If you have established that the order never reached the exchange:
 
 ```
@@ -88,23 +88,14 @@ closed on anything else; if it rejects the real manifest, fix the parser, do not
 5. Fill in `docs/MAPPING.md`, write the wrapper, run parity. BTC stays blocked until parity
    is verified for the pinned digest.
 
-## 3. Demo (mock funds)
+## 3. Simulated exchange scenarios (no network)
 
-Simulated scenarios (no network): `kt demo scenarios`
+`kt demo scenarios` runs seven lifecycle cases on the in-process mock (acceptance, rejection, zero
+fill, partial fill, disconnect, restart, settlement). They are labelled SIMULATED.
 
-Account and key setup: `docs/DEMO_SETUP.md`.
-Real demo host, needs a demo-only key (`KALSHI_DEMO_KEY_ID`, `KALSHI_DEMO_PRIVATE_KEY_FILE`),
-`make install-live`, a `[[fees]]` row for the ticker's series, and the wire-schema flag
-(section 7):
-
-```
-kt --config $CFG demo order --ticker <UNRELATED-DEMO-TICKER> --side yes --count 1 --limit 0.10
-kt --config $CFG demo reconcile
-```
-
-While the frozen test is sealed, crypto tickers are refused in demo.
-Cases the demo host cannot produce on request (lost acknowledgement, partial fill,
-restart mid-order) are covered by the simulated scenarios and are labeled SIMULATED.
+The Kalshi demo host is not part of the readiness path (owner decision 2026-12-20). `kt demo order`
+is refused by the client's write gate. Exchange integration is tested on production in stages; see
+`docs/PRODUCTION_SETUP.md`.
 
 ## 4. BTC shadow (read-only, after release)
 
@@ -118,24 +109,21 @@ lists the remaining blockers (import, parity, each feed adapter). Warm-up starts
 post-release data; a full rolling window on day one is not assumed. December 8-28 data never
 enters this repo, before or after release.
 
-## 5. Production preview (read-only on production)
+## 5. Stage A: read-only production check, then the Stage B preview (both read-only)
 
-Prerequisites, all owner actions: `[prodcheck] enabled = true` in the local config; a
-production key with the least privilege Kalshi offers, exported as `KALSHI_PROD_KEY_ID` /
-`KALSHI_PROD_PRIVATE_KEY_FILE` in that shell only; a `[[fees]]` row for the market's series
-re-checked that day and marked `verified = true`; `membership_confirmed = true` under
-`[fee_schedule]` once you have confirmed the account is a direct member; the wire-schema flag
-(section 8).
+Needs `[production] read_enabled = true` (Stage A) and `[prodcheck] enabled = true` (Stage B) in
+`config/local.toml`, a production key (`KALSHI_PROD_KEY_ID` plus `KALSHI_PROD_PRIVATE_KEY_FILE`, or
+`KALSHI_PROD_PRIVATE_KEY_PEM` on a host with no private filesystem), a verified `[[fees]]` row for
+the market's series and `membership_confirmed = true`.
 
 ```
-kt --config $CFG prodcheck preview --ticker <UNRELATED-NON-CRYPTO-TICKER> --side <yes|no> --count <N> --limit <0.xx>
+make install-live
+kt --config $CFG prod read-check --ticker <UNRELATED-NON-CRYPTO-TICKER>          # Stage A, valid 24 h
+kt --config $CFG prodcheck preview --ticker <T> --side <yes|no> --count <N> --limit <0.xx>
 ```
 
-You choose the ticker, side, quantity and limit; there is no scan, default or suggestion.
-The preview verifies the market is open and unrelated to crypto, that the account has no
-position or resting order there, and prints the wire price, payout side, maximum purchase
-cost, fee bound, possible loss, expiry (5 minutes), run id and the exact approval phrase.
-Total cost including worst-case fees above $5.00 is refused.
+The preview prints the market, payout side, wire price, maximum purchase cost, expected fee, fee
+bound, possible loss, a run id and an approval phrase. It expires in 5 minutes. No order is sent.
 
 ## 6. REAL MONEY: one-shot manual confirmation
 
@@ -160,29 +148,29 @@ kt --config $CFG reconcile --db state/prodcheck.db         # ledger-only report
 kt --config $CFG disarm
 ```
 
+If the local ledger is gone (ephemeral machine), `prodcheck status` reads the exchange only.
 Connectivity-check results live in their own ledger and are excluded from strategy metrics.
 
-## 8. Before any write to a real host: re-verify the wire schema
+## 8. Schema verification before a write
 
-`kalshi_client.WIRE_SCHEMA_VERIFIED` is `False`, which blocks every demo and production
-write. The client follows the docs as read on 2026-12-20 (`docs/KALSHI_API_NOTES.md`) but has
-never talked to a Kalshi host. Before changing the flag, re-read the official pages and
-compare field by field with `kalshi_client.order_body` and the response parsers:
+There is no flag to flip. Every order body is validated against `kalshi_client.ORDER_BODY_SCHEMA`,
+and the write gate opens only on a passing Stage A record less than 24 hours old for the same key
+and subaccount. The client follows the docs as read on 2026-12-20 (`docs/KALSHI_API_NOTES.md`) and
+has never talked to a Kalshi host. Before Stage B, re-read and compare field by field:
 
 * https://docs.kalshi.com/api-reference/orders/create-order-v2
 * https://docs.kalshi.com/getting_started/fixed_point_migration
 * https://docs.kalshi.com/getting_started/fee_rounding
 * https://docs.kalshi.com/api-reference/portfolio/get-fills
-* https://docs.kalshi.com/getting_started/demo_env
 * https://kalshi.com/fee-schedule
 
-Then exercise the demo host (section 3) before production. Record the date in `SCHEMA_CHECKED_ON`.
+Record the date in `SCHEMA_CHECKED_ON`.
 
 ## 9. BTC micro-pilot (not runnable in this build)
 
 `kt pilot gates` lists what is missing. Requirements: release acknowledgment, imported and
 approved model, parity verified for the pinned digest, every feed adapter ready, a record
-of healthy shadow operation, a passing safety-test run, a reconciled account, and a
+of healthy shadow operation, a passing safety-test run, a reconciled account, a reconciled Stage B fill on record, and a
 separate owner arm bound to one future KXBTC15M market. Fixed limits: one contract per
 qualifying second, $5 cumulative gross purchases including fees across both sides for the
 market and $5 for the whole pilot, stop at the first cap, expiry, fault or close, no

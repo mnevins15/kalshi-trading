@@ -23,13 +23,19 @@ class Transport:
         return r
 
 
-def client(env, responses, permit=True, auth=None):
+def client(env, responses, permit=True, auth=None, gate=True):
     tr = Transport(responses)
     c = kc.KalshiClient(env, "acct", "key-id", lambda m: "sig", transport=tr, clock=lambda: 1.0)
     if permit:
         mode = "demo" if env == "demo" else "prodcheck"
         c.bind_permit(WritePermit(env, "acct", mode, frozenset([T]), max_orders=1, authorization_run_id=auth))
+    if gate:
+        c.open_write_gate(stage_a(env))
     return c, tr
+
+
+def stage_a(env="demo", account="acct", ts=1000, passed=True):
+    return dict(env=env, account=account, ts=ts, passed=passed)
 
 
 def req(side="yes", limit="0.15"):
@@ -47,16 +53,42 @@ def test_order_body_is_yes_perspective_ioc_without_post_only_or_expiration():
         assert not any("post_only" in k or "expiration" in k for k in b)
 
 
-def test_writes_refused_until_wire_schema_is_verified():
-    c, tr = client("demo", [])
-    assert kc.WIRE_SCHEMA_VERIFIED is False
-    with pytest.raises(PermitError):
+def test_writes_refused_until_a_read_only_verification_opens_the_gate():
+    c, tr = client("demo", [], gate=False)
+    with pytest.raises(PermitError, match="write gate"):
         c.create_order(req())
+    for bad in (None, stage_a(passed=False), stage_a(env="prod"), stage_a(account="other"),
+                stage_a(ts=1000 - kc.STAGE_A_MAX_AGE_MS - 1), stage_a(ts=2000)):      # stale, or from the future
+        with pytest.raises(PermitError):
+            c.open_write_gate(bad)
+        with pytest.raises(PermitError):
+            c.create_order(req())
     assert tr.calls == []
 
 
+def test_order_body_must_match_the_documented_schema_exactly():
+    good = kc.order_body(req(), 0)
+    kc.validate_order_body(good)
+    for mutate in (lambda b: b.update(post_only=True), lambda b: b.update(expiration_ts=1), lambda b: b.pop("client_order_id"),
+                   lambda b: b.update(price="0.15"), lambda b: b.update(price="1.0000"), lambda b: b.update(price=0.15),
+                   lambda b: b.update(count="1"), lambda b: b.update(count="0.00"), lambda b: b.update(side="yes"),
+                   lambda b: b.update(time_in_force="good_till_canceled"), lambda b: b.update(subaccount="0"),
+                   lambda b: b.update(self_trade_prevention_type="maker")):
+        b = dict(good)
+        mutate(b)
+        with pytest.raises(PermitError):
+            kc.validate_order_body(b)
+
+
+def test_pem_from_a_one_line_settings_field_is_rebuilt():
+    pem = "-----BEGIN PRIVATE KEY-----\n" + "A" * 64 + "\n" + "B" * 20 + "\n-----END PRIVATE KEY-----\n"
+    for mangled in (pem.replace("\n", " "), pem.replace("\n", "\\n"), pem.replace("\n", "")):
+        assert kc.Credentials.normalize_pem(mangled).decode() == pem
+    with pytest.raises(PermitError):
+        kc.Credentials.normalize_pem("not a key")
+
+
 def test_write_without_permit_or_with_wrong_scope_never_reaches_transport(monkeypatch):
-    monkeypatch.setattr(kc, "WIRE_SCHEMA_VERIFIED", True)
     c, tr = client("demo", [], permit=False)
     with pytest.raises(PermitError):
         c.create_order(req())
@@ -78,7 +110,6 @@ def test_production_client_rejects_permit_without_owner_authorization():
 
 
 def test_host_allowlist_and_single_write_path(monkeypatch):
-    monkeypatch.setattr(kc, "WIRE_SCHEMA_VERIFIED", True)
     c, tr = client("demo", [(201, json.dumps({"order_id": "O1", "fill_count": "1.00", "remaining_count": "0.00", "ts_ms": 1715793600123}).encode())])
     ack = c.create_order(req())
     method, host, path, headers, body = tr.calls[0]
@@ -102,7 +133,6 @@ def test_host_allowlist_and_single_write_path(monkeypatch):
     ((201, b"not json"), AmbiguousSubmit), ((400, b"{}"), Rejected), ((403, b"{}"), Rejected),
     ((429, b"{}"), RateLimited)])
 def test_write_is_attempted_exactly_once_whatever_happens(monkeypatch, response, exc):
-    monkeypatch.setattr(kc, "WIRE_SCHEMA_VERIFIED", True)
     c, tr = client("demo", [response, (201, b'{"order_id":"SHOULD-NOT-BE-REACHED"}')])
     with pytest.raises(exc):
         c.create_order(req())

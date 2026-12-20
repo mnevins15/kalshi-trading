@@ -7,9 +7,15 @@ only exists after a single-use owner authorization was consumed in the ledger.
 
 Field names follow docs.kalshi.com as read on 2026-12-20 (Create Order V2,
 fixed-point representation, Get Fills/Order/Market/Event/Series, signing).
-They have NOT been exercised against the demo or production host, so
-WIRE_SCHEMA_VERIFIED stays False and every real-host write is refused until
-the owner re-reads the docs at launch and a demo order round-trips.
+
+Schema verification before any write (there is no demo prerequisite):
+  1. every order body is checked against ORDER_BODY_SCHEMA, the documented
+     request schema, and anything outside it is refused;
+  2. the write gate on a client is closed by default and opens only with a
+     recent, passing Stage A record: an authenticated READ-ONLY check that
+     this exact account's live responses parse with these parsers.
+The first production order (Stage B, <= $5) is itself the first live test
+of the request body; nothing here claims otherwise.
 """
 from __future__ import annotations
 
@@ -17,6 +23,7 @@ import base64
 import http.client
 import json
 import os
+import re
 import socket
 import time
 import urllib.parse
@@ -32,8 +39,28 @@ from .money import ONE, ZERO, TickTable, dec, fmt_count, fmt_price
 HOSTS = {"demo": "external-api.demo.kalshi.co", "prod": "external-api.kalshi.com"}
 API_PREFIX = "/trade-api/v2"
 ORDERS_PATH = API_PREFIX + "/portfolio/events/orders"       # the only write path
-WIRE_SCHEMA_VERIFIED = False
 SCHEMA_CHECKED_ON = "2026-12-20 (docs read; no host round-trip yet)"
+STAGE_A_MAX_AGE_MS = 24 * 3600 * 1000
+# Documented Create Order V2 request schema, restricted to what this engine is allowed to send.
+ORDER_BODY_SCHEMA = {
+    "ticker": lambda v: isinstance(v, str) and len(v) >= 1,
+    "side": lambda v: v in ("bid", "ask"),
+    "price": lambda v: isinstance(v, str) and re.fullmatch(r"0\.\d{4}", v) is not None and 0 < float(v) < 1,
+    "count": lambda v: isinstance(v, str) and re.fullmatch(r"\d+\.\d{2}", v) is not None and float(v) > 0,
+    "time_in_force": lambda v: v == "immediate_or_cancel",
+    "self_trade_prevention_type": lambda v: v == "taker_at_cross",
+    "client_order_id": lambda v: isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_\-:+=/]{1,64}", v) is not None,
+    "subaccount": lambda v: isinstance(v, int) and not isinstance(v, bool) and v >= 0,
+}
+
+
+def validate_order_body(body: dict):
+    """Exactly the documented fields, each in its documented form. No post_only, expiration or anything else."""
+    if set(body) != set(ORDER_BODY_SCHEMA):
+        raise PermitError(f"order body fields differ from the verified schema: {sorted(set(body) ^ set(ORDER_BODY_SCHEMA))}")
+    for k, ok in ORDER_BODY_SCHEMA.items():
+        if not ok(body[k]):
+            raise PermitError(f"order body field {k!r} does not match the verified schema")
 
 
 class OfflineError(ExchangeError):
@@ -45,16 +72,31 @@ class Credentials:
 
     ENV_VARS = {"demo": ("KALSHI_DEMO_KEY_ID", "KALSHI_DEMO_PRIVATE_KEY_FILE"),
                 "prod": ("KALSHI_PROD_KEY_ID", "KALSHI_PROD_PRIVATE_KEY_FILE")}
+    # Alternative for hosts with no private filesystem (e.g. a cloud session): the PEM text in a variable.
+    PEM_VARS = {"demo": "KALSHI_DEMO_PRIVATE_KEY_PEM", "prod": "KALSHI_PROD_PRIVATE_KEY_PEM"}
 
-    def __init__(self, env: str, key_id: str, key_file: str, subaccount: int = 0):
+    def __init__(self, env: str, key_id: str, key_file: str | None, subaccount: int = 0, pem: bytes | None = None):
         self.env, self.key_id, self.key_file, self.subaccount = env, key_id, key_file, int(subaccount)
+        self._pem = pem
+
+    @staticmethod
+    def normalize_pem(text: str) -> bytes:
+        """Rebuild a PEM that lost its line breaks (pasted into a one-line settings field, or with literal \\n)."""
+        m = re.search(r"-----BEGIN ([A-Z0-9 ]+)-----(.*?)-----END \1-----", text.replace("\\n", "\n"), re.S)
+        if not m:
+            raise PermitError("private key variable does not contain a PEM block")
+        body = re.sub(r"\s+", "", m.group(2))
+        lines = "\n".join(body[i:i + 64] for i in range(0, len(body), 64))
+        return f"-----BEGIN {m.group(1)}-----\n{lines}\n-----END {m.group(1)}-----\n".encode()
 
     @classmethod
     def from_environment(cls, env: str, repo_root: str = ".", subaccount: int = 0) -> "Credentials":
         kid_var, file_var = cls.ENV_VARS[env]
-        kid, path = os.environ.get(kid_var), os.environ.get(file_var)
+        kid, path, pem = os.environ.get(kid_var), os.environ.get(file_var), os.environ.get(cls.PEM_VARS[env])
+        if kid and pem and not path:
+            return cls(env, kid, None, subaccount, cls.normalize_pem(pem))      # held in memory only, never written
         if not kid or not path:
-            raise PermitError(f"{env} credentials not configured ({kid_var}, {file_var})")
+            raise PermitError(f"{env} credentials not configured ({kid_var} plus {file_var} or {cls.PEM_VARS[env]})")
         real, root = os.path.realpath(path), os.path.realpath(repo_root)
         if real == root or real.startswith(root + os.sep):
             raise PermitError("private key file must live outside the repository")
@@ -71,8 +113,12 @@ class Credentials:
     def signer(self):
         from cryptography.hazmat.primitives import hashes, serialization     # optional dependency: [live]
         from cryptography.hazmat.primitives.asymmetric import padding
-        with open(self.key_file, "rb") as fh:
-            key = serialization.load_pem_private_key(fh.read(), password=None)
+        if self._pem is not None:
+            data = self._pem
+        else:
+            with open(self.key_file, "rb") as fh:
+                data = fh.read()
+        key = serialization.load_pem_private_key(data, password=None)
 
         from cryptography.hazmat.primitives.asymmetric import ed25519
 
@@ -144,6 +190,17 @@ class KalshiClient:
         self._permit: WritePermit | None = None
         self.subaccount = int(subaccount)
         self.requests_made = 0
+        self._write_gate: dict | None = None        # a passing Stage A record; None = writes refused
+
+    def open_write_gate(self, stage_a: dict | None, now_ms: int | None = None):
+        """Allow writes only on a recent, passing read-only verification of this same environment and account."""
+        now_ms = int(self._clock() * 1000) if now_ms is None else now_ms
+        if (not stage_a or not stage_a.get("passed") or stage_a.get("env") != self.env
+                or stage_a.get("account") != self.account):
+            raise PermitError("no passing Stage A read-only verification for this environment and account")
+        if not (0 <= now_ms - stage_a.get("ts", 0) <= STAGE_A_MAX_AGE_MS):
+            raise PermitError("Stage A read-only verification is older than 24 hours; run it again")
+        self._write_gate = dict(stage_a)
 
     def bind_permit(self, permit: WritePermit):
         permit.check(self.env, self.account, next(iter(permit.tickers)), count_use=False)
@@ -188,9 +245,10 @@ class KalshiClient:
         if self._permit is None:
             raise PermitError("no write permit bound to this client")
         self._permit.check(self.env, self.account, req.ticker, count_use=False)
-        if not WIRE_SCHEMA_VERIFIED:
-            raise PermitError("order wire schema has not been verified against the official docs; writes disabled")
+        if self._write_gate is None:
+            raise PermitError("write gate closed: no Stage A read-only verification has been presented")
         body = order_body(req, self.subaccount)
+        validate_order_body(body)
         try:
             status, data = self._call("POST", ORDERS_PATH, body=body)
         except PermitError:
@@ -230,6 +288,14 @@ class KalshiClient:
     def get_order(self, order_id: str) -> OrderState | None:
         o = self._get(f"/portfolio/orders/{urllib.parse.quote(order_id, safe='')}").get("order")
         return self._order(o) if o else None
+
+    def ping_market(self, ticker: str) -> bool:
+        """One cheap authenticated GET, for latency measurement."""
+        return bool(self._get(f"/markets/{urllib.parse.quote(ticker, safe='')}").get("market"))
+
+    def get_limits(self) -> dict:
+        d = self._get("/account/limits")
+        return {k: d.get(k) for k in ("usage_tier", "read", "write")}
 
     def _orders(self, ticker: str, status: str | None = None) -> list[OrderState]:
         out, cursor = [], None

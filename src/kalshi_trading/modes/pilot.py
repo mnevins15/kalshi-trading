@@ -30,7 +30,8 @@ class PilotBlocked(Exception):
     pass
 
 
-def gates(control_ledger, artifacts_dir: str, *, feed_status=None, account_reconciled=False) -> list[str]:
+def gates(control_ledger, artifacts_dir: str, *, feed_status=None, account_reconciled=False,
+          stage_b_passed=False) -> list[str]:
     """Every unmet precondition. Empty list is necessary but not sufficient: the owner arm is separate."""
     blockers = list(shadow.readiness(control_ledger, artifacts_dir, feed_status)["blockers"])
     if control_ledger is None or control_ledger.get_meta("shadow_healthy") != "1":
@@ -39,17 +40,21 @@ def gates(control_ledger, artifacts_dir: str, *, feed_status=None, account_recon
         blockers.append("safety: no record of a passing safety-test run for this build")
     if not account_reconciled:
         blockers.append("account: not reconciled")
+    if not stage_b_passed:
+        blockers.append("stage B: no reconciled real-money production execution test on record")
     return blockers
 
 
 def preview(api, control_ledger, pilot_ledger: L.Ledger, artifacts_dir: str, *, ticker: str, account: str,
-            end_ts: int, market_count: int = 1, feed_status=None, account_reconciled=False) -> dict:
+            end_ts: int, market_count: int = 1, feed_status=None, account_reconciled=False,
+            stage_b_passed=False) -> dict:
     if market_count != 1:
         raise PilotBlocked("multi-market pilots are not enabled in this build")
     if not ticker.startswith(SERIES + "-"):
         raise PilotBlocked(f"the pilot only trades one owner-approved future {SERIES} market")
     guards.assert_ticker_allowed(ticker)                       # protected-window markets are refused forever
-    blockers = gates(control_ledger, artifacts_dir, feed_status=feed_status, account_reconciled=account_reconciled)
+    blockers = gates(control_ledger, artifacts_dir, feed_status=feed_status, account_reconciled=account_reconciled,
+                     stage_b_passed=stage_b_passed)
     if blockers:
         raise PilotBlocked("pilot blocked:\n  - " + "\n  - ".join(blockers))
     if pilot_ledger.intents() or pilot_ledger.get_meta("pilot_stopped"):

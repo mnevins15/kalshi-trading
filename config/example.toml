@@ -1,9 +1,10 @@
 # Example configuration. Copy to config/local.toml (git-ignored). NO CREDENTIALS GO IN THIS FILE.
 #
 # Credentials are read from the process environment only, one pair per host, never shared:
-#   demo:        KALSHI_DEMO_KEY_ID   KALSHI_DEMO_PRIVATE_KEY_FILE
-#   production:  KALSHI_PROD_KEY_ID   KALSHI_PROD_PRIVATE_KEY_FILE
-# The private key file must live outside this repository with mode 600.
+#   production:  KALSHI_PROD_KEY_ID   and one of
+#                KALSHI_PROD_PRIVATE_KEY_FILE  (mode-600 file outside this repository; preferred)
+#                KALSHI_PROD_PRIVATE_KEY_PEM   (key text, for hosts with no private filesystem)
+# See docs/PRODUCTION_SETUP.md. The demo host is not used.
 
 state_dir = "state"            # ledgers, STOP switch (git-ignored)
 artifacts_dir = "artifacts"    # verified private handoff (git-ignored)
@@ -11,8 +12,13 @@ artifacts_dir = "artifacts"    # verified private handoff (git-ignored)
 [account]
 subaccount = 0                 # every ledger and authorization is bound to environment + API key + subaccount
 
+# expected_user_id = "..."     # optional: Stage A fails if the exchange reports a different user id
+
+[production]
+read_enabled = false           # Stage A: authenticated READ-ONLY production check
+
 [prodcheck]
-enabled = false                # the production connectivity check stays off until you turn it on locally
+enabled = false                # Stage B: one real order on an unrelated market; also needs a passing Stage A
 
 # ---- Exchange fee schedule (execution only; the research fee methodology lives with the strategy) ----
 [fee_schedule]

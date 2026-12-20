@@ -1,5 +1,9 @@
 # Setting up a Kalshi demo account and API key (owner steps)
 
+> **Not required.** Owner decision 2026-12-20: the demo environment is skipped and is not a
+> prerequisite for anything. Use `docs/PRODUCTION_SETUP.md`. This page is kept for reference only;
+> the client's write gate refuses demo orders.
+
 The demo environment is separate from production: separate account, separate credentials, mock funds.
 Per Kalshi's docs, demo keys only work against demo endpoints and production keys only against production.
 Menu names in the web app may differ slightly from what is written here; the docs page is
@@ -29,7 +33,7 @@ https://docs.kalshi.com/getting_started/demo_env.
 6. **Local config** (`config/local.toml`, git-ignored): set `[account] subaccount`, a `[fee_schedule]`
    version, and a `[[fees]]` row for the series of the unrelated demo market you will use.
 7. **Install signing support:** `make install-live`.
-8. **Tell me it is ready.** The remaining gate is `WIRE_SCHEMA_VERIFIED` in `kalshi_client.py`, which I will
+8. **Tell me it is ready.** The gate is now the Stage A record described in `PRODUCTION_SETUP.md` (previously `WIRE_SCHEMA_VERIFIED`), which I will
    only flip for demo after read-only calls and one demo order round-trip cleanly (RUNBOOK section 8).
 
 First demo run, in order: read-only checks (`kt demo reconcile`), then one IOC on an unrelated non-crypto

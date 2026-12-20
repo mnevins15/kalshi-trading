@@ -23,8 +23,9 @@ Without make: `pip install --require-hashes -r requirements/dev.lock && pip inst
 | Mode | Talks to | Can write orders to | Status in this build |
 |---|---|---|---|
 | `replay` (default) | nothing | in-process mock only | working, synthetic fixtures |
-| `demo` | Kalshi demo host | demo host (mock funds) | simulated scenarios working; real demo host untested (no demo credentials, schema unverified) |
-| `prodcheck` | Kalshi production, one unrelated market | one IOC, $5 hard ceiling, owner-approved | implemented, tested on the mock only, **disabled** |
+| `demo` | Kalshi demo host | demo host (mock funds) | simulated scenarios only; the real demo host is not used (owner decision 2026-12-20) |
+| `prod read-check` (Stage A) | Kalshi production, read-only | nothing (no write permit exists) | implemented, tested on a fake transport only, **disabled** |
+| `prodcheck` (Stage B) | Kalshi production, one unrelated market | one IOC, $5 hard ceiling, owner-approved, needs a passing Stage A | implemented, tested on the mock only, **disabled** |
 | `shadow` | BTC feeds, read-only | nothing | readiness gate, feed machinery and event loop tested on synthetic input; venue parsers blocked until import |
 | `pilot` | production KXBTC15M | one market, $5 total | caps, session logic and gates implemented and tested on the mock; live loop blocked |
 
@@ -57,7 +58,8 @@ docs/RUNBOOK.md            operator procedures and copy-ready commands
 docs/MAPPING.md            feed/feature/formula mapping and readiness (pending import)
 docs/KALSHI_API_NOTES.md   API facts relied on, and what is unverified
 docs/DATA_SOURCES.md       BTC input accessibility and licensing blockers
-docs/DEMO_SETUP.md         creating a demo account and key safely
+docs/PRODUCTION_SETUP.md   production stages A/B/C, allowlist, credentials from an iPad, owner checklist
+docs/DEMO_SETUP.md         reference only; demo is not a prerequisite
 docs/HOSTING.md            network allowlists, architecture, cost estimate
 docs/RESERVATION_IMPACT.md what the fee reservation costs (generated)
 ```
