@@ -1,0 +1,148 @@
+"""Production connectivity check: one owner-specified IOC order on an unrelated non-crypto market.
+
+Isolation: this module must not import the strategy, replay, shadow, pilot,
+measurement or importer modules, and it never reads research data or BTC
+feeds (tests/test_prodcheck.py enforces the import list). Its ledger is a
+separate file and its results are excluded from every strategy metric.
+
+Three different outcomes are reported and never conflated:
+  submitted           the exchange accepted the request
+  fill_confirmed      authenticated fill records add up on a terminal order
+  settlement_reconciled   the market settled and the payout matched the ledger
+An unfilled order tests only submission and cancellation.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from decimal import Decimal
+
+from .. import guards, reconcile
+from .. import ledger as L
+from ..engine import Engine, Signal, WritePermit
+from ..fees import FeeBook
+from ..money import ZERO, dec, to_wire
+
+HARD_CEILING = Decimal("5.00")      # total cost including worst-case fees
+SCOPE = "prodcheck-total"
+KIND = "prodcheck"
+
+
+class CheckRefused(Exception):
+    pass
+
+
+def _terms(api, fees: FeeBook, ticker: str, side: str, count, limit) -> dict:
+    # Refuse crypto-looking tickers before any request is made about them.
+    if guards.is_crypto_ticker(ticker):
+        raise CheckRefused(f"{ticker} looks crypto-related; the connectivity check only runs on unrelated markets")
+    guards.assert_ticker_allowed(ticker)
+    count, limit = dec(count), dec(limit)
+    if count <= ZERO or count != count.to_integral_value():
+        raise CheckRefused("quantity must be a positive whole number of contracts")
+    m = api.get_market(ticker)
+    try:
+        guards.assert_unrelated_market(m.ticker, series=m.series, category=m.category, title=m.title)
+    except guards.IsolationError as e:
+        raise CheckRefused(str(e)) from e
+    if m.status != "active":
+        raise CheckRefused(f"market is not open for trading (status {m.status})")
+    if api.get_position(ticker) != ZERO:
+        raise CheckRefused("account already holds a position in this market")
+    if api.resting_orders(ticker):
+        raise CheckRefused("account already has a resting order in this market")
+    wire = to_wire(side, limit, m.ticks)
+    max_cost = count * wire.paid_limit
+    fee_bound = fees.for_ticker(ticker).ceiling(count, wire.paid_limit)     # raises if schedule missing
+    total = max_cost + fee_bound
+    if total > HARD_CEILING:
+        raise CheckRefused(f"maximum total cost {total} exceeds the hard ${HARD_CEILING} ceiling")
+    return dict(ticker=ticker, market_title=m.title.strip(), category=m.category, side=side,
+                payout=f"pays $1.00 per contract only if the market resolves {side.upper()}",
+                order=f"IOC {wire.book_side} (YES-perspective) at {wire.wire}", wire_price=wire.wire,
+                book_side=wire.book_side, count=str(count), economic_limit=str(wire.economic_limit),
+                max_purchase_cost=str(max_cost), fee_bound=str(fee_bound), max_total_cost=str(total),
+                possible_loss=str(total), max_payout=str(count))
+
+
+def _hash(p: dict) -> str:
+    return hashlib.sha256(json.dumps(p, sort_keys=True).encode()).hexdigest()
+
+
+def phrase(run_id: str, preview_hash: str) -> str:
+    return f"APPROVE {run_id} {preview_hash[:16]}"
+
+
+def preview(api, ledger: L.Ledger, fees: FeeBook, *, ticker, side, count, limit, account, ttl_ms=300_000) -> dict:
+    """Read-only. Stores a single-use authorization bound to these exact terms, account and expiry."""
+    if api.env not in ("prod", "mock"):
+        raise CheckRefused("the production check does not run against the demo environment")
+    if ledger.intents():
+        raise CheckRefused("this check ledger already contains an order; a second check needs a fresh ledger file")
+    p = _terms(api, fees, ticker, side, count, limit)
+    run_id = "pc-" + uuid.uuid4().hex[:16]
+    p.update(run_id=run_id, env=api.env, account=account, expires_ts=ledger.now() + ttl_ms)
+    h = _hash(p)
+    ledger.create_authorization(run_id=run_id, kind=KIND, preview_hash=h, account=account, env=api.env,
+                                expires_ts=p["expires_ts"], preview=p)
+    return dict(p, preview_hash=h, approval_phrase=phrase(run_id, h))
+
+
+def execute(api, ledger: L.Ledger, fees: FeeBook, *, run_id: str, approval: str, account: str, stop_file: str) -> dict:
+    """At most one IOC submission. No repricing, no retry, no rearm."""
+    row = ledger.db.execute("SELECT * FROM authorizations WHERE run_id=?", (run_id,)).fetchone()
+    if row is None:
+        raise CheckRefused("unknown run id")
+    stored = json.loads(row["preview"])
+    if approval.strip() != phrase(run_id, row["preview_hash"]) or _hash(stored) != row["preview_hash"]:
+        raise CheckRefused("approval does not match this exact preview")
+    fresh = _terms(api, fees, stored["ticker"], stored["side"], stored["count"], stored["economic_limit"])
+    if any(fresh[k] != stored[k] for k in fresh):
+        raise CheckRefused("market terms changed since the preview; run a new preview")
+    try:
+        ledger.consume_authorization(run_id=run_id, kind=KIND, preview_hash=row["preview_hash"], account=account,
+                                     env=api.env)
+    except L.AuthorizationError as e:
+        raise CheckRefused(str(e)) from e
+    permit = WritePermit(api.env, account, "prodcheck", frozenset([stored["ticker"]]), max_orders=1,
+                         authorization_run_id=run_id)
+    if hasattr(api, "bind_permit"):
+        api.bind_permit(permit)
+    try:
+        engine = Engine(ledger=ledger, api=api, mode="prodcheck", account=account, fees=fees,
+                        scopes={SCOPE: HARD_CEILING}, permit=permit, stop_file=stop_file, run_id=run_id,
+                        model_pin="none (connectivity check; no strategy)")
+        out = engine.submit(Signal(stored["ticker"], stored["side"], dec(stored["count"]),
+                                   dec(stored["economic_limit"]), ledger.now()))
+    finally:
+        ledger.revoke_authorizations()          # durable disarm after the attempt, whatever happened
+    return dict(outcome(ledger, run_id), engine_status=out.status, reason=out.reason)
+
+
+def outcome(ledger: L.Ledger, run_id: str) -> dict:
+    rows = ledger.intents("run_id=?", (run_id,))
+    if not rows:
+        return dict(run_id=run_id, submitted=False, fill_confirmed=False, settlement_reconciled=False,
+                    note="no order was sent")
+    r = rows[0]
+    submitted = r["status"] in (L.ACKED, L.FILLED, L.PARTIAL, L.ZERO_FILL)
+    filled = r["status"] in (L.FILLED, L.PARTIAL)
+    econ = reconcile.ticker_economics(ledger, r["ticker"])
+    settled_ok = bool(filled and econ["settled"] and econ["settlement_payout"] == econ["expected_settlement_payout"])
+    note = {L.ZERO_FILL: "zero fill: this tested only submission and cancellation",
+            L.UNKNOWN: "outcome unknown: reconcile read-only by client order id; never resend",
+            L.REJECTED: "rejected by the exchange; nothing was bought"}.get(r["status"], "")
+    return dict(run_id=run_id, order_id=r["order_id"], client_order_id=r["client_order_id"], status=r["status"],
+                submitted=submitted, fill_confirmed=filled, settlement_reconciled=settled_ok,
+                filled=r["filled_count"], cost=r["actual_cost"], fee=r["actual_fee"], net_pnl=econ["net_pnl"], note=note,
+                excluded_from_strategy_metrics=True)
+
+
+def follow_up(api, ledger: L.Ledger, order_id: str) -> dict:
+    """Read-only on the exchange: refresh settlement for a previously submitted check order."""
+    rows = ledger.intents("order_id=?", (order_id,))
+    if not rows:
+        raise CheckRefused("order id not found in the check ledger")
+    reconcile.sync_settlements(ledger, api, [rows[0]["ticker"]])
+    return outcome(ledger, rows[0]["run_id"])

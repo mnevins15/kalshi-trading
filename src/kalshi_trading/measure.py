@@ -1,0 +1,145 @@
+"""Three-ledger measurement: frozen uncapped simulation vs simulated pilot vs actual execution.
+
+Rows are matched by (market, decision time, side). The frozen-vs-pilot gap is
+the CAP EFFECT; the pilot-vs-actual gap is EXECUTION DRAG. They are never
+mixed. Output is operational fact only.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from decimal import Decimal
+
+from . import ledger as L
+from .money import ONE, ZERO, dec
+
+DISCLAIMER = ("A tiny capped pilot establishes operational facts only. Do not infer profitability, annualize, "
+              "tune, or increase size from these numbers. Pilot results never feed a registered test.")
+
+
+def opp_pnl(o: dict, result: str | None):
+    """Net settlement P&L of one opportunity held to settlement."""
+    filled = dec(o.get("filled", "0"))
+    if result is None or filled == ZERO:
+        return ZERO if filled == ZERO else None
+    payoff = ONE if o["side"] == result else ZERO
+    return filled * (payoff - dec(o["avg_price"])) - dec(o.get("fee", "0"))
+
+
+def opportunity_from_intent(ledger: L.Ledger, row) -> dict:
+    fills = ledger.fills("intent_id=?", (row["intent_id"],))
+    filled = dec(row["filled_count"])
+    status = {L.FILLED: "filled", L.PARTIAL: "partial", L.ZERO_FILL: "missed", L.REJECTED: "rejected",
+              L.UNSENT: "unsent"}.get(row["status"], "unresolved")
+    return dict(status=status, side=row["side"], count=row["count"], limit=row["economic_limit"], filled=str(filled),
+                avg_price=str(dec(row["actual_cost"]) / filled) if filled else None, fee=row["actual_fee"],
+                fee_ceiling=row["fee_ceiling"], decision_ts=row["decision_ts"], send_ts=row["send_ts"],
+                ack_ts=row["ack_ts"], exchange_ts=row["exchange_ts"],
+                fill_ts=[f["ts"] for f in fills], intent_id=row["intent_id"])
+
+
+def engine_opportunities(ledger: L.Ledger) -> dict:
+    """All trade opportunities seen by an engine ledger: intents plus blocked signals."""
+    out = {}
+    for r in ledger.intents():
+        out[(r["ticker"], r["decision_ts"], r["side"])] = opportunity_from_intent(ledger, r)
+    for b in ledger.blocked():
+        out.setdefault((b["ticker"], b["decision_ts"], b["side"]),
+                       dict(status="blocked", side=b["side"], reason=b["reason"], filled="0", decision_ts=b["decision_ts"]))
+    return out
+
+
+def _day(ts_ms):
+    return datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def compare(frozen: dict, pilot: dict, actual: dict | None, results: dict, *, impact_window_ms=5000,
+            actual_label="actual") -> dict:
+    """frozen/pilot/actual: {(ticker, decision_ts, side): opportunity}. results: {ticker: 'yes'|'no'|None}."""
+    rows, tot = [], dict(frozen=ZERO, pilot=ZERO, actual=ZERO)
+    by_market: dict = {}
+    by_day: dict = {}
+    missed_wins = avoided_losses = ZERO
+    n_missed_wins = n_avoided_losses = 0
+    actual_fill_times: dict = {}
+    for key in sorted(set(frozen) | set(pilot) | set(actual or {})):
+        ticker, ts, side = key
+        if not side:
+            continue    # pure skips are preserved in the ledgers; they carry no P&L
+        res = results.get(ticker)
+        f, p, a = frozen.get(key), pilot.get(key), (actual or {}).get(key)
+        fp = opp_pnl(f, res) if f else None
+        pp = opp_pnl(p, res) if p else None
+        ap = opp_pnl(a, res) if a else None
+        row = dict(ticker=ticker, decision_ts=ts, side=side,
+                   frozen_status=f and f["status"], pilot_status=p and p["status"], actual_status=a and a["status"],
+                   pilot_reason=p.get("reason") if p else None,
+                   frozen_pnl=fp, pilot_pnl=pp, actual_pnl=ap,
+                   cap_effect=(fp - pp) if fp is not None and pp is not None else None,
+                   execution_drag=(pp - ap) if pp is not None and ap is not None else None)
+        if a:
+            if a.get("send_ts") is not None:
+                row["decision_to_send_ms"] = a["send_ts"] - a["decision_ts"]
+            if a.get("ack_ts") is not None and a.get("send_ts") is not None:
+                row["send_to_ack_ms"] = a["ack_ts"] - a["send_ts"]
+            row["exchange_ts"] = a.get("exchange_ts")
+            if a.get("avg_price") is not None and p and p.get("avg_price") is not None:
+                row["slippage_vs_pilot"] = dec(a["avg_price"]) - dec(p["avg_price"])
+            prev = actual_fill_times.get(ticker, [])
+            row["own_orders_may_have_moved_book"] = any(0 <= ts - t <= impact_window_ms for t in prev)
+            if dec(a.get("filled", "0")) > ZERO:
+                actual_fill_times.setdefault(ticker, []).append(ts)
+            if dec(a.get("filled", "0")) == ZERO and pp is not None and pp != ZERO:
+                if pp > ZERO:
+                    missed_wins += pp
+                    n_missed_wins += 1
+                else:
+                    avoided_losses += -pp
+                    n_avoided_losses += 1
+        rows.append(row)
+        for name, v in (("frozen", fp), ("pilot", pp), ("actual", ap)):
+            if v is not None:
+                tot[name] += v
+                for bucket, k in ((by_market, ticker), (by_day, _day(ts))):
+                    bucket.setdefault(k, dict(frozen=ZERO, pilot=ZERO, actual=ZERO))[name] += v
+    have_actual = actual is not None
+    for bucket in (by_market, by_day):
+        for v in bucket.values():
+            v["cap_effect"] = v["frozen"] - v["pilot"]
+            v["shadow_vs_live_gap"] = (v["pilot"] - v["actual"]) if have_actual else None
+
+    def per(kind, src):
+        filled = sum((dec(o.get("filled", "0")) for k, o in src.items() if k[2]), ZERO)
+        n = sum(1 for k in src if k[2])
+        return dict(net_pnl=tot[kind], contracts=filled, opportunities=n,
+                    pnl_per_contract=(tot[kind] / filled) if filled else None,
+                    pnl_per_opportunity=(tot[kind] / n) if n else None)
+
+    return dict(disclaimer=DISCLAIMER, actual_label=actual_label if have_actual else "none",
+                frozen=per("frozen", frozen), pilot=per("pilot", pilot),
+                actual=per("actual", actual) if have_actual else None,
+                cap_effect_total=tot["frozen"] - tot["pilot"],
+                execution_drag_total=(tot["pilot"] - tot["actual"]) if have_actual else None,
+                missed_wins=dict(n=n_missed_wins, dollars=missed_wins),
+                avoided_losses=dict(n=n_avoided_losses, dollars=avoided_losses),
+                by_market=by_market, by_day=by_day, rows=rows)
+
+
+def render(m: dict) -> str:
+    s = lambda v: "-" if v is None else (format(v, "f") if isinstance(v, Decimal) else str(v))  # noqa: E731
+    out = ["MEASUREMENT (three ledgers on identical timestamps)"]
+    for k in ("frozen", "pilot", "actual"):
+        v = m[k]
+        if v:
+            label = {"frozen": "frozen uncapped 1s sim", "pilot": "simulated capped pilot", "actual": m["actual_label"]}[k]
+            out.append(f"  {label}: pnl={s(v['net_pnl'])} contracts={s(v['contracts'])} opps={v['opportunities']} "
+                       f"per_contract={s(v['pnl_per_contract'])} per_opp={s(v['pnl_per_opportunity'])}")
+    out.append(f"  cap effect (frozen - pilot): {s(m['cap_effect_total'])}")
+    out.append(f"  execution drag (pilot - actual): {s(m['execution_drag_total'])}")
+    out.append(f"  missed wins: {m['missed_wins']['n']} (${s(m['missed_wins']['dollars'])})  "
+               f"avoided losses: {m['avoided_losses']['n']} (${s(m['avoided_losses']['dollars'])})")
+    for name in ("by_market", "by_day"):
+        for k, v in m[name].items():
+            out.append(f"  {name[3:]} {k}: frozen={s(v['frozen'])} pilot={s(v['pilot'])} actual={s(v['actual'])} "
+                       f"cap_effect={s(v['cap_effect'])} shadow_vs_live_gap={s(v['shadow_vs_live_gap'])}")
+    out.append("  NOTE: " + m["disclaimer"])
+    return "\n".join(out)

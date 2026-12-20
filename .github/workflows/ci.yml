@@ -1,0 +1,35 @@
+name: offline-ci
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read            # no write scopes, no secrets, no deploys
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      KT_OFFLINE: "1"       # the HTTPS transport refuses to run; tests also block sockets
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install (hash-locked, no live extras)
+        run: |
+          python -m pip install --require-hashes -r requirements/dev.lock
+          python -m pip install --no-deps -e .
+      - name: No credentials may be present
+        run: |
+          if env | grep -E '^KALSHI_(PROD|DEMO)_' ; then echo "credentials in CI are forbidden"; exit 1; fi
+      - name: Tests
+        run: python -m pytest
+      - name: Offline end-to-end
+        run: |
+          kt replay --simulate-actual
+          kt demo scenarios

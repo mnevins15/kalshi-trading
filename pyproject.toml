@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kalshi-trading"
+version = "0.1.0"
+description = "Small, inspectable Kalshi event-contract execution engine (Strategy A harness)"
+requires-python = ">=3.11"
+dependencies = []            # core engine is standard-library only
+
+[project.optional-dependencies]
+live = ["cryptography==50.0.1"]   # request signing; only needed for demo/production hosts
+dev = ["pytest==9.1.1"]
+
+[project.scripts]
+kt = "kalshi_trading.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"

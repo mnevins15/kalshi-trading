@@ -1,0 +1,282 @@
+"""Operator CLI. `kt --help`.
+
+Nothing here trades by default. Commands that can move real money are
+`prodcheck execute` only, and it needs: production enabled in a local config,
+production-only credentials, a fresh preview, and the exact approval phrase.
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import sys
+import tomllib
+from decimal import Decimal
+
+from . import guards, importer, reconcile
+from .fees import FeeBook
+from .ledger import Ledger
+
+DEFAULT_FIXTURE = os.path.join(os.path.dirname(__file__), "..", "..", "fixtures", "synthetic", "basic.json")
+
+
+def _cfg(path):
+    cfg = {"state_dir": "state", "artifacts_dir": "artifacts", "fees": [], "prodcheck": {"enabled": False}}
+    if path:
+        with open(path, "rb") as fh:
+            cfg.update(tomllib.load(fh, parse_float=Decimal))
+    os.makedirs(cfg["state_dir"], exist_ok=True)
+    return cfg
+
+
+def _p(obj):
+    print(json.dumps(obj, indent=2, default=str, sort_keys=True))
+
+
+def _db(cfg, name, **kw):
+    return Ledger(os.path.join(cfg["state_dir"], name), **kw)
+
+
+def _stop_file(cfg):
+    return os.path.join(cfg["state_dir"], "STOP")
+
+
+def cmd_replay(a, cfg):
+    from . import measure
+    from .modes import replay
+    fx = replay.load_fixture(a.fixture)
+    r = replay.run_replay(fx, cfg["state_dir"], simulate_actual=a.simulate_actual, artifacts_dir=cfg["artifacts_dir"])
+    print(f"MODE: replay (offline)   fixture: {r['label']}\nMODEL PIN: {r['model_pin']}")
+    print(f"decisions={r['n_decisions']} signals={r['n_signals']} pilot_stopped={r['pilot_stopped']} ledger={r['ledger_path']}")
+    print(reconcile.render(r["reconciliation"]))
+    print(measure.render(r["measurement"]))
+    gate = replay.parity_gate(False, {"match": True}, {"match": True}, False)
+    print("BTC PARITY: NOT VERIFIED\n  - " + "\n  - ".join(gate["blockers"]))
+    return 0 if r["reconciliation"]["reconciled"] else 1
+
+
+def cmd_import(a, cfg):
+    if a.expected:
+        expected = a.expected
+    else:
+        if not os.path.exists(a.expected_file):
+            print(f"REFUSED: no separately supplied digest at {a.expected_file}. Nothing was opened.")
+            return 2
+        with open(a.expected_file) as fh:
+            expected = fh.read()
+    os.makedirs(cfg["artifacts_dir"], exist_ok=True)
+    rec = importer.import_archive(a.zip, expected, cfg["artifacts_dir"])
+    _p(rec)
+    print("\nNext: read STRATEGY.md and RESEARCH_NOTES.md in the extracted directory, review the findings above,\n"
+          "then `kt approve-model --digest <outer_sha256> --reviewed-by <name>`. No archive code has been executed.")
+    return 0
+
+
+def cmd_approve(a, cfg):
+    _p(importer.approve(cfg["artifacts_dir"], a.digest, a.reviewed_by))
+    return 0
+
+
+def cmd_status(a, cfg):
+    from .modes import pilot, shadow
+    from . import kalshi_client
+    out = {"stop_switch": os.path.exists(_stop_file(cfg)), "ledgers": {}}
+    for path in sorted(glob.glob(os.path.join(cfg["state_dir"], "*.db"))):
+        led = Ledger(path, readonly=True)
+        out["ledgers"][os.path.basename(path)] = dict(
+            binding=led.get_meta("binding"), halted=led.halted(), unresolved=len(led.unresolved()),
+            armed_authorizations=[dict(r) for r in led.armed()])
+        led.close()
+    control = _db(cfg, "control.db")
+    out["release_acknowledged"] = bool(control.get_meta("release_ack"))
+    out["shadow"] = shadow.readiness(control, cfg["artifacts_dir"])["blockers"]
+    out["pilot_blockers"] = pilot.gates(control, cfg["artifacts_dir"])
+    out["production_check_enabled_in_config"] = bool(cfg["prodcheck"].get("enabled"))
+    out["order_wire_schema_verified"] = kalshi_client.WIRE_SCHEMA_VERIFIED
+    out["fee_schedules"] = [f["series"] for f in cfg["fees"]]
+    _p(out)
+    return 0
+
+
+def cmd_stop(a, cfg):
+    with open(_stop_file(cfg), "a") as fh:
+        fh.write("stop\n")
+    print(f"STOP switch set at {_stop_file(cfg)}. No engine will send a new order while it exists.")
+    return 0
+
+
+def cmd_disarm(a, cfg):
+    cmd_stop(a, cfg)
+    for path in sorted(glob.glob(os.path.join(cfg["state_dir"], "*.db"))):
+        led = Ledger(path)
+        print(f"{os.path.basename(path)}: revoked {led.revoke_authorizations()} outstanding authorization(s)")
+        led.close()
+    return 0
+
+
+def cmd_resume(a, cfg):
+    if a.confirm != "REMOVE-STOP":
+        print("refused: pass --confirm REMOVE-STOP")
+        return 2
+    if os.path.exists(_stop_file(cfg)):
+        os.remove(_stop_file(cfg))
+    print("STOP switch removed. Nothing is armed by this; authorizations stay revoked.")
+    return 0
+
+
+def cmd_clear_halt(a, cfg):
+    led = Ledger(a.db, writer=True)
+    led.clear_halt(a.by)
+    print("halt cleared")
+    return 0
+
+
+def cmd_ack_release(a, cfg):
+    guards.ack_release(_db(cfg, "control.db"), a.statement, a.by)
+    print("release acknowledgment recorded. BTC modes still need import, parity, feeds and a separate arm.")
+    return 0
+
+
+def cmd_reconcile(a, cfg):
+    led = Ledger(a.db, readonly=True)
+    rep = reconcile.build_report(led)
+    print(reconcile.render(rep))
+    return 0 if rep["reconciled"] else 1
+
+
+def cmd_demo(a, cfg):
+    from .modes import demo
+    if a.demo_cmd == "scenarios":
+        res = demo.run_scenarios(os.path.join(cfg["state_dir"], "demo-sim"))
+        for r in res:
+            print(f"[{'PASS' if r['passed'] else 'FAIL'}] {r['scenario']}: {r['detail']}   <{r['label']}>")
+        return 0 if all(r["passed"] for r in res) else 1
+    from . import kalshi_client
+    api = kalshi_client.connect("demo")
+    led = _db(cfg, "demo.db", writer=True)
+    if a.demo_cmd == "order":
+        _p(demo.demo_order(api, led, FeeBook.from_config(cfg["fees"]), ticker=a.ticker, side=a.side, count=a.count,
+                           limit=a.limit, account=api.account, stop_file=_stop_file(cfg)))
+    reconcile.sync_settlements(led, api, sorted({r["ticker"] for r in led.intents()}))
+    rep = reconcile.build_report(led, api)
+    print(reconcile.render(rep))
+    return 0 if rep["reconciled"] else 1
+
+
+def cmd_prodcheck(a, cfg):
+    from . import kalshi_client
+    from .modes import prodcheck
+    if not cfg["prodcheck"].get("enabled"):
+        print("REFUSED: the production connectivity check is disabled (prodcheck.enabled is false in config).")
+        return 2
+    api = kalshi_client.connect("prod")
+    fees = FeeBook.from_config(cfg["fees"])
+    if a.pc_cmd == "preview":
+        led = _db(cfg, "prodcheck.db", writer=True)
+        p = prodcheck.preview(api, led, fees, ticker=a.ticker, side=a.side, count=a.count, limit=a.limit,
+                              account=api.account)
+        _p(p)
+        print("\nThis was READ-ONLY. To send this exact order with REAL MONEY, run:\n"
+              f"  kt --config <cfg> prodcheck execute --run-id {p['run_id']} --approve \"{p['approval_phrase']}\"")
+    elif a.pc_cmd == "execute":
+        led = _db(cfg, "prodcheck.db", writer=True)
+        _p(prodcheck.execute(api, led, fees, run_id=a.run_id, approval=a.approve, account=api.account,
+                             stop_file=_stop_file(cfg)))
+    else:
+        _p(prodcheck.follow_up(api, _db(cfg, "prodcheck.db"), a.order_id))
+    return 0
+
+
+def cmd_shadow(a, cfg):
+    from .modes import shadow
+    r = shadow.readiness(_db(cfg, "control.db"), cfg["artifacts_dir"])
+    _p(r)
+    print("SHADOW: " + ("ready" if r["ready"] else "BLOCKED, model unarmed"))
+    return 0 if r["ready"] else 1
+
+
+def cmd_pilot(a, cfg):
+    from .modes import pilot
+    blockers = pilot.gates(_db(cfg, "control.db"), cfg["artifacts_dir"])
+    print("PILOT: BLOCKED, disarmed" if blockers else "PILOT: gates met; live loop still requires the verified wrapper and a separate owner arm")
+    for b in blockers:
+        print("  - " + b)
+    return 1
+
+
+def cmd_exposure(a, cfg):
+    _p([dict(r) for r in _db(cfg, "control.db").exposures()])
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="kt", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", help="TOML config (see config/example.toml)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("replay", help="offline end-to-end run on a synthetic fixture (default mode)")
+    s.add_argument("--fixture", default=DEFAULT_FIXTURE)
+    s.add_argument("--simulate-actual", action="store_true", help="add a SIMULATED third ledger")
+    s.set_defaults(fn=cmd_replay)
+    s = sub.add_parser("import-model", help="verify digest, safely extract and manifest-check the private handoff")
+    s.add_argument("--zip", default="incoming/strategy-a-v1.zip")
+    s.add_argument("--expected-file", default="incoming/EXPECTED_SHA256")
+    s.add_argument("--expected", help="the EXPECTED_SHA256 line from the research session")
+    s.set_defaults(fn=cmd_import)
+    s = sub.add_parser("approve-model", help="pin an imported artifact after human review")
+    s.add_argument("--digest", required=True)
+    s.add_argument("--reviewed-by", required=True)
+    s.set_defaults(fn=cmd_approve)
+    sub.add_parser("status", help="read-only overview of switches, halts, gates").set_defaults(fn=cmd_status)
+    sub.add_parser("stop", help="set the independent stop switch").set_defaults(fn=cmd_stop)
+    sub.add_parser("disarm", help="stop switch + revoke every outstanding authorization").set_defaults(fn=cmd_disarm)
+    s = sub.add_parser("resume", help="remove the stop switch (arms nothing)")
+    s.add_argument("--confirm", default="")
+    s.set_defaults(fn=cmd_resume)
+    s = sub.add_parser("clear-halt", help="clear a durable halt once nothing is unresolved")
+    s.add_argument("--db", required=True)
+    s.add_argument("--by", required=True)
+    s.set_defaults(fn=cmd_clear_halt)
+    s = sub.add_parser("ack-release", help="owner acknowledgment that the official read occurred")
+    s.add_argument("--statement", required=True)
+    s.add_argument("--by", required=True)
+    s.set_defaults(fn=cmd_ack_release)
+    s = sub.add_parser("reconcile", help="read-only reconciliation report for a ledger file")
+    s.add_argument("--db", required=True)
+    s.set_defaults(fn=cmd_reconcile)
+    s = sub.add_parser("demo", help="demo host / mock funds")
+    d = s.add_subparsers(dest="demo_cmd", required=True)
+    d.add_parser("scenarios", help="SIMULATED lifecycle scenarios on the in-process mock")
+    o = d.add_parser("order", help="one IOC on the Kalshi DEMO host (mock funds)")
+    for n in ("ticker", "side", "count", "limit"):
+        o.add_argument("--" + n, required=True)
+    d.add_parser("reconcile", help="read-only reconcile against the demo host")
+    s.set_defaults(fn=cmd_demo)
+    s = sub.add_parser("prodcheck", help="production connectivity check (unrelated market, one IOC, $5 ceiling)")
+    d = s.add_subparsers(dest="pc_cmd", required=True)
+    o = d.add_parser("preview", help="READ-ONLY preview of the exact order")
+    for n in ("ticker", "side", "count", "limit"):
+        o.add_argument("--" + n, required=True)
+    o = d.add_parser("execute", help="REAL MONEY: send the previewed order once")
+    o.add_argument("--run-id", required=True)
+    o.add_argument("--approve", required=True)
+    o = d.add_parser("status", help="READ-ONLY follow-up by order id")
+    o.add_argument("--order-id", required=True)
+    s.set_defaults(fn=cmd_prodcheck)
+    s = sub.add_parser("shadow", help="BTC shadow readiness (read-only)")
+    s.add_subparsers(dest="sh_cmd", required=True).add_parser("check")
+    s.set_defaults(fn=cmd_shadow)
+    s = sub.add_parser("pilot", help="BTC micro-pilot gates")
+    s.add_subparsers(dest="pl_cmd", required=True).add_parser("gates")
+    s.set_defaults(fn=cmd_pilot)
+    sub.add_parser("exposure", help="list intervals recorded as exposed").set_defaults(fn=cmd_exposure)
+    a = ap.parse_args(argv)
+    try:
+        return a.fn(a, _cfg(a.config))
+    except Exception as e:  # noqa: BLE001 - operator-facing: message only, never a secret-bearing traceback
+        print(f"REFUSED/ERROR: {type(e).__name__}: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,316 @@
+"""Order engine: precheck -> journal+reserve -> send once -> reconcile.
+
+Invariants enforced here:
+  * the intent, its client order id and its full reservation are durable
+    before any network write, and it is marked SENT before the single send;
+  * a write is attempted at most once per intent, never retried, never resent;
+  * an ambiguous outcome leaves the intent UNKNOWN, keeps the reservation and
+    halts all new orders until read-only reconciliation resolves it;
+  * a fill is only believed when the order is terminal on the exchange AND the
+    authenticated fill records add up to the order's filled quantity;
+  * the reservation is released only on confirmed terminal status.
+"""
+from __future__ import annotations
+
+import os
+import sqlite3
+import uuid
+from dataclasses import dataclass, field
+from decimal import Decimal
+
+from . import guards
+from . import ledger as L
+from .exchange import AmbiguousSubmit, OrderRequest, RateLimited, Rejected
+from .fees import FeeBook, FeeScheduleMissing
+from .money import ZERO, MoneyError, dec, to_wire
+
+# Which exchange environments each mode may write to. Shadow has no engine at all.
+MODE_ENVS = {
+    "replay": {"mock"},
+    "demo": {"mock", "demo"},
+    "prodcheck": {"mock", "prod"},
+    "pilot": {"mock", "prod"},
+}
+
+
+class StorageLost(Exception):
+    pass
+
+
+class PermitError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Signal:
+    ticker: str
+    side: str
+    count: Decimal
+    economic_limit: Decimal
+    decision_ts: int
+    fair_value: Decimal | None = None
+    required_margin: Decimal | None = None
+
+
+@dataclass(frozen=True)
+class Health:
+    ok: bool = True
+    reason: str = ""
+
+
+@dataclass
+class WritePermit:
+    """Capability to send orders. Production permits only come from a consumed ledger authorization."""
+    env: str
+    account: str
+    mode: str
+    tickers: frozenset
+    max_orders: int | None = None
+    authorization_run_id: str | None = None
+    used: int = field(default=0)
+
+    def check(self, env: str, account: str, ticker: str, count_use: bool = True):
+        if env != self.env or account != self.account:
+            raise PermitError("permit does not match environment/account")
+        if self.env not in MODE_ENVS.get(self.mode, ()):
+            raise PermitError(f"mode {self.mode} may not write to {self.env}")
+        if self.env == "prod" and not self.authorization_run_id:
+            raise PermitError("production write without a consumed owner authorization")
+        if ticker not in self.tickers:
+            raise PermitError(f"ticker {ticker} outside permit scope")
+        if count_use and self.max_orders is not None and self.used >= self.max_orders:
+            raise PermitError("permit exhausted")
+
+
+@dataclass(frozen=True)
+class Outcome:
+    status: str               # BLOCKED or a ledger status
+    intent_id: str | None = None
+    reason: str = ""
+
+    @property
+    def sent(self) -> bool:
+        return self.status not in ("BLOCKED", L.UNSENT)
+
+
+class Engine:
+    def __init__(self, *, ledger: L.Ledger, api, mode: str, account: str, fees: FeeBook, scopes: dict,
+                 permit: WritePermit, stop_file: str, run_id: str, model_pin: str,
+                 reconcile_attempts: int = 3, sleep=lambda s: None):
+        if not ledger.is_writer:
+            raise L.SingleWriterError("engine requires the single-writer ledger handle")
+        if mode not in MODE_ENVS or api.env not in MODE_ENVS[mode]:
+            raise PermitError(f"mode {mode!r} may not use exchange environment {api.env!r}")
+        if permit.mode != mode or permit.env != api.env:
+            raise PermitError("permit was issued for a different mode/environment")
+        self.ledger, self.api, self.mode, self.account, self.fees = ledger, api, mode, account, fees
+        self.env, self.permit, self.stop_file, self.run_id, self.model_pin = api.env, permit, stop_file, run_id, model_pin
+        self.scopes = dict(scopes)
+        self.reconcile_attempts, self.sleep = reconcile_attempts, sleep
+        self.dead = False
+        self._guard(self._init_ledger)
+
+    def _init_ledger(self):
+        bound = self.ledger.get_meta("binding")
+        binding = f"{self.env}|{self.account}"
+        if bound is None:
+            self.ledger.set_meta("binding", binding)
+        elif bound != binding:
+            raise PermitError(f"ledger is bound to {bound}, refusing to use it for {binding}")
+        for scope, cap in self.scopes.items():
+            self.ledger.ensure_budget(scope, dec(cap))
+
+    def _guard(self, fn, *a, **k):
+        """Any storage failure permanently disables this engine instance."""
+        try:
+            return fn(*a, **k)
+        except sqlite3.Error as e:
+            self.dead = True
+            raise StorageLost(f"durable storage failure: {e}") from e
+
+    # ---- submission ------------------------------------------------------------
+    def submit(self, sig: Signal, health: Health | None = None) -> Outcome:
+        if self.dead:
+            return Outcome("BLOCKED", reason="storage_lost")
+        return self._guard(self._submit, sig, health or Health())
+
+    def _block(self, sig, reason, detail="", halt=False) -> Outcome:
+        self.ledger.block(run_id=self.run_id, ticker=sig.ticker, side=sig.side,
+                          decision_ts=sig.decision_ts, reason=reason, detail=detail)
+        if halt:
+            self.ledger.halt(f"{reason}: {detail}" if detail else reason)
+        return Outcome("BLOCKED", reason=reason + (f": {detail}" if detail else ""))
+
+    def _submit(self, sig: Signal, health: Health) -> Outcome:
+        if os.path.exists(self.stop_file):
+            return self._block(sig, "stop_switch")
+        if (h := self.ledger.halted()):
+            return self._block(sig, "halted", h)
+        if self.ledger.unresolved():
+            return self._block(sig, "unresolved_state", halt=True)
+        if not health.ok:
+            return self._block(sig, "feed_unhealthy", health.reason, halt=True)
+        try:
+            self.permit.check(self.env, self.account, sig.ticker)
+            guards.assert_ticker_allowed(sig.ticker)
+        except (PermitError, guards.IsolationError) as e:
+            return self._block(sig, "not_permitted", str(e))
+        try:
+            market = self.api.get_market(sig.ticker)
+        except Exception as e:  # noqa: BLE001 - any read failure blocks
+            return self._block(sig, "market_unavailable", str(e), halt=True)
+        if market.status != "active":
+            return self._block(sig, "market_not_active", market.status, halt=True)
+        if market.close_ts is not None and self.ledger.now() >= market.close_ts:
+            return self._block(sig, "market_closed", halt=True)
+        try:
+            count = dec(sig.count)
+            if count <= ZERO:
+                raise MoneyError("count must be positive")
+            wire = to_wire(sig.side, sig.economic_limit, market.ticks)
+        except MoneyError as e:
+            return self._block(sig, "invalid_terms", str(e))
+        try:
+            fee_ceiling = self.fees.for_ticker(sig.ticker).ceiling(count, wire.paid_limit)
+        except FeeScheduleMissing as e:
+            return self._block(sig, "fee_schedule_missing", str(e))
+        if sig.fair_value is not None and sig.required_margin is not None:
+            edge = sig.fair_value - wire.paid_limit - fee_ceiling / count
+            if edge < sig.required_margin:
+                return self._block(sig, "margin_erased_by_costs", f"edge {edge} < {sig.required_margin}")
+        drift = self._account_drift(sig.ticker)
+        if drift:
+            return self._block(sig, "external_activity_or_drift", drift, halt=True)
+
+        max_cost = count * wire.paid_limit
+        intent_id = uuid.uuid4().hex
+        intent = dict(
+            intent_id=intent_id, client_order_id=f"kt-{uuid.uuid4().hex}", run_id=self.run_id, mode=self.mode,
+            env=self.env, account=self.account, model_pin=self.model_pin, ticker=sig.ticker, side=sig.side,
+            count=count, economic_limit=wire.economic_limit, book_side=wire.book_side, wire_price=wire.wire,
+            max_cost=max_cost, fee_ceiling=fee_ceiling, reserved=max_cost + fee_ceiling, decision_ts=sig.decision_ts)
+        try:
+            self.ledger.reserve(intent, list(self.scopes))
+        except L.CapExceeded as e:
+            return self._block(sig, "cap", str(e))
+
+        # Durable SENT marker first, then exactly one network write.
+        self.permit.used += 1
+        self.ledger.update_intent(intent_id, status=L.SENT, send_ts=self.ledger.now())
+        req = OrderRequest(sig.ticker, wire.book_side, wire.yes_price, count, intent["client_order_id"])
+        try:
+            ack = self.api.create_order(req)
+        except RateLimited as e:
+            self._terminal(intent_id, L.REJECTED, detail=str(e))
+            self.ledger.halt("rate_limited")
+            return Outcome(L.REJECTED, intent_id, str(e))
+        except Rejected as e:
+            self._terminal(intent_id, L.REJECTED, detail=str(e))
+            return Outcome(L.REJECTED, intent_id, str(e))
+        except sqlite3.Error:
+            raise
+        except Exception as e:  # noqa: BLE001 - everything else is ambiguous
+            self.ledger.update_intent(intent_id, status=L.UNKNOWN, detail=f"ambiguous: {type(e).__name__}: {e}")
+            self.ledger.halt(f"ambiguous submit for intent {intent_id}; reconcile read-only, never resend")
+            return Outcome(L.UNKNOWN, intent_id, str(e))
+        self.ledger.update_intent(intent_id, status=L.ACKED, ack_ts=self.ledger.now(), order_id=ack.order_id,
+                                  exchange_ts=ack.exchange_ts)
+        for i in range(self.reconcile_attempts):
+            if self._reconcile_intent(intent_id):
+                break
+            self.sleep(0.5 * (i + 1))
+        else:
+            self.ledger.halt(f"intent {intent_id} acknowledged but not reconciled")
+        return Outcome(self.ledger.intent(intent_id)["status"], intent_id)
+
+    def _terminal(self, intent_id, status, *, filled=ZERO, cost=ZERO, fee=ZERO, detail=""):
+        row = self.ledger.intent(intent_id)
+        charged = cost + fee
+        self.ledger.update_intent(intent_id, status=status, filled_count=filled, actual_cost=cost, actual_fee=fee,
+                                  charged=charged, terminal_ts=self.ledger.now(), detail=detail)
+        if charged > dec(row["reserved"]):
+            self.ledger.halt(f"intent {intent_id} cost {charged} exceeded its reservation {row['reserved']}")
+
+    # ---- reconciliation (read-only against the exchange) ----------------------
+    def reconcile(self) -> list[str]:
+        """Reconcile every unresolved intent. Returns ids still unresolved (and halts if any)."""
+        if self.dead:
+            raise StorageLost("engine disabled after storage failure")
+        return self._guard(self._reconcile_all)
+
+    def _reconcile_all(self):
+        left = [r["intent_id"] for r in self.ledger.unresolved() if not self._reconcile_intent(r["intent_id"])]
+        if left:
+            self.ledger.halt(f"unresolved intents after reconciliation: {left}")
+        return left
+
+    def _reconcile_intent(self, intent_id) -> bool:
+        row = self.ledger.intent(intent_id)
+        if row["status"] in L.TERMINAL:
+            return True
+        state = (self.api.get_order(row["order_id"]) if row["order_id"]
+                 else self.api.find_order_by_client_id(row["ticker"], row["client_order_id"]))
+        if state is None:
+            if row["status"] == L.RESERVED:
+                # SENT is persisted before any network write, so RESERVED was never sent.
+                self._terminal(intent_id, L.UNSENT, detail="never sent; confirmed absent on exchange")
+                return True
+            if row["status"] == L.SENT:
+                self.ledger.update_intent(intent_id, status=L.UNKNOWN, detail="process died mid-send; not found yet")
+            return False
+        if state.client_order_id != row["client_order_id"] or state.ticker != row["ticker"]:
+            self.ledger.halt(f"order {state.order_id} does not match intent {intent_id}")
+            return False
+        if not row["order_id"]:
+            self.ledger.update_intent(intent_id, order_id=state.order_id)
+        cursor, seen = None, set()
+        while True:
+            page, cursor = self.api.get_fills(order_id=state.order_id, cursor=cursor)
+            for f in page:
+                if f.order_id != state.order_id or f.ticker != row["ticker"] or f.side != row["side"]:
+                    self.ledger.halt(f"fill {f.fill_id} inconsistent with intent {intent_id}")
+                    return False
+                self.ledger.add_fill(dict(fill_id=f.fill_id, order_id=f.order_id, intent_id=intent_id, ticker=f.ticker,
+                                          side=f.side, count=f.count, price=f.price, fee=f.fee, ts=f.ts, raw=f.raw))
+            if not cursor or cursor in seen:
+                break
+            seen.add(cursor)
+        fills = self.ledger.fills("order_id=?", (state.order_id,))
+        filled = sum((dec(f["count"]) for f in fills), ZERO)
+        if state.status not in ("executed", "canceled") or filled != state.filled:
+            return False  # not terminal yet, or fill records still arriving
+        if filled > dec(row["count"]) or any(dec(f["price"]) > dec(row["economic_limit"]) for f in fills):
+            self.ledger.halt(f"intent {intent_id}: exchange fills violate order terms")
+        cost = sum((dec(f["count"]) * dec(f["price"]) for f in fills), ZERO)
+        fee = sum((dec(f["fee"]) for f in fills), ZERO)
+        status = L.ZERO_FILL if filled == ZERO else (L.FILLED if filled == dec(row["count"]) else L.PARTIAL)
+        self._terminal(intent_id, status, filled=filled, cost=cost, fee=fee)
+        return True
+
+    def expected_position(self, ticker) -> Decimal:
+        if any(s["ticker"] == ticker for s in self.ledger.settlements()):
+            return ZERO
+        net = ZERO
+        for f in self.ledger.fills("ticker=?", (ticker,)):
+            net += dec(f["count"]) if f["side"] == "yes" else -dec(f["count"])
+        return net
+
+    def _account_drift(self, ticker) -> str:
+        try:
+            actual = self.api.get_position(ticker)
+            resting = self.api.resting_orders(ticker)
+        except Exception as e:  # noqa: BLE001
+            return f"cannot read account state: {e}"
+        expected = self.expected_position(ticker)
+        if actual != expected:
+            return f"position on {ticker} is {actual}, ledger expects {expected}"
+        if resting:
+            return f"{len(resting)} resting order(s) on {ticker} not created by this engine"
+        return ""
+
+    def check_account(self, ticker) -> str:
+        """Read-only drift check; halts on mismatch."""
+        drift = self._guard(self._account_drift, ticker)
+        if drift:
+            self.ledger.halt(f"external_activity_or_drift: {drift}")
+        return drift

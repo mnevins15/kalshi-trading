@@ -1,0 +1,281 @@
+"""Minimal Kalshi REST client: fixed host allowlist per environment, signed requests,
+exactly one attempt per request, and a single write endpoint.
+
+There is no cancel, amend or batch call in this client at all, so it cannot
+touch unrelated orders. Writes need a bound WritePermit; a production permit
+only exists after a single-use owner authorization was consumed in the ledger.
+
+!! WIRE_SCHEMA_VERIFIED: the request/response field names below must be
+!! re-checked against the official docs before any non-mock write. While it
+!! is False every write to a real host is refused.
+"""
+from __future__ import annotations
+
+import base64
+import http.client
+import json
+import os
+import socket
+import time
+import urllib.parse
+from datetime import datetime
+from decimal import Decimal
+
+from .engine import PermitError, WritePermit
+from .exchange import (AmbiguousSubmit, ExchangeError, Fill, MarketInfo, OrderAck, OrderRequest, OrderState,
+                       RateLimited, Rejected)
+from .money import ONE, ZERO, TickTable, dec, fmt_count, fmt_price
+
+HOSTS = {"demo": "demo-api.kalshi.co", "prod": "api.elections.kalshi.com"}
+API_PREFIX = "/trade-api/v2"
+ORDERS_PATH = API_PREFIX + "/portfolio/events/orders"       # the only write path
+WIRE_SCHEMA_VERIFIED = False
+SCHEMA_CHECKED_ON = None        # set to the date the official docs were last re-read
+
+
+class OfflineError(ExchangeError):
+    pass
+
+
+class Credentials:
+    """Per-environment API key. The private key stays in a file outside the repo; nothing is logged."""
+
+    ENV_VARS = {"demo": ("KALSHI_DEMO_KEY_ID", "KALSHI_DEMO_PRIVATE_KEY_FILE"),
+                "prod": ("KALSHI_PROD_KEY_ID", "KALSHI_PROD_PRIVATE_KEY_FILE")}
+
+    def __init__(self, env: str, key_id: str, key_file: str):
+        self.env, self.key_id, self.key_file = env, key_id, key_file
+
+    @classmethod
+    def from_environment(cls, env: str, repo_root: str = ".") -> "Credentials":
+        kid_var, file_var = cls.ENV_VARS[env]
+        kid, path = os.environ.get(kid_var), os.environ.get(file_var)
+        if not kid or not path:
+            raise PermitError(f"{env} credentials not configured ({kid_var}, {file_var})")
+        real, root = os.path.realpath(path), os.path.realpath(repo_root)
+        if real == root or real.startswith(root + os.sep):
+            raise PermitError("private key file must live outside the repository")
+        if os.stat(real).st_mode & 0o077:
+            raise PermitError("private key file must not be readable by group/others (chmod 600)")
+        return cls(env, kid, real)
+
+    @property
+    def account(self) -> str:
+        import hashlib
+        return f"{self.env}-key-{hashlib.sha256(self.key_id.encode()).hexdigest()[:12]}"
+
+    def signer(self):
+        from cryptography.hazmat.primitives import hashes, serialization     # optional dependency: [live]
+        from cryptography.hazmat.primitives.asymmetric import padding
+        with open(self.key_file, "rb") as fh:
+            key = serialization.load_pem_private_key(fh.read(), password=None)
+
+        def sign(message: bytes) -> str:
+            sig = key.sign(message, padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=padding.PSS.DIGEST_LENGTH),
+                           hashes.SHA256())
+            return base64.b64encode(sig).decode()
+        return sign
+
+
+def https_transport(method: str, host: str, path: str, headers: dict, body: bytes | None, timeout: float = 5.0):
+    """One attempt, no redirects, no retries. Refuses to run when KT_OFFLINE=1 (CI, tests)."""
+    if os.environ.get("KT_OFFLINE") == "1":
+        raise OfflineError("network disabled (KT_OFFLINE=1)")
+    conn = http.client.HTTPSConnection(host, timeout=timeout)
+    try:
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+        return resp.status, resp.read()
+    finally:
+        conn.close()
+
+
+def order_body(req: OrderRequest) -> dict:
+    """V2 event-order body: YES-perspective price, IOC, taker_at_cross; no post_only, no expiration."""
+    if req.book_side not in ("bid", "ask"):
+        raise Rejected("book_side must be bid or ask")
+    return {
+        "ticker": req.ticker,
+        "side": req.book_side,
+        "price": fmt_price(req.yes_price),
+        "count": fmt_count(req.count),
+        "time_in_force": "immediate_or_cancel",
+        "self_trade_prevention_type": "taker_at_cross",
+        "client_order_id": req.client_order_id,
+    }
+
+
+def _ts(v) -> int | None:
+    if v is None:
+        return None
+    if isinstance(v, int):
+        return v if v > 10**11 else v * 1000
+    try:
+        return int(datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp() * 1000)
+    except ValueError:
+        return None
+
+
+def _first(d: dict, *names):
+    for n in names:
+        if d.get(n) is not None:
+            return d[n]
+    return None
+
+
+class KalshiClient:
+    def __init__(self, env: str, account: str, key_id: str, sign, *, transport=https_transport, clock=time.time):
+        if env not in HOSTS:
+            raise PermitError(f"unknown environment {env!r}")
+        self.env, self.account, self._key_id, self._sign = env, account, key_id, sign
+        self.host = HOSTS[env]
+        self._transport, self._clock = transport, clock
+        self._permit: WritePermit | None = None
+        self.requests_made = 0
+
+    def bind_permit(self, permit: WritePermit):
+        permit.check(self.env, self.account, next(iter(permit.tickers)), count_use=False)
+        self._permit = permit
+
+    # ---- transport -------------------------------------------------------------
+    def _call(self, method: str, path: str, query: dict | None = None, body: dict | None = None):
+        if method not in ("GET", "POST") or not path.startswith(API_PREFIX + "/"):
+            raise PermitError(f"request not allowed: {method} {path}")
+        if method == "POST" and path != ORDERS_PATH:
+            raise PermitError("the only permitted write is order creation")
+        if self.host != HOSTS[self.env]:
+            raise PermitError("host is not on this environment's allowlist")
+        ts = str(int(self._clock() * 1000))
+        headers = {"KALSHI-ACCESS-KEY": self._key_id, "KALSHI-ACCESS-TIMESTAMP": ts,
+                   "KALSHI-ACCESS-SIGNATURE": self._sign((ts + method + path).encode()),
+                   "Accept": "application/json"}
+        raw = None
+        if body is not None:
+            raw = json.dumps(body, separators=(",", ":")).encode()
+            headers["Content-Type"] = "application/json"
+        full = path + ("?" + urllib.parse.urlencode({k: v for k, v in (query or {}).items() if v is not None}) if query else "")
+        self.requests_made += 1
+        status, data = self._transport(method, self.host, full, headers, raw)
+        return status, data
+
+    def _get(self, path: str, query: dict | None = None) -> dict:
+        try:
+            status, data = self._call("GET", API_PREFIX + path, query)
+        except (OSError, http.client.HTTPException) as e:
+            raise ExchangeError(f"read failed: {type(e).__name__}") from e
+        if status == 404:
+            return {}
+        if status == 429:
+            raise RateLimited("rate limited on read")
+        if status != 200:
+            raise ExchangeError(f"read {path} returned HTTP {status}")
+        return json.loads(data, parse_float=Decimal)
+
+    # ---- the single write ------------------------------------------------------
+    def create_order(self, req: OrderRequest) -> OrderAck:
+        if self._permit is None:
+            raise PermitError("no write permit bound to this client")
+        self._permit.check(self.env, self.account, req.ticker, count_use=False)
+        if not WIRE_SCHEMA_VERIFIED:
+            raise PermitError("order wire schema has not been verified against the official docs; writes disabled")
+        body = order_body(req)
+        try:
+            status, data = self._call("POST", ORDERS_PATH, body=body)
+        except PermitError:
+            raise
+        except OfflineError as e:
+            raise Rejected(str(e)) from e                  # nothing left this machine
+        except (OSError, socket.timeout, http.client.HTTPException) as e:
+            raise AmbiguousSubmit(f"transport failure during submit: {type(e).__name__}") from e
+        if status == 429:
+            raise RateLimited("429 rate limited")
+        if 400 <= status < 500 and status not in (408, 409):
+            raise Rejected(f"HTTP {status}")
+        if status not in (200, 201):
+            raise AmbiguousSubmit(f"HTTP {status} on submit")   # 5xx/408/409: outcome unknown
+        try:
+            o = json.loads(data, parse_float=Decimal)
+            o = o.get("order", o)
+            oid = o["order_id"]
+        except Exception as e:  # noqa: BLE001
+            raise AmbiguousSubmit("unparseable submit response") from e
+        # A 201 only proves acceptance. Fills are established by reconciliation.
+        return OrderAck(oid, _ts(_first(o, "created_time", "last_update_time")), o)
+
+    # ---- reads -----------------------------------------------------------------
+    @staticmethod
+    def _order(o: dict) -> OrderState:
+        count = dec(str(_first(o, "initial_count_fp", "count_fp", "initial_count", "count")))
+        filled = dec(str(_first(o, "fill_count_fp", "fill_count") or "0"))
+        return OrderState(o["order_id"], o.get("client_order_id", ""), o["ticker"], o["status"], count, filled)
+
+    def get_order(self, order_id: str) -> OrderState | None:
+        o = self._get(f"/portfolio/orders/{urllib.parse.quote(order_id, safe='')}").get("order")
+        return self._order(o) if o else None
+
+    def _orders(self, ticker: str, status: str | None = None) -> list[OrderState]:
+        out, cursor = [], None
+        for _ in range(50):
+            d = self._get("/portfolio/orders", {"ticker": ticker, "status": status, "cursor": cursor, "limit": 200})
+            out += [self._order(o) for o in d.get("orders", [])]
+            cursor = d.get("cursor")
+            if not cursor:
+                return out
+        raise ExchangeError("order pagination did not terminate")
+
+    def find_order_by_client_id(self, ticker: str, client_order_id: str) -> OrderState | None:
+        return next((o for o in self._orders(ticker) if o.client_order_id == client_order_id), None)
+
+    def resting_orders(self, ticker: str) -> list[OrderState]:
+        return self._orders(ticker, "resting")
+
+    def get_fills(self, *, ticker=None, order_id=None, cursor=None):
+        d = self._get("/portfolio/fills", {"ticker": ticker, "order_id": order_id, "cursor": cursor, "limit": 200})
+        out = []
+        for f in d.get("fills", []):
+            side = f["side"]
+            price = dec(str(_first(f, f"{side}_price_dollars", f"{side}_price_fixed")))
+            fee = _first(f, "fee_cost")
+            if fee is None:
+                raise ExchangeError("fill record without fee_cost; cannot reconcile fees")
+            out.append(Fill(str(_first(f, "fill_id", "trade_id")), f["order_id"], f["ticker"], side,
+                            dec(str(_first(f, "count_fp", "count"))), price, dec(str(fee)),
+                            _ts(_first(f, "created_time", "ts")), f))
+        return out, d.get("cursor") or None
+
+    def get_market(self, ticker: str) -> MarketInfo:
+        m = self._get(f"/markets/{urllib.parse.quote(ticker, safe='')}").get("market")
+        if not m:
+            raise ExchangeError(f"market {ticker} not found")
+        ev = self._get(f"/events/{urllib.parse.quote(m['event_ticker'], safe='')}").get("event") or {}
+        series = ev.get("series_ticker", "")
+        ranges = m.get("price_ranges")
+        if not ranges:
+            raise ExchangeError("market has no price_ranges; tick grid unknown")
+        ticks = TickTable.from_rows([{"start": str(r["start"]), "end": str(r["end"]), "step": str(r["step"])} for r in ranges])
+        return MarketInfo(m["ticker"], m.get("status", ""), ev.get("category", ""), series,
+                          " ".join(str(m.get(k, "")) for k in ("title", "subtitle", "yes_sub_title", "rules_primary")),
+                          ticks, _ts(m.get("close_time")), m.get("result") or None)
+
+    def get_position(self, ticker: str) -> Decimal:
+        d = self._get("/portfolio/positions", {"ticker": ticker})
+        for p in d.get("market_positions", []):
+            if p.get("ticker") == ticker:
+                return dec(str(_first(p, "position_fp", "position")))
+        return ZERO
+
+    def get_balance(self) -> Decimal:
+        d = self._get("/portfolio/balance")
+        return dec(str(d["balance"])) / 100          # cents
+
+    def get_settlement(self, ticker: str) -> dict | None:
+        for s in self._get("/portfolio/settlements", {"ticker": ticker}).get("settlements", []):
+            if s.get("ticker") == ticker:
+                return dict(ticker=ticker, result=s.get("market_result"), payout=dec(str(s.get("revenue", 0))) / 100,
+                            ts=_ts(s.get("settled_time")), raw=s)
+        return None
+
+
+def connect(env: str, repo_root: str = ".") -> KalshiClient:
+    creds = Credentials.from_environment(env, repo_root)
+    return KalshiClient(env, creds.account, creds.key_id, creds.signer())

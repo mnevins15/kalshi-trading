@@ -1,0 +1,107 @@
+"""Research-isolation guards.
+
+* The frozen test window (2026-12-08 .. 2026-12-28, read on 2026-12-30) is
+  protected permanently: no data stamped inside it, and no market whose ticker
+  encodes a date inside it, may enter this repo -- before or after release.
+* BTC shadow/live modes need an explicit owner acknowledgment that the
+  official read occurred. The calendar is necessary but never sufficient.
+* The unrelated-market checks must stay away from anything crypto-related
+  (which also keeps them away from the daily 5 pm BTC study's tickers).
+"""
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime, timezone
+
+# Padded by a day on each side so no timezone interpretation can leak the window.
+PROTECTED_START_MS = int(datetime(2026, 12, 7, tzinfo=timezone.utc).timestamp() * 1000)
+PROTECTED_END_MS = int(datetime(2026, 12, 30, tzinfo=timezone.utc).timestamp() * 1000)
+EARLIEST_ACK_MS = int(datetime(2026, 12, 30, tzinfo=timezone.utc).timestamp() * 1000)
+
+RELEASE_STATEMENT = ("I confirm the official December 30 2026 read of the frozen test has occurred "
+                     "and the protected window is closed")
+
+_CRYPTO_WORDS = ("BTC", "BITCOIN", "ETH", "ETHEREUM", "CRYPTO", "SOL", "SOLANA", "XRP", "DOGE", "BRTI",
+                 "COINBASE", "BINANCE", "STABLECOIN", "ALTCOIN", "LITECOIN", "LTC", "BNB", "ADA", "HYPE")
+_CRYPTO_RE = re.compile(r"(?<![A-Z])(" + "|".join(_CRYPTO_WORDS) + r")", re.I)
+_TICKER_CRYPTO_RE = re.compile("|".join(_CRYPTO_WORDS), re.I)
+_MONTHS = {m: i + 1 for i, m in enumerate("JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split())}
+_TICKER_DATE_RE = re.compile(r"(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(\d{2})")
+
+
+class IsolationError(Exception):
+    pass
+
+
+class NotReleased(IsolationError):
+    pass
+
+
+def is_protected_ts(ts_ms: int) -> bool:
+    return PROTECTED_START_MS <= ts_ms < PROTECTED_END_MS
+
+
+def assert_ts_allowed(ts_ms: int, what: str = "event"):
+    if is_protected_ts(ts_ms):
+        raise IsolationError(f"{what} timestamp {ts_ms} falls inside the protected December 2026 window")
+
+
+def ticker_in_protected_window(ticker: str) -> bool:
+    for yy, mon, dd in _TICKER_DATE_RE.findall(ticker.upper()):
+        try:
+            d = datetime(2000 + int(yy), _MONTHS[mon], int(dd), 12, tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        if is_protected_ts(int(d.timestamp() * 1000)):
+            return True
+    return False
+
+
+def assert_ticker_allowed(ticker: str):
+    if ticker_in_protected_window(ticker):
+        raise IsolationError(f"ticker {ticker} encodes a date inside the protected window")
+
+
+def is_crypto_ticker(ticker: str) -> bool:
+    """Deliberately over-broad substring match on tickers (false positives are fine)."""
+    return bool(_TICKER_CRYPTO_RE.search(ticker))
+
+
+def is_crypto_text(text: str) -> bool:
+    return bool(_CRYPTO_RE.search(text or ""))
+
+
+def assert_unrelated_market(ticker: str, *, series: str = "", category: str = "", title: str = ""):
+    """Raise unless the market is verifiably unrelated to crypto."""
+    for name, v in (("ticker", ticker), ("series", series)):
+        if is_crypto_ticker(v or ""):
+            raise IsolationError(f"{name} {v!r} looks crypto-related; refused")
+    if not category:
+        raise IsolationError("market category unknown; cannot verify it is unrelated")
+    if is_crypto_text(category) or category.strip().lower() in ("crypto", "cryptocurrency", "financials"):
+        raise IsolationError(f"category {category!r} is not allowed for the unrelated-market check")
+    if is_crypto_text(title):
+        raise IsolationError("market title mentions crypto; refused")
+    assert_ticker_allowed(ticker)
+
+
+def ack_release(control_ledger, statement: str, by: str):
+    """Record the owner's explicit acknowledgment. Date alone never enables anything."""
+    now = control_ledger.now()
+    if now < EARLIEST_ACK_MS:
+        raise NotReleased("the official read is scheduled for 2026-12-30; acknowledgment refused before then")
+    if statement.strip() != RELEASE_STATEMENT:
+        raise NotReleased("acknowledgment statement does not match the required text exactly")
+    if not by.strip():
+        raise NotReleased("acknowledgment needs the owner's name")
+    control_ledger.set_meta("release_ack", json.dumps({"statement": statement, "by": by, "ts": now}))
+    control_ledger.journal("release_ack", {"by": by})
+
+
+def require_release(control_ledger):
+    """BTC shadow/live gate: explicit owner acknowledgment on file."""
+    raw = control_ledger.get_meta("release_ack") if control_ledger is not None else None
+    if not raw:
+        raise NotReleased("BTC modes are sealed: no owner acknowledgment that the official read occurred")
+    return json.loads(raw)

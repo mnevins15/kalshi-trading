@@ -1,1 +1,70 @@
 # kalshi-trading
+
+A small, inspectable execution engine for Kalshi event contracts, built to run
+**Strategy A** (the frozen three-source KXBTC15M rule) once it is released,
+imported and verified. Standard-library Python, one process, one SQLite ledger.
+
+**Current state: everything real is off.** The strategy handoff has not been
+imported, BTC modes are sealed, the production check is disabled, and the
+order wire schema is flagged unverified so no order can reach a real host.
+What runs today is the offline pipeline on synthetic data.
+
+## Quick start (offline)
+
+```
+make install      # clean venv, hash-locked
+make verify       # tests + offline end-to-end replay + simulated demo scenarios
+```
+
+Without make: `pip install --require-hashes -r requirements/dev.lock && pip install --no-deps -e . && KT_OFFLINE=1 python -m pytest && kt replay`.
+
+## The five modes
+
+| Mode | Talks to | Can write orders to | Status in this build |
+|---|---|---|---|
+| `replay` (default) | nothing | in-process mock only | working, synthetic fixtures |
+| `demo` | Kalshi demo host | demo host (mock funds) | simulated scenarios working; real demo host untested (no demo credentials, schema unverified) |
+| `prodcheck` | Kalshi production, one unrelated market | one IOC, $5 hard ceiling, owner-approved | implemented, tested on the mock only, **disabled** |
+| `shadow` | BTC feeds, read-only | nothing | readiness gate only; feed adapters blocked until import |
+| `pilot` | production KXBTC15M | one market, $5 total | caps, session logic and gates implemented and tested on the mock; live loop blocked |
+
+Mode permissions are enforced in code (`engine.MODE_ENVS`, `WritePermit`), not by flags.
+An environment variable can only switch things *off* (`KT_OFFLINE=1`).
+
+## Layout
+
+```
+src/kalshi_trading/
+  money.py          Decimal prices, tick tables, YES-perspective conversion
+  fees.py           conservative fee ceilings (actual fees come from fills)
+  ledger.py         SQLite ledger: intents, reservations, fills, authorizations, halt
+  engine.py         precheck -> journal+reserve -> send once -> reconcile
+  exchange.py       interface types + deterministic MockExchange (SIMULATED)
+  kalshi_client.py  signed REST client, host allowlist, one write path, no retries
+  reconcile.py      read-only reconciliation report
+  measure.py        three-ledger comparison (frozen sim / simulated pilot / actual)
+  guards.py         protected window, release acknowledgment, unrelated-market checks
+  importer.py       digest-first, safe extraction, manifest check, static review
+  strategy.py       strategy interface + SYNTHETIC test adapter (not Strategy A)
+  health.py         feed freshness / sequence / warm-up monitor
+  modes/            replay, demo, prodcheck, shadow, pilot, pilot_core
+fixtures/synthetic/ generated numbers only; no market data
+docs/RUNBOOK.md     operator procedures and copy-ready commands
+docs/MAPPING.md     feed/feature/formula mapping and readiness (pending import)
+```
+
+## Isolation rules this repo enforces
+
+* No import of, checkout of, or shared resource with `kalshi-research`. The only
+  input from research is the private handoff archive, verified by a digest that
+  arrives separately.
+* Data stamped inside the frozen test window (2026-12-08..28, padded a day each
+  side) and tickers dated inside it are rejected permanently (`guards.py`).
+* BTC shadow/pilot need an explicit owner acknowledgment that the December 30
+  read happened. The date is necessary, never sufficient.
+* The production check refuses anything crypto-looking before making a request
+  about it, and its module cannot import strategy or research code.
+* Pilot and connectivity-check results are operational facts. They never feed a
+  registered test, and the pilot interval is recorded as exposed.
+
+See `docs/RUNBOOK.md` for procedures.

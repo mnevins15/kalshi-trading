@@ -1,0 +1,23 @@
+# Example configuration. Copy to config/local.toml (git-ignored). NO CREDENTIALS GO IN THIS FILE.
+#
+# Credentials are read from the process environment only, one pair per host, never shared:
+#   demo:        KALSHI_DEMO_KEY_ID   KALSHI_DEMO_PRIVATE_KEY_FILE
+#   production:  KALSHI_PROD_KEY_ID   KALSHI_PROD_PRIVATE_KEY_FILE
+# The private key file must live outside this repository with mode 600.
+
+state_dir = "state"            # ledgers, STOP switch (git-ignored)
+artifacts_dir = "artifacts"    # verified private handoff (git-ignored)
+
+[prodcheck]
+enabled = false                # the production connectivity check stays off until you turn it on locally
+
+# Fee ceilings used for pre-trade reservation. A market with no row here cannot be traded.
+# Re-check the rate against https://kalshi.com/fee-schedule on the day you use it and record the date.
+# The values below are placeholders for the example only.
+#
+# [[fees]]
+# series = "KXHIGHNY"          # ticker prefix (series)
+# taker_rate = "0.07"          # fee = rate * contracts * P * (1 - P), before exchange rounding
+# rounding_slack = "0.01"
+# source = "kalshi.com/fee-schedule"
+# as_of = "YYYY-MM-DD"
