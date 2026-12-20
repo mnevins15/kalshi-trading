@@ -25,7 +25,7 @@ DEFAULT_FIXTURE = os.path.join(os.path.dirname(__file__), "..", "..", "fixtures"
 
 def _cfg(path):
     cfg = {"state_dir": "state", "artifacts_dir": "artifacts", "fees": [], "fee_schedule": {}, "account": {},
-           "prodcheck": {"enabled": False}, "production": {"read_enabled": False}}
+           "prodcheck": {"enabled": False}, "production": {"read_enabled": False}, "pilot": {"enabled": False}}
     if path:
         with open(path, "rb") as fh:
             cfg.update(tomllib.load(fh, parse_float=Decimal))
@@ -179,7 +179,8 @@ def _status(cfg) -> dict:
     out["release_acknowledged"] = bool(control.get_meta("release_ack"))
     out["model_approval_scope"] = list(approval_scope(cfg["artifacts_dir"]))
     out["shadow"] = shadow.readiness(control, cfg["artifacts_dir"])["blockers"]
-    out["pilot_blockers"] = pilot.gates(control, cfg["artifacts_dir"], stage_b_passed=_stage_b(cfg))
+    out["pilot_blockers"] = _pilot_gates(cfg, control)
+    out["pilot_enabled_in_config"] = bool(cfg["pilot"].get("enabled"))
     out["stage_a_read_enabled_in_config"] = bool(cfg["production"].get("read_enabled"))
     out["stage_b_order_enabled_in_config"] = bool(cfg["prodcheck"].get("enabled"))
     out["stage_a_last_result"] = _stage_a(cfg)
@@ -452,6 +453,30 @@ def _stage_b(cfg):
         led.close()
 
 
+def _pilot_gates(cfg, control) -> list[str]:
+    """Every unmet precondition of the real pilot, from files only. The account is judged from the exchange, at the
+    preview and again at the arm; here it is listed as not judged."""
+    from .modes import pilot, pilot_live
+    ev = pilot_live.evidence(cfg["state_dir"], control.now() // 1000)
+    out = pilot.gates(control, cfg["artifacts_dir"], **ev["gate_kw"])
+    if not cfg["pilot"].get("enabled"):
+        out.append("config: pilot.enabled is false")
+    return out
+
+
+def cmd_safety_check(a, cfg):
+    """Offline: run the failure-injection tests for the code on disk and record the outcome for the pilot's gate."""
+    from . import safety
+    control = _db(cfg, "control.db")
+    try:
+        rec = safety.run(control)
+    finally:
+        control.close()
+    _p(rec)
+    print("SAFETY TESTS: " + ("PASSED for this build (offline; nothing was read from or sent to any exchange)" if rec["passed"] else "NOT PASSED"))
+    return 0 if rec["passed"] else 1
+
+
 def cmd_prod(a, cfg):
     """Stage A. Read-only: no write permit is ever bound to this client."""
     from .modes import prodread
@@ -585,8 +610,64 @@ def cmd_shadow(a, cfg):
     return 0
 
 
+def _pilot_rehearsal_through_the_runner(cfg) -> int:
+    from . import measure
+    from .modes import pilot_live
+    r = pilot_live.rehearse_standin(os.path.join(cfg["state_dir"], "rehearsal", "pilot-live"))
+    res, m = r["result"], r["market"] or {}
+    print(f"MODE: {r['label']}\nMODEL PIN: {r['model_pin']}\nrun {r['run_id']}   market {r['ticker']}   ledger {r['ledger_path']}")
+    print(f"how it was played: {r['how_it_was_played']}")
+    if res is not None:
+        print(f"seconds decided {res['seconds_decided']}; orders decided by the rule {res['orders_decided_by_the_rule']}; "
+              f"sent to the MOCK exchange {r['orders_sent_to_the_mock_exchange']}; blocked by execution safeguards {len(res['safeguard_blocks'])}")
+        print(f"frozen ledger: {res['frozen_ledger']}   paper against frozen on the same orders: {res['paper_vs_frozen_on_the_same_orders']}")
+    print(f"pilot stopped: {r['pilot_stopped']}   result seen: {m.get('result')}   unresolved: {r['unresolved']}")
+    print("other markets of the series (no pilot, no order, no roll): " + (", ".join(f"{o['ticker']} ({o['note']})" for o in r["other_markets"]) or "none"))
+    print(reconcile.render(r["reconciliation"]))
+    if res is not None:
+        print(measure.render(res["measurement"]))
+    for line in r["problems"]:
+        print("REHEARSAL FAILED: " + line)
+    return 1 if r["problems"] else 0
+
+
+def _pilot_live(a, cfg) -> int:
+    """`preview`, `run`, `report`. The first two are refused while `pilot.enabled` is false and while any gate is
+    unmet, before anything connects; `run` is the only command of this engine that arms Strategy A."""
+    import time
+    from .engine import PermitError
+    from .modes import pilot, pilot_live
+    if a.pl_cmd == "report":
+        _p(pilot_live.report(cfg["state_dir"], a.run_id))
+        return 0
+    enabled = bool(cfg["pilot"].get("enabled"))
+    common = dict(state_dir=cfg["state_dir"], artifacts_dir=cfg["artifacts_dir"], connect_api=lambda: _connect(cfg, "prod"), fees=_fees(cfg), enabled=enabled)
+    if a.pl_cmd == "preview":
+        p = pilot_live.preview(ticker=a.ticker, **common)
+        _p(p)
+        print("\nThis is a preview; nothing was sent. THE NEXT COMMAND MOVES MONEY: it arms the rule on this one market, with at most "
+              f"${pilot.PER_MARKET_CAP} of gross purchases including fees. To run it, within five minutes and before the market opens:\n"
+              f"  kt --config <cfg> pilot run --run-id {p['run_id']} --approve \"{p['approval_phrase']}\"")
+        return 0
+    try:
+        out = pilot_live.start(stop_file=_stop_file(cfg), run_id=a.run_id, approval=a.approve, notify=_sd_notify, **common)
+    except (pilot.PilotBlocked, guards.IsolationError, PermitError):   # a refusal: nothing was armed
+        raise
+    _p({k: out.get(k) for k in ("run_id", "ticker", "ended", "pilot_stopped", "halted", "market_reported", "orders_sent", "blocked_signals", "budgets",
+                               "reconciled", "unresolved", "notes", "frozen_ledger", "ledger")})
+    print(out["reconciliation"])
+    if out.get("measurement_text"):
+        print(out["measurement_text"])
+    print(f"pilot ended: {out['ended']}. It is stopped for good; nothing is armed. Report: kt --config <cfg> pilot report   (at {int(time.time())})")
+    return 0 if out["reconciled"] and not out["unresolved"] else 1
+
+
 def cmd_pilot(a, cfg):
     from .modes import pilot
+    if a.pl_cmd in ("preview", "run", "report"):
+        return _pilot_live(a, cfg)
+    if a.pl_cmd == "rehearse" and a.through_runner:
+        return _pilot_rehearsal_through_the_runner(cfg)
     if a.pl_cmd == "rehearse":
         from . import measure
         from .modes import pilot_run
@@ -605,11 +686,17 @@ def cmd_pilot(a, cfg):
         for line in problems:
             print("REHEARSAL FAILED: " + line)
         return 1 if problems else 0
-    blockers = pilot.gates(_db(cfg, "control.db"), cfg["artifacts_dir"], stage_b_passed=_stage_b(cfg))
-    print("PILOT: BLOCKED, disarmed" if blockers else "PILOT: gates met; live loop still requires the verified wrapper and a separate owner arm")
+    control = _db(cfg, "control.db")
+    try:
+        blockers = _pilot_gates(cfg, control)
+    finally:
+        control.close()
+    files = [b for b in blockers if not b.startswith("account:")]                  # the account is judged from the exchange, at the preview
+    print("PILOT: BLOCKED, disarmed" if files else "PILOT: every gate that can be read from files is met. Nothing is armed: the account is "
+          "judged from the exchange at `kt pilot preview`, and only `kt pilot run` with a fresh preview's exact phrase arms")
     for b in blockers:
-        print("  - " + b)
-    return 1
+        print("  - " + b + ("   (judged from the exchange at `kt pilot preview`)" if b.startswith("account:") else ""))
+    return 1 if files else 0
 
 
 def cmd_exposure(a, cfg):
@@ -726,13 +813,23 @@ def parser() -> argparse.ArgumentParser:
     o.add_argument("--stand-in", action="store_true", help="use the scripted stand-in (no private handoff needed); NOT Strategy A")
     o.add_argument("--phase", choices=("paper", "observe"), default="paper")
     s.set_defaults(fn=cmd_shadow)
-    s = sub.add_parser("pilot", help="BTC micro-pilot: gates, and an offline rehearsal on the mock exchange")
+    s = sub.add_parser("pilot", help="BTC micro-pilot: gates, offline rehearsals, and (DISABLED in config) preview / run / report")
     d = s.add_subparsers(dest="pl_cmd", required=True)
-    d.add_parser("gates", help="every unmet precondition of the real pilot")
+    d.add_parser("gates", help="every unmet precondition of the real pilot (files only)")
     o = d.add_parser("rehearse", help="OFFLINE: the whole pilot path on the in-process MOCK exchange with synthetic input")
     o.add_argument("--ticker", default="SYN15M-A", help="a market of the handoff's synthetic scenario")
     o.add_argument("--stand-in", action="store_true", help="use the scripted stand-in (no private handoff needed); NOT Strategy A")
+    o.add_argument("--through-runner", action="store_true",
+                   help="the pilot's LIVE run as its process makes it (listing, subscriptions, report at the result), stand-in and mock exchange")
+    o = d.add_parser("preview", help="READ-ONLY preview of the pilot on one listed, not-yet-open market (refused until every gate is met)")
+    o.add_argument("--ticker", required=True, help="the one KXBTC15M market you approve; it must be listed and not yet open")
+    o = d.add_parser("run", help="REAL MONEY: arm the previewed pilot and run it until its market is reported (single use)")
+    o.add_argument("--run-id", required=True)
+    o.add_argument("--approve", required=True, help="the exact phrase of the preview")
+    o = d.add_parser("report", help="the report a pilot process wrote, and what its ledger says (files only)")
+    o.add_argument("--run-id", default=None)
     s.set_defaults(fn=cmd_pilot)
+    sub.add_parser("safety-check", help="OFFLINE: run the failure-injection tests for the code on disk and record the outcome").set_defaults(fn=cmd_safety_check)
     sub.add_parser("recover", help="start-up recovery: leave nothing armed (no network)").set_defaults(fn=cmd_recover)
     s = sub.add_parser("service", help="long-running service: recovery, single instance, heartbeat (no feed, no order)")
     s.add_argument("--interval", type=int, default=30, help="seconds between heartbeats")

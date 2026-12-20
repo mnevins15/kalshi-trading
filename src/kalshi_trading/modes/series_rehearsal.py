@@ -179,7 +179,8 @@ class Rehearsal:
 
     def __init__(self, scenario: dict, *, core, view, series: str, label: str, phase: str = "paper", state_dir: str | None = None, sim=None,
                  fees=None, ticks: TickTable | None = None, lag_ms: int = 40, result_wait_s: int = 60, run_id: str | None = None,
-                 from_s: int | None = None, status_path: str | None = None, also_readers=(), also_pollers=(), **assembly):
+                 from_s: int | None = None, status_path: str | None = None, also_readers=(), also_pollers=(), run_class=None,
+                 run_kw: dict | None = None, **assembly):
         if guards.is_crypto_ticker(series):
             raise guards.IsolationError("a rehearsal uses a synthetic, non-crypto series")
         self.sc, self.core, self.label, self.lag_ms = scenario, core, label, lag_ms
@@ -200,9 +201,10 @@ class Rehearsal:
         self.reports: list = []
         self.details: dict = {}
         hub = live.RawHub(max_silence_ms=watch, options_required=phase == "paper")
-        self.run = SeriesRun(core=core, view=view, hub=hub, clock=self.clock, series=roll.Series(series), phase=phase, state_dir=state_dir, fees=fees,
-                             ticks_of=None if ticks is None else (lambda listed: ticks), sim=sim, sink=self.reports.append, result_wait_s=result_wait_s,
-                             run_id=run_id or "series-rehearsal-" + uuid.uuid4().hex[:10], label=label, detail=self._detail)
+        self.run = (run_class or SeriesRun)(core=core, view=view, hub=hub, clock=self.clock, series=roll.Series(series), phase=phase, state_dir=state_dir,
+                                            fees=fees, ticks_of=None if ticks is None else (lambda listed: ticks), sim=sim, sink=self.reports.append,
+                                            result_wait_s=result_wait_s, run_id=run_id or "series-rehearsal-" + uuid.uuid4().hex[:10], label=label,
+                                            detail=self._detail, **(run_kw or {}))
         # A live run takes the listing every 15 s and calls a minute without one a fault. A scenario with fewer
         # listings than that is played at its own pace, and the report says so.
         at = [e[0] for e in self.events if e[3] == "kalshi_rest"]

@@ -206,12 +206,18 @@ class MarketRun:
                 frozen = self.frozen_sim(self.strategy, self.record, self.market, self.orders)
             except Exception as e:  # noqa: BLE001 - the measurement must not take the run down
                 frozen_note = f"unavailable: {type(e).__name__}: {e}"
+        settlement_read_errors = []
         if result is not None:
-            for s in self._sessions():
+            for which, s in (("paper", self.paper), ("actual", self.actual)):
+                if s is None:
+                    continue
                 ex = s.engine.api
-                if hasattr(ex, "settle") and ex.get_settlement(self.ticker) is None:
-                    ex.settle(self.ticker, result)               # mock exchanges only; a real one settles itself
-                reconcile.sync_settlements(s.ledger, ex, [self.ticker])
+                try:
+                    if hasattr(ex, "settle") and ex.get_settlement(self.ticker) is None:
+                        ex.settle(self.ticker, result)           # mock exchanges only; a real one settles itself
+                    reconcile.sync_settlements(s.ledger, ex, [self.ticker])
+                except Exception as e:  # noqa: BLE001 - a real exchange's read failed: the settlement is read later, read-only
+                    settlement_read_errors.append(f"{which}: {type(e).__name__}: {e}"[:200])
         paper = measure.engine_opportunities(self.paper.ledger)
         actual = measure.engine_opportunities(self.actual.ledger) if self.actual is not None else None
         led = self.paper.ledger
@@ -235,7 +241,7 @@ class MarketRun:
                     frozen_ledger=frozen_note or f"{len(frozen)} orders through the frozen one-second code",
                     paper_vs_frozen_on_the_same_orders=same_orders(frozen, paper) if frozen is not None else None,
                     paper_stopped=self.paper.stopped, actual_stopped=self.actual.stopped if self.actual is not None else None,
-                    frozen=frozen or {}, paper=paper, actual=actual, measurement=m)
+                    settlement_read_errors=settlement_read_errors, frozen=frozen or {}, paper=paper, actual=actual, measurement=m)
 
 
 # ------------------------------------------------------------------------------------------- the rehearsal

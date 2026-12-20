@@ -314,22 +314,76 @@ has never talked to a Kalshi host. Before Stage B, re-read and compare field by 
 
 Record the date in `SCHEMA_CHECKED_ON`.
 
-## 9. BTC micro-pilot (the real one is not runnable in this build; its rehearsal is)
+## 9. BTC micro-pilot (built and rehearsed; DISABLED, and its gates cannot be met today)
 
-`kt pilot gates` lists what is missing. Requirements: release acknowledgment, imported model
-approved for real money, parity verified for the pinned digest, every feed adapter ready, a record
-of healthy shadow operation, a passing safety-test run, a reconciled account, a reconciled Stage B fill on record, and a
+`kt pilot gates` lists what is missing, from files only. Requirements: release acknowledgment, imported model
+approved for real money, parity verified for the pinned digest, every input ready, a record
+of healthy shadow operation, a passing safety-test run, a reconciled account, a reconciled Stage B fill on record,
+`pilot.enabled = true` in the configuration, and a
 separate owner arm bound to one future KXBTC15M market. Fixed limits: one contract per
 qualifying second, $5 cumulative gross purchases including fees across both sides for the
 market and $5 for the whole pilot, stop at the first cap, expiry, fault or close, no
 auto-roll, no budget reset on restart. Multi-market runs are refused.
+
+Today the pilot is blocked by, at least: the sealed window; no permitted options source (so no paper-phase
+shadow run, and so no record of healthy shadow operation); no real-money approval of the model; no verified
+KXBTC15M fee rule; no Stage B. Nothing in this build can meet those for you.
+
+### The live run (`modes/pilot_live.py`): never run against a host
+
+```
+kt --config $CFG safety-check                 # offline: the failure-injection tests for the code on disk, recorded for the gate
+kt --config $CFG pilot gates                  # every unmet precondition (files only)
+kt --config $CFG pilot preview --ticker <one listed, NOT YET OPEN KXBTC15M market>     # read-only
+kt --config $CFG pilot run --run-id <id> --approve "ARM <id> <hash>"                   # MOVES MONEY: arms and runs, once
+kt --config $CFG pilot report                 # files only
+```
+
+* **One process at a time holds the feeds.** `kt pilot run` takes the shadow run's lock, so stop the shadow run
+  first (`sudo systemctl stop kt-shadow`); a shadow run armed without `--resume-after-restart` is over when it is
+  stopped. The pilot process reads the same sources itself, keeps the same spot record and has a strategy process
+  of its own; the three ledgers of its market come from one set of received inputs.
+* **The market must be listed and not yet open.** The rule acts only on a market it saw from its open. Preview and
+  run within five minutes, before the open. Whether Kalshi lists a market ahead of its open, and by how much, is
+  what the observe run measures (`first_listed_s` in `kt shadow report --markets`); if it does not, this flow
+  cannot work as it is and nothing will be sent.
+* **Armed at the last moment, single use.** The write permit is made when the strategy process and the spot record
+  are in place and the sources are about to be attached. It lives in the process. However the process ends
+  (market reported, cap, fault, STOP switch, `kt disarm`, a signal, a closed SSH session, a crash) the pilot is
+  stopped for good; `kt recover` at every service start stops a pilot whose process died. `state/pilot.db` is
+  never used for a second pilot.
+* **The process keeps reading after the pilot stops**, until the market's result is listed (or fifteen minutes
+  after its close), so that it can reconcile and write the three-ledger report. The STOP switch, `kt disarm` and
+  a signal end it at once; settlement is then read later, read-only.
+* **Orders are sent one at a time from the thread that decides seconds** (about seven requests each). A second
+  decided while an order is in flight is late, the rule's 300 ms safeguard blocks its signal, and the block is
+  recorded. That is an execution effect of this pilot; the report shows it against the frozen and paper ledgers.
+* Run it where a dropped connection does not end it by accident: `tmux new -s pilot` first, then the command.
+
+What the gates read. These are defaults chosen in the code; change them only deliberately (`modes/pilot_live.py`):
+
+| Gate | What it reads | Default |
+|---|---|---|
+| inputs ready, healthy shadow | the paper-phase shadow run's own market reports | its last 8 markets (two hours), the latest closed within the last hour, each with a result, seen from its open, every second on a healthy feed, eligible seconds, a frozen ledger, no fault |
+| safety tests | the record `kt safety-check` leaves | passing, for the engine source and test files exactly as they are on disk |
+| account reconciled | every ledger of the state folder, then the exchange | none unresolved or halted; the balance readable; the market flat with no resting order |
+| Stage A | `kt prod read-check` | passing, same key and subaccount, within 24 hours |
+| Stage B | the check ledger | a reconciled real fill on record |
+| fee rule | the configured schedule and the exchange's own fee model for the market | a `verified` KXBTC15M row whose multiplier equals what the exchange reports; membership confirmed |
 
 ### Rehearsal (offline, mock exchange, synthetic input)
 
 ```
 kt --config $CFG pilot rehearse               # Strategy A itself (needs the imported, approved handoff)
 kt --config $CFG pilot rehearse --stand-in    # a scripted stand-in: no handoff needed; NOT Strategy A
+kt --config $CFG pilot rehearse --stand-in --through-runner   # the LIVE run's own path, stand-in and mock exchange
 ```
+
+`--through-runner` plays the pilot as its process makes it: the listing, the subscriptions, one strategy process
+for the series, the armed session for one market only, the report when the listing gives the result. It uses the
+scripted stand-in and made-up messages, so it shows that the parts are connected and that nothing rolls to the
+next market; it is not Strategy A. Expected: 6 orders sent to the MOCK exchange, the second market given no
+pilot, `STATUS: RECONCILED`.
 
 The rehearsal runs the whole path on one market of the handoff's synthetic scenario: raw messages,
 the strategy in its isolated process, the execution safeguards, the order engine with the pilot's

@@ -20,6 +20,11 @@ read_enabled = false           # Stage A: authenticated READ-ONLY production che
 [prodcheck]
 enabled = false                # Stage B: one real order on an unrelated market; also needs a passing Stage A
 
+[pilot]
+enabled = false                # Stage C: the BTC micro-pilot (`kt pilot preview`, `kt pilot run`). Leave false. Setting it
+                               # true arms nothing: every gate of `kt pilot gates` and the exact phrase of a fresh preview
+                               # are still required. See docs/RUNBOOK.md section 9.
+
 # ---- Exchange fee schedule (execution only; the research fee methodology lives with the strategy) ----
 [fee_schedule]
 version = "example-not-for-trading"

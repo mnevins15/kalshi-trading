@@ -24,6 +24,7 @@ verify:             ## offline tests + offline end-to-end replay + the pilot pat
 	KT_OFFLINE=1 $(VENV)/bin/kt replay --simulate-actual
 	KT_OFFLINE=1 $(VENV)/bin/kt demo scenarios
 	KT_OFFLINE=1 $(VENV)/bin/kt pilot rehearse --stand-in
+	KT_OFFLINE=1 $(VENV)/bin/kt pilot rehearse --stand-in --through-runner
 	KT_OFFLINE=1 $(VENV)/bin/kt shadow rehearse --stand-in
 	KT_OFFLINE=1 $(VENV)/bin/kt shadow rehearse --stand-in --phase observe
 

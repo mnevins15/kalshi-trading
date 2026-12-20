@@ -1,0 +1,572 @@
+"""The micro-pilot's live run: ONE owner-approved, not-yet-open KXBTC15M market, from the real sources to the armed
+order engine, with the capped paper pilot and the frozen simulation beside it on the same received inputs.
+
+DISABLED. `pilot.enabled` is false in every configuration this build ships, and the gates cannot all be met today
+(no permitted options source, no real-money approval of the model, no verified fee rule for the series, the window
+sealed). NEVER RUN AGAINST A HOST by this engine: its tests use fake transports and a stand-in exchange, and the
+rehearsal below runs on the in-process mock exchange with made-up messages.
+
+One process at a time holds the sources. The pilot's process takes the lock of the read-only shadow run
+(`shadow.lock`), so the shadow run is stopped first; the pilot process then reads the same sources itself, fills the
+same spot record and prices every second in a strategy process of its own. The three ledgers of the pilot's market
+are therefore built in one process from one set of received inputs.
+
+  kt pilot preview   read-only: every gate, the market, the fee rule, the terms; stores a single-use authorization
+  kt pilot run       consumes it with its exact phrase and IS the armed pilot until its market is reported. The write
+                     permit is made at the last moment before the sources are attached, lives in this process and
+                     dies with it. However the process ends the pilot is stopped for good: nothing re-arms, a restart
+                     arms nothing, and the pilot's ledger is never used for a second pilot.
+  kt pilot report    files only
+
+What the gates read. These are defaults chosen here; the owner may change them (docs/RUNBOOK.md):
+  inputs ready, healthy shadow   the paper-phase shadow run's own record: its last HEALTHY_MARKETS reported markets,
+                                 the latest closed within HEALTHY_WITHIN_S, each with a result, seen from its open,
+                                 every second on a healthy feed, eligible seconds, a frozen ledger and no fault
+  safety tests                   `kt safety-check` for the code as it is on disk (`safety.py`)
+  account reconciled             no ledger of the state folder unresolved or halted, the balance readable, the market
+                                 flat with no resting order
+  Stage A, Stage B               the records of `kt prod read-check` (24 hours) and of the reconciled real-money check
+
+Orders are sent from the thread that decides seconds, one at a time, each with its reads before and after. A second
+decided while an order is in flight is decided late; the rule's own safeguard then blocks its signal (more than 300
+ms after its second) and the block is recorded. That is an execution effect of this pilot, measured in its report.
+"""
+from __future__ import annotations
+
+import fcntl
+import glob
+import json
+import os
+import signal
+import threading
+import uuid
+from dataclasses import dataclass
+from decimal import Decimal
+
+from .. import guards, measure, reconcile
+from .. import ledger as L
+from ..fees import FeeScheduleMissing
+from ..importer import REAL_MONEY
+from . import pilot, pilot_run, prodcheck, prodread, series, shadow, shadow_run
+
+HEALTHY_MARKETS = 8                         # the paper-phase shadow run's last eight reported markets (two hours) must all be clean
+HEALTHY_WITHIN_S = 3600                     # and the latest of them must have closed within the last hour
+READ_ON_S = series.RESULT_WAIT_S + 300      # reading goes on this long after the market's close: its result, then its report
+WATCH_EVERY_S = 5
+FOLDER = "pilot"
+DISABLED = "the pilot is disabled in configuration (pilot.enabled is false); nothing was read from or sent to any exchange"
+REHEARSAL_LABEL = ("REHEARSAL of the pilot's live run on the in-process MOCK exchange with MADE-UP messages and the SCRIPTED STAND-IN "
+                   "-- not Strategy A, not a market, not real execution")
+
+
+@dataclass(frozen=True)
+class PilotWindow:
+    """What the pilot's process may READ and until when: the sources of its one market's series, from the arm until a
+    little after the market's close. It is not a permit to send anything; that is the `WritePermit` `pilot.arm` makes."""
+    run_id: str
+    env: str
+    account: str
+    ticker: str
+    start_ts: int
+    end_ts: int
+    series: str = pilot.SERIES
+    phase: str = "paper"
+
+    def require_live(self, now_ms: int, ticker: str | None = None) -> None:
+        if not self.start_ts <= now_ms < self.end_ts:
+            raise shadow.ShadowBlocked("the pilot's read window is over")
+        if ticker is not None and ticker != self.ticker:
+            raise shadow.ShadowBlocked("the pilot covers one market only")
+        if ticker is not None:
+            guards.assert_ticker_allowed(ticker)
+
+
+class PilotSeriesRun(series.SeriesRun):
+    """The series run with ONE market that also has the armed session: the owner-approved one. Every other market the
+    listing shows gets nothing at all (no paper pilot, no order, no roll); the strategy process still receives the
+    whole series, as it does in the shadow run, because that is the input the rule was registered on."""
+
+    CAN_SEND_ORDERS = True
+    ACTUAL_LABEL = "actual"
+
+    def __init__(self, *, ticker: str, actual_for, on_reported=None, actual_label: str | None = None, **kw):
+        super().__init__(**kw)
+        if self.phase != "paper":
+            raise ValueError("the pilot's run is a paper-phase run with an actual ledger beside it")
+        self.ticker, self.actual_for, self.on_reported = ticker, actual_for, on_reported
+        if actual_label:
+            self.ACTUAL_LABEL = actual_label
+        self.actual = None
+
+    def _paper(self, market: dict, listed: dict):
+        if market["ticker"] != self.ticker:
+            raise ValueError("not the pilot's market: one owner-approved market, no other and no roll")
+        return super()._paper(market, listed)
+
+    def _market_run(self, strategy, market: dict, paper):
+        self.actual = self.actual_for(strategy)                  # refuses by raising: the run then ends, and the pilot with it
+        return pilot_run.MarketRun(strategy=strategy, market=market, paper=paper, actual=self.actual, clock=self.clock, hub=self.hub,
+                                   control_ledger=self.control_ledger, parity_verified=self.parity_verified, shadow_permit=self.permit,
+                                   frozen_sim=None)
+
+    def _report(self, ticker: str, e: dict, frozen) -> None:
+        super()._report(ticker, e, frozen)
+        if ticker == self.ticker and self.on_reported is not None:
+            self.on_reported(self.finished[-1])
+
+
+# ----------------------------------------------------------------------------------- what the gates read
+def _market_faults(m: dict) -> list[str]:
+    inputs, out = m.get("inputs") or {}, []
+    if not m.get("result_known"):
+        out.append("no result was seen")
+    if m.get("first_listed_after_its_open") or inputs.get("seen_from_open") is not True:
+        out.append("not seen from its open")
+    if inputs.get("seconds_the_feed_was_unhealthy", 1):
+        out.append(f"{inputs.get('seconds_the_feed_was_unhealthy', 'an unknown number of')} second(s) on an unhealthy feed")
+    if not inputs.get("eligible_seconds"):
+        out.append("no eligible second (the rule did not have complete inputs)")
+    if m.get("note"):
+        out.append(str(m["note"]))
+    if m.get("paper_stopped") not in (None, "cap", "expiry"):
+        out.append(f"its paper pilot stopped: {m['paper_stopped']}")
+    if str(m.get("frozen_ledger", "unavailable")).startswith("unavailable"):
+        out.append("no frozen ledger")
+    return out
+
+
+def shadow_evidence(state_dir: str, now_s: int) -> dict:
+    """What the paper-phase shadow run's own record shows, from files only (`<state>/shadow/<run>.markets.jsonl`).
+    `blockers` is None when there is no paper-phase record at all, a list of reasons when there is one and it is not
+    clean, and empty when it is; `feed_status` says every input ready only in the last case."""
+    try:
+        rep = shadow_run.report(state_dir, markets=True)
+    except Exception as e:  # noqa: BLE001 - a record that cannot be read is not a record of health
+        return dict(healthy=False, blockers=[f"the shadow run's record could not be read ({type(e).__name__})"], feed_status=None, run_id=None, markets_read=0)
+    rows = [m for m in rep.get("each_market") or [] if m.get("phase") == "paper"]
+    if not rows:
+        return dict(healthy=False, blockers=None, feed_status=None, run_id=rep.get("run_id"), markets_read=0)
+    last, why = rows[-HEALTHY_MARKETS:], []
+    if len(last) < HEALTHY_MARKETS:
+        why.append(f"the paper-phase run {rep['run_id']} has reported {len(last)} market(s); {HEALTHY_MARKETS} clean ones in a row are asked for")
+    age = now_s - last[-1]["close_ts"] // 1000
+    if age > HEALTHY_WITHIN_S:
+        why.append(f"the last market the paper-phase run reported closed {age} s ago (more than {HEALTHY_WITHIN_S})")
+    for m in last:
+        bad = _market_faults(m)
+        if bad:
+            why.append(f"{m['ticker']}: " + "; ".join(bad))
+    feed = None
+    if not why:
+        detail = f"current through the last {HEALTHY_MARKETS} markets of the paper-phase shadow run {rep['run_id']}"
+        feed = {name: (True, detail) for name in shadow.INPUTS}
+    return dict(healthy=not why, blockers=why, feed_status=feed, run_id=rep["run_id"], markets_read=len(last), last_market=last[-1]["ticker"])
+
+
+def evidence(state_dir: str, now_s: int) -> dict:
+    """Everything the gates read that needs no network: the shadow record and the Stage B record."""
+    ev = shadow_evidence(state_dir, now_s)
+    path, stage_b = os.path.join(state_dir, "prodcheck.db"), False
+    if os.path.exists(path) and L.is_ledger(path):
+        led = L.Ledger(path, readonly=True)
+        try:
+            stage_b = prodcheck.stage_b_passed(led)
+        finally:
+            led.close()
+    return dict(shadow=ev, gate_kw=dict(feed_status=ev["feed_status"], shadow_blockers=ev["blockers"], stage_b_passed=stage_b))
+
+
+def account_blockers(api, state_dir: str) -> list[str]:
+    """Why the account does not count as reconciled. Reads only."""
+    out = []
+    for path in sorted(glob.glob(os.path.join(state_dir, "*.db"))):
+        name, led = os.path.basename(path), None
+        try:
+            if not L.is_ledger(path):
+                continue
+            led = L.Ledger(path, readonly=True)
+            if led.unresolved():
+                out.append(f"{name}: {len(led.unresolved())} unresolved order(s)")
+            if led.halted():
+                out.append(f"{name}: halted ({led.halted()})")
+        except Exception as e:  # noqa: BLE001 - a ledger that cannot be read is not a reconciled one
+            out.append(f"{name}: could not be read ({type(e).__name__})")
+        finally:
+            if led is not None:
+                led.close()
+    try:
+        api.get_balance()
+    except Exception as e:  # noqa: BLE001
+        out.append(f"the balance could not be read ({type(e).__name__})")
+    return out
+
+
+def _refuse(blockers: list[str]) -> None:
+    if blockers:
+        raise pilot.PilotBlocked("pilot blocked:\n  - " + "\n  - ".join(blockers))
+
+
+def _offline_gates(control, artifacts_dir: str, ev: dict) -> None:
+    """Every gate that needs no network, BEFORE anything connects: while one is unmet nothing here touches a host. The
+    account is judged afterwards, from the exchange (`account_blockers`); `pilot.preview` and `pilot.arm` check all
+    of it again."""
+    _refuse(pilot.gates(control, artifacts_dir, account_reconciled=True, **ev["gate_kw"]))
+
+
+def _stage_a(state_dir: str, api, kw: dict) -> dict:
+    path = os.path.join(state_dir, "prodcheck.db")
+    if not os.path.exists(path):
+        raise pilot.PilotBlocked("stage A: no read-only production check is on record (`kt prod read-check`)")
+    led = L.Ledger(path, readonly=True, **kw)
+    try:
+        return prodread.require_stage_a(led, env=api.env, account=api.account)
+    except prodread.StageARequired as e:
+        raise pilot.PilotBlocked(f"stage A: {e}") from e
+    finally:
+        led.close()
+
+
+def _history_from(state_dir: str) -> int | None:
+    """Where the candle history may begin: what the owner's observe authorization said, if one is on record."""
+    path = os.path.join(state_dir, "shadow.db")
+    if not os.path.exists(path) or not L.is_ledger(path):
+        return None
+    led = L.Ledger(path, readonly=True)
+    try:
+        v = led.get_meta("candle_history_from_s")
+        return None if v is None else int(v)
+    finally:
+        led.close()
+
+
+def _stop(led: L.Ledger, why: str) -> None:
+    if not led.get_meta("pilot_stopped"):
+        led.set_meta("pilot_stopped", why)                       # durable; never cleared
+
+
+def _plain(x):
+    """JSON cannot hold the ledgers' tuple keys or Decimals: both become text."""
+    if isinstance(x, dict):
+        return {("|".join(str(p) for p in k) if isinstance(k, tuple) else str(k)): _plain(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_plain(v) for v in x]
+    return str(x) if isinstance(x, Decimal) else x
+
+
+# ----------------------------------------------------------------------------------- preview
+def preview(*, state_dir: str, artifacts_dir: str, connect_api, fees, ticker: str, enabled: bool, clock=None) -> dict:
+    """`kt pilot preview`: READ-ONLY. Every gate first, without a network; then the account, the market and its fee
+    rule from the exchange; then the single-use authorization, bound to this key, subaccount, environment and market."""
+    if not enabled:
+        raise pilot.PilotBlocked(DISABLED)
+    if not ticker.startswith(pilot.SERIES + "-"):
+        raise pilot.PilotBlocked(f"the pilot only trades one owner-approved future {pilot.SERIES} market")
+    guards.assert_ticker_allowed(ticker)                         # a protected-window market is refused before anything is asked about it
+    kw = {"clock": clock} if clock is not None else {}
+    control = L.Ledger(os.path.join(state_dir, "control.db"), **kw)
+    led = None
+    try:
+        ev = evidence(state_dir, control.now() // 1000)
+        _offline_gates(control, artifacts_dir, ev)
+        api = connect_api()
+        stage_a = _stage_a(state_dir, api, kw)
+        _refuse([f"account: {why}" for why in account_blockers(api, state_dir)])
+        m = api.get_market(ticker)
+        try:
+            rule = fees.rule_for_market(m, env=api.env)
+        except FeeScheduleMissing as e:
+            raise pilot.PilotBlocked(f"fee rule: {e}") from e
+        led = L.Ledger(os.path.join(state_dir, "pilot.db"), **kw)
+        extra = dict(
+            what_it_does="REAL MONEY. `kt pilot run` with the phrase below arms the pinned rule on this one market: at most one contract per "
+                         "qualifying second, immediate-or-cancel at the rule's own limit, held to settlement, until the first cap, fault, "
+                         "expiry or the market's close",
+            what_it_never_does="roll to another market, resize, exit, reprice, retry, resend, or re-arm after it has stopped or restarted",
+            inputs_it_reads=sorted(shadow.INPUTS),               # every one of them must be current, the options input included: no fallback
+            the_process="takes the lock of the shadow run (stop the shadow run first), reads the same sources itself and ends when the "
+                        "market is reported",
+            fee_rule=f"{rule.series} taker {rule.taker_rate} x{rule.multiplier} ({rule.source})",
+            fee_schedule_version=fees.version, exchange_fee_model=f"{m.fee_type or 'not reported'} x{m.fee_multiplier or '?'}",
+            stage_a_ts=stage_a["ts"], shadow_evidence=f"{ev['shadow']['markets_read']} markets of {ev['shadow']['run_id']}, to {ev['shadow'].get('last_market')}")
+        p = pilot.preview(api, control, led, artifacts_dir, ticker=ticker, account=api.account, end_ts=m.close_ts, account_reconciled=True,
+                          extra=extra, **ev["gate_kw"])
+        return p
+    finally:
+        for x in (led, control):
+            if x is not None:
+                x.close()
+
+
+# ----------------------------------------------------------------------------------- the armed process
+def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: str, run_id: str, approval: str, enabled: bool,
+          repo_root: str | None = None, notify=None, halt: threading.Event | None = None, signals: bool = True, say=None, **fakes) -> dict:
+    """`kt pilot run`: arm the previewed pilot and be it until its market is reported. Every refusal is raised before
+    anything connects (`pilot.PilotBlocked`, `guards.NotReleased`, ...). Returns the pilot's report; `ended` says why
+    the process ended. `**fakes` goes on to `series.live_run` so that a test can stand fake transports in."""
+    if not enabled:
+        raise pilot.PilotBlocked(DISABLED)
+    notify = notify or (lambda msg: None)
+    say = say or (lambda line: print(line, flush=True))
+    halt = halt or threading.Event()
+    extra_ready = fakes.pop("on_ready", None)
+    kw = {"clock": fakes["clock"]} if fakes.get("clock") is not None else {}
+    os.makedirs(state_dir, exist_ok=True)
+    lock = open(os.path.join(state_dir, "shadow.lock"), "a+")
+    control = led = None
+    state: dict = {"permit": None, "session": None, "result": None, "rep": None, "why": None}
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise pilot.PilotBlocked("another process holds the sources (the shadow run, or a pilot process): stop it first; one process "
+                                     "at a time reads the feeds") from None
+        if os.path.exists(stop_file):
+            raise pilot.PilotBlocked("the STOP switch is set: nothing starts while it exists")
+        control_path, pilot_path = os.path.join(state_dir, "control.db"), os.path.join(state_dir, "pilot.db")
+        if not os.path.exists(pilot_path):
+            raise pilot.PilotBlocked("unknown pilot run id: no preview is on record (`kt pilot preview`)")
+        control = L.Ledger(control_path, **kw)
+        ev = evidence(state_dir, control.now() // 1000)
+        _offline_gates(control, artifacts_dir, ev)
+        led = L.Ledger(pilot_path, writer=True, **kw)            # the single writer: a second pilot process cannot open it
+        if led.intents() or led.get_meta("pilot_stopped") or led.get_meta("pilot_armed"):
+            raise pilot.PilotBlocked("this pilot ledger has already been used; budgets never reset and nothing re-arms")
+        row = led.db.execute("SELECT * FROM authorizations WHERE run_id=? AND kind=?", (run_id, pilot.KIND)).fetchone()
+        if row is None:
+            raise pilot.PilotBlocked("unknown pilot run id")
+        stored = json.loads(row["preview"])
+        if stored.get("rehearsal") or approval.strip() != pilot.phrase(run_id, row["preview_hash"]):
+            raise pilot.PilotBlocked("approval does not match this exact preview")
+        api = connect_api()
+        stage_a = _stage_a(state_dir, api, kw)
+        _refuse([f"account: {why}" for why in account_blockers(api, state_dir)])
+        ticker = stored["ticker"]
+        window = PilotWindow(run_id, api.env, api.account, ticker, led.now(), stored["end_ts"] + READ_ON_S * 1000)
+
+        def actual_for(strategy):
+            if state["session"] is None:
+                want, got = stored.get("model_pin"), getattr(strategy, "pin", None)
+                if isinstance(want, dict) and isinstance(got, dict) and got.get("outer_sha256") != want.get("outer_sha256"):
+                    raise pilot.PilotBlocked("the strategy process runs another model than the one previewed")
+                state["session"] = pilot.session(api, led, fees, state["permit"], stored, stop_file=stop_file, model_pin=strategy.MODEL_PIN,
+                                                 required_margin=strategy.required_margin)
+            return state["session"]
+
+        def on_detail(t, r, run):
+            if t == ticker:
+                state["result"] = r
+
+        def on_reported(rep):
+            state["rep"] = rep
+            _stop(led, "market_closed")                          # the market is over: whatever had not stopped the pilot, this does
+            state["why"] = state["why"] or "the market was reported"
+            halt.set()
+
+        def on_ready(a):
+            # ARMED HERE, once: everything local is in place (the strategy process, the spot record, the assembly) and
+            # the sources are about to be attached. Every gate is checked again; the authorization is consumed.
+            permit, _ = pilot.arm(api, control, led, artifacts_dir, run_id=run_id, approval=approval, account=api.account,
+                                  account_reconciled=True, **ev["gate_kw"])
+            state["permit"] = permit
+            if hasattr(api, "bind_permit"):
+                api.bind_permit(permit)
+                api.open_write_gate(stage_a, led.now())          # a passing read-only check of this key within 24 hours
+            led.journal("pilot_process_started", {"run_id": run_id, "ticker": ticker})
+            say(json.dumps(dict(pilot_run=run_id, ticker=ticker, armed=True, env=api.env, until_ts=stored["end_ts"], can_send_orders=True), sort_keys=True))
+
+            def watch(second: int) -> None:                      # in the pump's thread, which is this one
+                if second % WATCH_EVERY_S:
+                    return
+                notify("WATCHDOG=1")
+                stopped = led.get_meta("pilot_stopped")
+                if os.path.exists(stop_file):
+                    _stop(led, "stop_switch")
+                    state["why"] = "the STOP switch was set"
+                elif stopped in ("disarm", "restart"):           # `kt disarm`, or a service start, from another process
+                    state["why"] = f"the pilot was stopped from outside ({stopped})"
+                if state["why"]:
+                    halt.set()
+            a.run.after.append(watch)
+            notify("READY=1")
+            if extra_ready is not None:
+                extra_ready(a)
+
+        def on_signal(*_):
+            state["why"] = state["why"] or "stopped by a signal"
+            halt.set()
+        if signals:
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                try:
+                    signal.signal(sig, on_signal)
+                except ValueError:                               # not the main thread (tests)
+                    pass
+        status: dict = {}
+        try:
+            status = series.live_run(permit=window, control_path=control_path, shadow_ledger=None, earliest_minute_s=_history_from(state_dir),
+                                     artifacts_dir=artifacts_dir, state_dir=state_dir, api=shadow.ReadOnlyApi(api), fees=fees, halt=halt,
+                                     repo_root=repo_root, on_ready=on_ready, run_class=PilotSeriesRun, folder=FOLDER, use=REAL_MONEY,
+                                     run_kw=dict(ticker=ticker, actual_for=actual_for, on_reported=on_reported, detail=on_detail), **fakes)
+        except shadow.ShadowBlocked:
+            if state["permit"] is None or led.now() < window.end_ts:
+                raise                                            # refused for another reason: a fault, not the window's end
+            state["why"] = state["why"] or "the pilot's read window is over"
+        except BaseException as e:
+            if state["permit"] is None:
+                raise                                            # nothing was armed: the refusal or fault is the whole answer
+            state["why"] = state["why"] or f"fault: {type(e).__name__}: {e}"[:300]
+        finally:
+            notify("STOPPING=1")
+        return _close(state_dir, led, api, state, run_id, ticker, status)
+    finally:
+        if led is not None and state["permit"] is not None:      # armed, and now over, however it went
+            state["permit"].tickers = frozenset()                # the permit in memory covers no market any more
+            try:
+                _stop(led, "process_ended")
+                led.revoke_authorizations()
+            except Exception:  # noqa: BLE001 - the STOP switch and `kt recover` are the other locks; the fault itself is what is raised
+                pass
+        for x in (led, control):
+            if x is not None:
+                x.close()
+        lock.close()
+
+
+def _close(state_dir: str, led: L.Ledger, api, state: dict, run_id: str, ticker: str, status: dict) -> dict:
+    """The end of an armed process: the pilot stopped for good, what it left reconciled read-only, the report written."""
+    _stop(led, "fault" if (state["why"] or "").startswith("fault") else "process_ended")
+    led.revoke_authorizations()
+    session, notes = state["session"], []
+    unresolved: list = []
+    if session is not None and not session.engine.dead:
+        try:
+            unresolved = session.engine.reconcile()              # read-only on the exchange; never resends
+        except Exception as e:  # noqa: BLE001
+            notes.append(f"reconciliation could not be completed: {type(e).__name__}: {e}"[:300])
+            led.halt("the pilot's closing reconciliation could not be completed")
+    try:
+        recon = reconcile.build_report(led, api)
+    except Exception as e:  # noqa: BLE001 - the ledger alone still says what was sent and charged
+        notes.append(f"the exchange could not be read for the reconciliation report: {type(e).__name__}"[:300])
+        recon = reconcile.build_report(led)
+    r, rep = state["result"], state["rep"]
+    out = dict(run_id=run_id, ticker=ticker, ended=state["why"] or "stopped", pilot_stopped=led.get_meta("pilot_stopped"), halted=led.halted(),
+               market_reported=rep is not None, market=rep, unresolved=unresolved, notes=notes,
+               orders_sent=len([i for i in led.intents() if i["status"] not in (L.UNSENT,)]), blocked_signals=len(led.blocked()),
+               budgets={b["scope"]: dict(cap=b["cap"], charged=b["charged"]) for b in recon["budgets"]},
+               reconciled=recon["reconciled"], reconciliation=reconcile.render(recon), ledger=led.path,
+               counts=status.get("counts"), feed=status.get("feed"), disclaimer=measure.DISCLAIMER)
+    if r is not None:
+        out.update(measurement=_plain(r["measurement"]), measurement_text=measure.render(r["measurement"]), frozen_ledger=r["frozen_ledger"],
+                   paper_stopped=r["paper_stopped"], actual_stopped=r["actual_stopped"], safeguard_blocks=len(r["safeguard_blocks"]),
+                   settlement_read_errors=r.get("settlement_read_errors", []), actual=_plain(r["actual"]), paper=_plain(r["paper"]), frozen=_plain(r["frozen"]))
+    led.journal("pilot_process_stopped", {"run_id": run_id, "why": out["ended"], "reconciled": out["reconciled"]})
+    folder = os.path.join(state_dir, FOLDER)
+    os.makedirs(folder, exist_ok=True)
+    tmp = os.path.join(folder, f"{run_id}.report.json.tmp")
+    with open(tmp, "w") as fh:
+        json.dump(out, fh, default=str, sort_keys=True)
+    os.replace(tmp, tmp[:-4])
+    return out
+
+
+def report(state_dir: str, run_id: str | None = None) -> dict:
+    """`kt pilot report`: the report an armed process wrote, and what its ledger says now. Files only."""
+    folder = os.path.join(state_dir, FOLDER)
+    on_disk = sorted(f[:-len(".report.json")] for f in (os.listdir(folder) if os.path.isdir(folder) else []) if f.endswith(".report.json"))
+    out: dict = {"reports_on_disk": on_disk, "pilot_ledger": None}
+    path = os.path.join(state_dir, "pilot.db")
+    if os.path.exists(path) and L.is_ledger(path):
+        led = L.Ledger(path, readonly=True)
+        try:
+            out["pilot_ledger"] = dict(armed=json.loads(led.get_meta("pilot_armed") or "null"), stopped=led.get_meta("pilot_stopped"), halted=led.halted(),
+                                       unresolved=len(led.unresolved()), orders=len(led.intents()), blocked_signals=len(led.blocked()))
+            if run_id is None and out["pilot_ledger"]["armed"]:
+                run_id = out["pilot_ledger"]["armed"]["run_id"]
+        finally:
+            led.close()
+    if run_id is not None:
+        if not all(c.isalnum() or c in "-_" for c in run_id):
+            raise ValueError("a run id is letters, digits, '-' and '_'")
+        try:
+            with open(os.path.join(folder, f"{run_id}.report.json")) as fh:
+                out["report"] = json.load(fh)
+        except (OSError, ValueError):
+            out["report"] = None
+            out["note"] = "no report was written for this run: its process did not reach its end (`kt reconcile` reads the ledger)"
+    return out
+
+
+# ----------------------------------------------------------------------------------- the rehearsal, through the runner
+def rehearse_standin(state_dir: str, *, n_markets: int = 2, hook=None, script: dict | None = None, setup=None) -> dict:
+    """`kt pilot rehearse --through-runner`: the pilot's run as the live process makes it (listing, subscriptions, one
+    strategy process, the run class above, the armed session, the report at the market's result), played from a
+    made-up scenario with the scripted stand-in and the in-process MOCK exchange. The pilot's market is the first of
+    the scenario; the second shows that nothing rolls. `setup`, if given, is handed the mock exchange before the first
+    second (a test's faults); `hook` is called before each second with the rehearsal and the second."""
+    from ..exchange import MockExchange
+    from ..money import TickTable
+    from . import series_rehearsal as sr
+    from . import standin
+    scenario = standin.series_scenario(n_markets)
+    ticker = sorted(scenario["markets"])[0]
+    close_ts = scenario["markets"][ticker]["close_ns"] // 1_000_000
+    core, fees = standin.ScriptedCore(script), sr._rehearsal_fees(standin.SERIES)
+    name = "pilot-rehearsal-" + uuid.uuid4().hex[:10]
+    os.makedirs(state_dir, exist_ok=True)
+    stop_file = os.path.join(state_dir, "STOP")
+    state: dict = {"session": None, "result": None, "rep": None, "permit": None, "stored": None, "led": None}
+
+    def actual_for(strategy):
+        if state["session"] is None:
+            state["session"] = pilot.session(ex, state["led"], fees, state["permit"], state["stored"], stop_file=stop_file,
+                                             model_pin=strategy.MODEL_PIN, required_margin=strategy.required_margin)
+        return state["session"]
+
+    def on_reported(rep):
+        state["rep"] = rep
+        _stop(state["led"], "market_closed")
+
+    r = sr.Rehearsal(scenario, core=core, view=lambda market: standin.ScriptedView(market, core), series=standin.SERIES, label=REHEARSAL_LABEL,
+                     phase="paper", state_dir=os.path.join(state_dir, name), sim=series.InlineSim(core.worker), fees=fees, ticks=TickTable.linear_cent(),
+                     run_id=name, run_class=PilotSeriesRun,
+                     run_kw=dict(ticker=ticker, actual_for=actual_for, on_reported=on_reported, actual_label="MOCK exchange (rehearsal) -- not real execution"))
+    rule = fees.for_ticker(ticker)
+    ex = MockExchange(cash=Decimal("100"), fee_rate=rule.taker_rate * rule.multiplier, clock=r.clock, precision=fees.precision)
+    ex.add_market(ticker, ticks=TickTable.linear_cent(), close_ts=close_ts)
+    if setup is not None:
+        setup(ex)
+    led = state["led"] = L.Ledger(os.path.join(state_dir, name + ".db"), writer=True, clock=r.clock)
+    try:
+        led.set_meta("baseline_cash", ex.get_balance())
+        p = pilot.preview(ex, None, led, "artifacts", ticker=ticker, account="mock-account", end_ts=close_ts, rehearsal=True, model_pin=core.MODEL_PIN)
+        state["permit"], state["stored"] = pilot.arm(ex, None, led, "artifacts", run_id=p["run_id"], approval=p["approval_phrase"], account="mock-account")
+        details: dict = {}
+        r.run.detail = lambda t, result, run: details.update({t: result})
+        out = r.run_all(hook)
+        _stop(led, "process_ended")
+        led.revoke_authorizations()
+        session = state["session"]
+        unresolved = session.engine.reconcile() if session is not None and not session.engine.dead else []
+        recon = reconcile.build_report(led, ex)
+        res = details.get(ticker)
+        problems = []
+        if state["rep"] is None or res is None:
+            problems.append("the pilot's market was not reported")
+        elif str(res["frozen_ledger"]).startswith("unavailable"):
+            problems.append("the frozen ledger is unavailable, so two of the three ledgers were not compared with it")
+        if not recon["reconciled"]:
+            problems.append("the account did not reconcile")
+        if unresolved:
+            problems.append("unresolved orders")
+        others = [m for m in out["markets"] if m["ticker"] != ticker]
+        if any(m.get("orders_decided_by_the_rule") is not None for m in others):
+            problems.append("a market other than the pilot's was given a pilot")
+        return dict(label=REHEARSAL_LABEL, run_id=p["run_id"], ticker=ticker, model_pin=core.MODEL_PIN, ledger_path=led.path,
+                    orders_sent_to_the_mock_exchange=ex.create_calls, blocked=[dict(b) for b in led.blocked()],
+                    intents=[dict(i) for i in led.intents()], pilot_stopped=led.get_meta("pilot_stopped"), halted=led.halted(),
+                    unresolved=unresolved, reconciliation=recon, market=state["rep"], result=res, other_markets=others,
+                    budgets={b["scope"]: dict(cap=b["cap"], charged=b["charged"]) for b in recon["budgets"]},
+                    counts=out["counts"], problems=problems, how_it_was_played=out["how_it_was_played"])
+    finally:
+        r.close()
+        led.close()

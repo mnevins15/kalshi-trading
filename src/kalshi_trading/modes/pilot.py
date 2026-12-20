@@ -8,6 +8,10 @@ runs are not enabled.
 
 A REHEARSAL is the same preview -> phrase -> arm -> run path on the in-process mock exchange with a synthetic,
 non-crypto ticker. It needs none of the BTC gates and can never arm a real exchange.
+
+The real pilot's market must be one the exchange lists and has NOT YET OPENED ("one owner-approved future market"):
+the rule acts only on a market it has seen from its open, so a pilot armed inside a market could do nothing but
+record blocked signals. The run itself (sources, strategy process, order engine, reports) is `modes/pilot_live.py`.
 """
 from __future__ import annotations
 
@@ -16,7 +20,7 @@ import json
 import uuid
 from decimal import Decimal
 
-from .. import guards
+from .. import guards, safety
 from .. import ledger as L
 from ..engine import Engine, WritePermit
 from ..importer import REAL_MONEY
@@ -40,16 +44,22 @@ class PilotBlocked(Exception):
 
 
 def gates(control_ledger, artifacts_dir: str, *, feed_status=None, account_reconciled=False,
-          stage_b_passed=False) -> list[str]:
-    """Every unmet precondition. Empty list is necessary but not sufficient: the owner arm is separate."""
+          stage_b_passed=False, shadow_blockers: list | None = None) -> list[str]:
+    """Every unmet precondition. Empty list is necessary but not sufficient: the owner arm is separate.
+
+    `feed_status` and `shadow_blockers` are what the paper-phase shadow run's own record shows
+    (`pilot_live.shadow_evidence`): with no such record every input keeps its blocker and shadow has no record of
+    healthy operation. The safety gate reads the record `kt safety-check` leaves for the code as it is on disk."""
     blockers = list(shadow.readiness(control_ledger, artifacts_dir, feed_status)["blockers"])
     if approved_pin(artifacts_dir) is not None and REAL_MONEY not in approval_scope(artifacts_dir):
         blockers.append("model: approved for infrastructure development, offline replay and paper trading only; "
                         "real-money trading of Strategy A is not approved")
-    if control_ledger is None or control_ledger.get_meta("shadow_healthy") != "1":
+    if shadow_blockers is None:
         blockers.append("shadow: no record of healthy shadow operation")
-    if control_ledger is None or control_ledger.get_meta("safety_tests_passed") != "1":
-        blockers.append("safety: no record of a passing safety-test run for this build")
+    blockers += [f"shadow: {why}" for why in shadow_blockers or ()]
+    why = safety.blocker(control_ledger)
+    if why:
+        blockers.append(why)
     if not account_reconciled:
         blockers.append("account: not reconciled")
     if not stage_b_passed:
@@ -65,11 +75,19 @@ def phrase(run_id: str, preview_hash: str) -> str:
     return f"ARM {run_id} {preview_hash[:16]}"
 
 
-def _check_market(api, pilot_ledger: L.Ledger, ticker: str):
+NOT_YET_OPEN = "initialized"            # the exchange's word for a market that is listed and has not opened
+
+
+def _check_market(api, pilot_ledger: L.Ledger, ticker: str, *, not_yet_open: bool = False):
     if pilot_ledger.intents() or pilot_ledger.get_meta("pilot_stopped") or pilot_ledger.get_meta("pilot_armed"):
         raise PilotBlocked("this pilot ledger has already been used; budgets never reset")
     m = api.get_market(ticker)
-    if m.status != "active" or m.close_ts is None or m.close_ts <= pilot_ledger.now():
+    if m.close_ts is None or m.close_ts <= pilot_ledger.now():
+        raise PilotBlocked("market is not an open, future market")
+    if not_yet_open and m.status != NOT_YET_OPEN:
+        raise PilotBlocked(f"the market must be listed and not yet open (the exchange says {m.status!r}): the rule acts only on a "
+                           "market seen from its open, so the pilot is armed before it")
+    if not not_yet_open and m.status != "active":
         raise PilotBlocked("market is not an open, future market")
     if api.get_position(ticker) != ZERO or api.resting_orders(ticker):
         raise PilotBlocked("starting position must be flat with no resting orders")
@@ -78,7 +96,8 @@ def _check_market(api, pilot_ledger: L.Ledger, ticker: str):
 
 def preview(api, control_ledger, pilot_ledger: L.Ledger, artifacts_dir: str, *, ticker: str, account: str,
             end_ts: int, market_count: int = 1, feed_status=None, account_reconciled=False,
-            stage_b_passed=False, rehearsal: bool = False, model_pin=None) -> dict:
+            stage_b_passed=False, rehearsal: bool = False, model_pin=None, shadow_blockers: list | None = None,
+            extra: dict | None = None) -> dict:
     if market_count != 1:
         raise PilotBlocked("multi-market pilots are not enabled in this build")
     if rehearsal:
@@ -91,12 +110,12 @@ def preview(api, control_ledger, pilot_ledger: L.Ledger, artifacts_dir: str, *, 
     guards.assert_ticker_allowed(ticker)                       # protected-window markets are refused forever
     if not rehearsal:
         blockers = gates(control_ledger, artifacts_dir, feed_status=feed_status, account_reconciled=account_reconciled,
-                         stage_b_passed=stage_b_passed)
+                         stage_b_passed=stage_b_passed, shadow_blockers=shadow_blockers)
         if blockers:
             raise PilotBlocked("pilot blocked:\n  - " + "\n  - ".join(blockers))
-    m = _check_market(api, pilot_ledger, ticker)
+    m = _check_market(api, pilot_ledger, ticker, not_yet_open=not rehearsal)
     run_id = ("rehearsal-" if rehearsal else "pilot-") + uuid.uuid4().hex[:16]
-    p = dict(run_id=run_id, env=api.env, account=account, ticker=ticker, market_count=1, rehearsal=bool(rehearsal),
+    p = dict(extra or {}, run_id=run_id, env=api.env, account=account, ticker=ticker, market_count=1, rehearsal=bool(rehearsal),
              max_contracts_per_second="1", per_market_cap=str(PER_MARKET_CAP), pilot_total_cap=str(PILOT_TOTAL_CAP),
              caps_basis="cumulative gross purchases including fees, both sides; never replenished",
              stop_conditions="first cap, expiry, fault (a restart included) or market close", auto_roll=False,
@@ -110,7 +129,7 @@ def preview(api, control_ledger, pilot_ledger: L.Ledger, artifacts_dir: str, *, 
 
 
 def arm(api, control_ledger, pilot_ledger: L.Ledger, artifacts_dir: str, *, run_id: str, approval: str, account: str,
-        feed_status=None, account_reconciled=False, stage_b_passed=False) -> tuple[WritePermit, dict]:
+        feed_status=None, account_reconciled=False, stage_b_passed=False, shadow_blockers: list | None = None) -> tuple[WritePermit, dict]:
     """Consume the single-use authorization for exactly the previewed market. Every gate is checked again. Returns
     the write permit and the stored preview; the permit dies with the process (a restart never re-arms)."""
     row = pilot_ledger.db.execute("SELECT * FROM authorizations WHERE run_id=?", (run_id,)).fetchone()
@@ -124,11 +143,11 @@ def arm(api, control_ledger, pilot_ledger: L.Ledger, artifacts_dir: str, *, run_
             raise PilotBlocked("a rehearsal authorization can never arm a real exchange or a crypto market")
     else:
         blockers = gates(control_ledger, artifacts_dir, feed_status=feed_status, account_reconciled=account_reconciled,
-                         stage_b_passed=stage_b_passed)
+                         stage_b_passed=stage_b_passed, shadow_blockers=shadow_blockers)
         if blockers:
             raise PilotBlocked("pilot blocked:\n  - " + "\n  - ".join(blockers))
     guards.assert_ticker_allowed(stored["ticker"])
-    _check_market(api, pilot_ledger, stored["ticker"])
+    _check_market(api, pilot_ledger, stored["ticker"], not_yet_open=not stored["rehearsal"])
     try:
         pilot_ledger.consume_authorization(run_id=run_id, kind=KIND, preview_hash=row["preview_hash"], account=account,
                                            env=api.env)

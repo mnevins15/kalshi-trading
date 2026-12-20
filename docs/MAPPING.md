@@ -249,6 +249,14 @@ three-ledger report) is exercised by `kt pilot rehearse` and `tests/test_pipelin
 synthetic scenario: the rule decides 192 orders in the first market, the capped pilot sends 8 before the
 $5 cap ends it, the paper pilot and the mock agree on every one, and the account reconciles.
 
+The pilot's LIVE run (`modes/pilot_live.py`) attaches the same sources as the shadow run and gives one owner-approved,
+not-yet-open market the armed session beside its paper pilot; every other market of the series gets nothing. It changes
+nothing in the rule: the strategy process, the wrapper and the safeguards are the shadow run's. It is exercised on fake
+transports and the mock exchange only (`tests/test_pilot_live.py`, `kt pilot rehearse --stand-in --through-runner`), is
+disabled in configuration, and has never met a host. One execution effect is its own: orders are sent from the thread
+that decides seconds, so a second decided while an order is in flight is late and its signal is blocked by the 300 ms
+safeguard and recorded.
+
 The connection runner (`strategy_a/pump.py`) is tested in `tests/test_pump.py` on scripted connections and on
 socket pairs inside the test process, never against a host. Driven through it message by message, the
 approved Strategy A gives the same 192 orders and the handoff's own expected ledger for that market, row for

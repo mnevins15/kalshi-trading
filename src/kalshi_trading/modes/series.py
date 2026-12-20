@@ -1,7 +1,9 @@
 """A READ-ONLY run over a whole series, market after market: one timeline, one hub, one strategy process.
 
-Shadow only. Nothing here holds a write permit, an order engine for a real exchange, or a way to get one; the only
-"exchange" is the in-process paper mock of `pilot_run.paper_session`.
+Nothing in this file holds a write permit, an order engine for a real exchange, or a way to get one; the only
+"exchange" here is the in-process paper mock of `pilot_run.paper_session`. The armed micro-pilot reuses this
+machinery from a file of its own (`modes/pilot_live.py`), which is where its engine and its permit live: it hands
+`live_run` its own run class, and a `SeriesRun` as it is here still cannot send an order.
 
 Two phases, each needing its own authorization (`modes/shadow.py`):
 
@@ -174,6 +176,9 @@ class Watch:
 class SeriesRun:
     """`on_raw`, `tick` and `hub`: what `pump.Pump` asks of a run. Everything here happens in the pump's thread."""
 
+    CAN_SEND_ORDERS = False                 # a statement in every report; the pilot's own run class says otherwise
+    ACTUAL_LABEL = "none"                   # what the third ledger is called: here there is none
+
     def __init__(self, *, core, view, hub, clock, series: roll.Series, phase: str, permit=None, state_dir: str | None = None,
                  fees=None, ticks_of=None, control_ledger=None, parity_verified: bool = False, sim=None, sink=None,
                  result_wait_s: int = RESULT_WAIT_S, run_id: str | None = None, label: str | None = None, detail=None):
@@ -305,13 +310,17 @@ class SeriesRun:
         paper = pilot_run.paper_session(folder, run_id, market, clock=self.clock, fees=self.fees, ticks=ticks, model_pin=strategy.MODEL_PIN,
                                         required_margin=strategy.required_margin, stop_file=os.path.join(self.state_dir, "STOP"))
         try:
-            run = pilot_run.MarketRun(strategy=strategy, market=market, paper=paper, clock=self.clock, hub=self.hub, control_ledger=self.control_ledger,
-                                      parity_verified=self.parity_verified, shadow_permit=self.permit, frozen_sim=None)
+            run = self._market_run(strategy, market, paper)
         except Exception:
             paper.ledger.close()
             raise
         run.mirror = self.mirror                                 # one mirror for every market: it is advanced once a second, here
         return run, restarted
+
+    def _market_run(self, strategy, market: dict, paper):
+        """The run of one market: here a paper pilot and nothing else (no engine for an exchange exists in this file)."""
+        return pilot_run.MarketRun(strategy=strategy, market=market, paper=paper, clock=self.clock, hub=self.hub, control_ledger=self.control_ledger,
+                                   parity_verified=self.parity_verified, shadow_permit=self.permit, frozen_sim=None)
 
     # ---- a market's end ------------------------------------------------------------------------------
     def _settle(self, s: int) -> None:
@@ -360,7 +369,7 @@ class SeriesRun:
             else:
                 run.frozen_sim = lambda *a, _out=frozen: _out
             try:
-                r = run.finish(result, actual_label="none", frozen_note=note)
+                r = run.finish(result, actual_label=self.ACTUAL_LABEL, frozen_note=note)
             finally:
                 run.paper.ledger.close()
             if self.detail is not None:
@@ -433,7 +442,7 @@ class SeriesRun:
         out = dict(run_id=self.run_id, phase=self.phase, series=self.series.series, counts=dict(self.counts),
                    markets_running=sorted(self.live), feed=None if self.last_health is None else dict(ok=self.last_health.ok, reason=self.last_health.reason),
                    strategy_process=dict(fault=self.core.fault, requests_declined=list(getattr(self.core, "refusals", []))[-5:]),
-                   contract_check=self.contract, can_send_orders=False)
+                   contract_check=self.contract, can_send_orders=self.CAN_SEND_ORDERS)
         if self.label:
             out["label"] = self.label
         if self.phase == "observe":
@@ -703,8 +712,14 @@ def summarize(markets: list[dict]) -> dict:
 
 # ----------------------------------------------------------------------------------- the live assembly
 def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, state_dir: str, api, fees, halt, repo_root: str | None = None,
-             clock=None, connect=None, get=live.https_get, core=None, view=None, sim=None, on_ready=None) -> dict:
+             clock=None, connect=None, get=live.https_get, core=None, view=None, sim=None, on_ready=None,
+             run_class=None, run_kw: dict | None = None, folder: str = "shadow", use: str | None = None, earliest_minute_s: int | None = None) -> dict:
     """The series run on the real sources: READ-ONLY, after release, for the phase the owner's authorization names.
+
+    `run_class`, `run_kw`, `folder`, `use` and `earliest_minute_s` are for the armed micro-pilot (`modes/pilot_live.py`),
+    which attaches the same sources for one approved market: its run class, the folder its files go to, the approval
+    its strategy process must be covered by, and where the candle history may begin when no shadow ledger says. With
+    none of them given this is the shadow run, and `api` is all it holds of the exchange.
 
     NEVER RUN AGAINST A HOST by this engine: no test, CI job, rehearsal or startup path calls it with real transports,
     and every source it attaches refuses on its own until the release acknowledgment is on record (`live.opener`,
@@ -718,7 +733,7 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
     from ..ledger import Ledger
     from ..strategy import approved_pin
     from ..strategy_a import client
-    phase, use = permit.phase, shadow.PHASES[permit.phase]
+    phase, use = permit.phase, use or shadow.PHASES[permit.phase]
     clock = clock or pump.SteadyClock()
     control = Ledger(control_path, readonly=True)
     ack = guards.require_release(control)                        # raises NotReleased while the window is sealed
@@ -737,15 +752,16 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
             worker, _ = client.start_verified(artifacts_dir, repo_root=repo_root, use=use)
             sim = SimThread(worker)
             sim.start()
-        folder = os.path.join(state_dir, "shadow")
+        folder = os.path.join(state_dir, folder)
         os.makedirs(folder, exist_ok=True)
         series = roll.Series(permit.series)
         hub = live.RawHub(max_silence_ms=live.PILOT_SILENCE_MS, options_required=phase == "paper")
-        run = SeriesRun(core=core, view=view or (lambda market: client.StrategyA(market, core=core)), hub=hub, clock=clock, series=series, phase=phase, permit=permit,
-                        state_dir=folder if phase == "paper" else None, fees=fees, ticks_of=ticks_from_listing, control_ledger=control,
-                        parity_verified=verified, sim=sim, sink=MarketLog(os.path.join(folder, f"{permit.run_id}.markets.jsonl")))
+        run = (run_class or SeriesRun)(core=core, view=view or (lambda market: client.StrategyA(market, core=core)), hub=hub, clock=clock, series=series,
+                                       phase=phase, permit=permit, state_dir=folder if phase == "paper" else None, fees=fees, ticks_of=ticks_from_listing,
+                                       control_ledger=control, parity_verified=verified, sim=sim,
+                                       sink=MarketLog(os.path.join(folder, f"{permit.run_id}.markets.jsonl")), **(run_kw or {}))
         minutes = store.MinuteStore(os.path.join(state_dir, "spot-minutes.db"))
-        earliest = shadow_ledger.get_meta("candle_history_from_s")
+        earliest = earliest_minute_s if earliest_minute_s is not None or shadow_ledger is None else shadow_ledger.get_meta("candle_history_from_s")
         earliest = -(-int(ack["ts"]) // 1000) if earliest is None else int(earliest)
         handed = reload_minutes(core, minutes, clock() // 1000)
         ladder_query = roll.Ladder(shadow.LADDER_SERIES).query

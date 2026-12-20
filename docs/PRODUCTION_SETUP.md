@@ -8,7 +8,7 @@ scenarios and failure-injection tests are unchanged and still run in CI.
 |---|---|---|---|
 | A. Read-only connectivity | `kt prod read-check --ticker T` | no; the client holds no write permit | `[production] read_enabled = true`, production key configured on the server |
 | B. One real order, unrelated market, $5 ceiling incl. worst-case fees | `kt prodcheck preview`, then `kt prodcheck execute` | **yes, `execute` only** | `[prodcheck] enabled = true`, Stage A passed within 24 h for the same key and subaccount, verified fee rule for that market's series, membership confirmed, flat in that market, exact approval phrase |
-| C. BTC micro-pilot | the real pilot is not runnable in this build; its rehearsal on the mock exchange is (`kt pilot rehearse`) | yes | release acknowledgment, imported model **approved for real money** (the approval on file covers development, replay and paper trading only), parity, shadow health, **a reconciled Stage B fill on record**, separate owner arm |
+| C. BTC micro-pilot | built and rehearsed on the mock exchange (`kt pilot rehearse`); `kt pilot preview` / `kt pilot run` exist, are disabled in configuration (`pilot.enabled`), have never met a host, and their gates cannot be met today (docs/RUNBOOK.md section 9) | yes | release acknowledgment, imported model **approved for real money** (the approval on file covers development, replay and paper trading only), parity, shadow health, **a reconciled Stage B fill on record**, separate owner arm |
 
 Nothing has been run against a Kalshi host. Stage A will be the first contact; Stage B will be the
 first time the order request body meets the exchange.

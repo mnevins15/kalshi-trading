@@ -1,0 +1,531 @@
+"""The micro-pilot's live run: what its gates read, the armed process on FAKE transports with a stand-in for the
+exchange, and its rehearsal through the connection runner on the in-process mock exchange. Everything is made up;
+nothing here opens a connection, and no test can reach an exchange (conftest blocks every socket)."""
+import dataclasses
+import fcntl
+import json
+import os
+import pathlib
+import subprocess
+import threading
+import time
+from decimal import Decimal as D
+
+import pytest
+
+import test_series as ts
+from kalshi_trading import cli, guards, safety
+from kalshi_trading import importer as im
+from kalshi_trading import ledger as L
+from kalshi_trading.engine import Health
+from kalshi_trading.exchange import MockExchange
+from kalshi_trading.fees import FeeBook, FeeSchedule
+from kalshi_trading.modes import pilot, pilot_live, prodcheck, prodread, series, shadow, standin
+from kalshi_trading.money import TickTable
+from kalshi_trading.strategy_a import roll
+from kit import listing
+
+BTC, jan = ts.BTC, ts.jan
+T0 = standin.T0_S
+DIGEST = "a" * 64
+
+
+# ------------------------------------------------------------------------------------------ what the gates read
+def clean(i: int, close_s: int, **over) -> dict:
+    """A paper-phase market report as the shadow run writes one, with nothing wrong in it."""
+    m = {"run_id": "shadow-x", "ticker": f"KXBTC15M-T{i:02d}", "phase": "paper", "open_ts": (close_s - 900) * 1000, "close_ts": close_s * 1000,
+         "result_known": True, "result": "yes", "first_listed_after_its_open": False, "note": None, "paper_stopped": None,
+         "frozen_ledger": "3 orders through the frozen one-second code", "orders_decided_by_the_rule": 3, "safeguard_blocks": 0,
+         "inputs": {"seconds": 900, "eligible_seconds": 700, "seconds_the_feed_was_unhealthy": 0, "seen_from_open": True}}
+    m.update(over)
+    return m
+
+
+def shadow_record(state: str, rows: list) -> None:
+    os.makedirs(os.path.join(state, "shadow"), exist_ok=True)
+    led = L.Ledger(os.path.join(state, "shadow.db"))
+    permit = shadow.ShadowPermit("shadow-x", "prod", "acct-1", "KXBTC15M", jan(0) * 1000, jan(23) * 1000, "pin", True, "paper")
+    led.set_meta("shadow_run", json.dumps(dataclasses.asdict(permit)))               # as `shadow.arm` leaves it
+    led.close()
+    with open(os.path.join(state, "shadow", "shadow-x.markets.jsonl"), "w") as fh:
+        for m in rows:
+            fh.write(json.dumps(m) + "\n")
+
+
+def eight(now_s: int, **last) -> list:
+    rows = [clean(i, now_s - 900 * (7 - i)) for i in range(8)]
+    rows[-1].update(last)
+    return rows
+
+
+def test_the_shadow_runs_own_record_is_what_opens_the_input_and_shadow_gates(tmp_path):
+    state, now = str(tmp_path), jan(15)
+    ev = pilot_live.shadow_evidence(state, now)
+    assert ev["blockers"] is None and ev["feed_status"] is None and ev["healthy"] is False          # no record: nothing is assumed
+    shadow_record(state, eight(now)[:7])
+    assert "has reported 7 market(s); 8 clean ones in a row are asked for" in pilot_live.shadow_evidence(state, now)["blockers"][0]
+    shadow_record(state, eight(now))
+    ev = pilot_live.shadow_evidence(state, now + 600)
+    assert ev["healthy"] and ev["blockers"] == [] and set(ev["feed_status"]) == set(shadow.INPUTS) and all(ok for ok, _ in ev["feed_status"].values())
+    assert pilot_live.shadow_evidence(state, now + 3601)["blockers"] == ["the last market the paper-phase run reported closed 3601 s ago (more than 3600)"]
+    for change, why in (({"inputs": {"eligible_seconds": 700, "seconds_the_feed_was_unhealthy": 2, "seen_from_open": True}}, "2 second(s) on an unhealthy feed"),
+                        ({"inputs": {"eligible_seconds": 0, "seconds_the_feed_was_unhealthy": 0, "seen_from_open": True}}, "no eligible second"),
+                        ({"result_known": False}, "no result was seen"), ({"first_listed_after_its_open": True}, "not seen from its open"),
+                        ({"paper_stopped": "fault"}, "its paper pilot stopped: fault"), ({"frozen_ledger": "unavailable: lost"}, "no frozen ledger"),
+                        ({"note": "no paper pilot: ValueError: no price grid"}, "no paper pilot")):
+        shadow_record(state, eight(now, **change))
+        ev = pilot_live.shadow_evidence(state, now)
+        assert not ev["healthy"] and ev["feed_status"] is None and why in ev["blockers"][0], change
+    shadow_record(state, [dict(m, phase="observe") for m in eight(now)])                              # observing is not paper trading
+    assert pilot_live.shadow_evidence(state, now)["blockers"] is None
+
+
+def test_the_safety_record_counts_only_for_the_code_on_disk(tmp_path, monkeypatch):
+    control = L.Ledger(str(tmp_path / "control.db"))
+    assert "no record of a passing safety-test run" in safety.blocker(control)
+    seen = {}
+
+    def runner(cmd, **kw):
+        seen.update(cmd=cmd, env=kw["env"], cwd=kw["cwd"])
+        return subprocess.CompletedProcess(cmd, seen.get("code", 0), stdout="....\n42 passed in 1.00s\n", stderr="")
+    monkeypatch.setenv("KALSHI_PRIVATE_KEY_PATH", "/nowhere")
+    rec = safety.run(control, runner=runner)
+    assert rec["passed"] and rec["summary"] == "42 passed in 1.00s" and safety.blocker(control) is None
+    assert seen["env"]["KT_OFFLINE"] == "1" and not any(k.startswith("KALSHI_") for k in seen["env"])  # the child is offline and holds no key
+    assert seen["cmd"][1:3] == ["-m", "pytest"] and set(safety.SAFETY_TESTS) <= set(seen["cmd"]) and "tests/test_pilot_live.py" in safety.SAFETY_TESTS
+    assert all(os.path.exists(os.path.join(seen["cwd"], t)) for t in safety.SAFETY_TESTS)
+    monkeypatch.setattr(safety, "build_hash", lambda root=None: "another build")
+    assert "the code changed since the safety tests passed" in safety.blocker(control)
+    seen["code"] = 1
+    assert not safety.run(control, runner=runner)["passed"] and "did not pass" in safety.blocker(control)
+
+    def broken(cmd, **kw):
+        raise OSError("no interpreter")
+    assert "could not be run" in safety.run(control, runner=broken)["summary"]
+    control.close()
+
+
+def test_the_safety_check_really_runs_pytest_offline(tmp_path, monkeypatch):
+    monkeypatch.setattr(safety, "SAFETY_TESTS", ("tests/test_money_fees.py",))
+    control = L.Ledger(str(tmp_path / "control.db"))
+    rec = safety.run(control)
+    assert rec["passed"] and "passed" in rec["summary"] and safety.blocker(control) is None
+    control.close()
+
+
+def test_the_read_window_is_one_market_for_a_while_and_is_no_permit_to_send(tmp_path):
+    w = pilot_live.PilotWindow("pilot-1", "prod", "acct-1", BTC, jan(14, 55) * 1000, jan(15, 30) * 1000)
+    w.require_live(jan(15) * 1000)
+    w.require_live(jan(15) * 1000, BTC)
+    with pytest.raises(shadow.ShadowBlocked, match="one market only"):
+        w.require_live(jan(15) * 1000, "KXBTC15M-27JAN051530-00")
+    with pytest.raises(shadow.ShadowBlocked, match="window is over"):
+        w.require_live(jan(15, 30) * 1000)
+    from kalshi_trading.engine import Engine, PermitError
+    led = L.Ledger(str(tmp_path / "x.db"), writer=True)
+    with pytest.raises(PermitError, match="only under a WritePermit"):                                # the order engine refuses it, as it refuses a shadow permit
+        Engine(ledger=led, api=MockExchange(), mode="pilot", account="a", fees=FeeBook([]), scopes={}, permit=w, stop_file=str(tmp_path / "STOP"),
+               run_id="r", model_pin="m")
+    led.close()
+    # A BTC series still needs every gate of a series run: the pilot's run class inherits them and adds none of its own away.
+    with pytest.raises(guards.IsolationError, match="needs a shadow authorization"):
+        pilot_live.PilotSeriesRun(ticker=BTC, actual_for=None, core=ts.Approved(), view=None, hub=None, clock=lambda: 0, series=roll.Series("KXBTC15M"),
+                                  phase="paper")
+
+
+# ------------------------------------------------------------------------------------------ the rehearsal, through the runner
+def rehearse(tmp_path, **kw) -> dict:
+    return pilot_live.rehearse_standin(str(tmp_path / "state"), **kw)
+
+
+def test_the_pilots_run_through_the_runner_sends_only_its_markets_orders_and_reconciles(tmp_path):
+    r = rehearse(tmp_path)
+    res = r["result"]
+    assert r["problems"] == [] and r["orders_sent_to_the_mock_exchange"] == 6 and r["reconciliation"]["reconciled"] and r["unresolved"] == []
+    assert r["pilot_stopped"] == "market_closed" and r["halted"] is None and r["market"]["result"] == "yes"
+    # Three ledgers of the same six decisions: the frozen one-second code, the capped paper pilot, the engine's own.
+    assert res["orders_decided_by_the_rule"] == 6 and len(res["frozen"]) == len(res["paper"]) == len(res["actual"]) == 6
+    assert {o["status"] for o in res["actual"].values()} == {"filled"} and sorted(res["actual"]) == sorted(res["frozen"])
+    assert {i["ticker"] for i in r["intents"]} == {r["ticker"]} and all(i["mode"] == "pilot" and i["env"] == "mock" for i in r["intents"])
+    # One market, no roll: the second market's signals (the same script) reach no session at all.
+    assert [(o["ticker"], o["note"]) for o in r["other_markets"]] == [
+        ("SYNPIPE-B", "no paper pilot: ValueError: not the pilot's market: one owner-approved market, no other and no roll")]
+    assert all(D(b["charged"]) <= b["cap"] == D("5.00") for b in r["budgets"].values()) and len(r["budgets"]) == 2
+    assert "MADE-UP" in r["label"] and "not Strategy A" in r["label"] and "MOCK" in r["label"]
+
+
+def test_the_cap_stops_the_pilot_for_good_and_every_later_signal_is_recorded(tmp_path):
+    script = {s: ("yes", "0.55", "0.60") for s in range(60, 120)}
+    r = rehearse(tmp_path, script=script)
+    sent = r["orders_sent_to_the_mock_exchange"]
+    assert r["pilot_stopped"] == "cap" and 0 < sent < 60 and r["reconciliation"]["reconciled"]         # stopped at the cap; the close does not rename it
+    assert all(D(b["charged"]) <= D("5.00") for b in r["budgets"].values())
+    reasons = [b["reason"] for b in r["blocked"]]
+    assert reasons.count("cap") == 1 and reasons.count("pilot_stopped:cap") == 60 - sent - 1           # every signal after it: blocked, on record
+    assert sum(D(i["reserved"]) for i in r["intents"]) <= D("5.00") and len(r["intents"]) == sent      # never sized up to spend what is left
+
+
+def test_a_feed_interruption_stops_the_pilot_before_it_sends_anything(tmp_path):
+    def hook(r, s):
+        if s == T0 + 40:
+            r.drop["kalshi"] = [(T0 + 40, T0 + 70)]                                                   # Kalshi's stream goes silent for thirty seconds
+    r = rehearse(tmp_path, hook=hook)
+    assert r["orders_sent_to_the_mock_exchange"] == 0 and r["pilot_stopped"] == "fault" and r["halted"].startswith("feed_unhealthy")
+    assert r["result"]["feed_faults"][0]["stopped"] == ["paper", "actual"] and r["result"]["actual_stopped"] == "fault"
+    assert {b["reason"] for b in r["blocked"]} <= {"pilot_stopped:fault", "safeguard", "halted"} and len(r["blocked"]) >= 3   # the later signals, recorded
+    # The money is all accounted for (there is none); what is left for the owner is the halt itself.
+    assert r["reconciliation"]["problems"] == [f"HALTED: {r['halted']}"] and r["problems"] == ["the account did not reconcile"]
+
+
+def test_the_stop_switch_blocks_every_order_and_the_signals_are_recorded(tmp_path):
+    def hook(r, s):
+        if s == T0 + 50:
+            with open(tmp_path / "state" / "STOP", "w") as fh:
+                fh.write("stop\n")
+    r = rehearse(tmp_path, hook=hook)
+    assert r["orders_sent_to_the_mock_exchange"] == 0 and [b["reason"] for b in r["blocked"]] == ["stop_switch"] * 6
+    assert r["pilot_stopped"] == "market_closed" and r["reconciliation"]["reconciled"]
+
+
+def test_a_lost_acknowledgement_after_a_fill_is_never_resent_and_is_reconciled_read_only(tmp_path):
+    r = rehearse(tmp_path, setup=lambda ex: ex.inject.append("lost_ack"))
+    # The first order WAS filled and its answer never came: the intent is unknown, everything halts, nothing is sent again.
+    assert r["orders_sent_to_the_mock_exchange"] == 1 and r["pilot_stopped"] == "fault" and "ambiguous submit" in r["halted"]
+    assert [b["reason"] for b in r["blocked"]] == ["pilot_stopped:fault"] * 5
+    # The closing reconciliation found the order by its client id, read-only: one fill, charged once, nothing unresolved.
+    assert r["unresolved"] == [] and len(r["intents"]) == 1 and r["intents"][0]["status"] == L.FILLED
+    assert r["reconciliation"]["problems"] == [f"HALTED: {r['halted']}"]                               # position and cash agree; the halt is the owner's to clear
+
+
+def test_rejections_a_rate_limit_and_a_partial_fill(tmp_path):
+    r = rehearse(tmp_path, setup=lambda ex: ex.inject.extend(["partial", "reject", "rate_limit"]))
+    status = [i["status"] for i in r["intents"]]
+    assert status == [L.PARTIAL, L.REJECTED, L.REJECTED] and r["orders_sent_to_the_mock_exchange"] == 3
+    assert r["halted"] == "rate_limited" and r["pilot_stopped"] == "fault"                             # a rate limit halts; the pilot is over
+    assert D(r["intents"][0]["filled_count"]) == D("0.5") and all(D(i["charged"]) == 0 for i in r["intents"][1:])
+    assert [b["reason"] for b in r["blocked"]] == ["pilot_stopped:fault"] * 3 and r["reconciliation"]["problems"] == ["HALTED: rate_limited"]
+
+
+# ------------------------------------------------------------------------------------------ the armed process, on fakes
+class FakeProd(MockExchange):
+    """Stands where the production client stands: `env` says prod, so the engine, the permit and the fee book treat
+    it as production. It is the in-process mock; nothing leaves the test."""
+    env, account = "prod", "acct-1"
+
+    def __init__(self, world, **kw):
+        super().__init__(**kw)
+        self.world, self.bound, self.gate = world, None, None
+
+    def ws_headers(self):
+        return self.world.ws_headers()
+
+    def markets_text(self, query, *, control_ledger=None):
+        return self.world.markets_text(query, control_ledger=control_ledger)
+
+    def bind_permit(self, permit):
+        self.bound = permit
+
+    def open_write_gate(self, stage_a, now_ms=None):
+        self.gate = stage_a
+
+
+class PilotWorld(ts.FakeWorld):
+    """Every gate of the pilot met with made-up records, a market that opens five seconds after the timeline begins,
+    and a script that orders in its first seconds."""
+
+    def __init__(self, tmp_path, *, released=True, real_money=True, verified_fee=True, status=pilot.NOT_YET_OPEN):
+        super().__init__(tmp_path, released=released)
+        self.shadow.close()                                                       # the pilot does not use the shadow ledger object
+        self.tmp, self.open_s, self.close_s = tmp_path, jan(15, 1, 5), jan(15, 16, 5)
+        self.art = str(tmp_path / "artifacts")
+        os.makedirs(self.art)
+        ts_write = lambda name, obj: open(os.path.join(self.art, name), "w").write(json.dumps(obj))  # noqa: E731
+        ts_write("APPROVED_MODEL.json", {"version": "strategy-a-v1", "outer_sha256": DIGEST, "path": self.art, "reviewed_by": "owner", "scope": list(im.LIMITED_SCOPE)})
+        if real_money:
+            im.approve_real_money(self.art, DIGEST, im.REAL_MONEY_STATEMENT.format(d16=DIGEST[:16]), "owner")
+        os.makedirs(self.state, exist_ok=True)
+        self.control = ts.control_file(pathlib.Path(self.state), released=released)     # the pilot's commands read <state>/control.db
+        now = self.clock() // 1000
+        shadow_record(self.state, eight(now - 60))
+        control = L.Ledger(self.control, clock=self.clock)
+        safety.run(control, runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="9 passed\n", stderr=""))
+        control.close()
+        check = L.Ledger(os.path.join(self.state, "prodcheck.db"), clock=self.clock)
+        check.set_meta(prodread.META_KEY, json.dumps({"passed": True, "env": "prod", "account": "acct-1", "ts": self.clock()}))
+        check.close()
+        self.ex = FakeProd(self, cash=D("100"), clock=self.clock)
+        self.ex.add_market(BTC, series="KXBTC15M", ticks=TickTable.linear_cent(), close_ts=self.close_s * 1000, status=status)
+        self.fees = FeeBook([FeeSchedule("KXBTC15M", D("0.07"), "made up for this test", "2027-01-05", verified=verified_fee)],
+                            membership="direct", membership_confirmed=True)
+        self.connected = 0
+        self.core = ts.Approved({1: ("yes", "0.55", "0.60"), 2: ("yes", "0.55", "0.60")})
+
+    def markets_text(self, query, *, control_ledger=None):
+        guards.require_release(control_ledger)
+        self.listings.append(dict(query))
+        if query["series_ticker"] == "KXBTC15M":
+            return listing((BTC, self.open_s, self.close_s, self.more))
+        return json.dumps({"markets": [], "cursor": ""})
+
+    def connect_api(self):
+        self.connected += 1
+        return self.ex
+
+    def common(self, **kw):
+        return dict(state_dir=self.state, artifacts_dir=self.art, connect_api=self.connect_api, fees=self.fees, enabled=True, **kw)
+
+    def preview(self, **kw):
+        return pilot_live.preview(ticker=BTC, clock=self.clock, **self.common(**kw))
+
+    def start(self, p, until, *, timeout_s=20.0, ready=None, **kw):
+        halt = threading.Event()
+
+        def on_ready(a):
+            self.assembly = a
+            a.run.hub.status = lambda now_ms: Health(True)                        # feed health has its own tests (above, and the hub's)
+            self.ex.set_status(BTC, "active")                                    # the exchange opens the market; a real one does that itself
+            if ready is not None:
+                ready(a)
+            deadline = time.monotonic() + timeout_s
+
+            def loop():
+                try:
+                    while time.monotonic() < deadline and not until(a):
+                        time.sleep(0.05)
+                finally:
+                    halt.set()
+            threading.Thread(target=loop, daemon=True).start()
+        kw.setdefault("run_id", p["run_id"])
+        kw.setdefault("approval", p["approval_phrase"])
+        return pilot_live.start(stop_file=os.path.join(self.state, "STOP"), halt=halt, signals=False, say=lambda line: None, clock=self.clock,
+                                connect=self.connect, get=self.get, core=self.core, view=lambda market: ts.ApprovedView(market, self.core),
+                                sim=series.InlineSim(self.core.worker), on_ready=on_ready, **self.common(**kw))
+
+    def ledger(self):
+        return L.Ledger(os.path.join(self.state, "pilot.db"), readonly=True)
+
+
+@pytest.fixture
+def gates_open(monkeypatch):
+    monkeypatch.delenv("KT_OFFLINE")                                              # sockets stay forbidden by conftest; the transports are fakes
+    monkeypatch.setattr(shadow, "parity_blocker", lambda artifacts_dir, pin: None)      # the parity gate has its own tests; none of it exists in CI
+    monkeypatch.setattr(prodcheck, "stage_b_passed", lambda led: True)                 # Stage B has its own tests (test_stages)
+
+
+def test_every_gate_is_needed_and_nothing_connects_while_one_is_unmet(tmp_path, monkeypatch):
+    monkeypatch.setattr(shadow, "parity_blocker", lambda artifacts_dir, pin: None)
+    monkeypatch.setattr(prodcheck, "stage_b_passed", lambda led: True)
+    w = PilotWorld(tmp_path / "ok")
+    control = L.Ledger(w.control, clock=w.clock)
+    kw = pilot_live.evidence(w.state, w.clock() // 1000)["gate_kw"]
+    assert pilot.gates(control, w.art, account_reconciled=True, **kw) == []       # every gate met, with made-up records: still nothing is armed
+    assert pilot.gates(control, w.art, **kw) == ["account: not reconciled"]
+    assert "stage B" in pilot.gates(control, w.art, account_reconciled=True, **dict(kw, stage_b_passed=False))[0]
+    control.close()
+    with pytest.raises(pilot.PilotBlocked, match="disabled in configuration"):
+        pilot_live.preview(ticker=BTC, **dict(w.common(), enabled=False))
+    with pytest.raises(pilot.PilotBlocked, match="disabled in configuration"):
+        pilot_live.start(stop_file="x", run_id="r", approval="a", **dict(w.common(), enabled=False))
+    cases = [(PilotWorld(tmp_path / "sealed", released=False), "release:"),
+             (PilotWorld(tmp_path / "paper-only", real_money=False), "real-money trading of Strategy A is not approved")]
+    stale = PilotWorld(tmp_path / "stale")
+    shadow_record(stale.state, eight(stale.clock() // 1000 - 7200))
+    noshadow = PilotWorld(tmp_path / "noshadow")
+    os.remove(os.path.join(noshadow.state, "shadow", "shadow-x.markets.jsonl"))
+    unsafe = PilotWorld(tmp_path / "unsafe")
+    c = L.Ledger(unsafe.control, clock=unsafe.clock)
+    safety.run(c, runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout="1 failed\n", stderr=""))
+    c.close()
+    cases += [(stale, "shadow: the last market the paper-phase run reported closed"), (noshadow, "shadow: no record of healthy shadow operation"),
+              (noshadow, "input options:"), (unsafe, "safety: the last safety-test run on record did not pass")]
+    for world, why in cases:
+        with pytest.raises(pilot.PilotBlocked, match=why):
+            world.preview()
+        assert world.connected == 0 and world.sockets == [] and world.listings == [] and not os.path.exists(os.path.join(world.state, "pilot.db"))
+    # Refused before anything is asked about the market: another series, and a market dated inside the protected window.
+    with pytest.raises(pilot.PilotBlocked, match="one owner-approved future KXBTC15M market"):
+        pilot_live.preview(ticker="KXHIGHNY-27JAN05-B40", **w.common())
+    with pytest.raises(guards.IsolationError):
+        pilot_live.preview(ticker="KXBTC15M-26DEC151515-00", **w.common())
+    assert w.connected == 0
+
+
+def test_the_preview_needs_stage_a_a_reconciled_account_a_verified_fee_rule_and_a_market_not_yet_open(tmp_path, gates_open):
+    for name, record, why in (("failed", {"passed": False, "ts_back": 0}, "stage A: .*has not passed for this environment and account"),
+                              ("other-key", {"passed": True, "account": "someone-else", "ts_back": 0}, "stage A: .*has not passed for this environment and account"),
+                              ("old", {"passed": True, "ts_back": 25 * 3_600_000}, "stage A: Stage A result is older than 24 hours")):
+        w = PilotWorld(tmp_path / name)
+        check = L.Ledger(os.path.join(w.state, "prodcheck.db"))
+        check.set_meta(prodread.META_KEY, json.dumps({"passed": record["passed"], "env": "prod", "account": record.get("account", "acct-1"),
+                                                      "ts": w.clock() - record["ts_back"]}))
+        check.close()
+        with pytest.raises(pilot.PilotBlocked, match=why):
+            w.preview()
+        assert w.ex.create_calls == 0 and not os.path.exists(os.path.join(w.state, "pilot.db"))
+    w = PilotWorld(tmp_path / "halted")
+    other = L.Ledger(os.path.join(w.state, "prodcheck.db"))
+    other.halt("something unresolved")
+    other.close()
+    with pytest.raises(pilot.PilotBlocked, match=r"account: prodcheck.db: halted \(something unresolved\)"):
+        w.preview()
+    with pytest.raises(pilot.PilotBlocked, match="fee rule: fee rule for KXBTC15M is not marked verified by the owner"):
+        PilotWorld(tmp_path / "unverified", verified_fee=False).preview()
+    w = PilotWorld(tmp_path / "nofee")
+    w.fees = FeeBook([], membership_confirmed=True)
+    with pytest.raises(pilot.PilotBlocked, match="fee rule: no fee rule"):
+        w.preview()
+    with pytest.raises(pilot.PilotBlocked, match="must be listed and not yet open"):
+        PilotWorld(tmp_path / "open", status="active").preview()
+    w = PilotWorld(tmp_path / "held")
+    w.ex.external_fill(BTC, "yes", D("1"), D("0.50"))
+    with pytest.raises(pilot.PilotBlocked, match="starting position must be flat"):
+        w.preview()
+    # And with everything in place: a preview, read-only, bound to this key, environment and market, for five minutes.
+    w = PilotWorld(tmp_path / "ok")
+    p = w.preview()
+    assert p["ticker"] == BTC and p["env"] == "prod" and p["account"] == "acct-1" and p["rehearsal"] is False and p["market_count"] == 1
+    assert p["per_market_cap"] == p["pilot_total_cap"] == "5.00" and p["max_contracts_per_second"] == "1" and p["auto_roll"] is False
+    assert p["end_ts"] == w.close_s * 1000 and p["expires_ts"] - w.clock() <= 300_000 and p["approval_phrase"] == f"ARM {p['run_id']} {p['preview_hash'][:16]}"
+    assert "REAL MONEY" in p["what_it_does"] and p["fee_rule"].startswith("KXBTC15M taker 0.07") and "options" in p["inputs_it_reads"]
+    assert w.ex.create_calls == 0 and w.ex.bound is None and w.sockets == []      # nothing was sent, bound or opened
+    led = w.ledger()
+    assert led.get_meta("pilot_armed") is None and len(led.armed()) == 1
+    led.close()
+
+
+def test_the_armed_process_sends_its_markets_orders_through_the_engine_and_ends_stopped_for_good(tmp_path, gates_open):
+    w = PilotWorld(tmp_path)
+    p = w.preview()
+    # A wrong phrase, another key's client, a held lock and the STOP switch each refuse before anything is armed.
+    with pytest.raises(pilot.PilotBlocked, match="approval does not match this exact preview"):
+        w.start(p, lambda a: True, approval="ARM " + p["run_id"] + " 0000000000000000")
+    w.ex.account = "acct-2"
+    with pytest.raises(pilot.PilotBlocked, match="stage A"):
+        w.start(p, lambda a: True)
+    w.ex.account = "acct-1"
+    with open(os.path.join(w.state, "shadow.lock"), "a+") as other:
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(pilot.PilotBlocked, match="another process holds the sources"):
+            w.start(p, lambda a: True)
+    open(os.path.join(w.state, "STOP"), "w").close()
+    with pytest.raises(pilot.PilotBlocked, match="STOP switch is set"):
+        w.start(p, lambda a: True)
+    os.remove(os.path.join(w.state, "STOP"))
+    led = w.ledger()
+    assert led.get_meta("pilot_armed") is None and w.ex.bound is None and w.sockets == [] and w.ex.create_calls == 0
+    led.close()
+
+    seen = {}
+
+    def until(a):                                                                 # (another thread: plain attributes only, never the ledger)
+        e = a.run.live.get(BTC)
+        if e is None or e["run"] is None:
+            return False
+        run = e["run"]
+        seen.update(decided=sum(1 for d, _ in run.loop.record if d.skip is None), late=len(run.safeguard_blocks), first_listed_after_open=e["listed_after_open"])
+        return seen["decided"] >= 2 and a.run.counts["seconds"] >= 8
+    out = w.start(p, until)
+    assert seen["first_listed_after_open"] is False and seen["decided"] == 2
+    sent = out["orders_sent"]
+    assert sent + seen["late"] == 2 and w.ex.create_calls == sent                 # each signal: sent once, or blocked as late and recorded
+    assert out["ended"] == "stopped" and out["pilot_stopped"] == "process_ended" and out["market_reported"] is False
+    assert out["reconciled"] and out["unresolved"] == [] and out["halted"] is None
+    assert w.ex.bound is not None and w.ex.bound.tickers == frozenset() and w.ex.bound.authorization_run_id == p["run_id"]   # bound once; covers nothing now
+    assert w.ex.gate["account"] == "acct-1"
+    led = w.ledger()
+    intents = led.intents()
+    assert len(intents) == sent and all(i["ticker"] == BTC and i["mode"] == "pilot" and i["env"] == "prod" and i["status"] == L.FILLED for i in intents)
+    assert json.loads(led.get_meta("pilot_armed"))["ticker"] == BTC and led.get_meta("pilot_stopped") == "process_ended" and led.armed() == []
+    assert sum(D(i["charged"]) for i in intents) <= D("5.00") and led.get_meta("binding") == "prod|acct-1"
+    led.close()
+    control = L.Ledger(w.control, readonly=True)
+    assert [(e["scope"], "live pilot interval" in e["note"]) for e in control.exposures()] == [(BTC, True)]            # exposed, for future research
+    control.close()
+    # The sources: Kalshi twice and the three venues, as in the shadow run; the listing asked with the acknowledgment shown.
+    assert len(w.sockets) == 5 and all(s.closed for s in w.sockets) and {q["series_ticker"] for q in w.listings} == {"KXBTC15M", "KXBTCD"}
+    rep = pilot_live.report(w.state)
+    assert rep["report"]["run_id"] == p["run_id"] and rep["report"]["orders_sent"] == sent and rep["pilot_ledger"]["stopped"] == "process_ended"
+    # Nothing re-arms: the same phrase, a new preview and a restart all meet a ledger that has been used.
+    with pytest.raises(pilot.PilotBlocked, match="already been used"):
+        w.start(p, lambda a: True)
+    with pytest.raises(pilot.PilotBlocked, match="already been used"):
+        w.preview()
+    assert w.ex.create_calls == sent
+
+
+def test_a_fault_after_arming_leaves_the_pilot_stopped_and_a_restart_arms_nothing(tmp_path, gates_open, capsys):
+    w = PilotWorld(tmp_path)
+    p = w.preview()
+
+    def crash(a):
+        raise RuntimeError("the process broke just after it was armed")
+    out = w.start(p, lambda a: True, ready=crash)
+    assert out["ended"].startswith("fault: RuntimeError") and out["pilot_stopped"] == "fault" and out["orders_sent"] == 0 and w.ex.create_calls == 0
+    assert w.ex.bound.tickers == frozenset()
+    led = w.ledger()
+    assert led.get_meta("pilot_armed") and led.armed() == [] and led.get_meta("pilot_stopped") == "fault"
+    led.close()
+    with pytest.raises(pilot.PilotBlocked, match="already been used"):
+        w.start(p, lambda a: True)
+    # `kt recover` (every service start) leaves it as it is: stopped, nothing armed, and it says so.
+    cfg = tmp_path / "c.toml"
+    cfg.write_text(f'state_dir = "{w.state}"\nartifacts_dir = "{w.art}"\n')
+    assert cli.main(["--config", str(cfg), "recover"]) == 0
+    assert "pilot.db: revoked 0 outstanding authorization(s)" in capsys.readouterr().out
+
+
+def test_an_armed_pilot_whose_process_died_is_stopped_by_the_next_start(tmp_path, gates_open, capsys):
+    """A process that died without running its own ending (power loss): the ledger says armed and not stopped. The
+    service's recovery stops it for good; the pilot's own command refuses the used ledger either way."""
+    w = PilotWorld(tmp_path)
+    p = w.preview()
+    control, led = L.Ledger(w.control, clock=w.clock), L.Ledger(os.path.join(w.state, "pilot.db"), writer=True, clock=w.clock)
+    kw = pilot_live.evidence(w.state, w.clock() // 1000)["gate_kw"]
+    permit, _ = pilot.arm(w.ex, control, led, w.art, run_id=p["run_id"], approval=p["approval_phrase"], account="acct-1", account_reconciled=True, **kw)
+    assert permit.env == "prod" and permit.tickers == frozenset([BTC])
+    led.close()                                                                   # ... and the process is gone
+    control.close()
+    with pytest.raises(pilot.PilotBlocked, match="already been used"):
+        w.start(p, lambda a: True)
+    cfg = tmp_path / "c.toml"
+    cfg.write_text(f'state_dir = "{w.state}"\nartifacts_dir = "{w.art}"\n')
+    assert cli.main(["--config", str(cfg), "recover"]) == 0
+    assert "armed pilot stopped for good (restart)" in capsys.readouterr().out
+    led = w.ledger()
+    assert led.get_meta("pilot_stopped") == "restart" and w.ex.create_calls == 0
+    led.close()
+
+
+# ------------------------------------------------------------------------------------------ the commands
+def test_the_commands_are_disabled_in_configuration_and_the_rehearsal_runs_offline(tmp_path, capsys, monkeypatch):
+    state = tmp_path / "state"
+    state.mkdir()
+    cfg = tmp_path / "c.toml"
+    cfg.write_text(f'state_dir = "{state}"\nartifacts_dir = "{tmp_path / "artifacts"}"\n')
+    base = ["--config", str(cfg)]
+    called = []
+    monkeypatch.setattr(cli, "_connect", lambda cfg, env: called.append(env))
+    assert cli.main(base + ["pilot", "preview", "--ticker", BTC]) == 2
+    assert cli.main(base + ["pilot", "run", "--run-id", "pilot-x", "--approve", "ARM pilot-x 0000"]) == 2
+    err = capsys.readouterr().err
+    assert err.count("the pilot is disabled in configuration (pilot.enabled is false)") == 2 and called == []
+    assert cli.main(base + ["pilot", "gates"]) == 1
+    out = capsys.readouterr().out
+    for why in ("release:", "model: Strategy A artifact not imported and approved", "parity:", "input options:", "shadow: no record of healthy shadow operation",
+                "safety: no record of a passing safety-test run", "account: not reconciled", "stage B:", "config: pilot.enabled is false"):
+        assert why in out, why
+    assert cli.main(base + ["pilot", "report"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"pilot_ledger": None, "reports_on_disk": []}
+    assert cli.main(base + ["pilot", "rehearse", "--stand-in", "--through-runner"]) == 0
+    out = capsys.readouterr().out
+    assert "SCRIPTED STAND-IN" in out and "not Strategy A" in out and "MOCK exchange" in out and "STATUS: RECONCILED" in out
+    assert "sent to the MOCK exchange 6" in out and "SYNPIPE-B (no paper pilot" in out and "REHEARSAL FAILED" not in out
+    monkeypatch.setattr(safety, "run", lambda control: {"passed": False, "summary": "1 failed"})
+    assert cli.main(base + ["safety-check"]) == 1 and "NOT PASSED" in capsys.readouterr().out
+    # Enabled in configuration alone arms nothing: every gate still refuses, before the client is even made.
+    cfg.write_text(cfg.read_text() + "[pilot]\nenabled = true\n")
+    assert cli.main(base + ["pilot", "preview", "--ticker", BTC]) == 2
+    assert "pilot blocked:" in capsys.readouterr().err and called == []
+    assert cli.main(base + ["status"]) == 0
+    st = json.loads(capsys.readouterr().out)
+    assert st["pilot_enabled_in_config"] is True and any(b.startswith("release:") for b in st["pilot_blockers"])
