@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS intents(
   intent_id TEXT PRIMARY KEY, client_order_id TEXT UNIQUE NOT NULL,
   run_id TEXT, mode TEXT, env TEXT, account TEXT, model_pin TEXT,
   ticker TEXT, side TEXT, count TEXT, economic_limit TEXT, book_side TEXT, wire_price TEXT,
-  max_cost TEXT, fee_ceiling TEXT, reserved TEXT, charged TEXT,
+  max_cost TEXT, expected_fee TEXT, fee_ceiling TEXT, reserved TEXT, charged TEXT,
   status TEXT, decision_ts INTEGER, created_ts INTEGER, send_ts INTEGER, ack_ts INTEGER,
   exchange_ts INTEGER, terminal_ts INTEGER, order_id TEXT,
   filled_count TEXT DEFAULT '0', actual_cost TEXT DEFAULT '0', actual_fee TEXT DEFAULT '0',
@@ -55,8 +55,9 @@ CREATE TABLE IF NOT EXISTS exposure(
 # Statuses. Non-terminal ones keep the full reservation and block new orders.
 RESERVED, SENT, ACKED, UNKNOWN = "RESERVED", "SENT", "ACKED", "UNKNOWN"
 FILLED, PARTIAL, ZERO_FILL, REJECTED, UNSENT = "FILLED", "PARTIAL", "ZERO_FILL", "REJECTED", "UNSENT"
+RESOLVED_ABSENT = "RESOLVED_ABSENT"      # owner-resolved UNKNOWN: documented evidence that no order exists
 NON_TERMINAL = (RESERVED, SENT, ACKED, UNKNOWN)
-TERMINAL = (FILLED, PARTIAL, ZERO_FILL, REJECTED, UNSENT)
+TERMINAL = (FILLED, PARTIAL, ZERO_FILL, REJECTED, UNSENT, RESOLVED_ABSENT)
 
 
 class LedgerError(Exception):
@@ -158,6 +159,21 @@ class Ledger:
         with self.tx() as db:
             db.execute("DELETE FROM meta WHERE k='halt'")
             self.journal("halt_cleared", {"by": by})
+
+    def rebind(self, new_binding: str, by: str) -> str:
+        """Deliberate re-binding after a credential change. Revokes every outstanding authorization."""
+        if not by.strip():
+            raise LedgerError("rebind needs the owner's name")
+        if self.unresolved():
+            raise LedgerError("cannot rebind while intents are unresolved")
+        old = self.get_meta("binding")
+        if old and old.split("|")[0] != new_binding.split("|")[0]:
+            raise LedgerError("a ledger can never be moved to a different environment")
+        revoked = self.revoke_authorizations()
+        with self.tx() as db:
+            db.execute("INSERT INTO meta(k,v) VALUES('binding',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (new_binding,))
+            self.journal("rebind", {"old": old, "new": new_binding, "by": by, "revoked": revoked})
+        return old
 
     # ---- budgets ---------------------------------------------------------------
     def ensure_budget(self, scope: str, cap: Decimal):

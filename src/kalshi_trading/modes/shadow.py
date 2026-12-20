@@ -10,18 +10,12 @@ from __future__ import annotations
 import json
 import os
 
+from .. import feeds as feedlib
 from .. import guards
 from ..strategy import approved_pin
 
-# Dependencies named by the owner. Exact symbols, sources and timestamps come from STRATEGY.md after import.
-REQUIRED_FEEDS = (
-    ("brti_strike_and_settlement_windows", "BRTI reference rate for strike and settlement windows"),
-    ("kalshi_15m_book", "Kalshi KXBTC15M order book"),
-    ("kalshi_hourly_book", "Kalshi hourly BTC book"),
-    ("spot_trades_signed", "spot trades with aggressor signing"),
-    ("options_feature", "the exact live options feature"),
-    ("historical_warmup", "fresh post-release warm-up history for rolling windows"),
-)
+# Every input the owner named. Exact symbols and timestamp conventions come from STRATEGY.md after import.
+REQUIRED_FEEDS = tuple((name, v["source"]) for name, v in feedlib.VENUES.items())
 
 
 def parity_record(artifacts_dir: str) -> dict | None:
@@ -47,7 +41,7 @@ def readiness(control_ledger, artifacts_dir: str, feed_status: dict | None = Non
         blockers.append("parity: replay equivalence with the reference is not verified for the pinned model")
     feeds = []
     for name, desc in REQUIRED_FEEDS:
-        ok, detail = (feed_status or {}).get(name, (False, "adapter not implemented: reference mapping unavailable until import"))
+        ok, detail = (feed_status or {}).get(name, (False, feedlib.VENUES[name]["status"]))
         feeds.append(dict(feed=name, description=desc, ready=bool(ok), detail=detail))
         if not ok:
             blockers.append(f"feed {name}: {detail}")

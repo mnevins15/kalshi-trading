@@ -29,10 +29,10 @@ def opportunity_from_intent(ledger: L.Ledger, row) -> dict:
     fills = ledger.fills("intent_id=?", (row["intent_id"],))
     filled = dec(row["filled_count"])
     status = {L.FILLED: "filled", L.PARTIAL: "partial", L.ZERO_FILL: "missed", L.REJECTED: "rejected",
-              L.UNSENT: "unsent"}.get(row["status"], "unresolved")
+              L.UNSENT: "unsent", L.RESOLVED_ABSENT: "resolved_absent"}.get(row["status"], "unresolved")
     return dict(status=status, side=row["side"], count=row["count"], limit=row["economic_limit"], filled=str(filled),
                 avg_price=str(dec(row["actual_cost"]) / filled) if filled else None, fee=row["actual_fee"],
-                fee_ceiling=row["fee_ceiling"], decision_ts=row["decision_ts"], send_ts=row["send_ts"],
+                expected_fee=row["expected_fee"], fee_ceiling=row["fee_ceiling"], decision_ts=row["decision_ts"], send_ts=row["send_ts"],
                 ack_ts=row["ack_ts"], exchange_ts=row["exchange_ts"],
                 fill_ts=[f["ts"] for f in fills], intent_id=row["intent_id"])
 

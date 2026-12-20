@@ -20,7 +20,7 @@ from decimal import Decimal
 
 from .. import guards, reconcile
 from .. import ledger as L
-from ..engine import Engine, Signal, WritePermit, fee_ceiling_for
+from ..engine import Engine, Signal, WritePermit
 from ..fees import FeeBook
 from ..money import ZERO, dec, to_wire
 
@@ -33,7 +33,7 @@ class CheckRefused(Exception):
     pass
 
 
-def _terms(api, fees: FeeBook, ticker: str, side: str, count, limit) -> dict:
+def _terms(api, fees: FeeBook, ticker: str, side: str, count, limit) -> dict:  # noqa: C901
     # Refuse crypto-looking tickers before any request is made about them.
     if guards.is_crypto_ticker(ticker):
         raise CheckRefused(f"{ticker} looks crypto-related; the connectivity check only runs on unrelated markets")
@@ -54,7 +54,8 @@ def _terms(api, fees: FeeBook, ticker: str, side: str, count, limit) -> dict:
         raise CheckRefused("account already has a resting order in this market")
     wire = to_wire(side, limit, m.ticks)
     max_cost = count * wire.paid_limit
-    fee_bound = fee_ceiling_for(fees, m, count, wire.paid_limit)            # raises if schedule missing/unsupported
+    rule = fees.rule_for_market(m, env=api.env)                             # raises if missing/unsupported/unverified
+    fee_bound = rule.ceiling(count, wire.paid_limit)
     total = max_cost + fee_bound
     if total > HARD_CEILING:
         raise CheckRefused(f"maximum total cost {total} exceeds the hard ${HARD_CEILING} ceiling")
@@ -62,7 +63,8 @@ def _terms(api, fees: FeeBook, ticker: str, side: str, count, limit) -> dict:
                 payout=f"pays $1.00 per contract only if the market resolves {side.upper()}",
                 order=f"IOC {wire.book_side} (YES-perspective) at {wire.wire}", wire_price=wire.wire,
                 book_side=wire.book_side, count=str(count), economic_limit=str(wire.economic_limit),
-                max_purchase_cost=str(max_cost), fee_bound=str(fee_bound), max_total_cost=str(total),
+                max_purchase_cost=str(max_cost), expected_fee_at_limit=str(rule.expected(count, wire.paid_limit)),
+                fee_bound=str(fee_bound), fee_schedule_version=fees.version, max_total_cost=str(total),
                 possible_loss=str(total), max_payout=str(count),
                 exchange_fee_model=f"{m.fee_type or 'not reported'} x{m.fee_multiplier or '?'}")
 

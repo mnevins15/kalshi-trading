@@ -46,11 +46,11 @@ class Credentials:
     ENV_VARS = {"demo": ("KALSHI_DEMO_KEY_ID", "KALSHI_DEMO_PRIVATE_KEY_FILE"),
                 "prod": ("KALSHI_PROD_KEY_ID", "KALSHI_PROD_PRIVATE_KEY_FILE")}
 
-    def __init__(self, env: str, key_id: str, key_file: str):
-        self.env, self.key_id, self.key_file = env, key_id, key_file
+    def __init__(self, env: str, key_id: str, key_file: str, subaccount: int = 0):
+        self.env, self.key_id, self.key_file, self.subaccount = env, key_id, key_file, int(subaccount)
 
     @classmethod
-    def from_environment(cls, env: str, repo_root: str = ".") -> "Credentials":
+    def from_environment(cls, env: str, repo_root: str = ".", subaccount: int = 0) -> "Credentials":
         kid_var, file_var = cls.ENV_VARS[env]
         kid, path = os.environ.get(kid_var), os.environ.get(file_var)
         if not kid or not path:
@@ -60,12 +60,13 @@ class Credentials:
             raise PermitError("private key file must live outside the repository")
         if os.stat(real).st_mode & 0o077:
             raise PermitError("private key file must not be readable by group/others (chmod 600)")
-        return cls(env, kid, real)
+        return cls(env, kid, real, subaccount)
 
     @property
     def account(self) -> str:
         import hashlib
-        return f"{self.env}-key-{hashlib.sha256(self.key_id.encode()).hexdigest()[:12]}"
+        # environment + API key fingerprint + subaccount: a rotated key or another subaccount is a different binding
+        return f"{self.env}-key-{hashlib.sha256(self.key_id.encode()).hexdigest()[:12]}-sub{self.subaccount}"
 
     def signer(self):
         from cryptography.hazmat.primitives import hashes, serialization     # optional dependency: [live]
@@ -98,7 +99,7 @@ def https_transport(method: str, host: str, path: str, headers: dict, body: byte
         conn.close()
 
 
-def order_body(req: OrderRequest) -> dict:
+def order_body(req: OrderRequest, subaccount: int = 0) -> dict:
     """V2 event-order body: YES-perspective price, IOC, taker_at_cross; no post_only, no expiration."""
     if req.book_side not in ("bid", "ask"):
         raise Rejected("book_side must be bid or ask")
@@ -110,6 +111,7 @@ def order_body(req: OrderRequest) -> dict:
         "time_in_force": "immediate_or_cancel",
         "self_trade_prevention_type": "taker_at_cross",
         "client_order_id": req.client_order_id,
+        "subaccount": int(subaccount),
     }
 
 
@@ -132,13 +134,15 @@ def _first(d: dict, *names):
 
 
 class KalshiClient:
-    def __init__(self, env: str, account: str, key_id: str, sign, *, transport=https_transport, clock=time.time):
+    def __init__(self, env: str, account: str, key_id: str, sign, *, transport=https_transport, clock=time.time,
+                 subaccount: int = 0):
         if env not in HOSTS:
             raise PermitError(f"unknown environment {env!r}")
         self.env, self.account, self._key_id, self._sign = env, account, key_id, sign
         self.host = HOSTS[env]
         self._transport, self._clock = transport, clock
         self._permit: WritePermit | None = None
+        self.subaccount = int(subaccount)
         self.requests_made = 0
 
     def bind_permit(self, permit: WritePermit):
@@ -186,7 +190,7 @@ class KalshiClient:
         self._permit.check(self.env, self.account, req.ticker, count_use=False)
         if not WIRE_SCHEMA_VERIFIED:
             raise PermitError("order wire schema has not been verified against the official docs; writes disabled")
-        body = order_body(req)
+        body = order_body(req, self.subaccount)
         try:
             status, data = self._call("POST", ORDERS_PATH, body=body)
         except PermitError:
@@ -214,7 +218,14 @@ class KalshiClient:
     @staticmethod
     def _order(o: dict) -> OrderState:
         count, filled = dec(str(o["initial_count_fp"])), dec(str(o["fill_count_fp"]))
-        return OrderState(o["order_id"], o.get("client_order_id", ""), o["ticker"], o["status"], count, filled)
+        return OrderState(o["order_id"], o.get("client_order_id", ""), o["ticker"], o["status"], count, filled,
+                          o.get("user_id") or None)
+
+    def account_identity(self) -> str | None:
+        """Exchange-confirmed user id. Only order objects carry one, so this is None until the account has an order."""
+        d = self._get("/portfolio/orders", {"limit": 1, "subaccount": self.subaccount})
+        orders = d.get("orders") or []
+        return (orders[0].get("user_id") or None) if orders else None
 
     def get_order(self, order_id: str) -> OrderState | None:
         o = self._get(f"/portfolio/orders/{urllib.parse.quote(order_id, safe='')}").get("order")
@@ -223,7 +234,8 @@ class KalshiClient:
     def _orders(self, ticker: str, status: str | None = None) -> list[OrderState]:
         out, cursor = [], None
         for _ in range(50):
-            d = self._get("/portfolio/orders", {"ticker": ticker, "status": status, "cursor": cursor, "limit": 200})
+            d = self._get("/portfolio/orders", {"ticker": ticker, "status": status, "cursor": cursor, "limit": 200,
+                                                "subaccount": self.subaccount})
             out += [self._order(o) for o in d.get("orders", [])]
             cursor = d.get("cursor")
             if not cursor:
@@ -237,7 +249,8 @@ class KalshiClient:
         return self._orders(ticker, "resting")
 
     def get_fills(self, *, ticker=None, order_id=None, cursor=None):
-        d = self._get("/portfolio/fills", {"ticker": ticker, "order_id": order_id, "cursor": cursor, "limit": 200})
+        d = self._get("/portfolio/fills", {"ticker": ticker, "order_id": order_id, "cursor": cursor, "limit": 200,
+                                           "subaccount": self.subaccount})
         out = []
         for f in d.get("fills", []):
             side = _first(f, "outcome_side", "side")
@@ -269,24 +282,24 @@ class KalshiClient:
                           m.get("result") or None, str(ser.get("fee_type", "")), str(ser.get("fee_multiplier", "")))
 
     def get_position(self, ticker: str) -> Decimal:
-        d = self._get("/portfolio/positions", {"ticker": ticker})
+        d = self._get("/portfolio/positions", {"ticker": ticker, "subaccount": self.subaccount})
         for p in d.get("market_positions", []):
             if p.get("ticker") == ticker:
                 return dec(str(p["position_fp"]))
         return ZERO
 
     def get_balance(self) -> Decimal:
-        d = self._get("/portfolio/balance")
+        d = self._get("/portfolio/balance", {"subaccount": self.subaccount})
         return dec(str(d["balance_dollars"]))
 
     def get_settlement(self, ticker: str) -> dict | None:
-        for s in self._get("/portfolio/settlements", {"ticker": ticker}).get("settlements", []):
+        for s in self._get("/portfolio/settlements", {"ticker": ticker, "subaccount": self.subaccount}).get("settlements", []):
             if s.get("ticker") == ticker:
                 return dict(ticker=ticker, result=s.get("market_result"), payout=dec(str(s["revenue_dollars"])),
                             ts=_ts(s.get("settled_time")), raw=s)
         return None
 
 
-def connect(env: str, repo_root: str = ".") -> KalshiClient:
-    creds = Credentials.from_environment(env, repo_root)
-    return KalshiClient(env, creds.account, creds.key_id, creds.signer())
+def connect(env: str, repo_root: str = ".", subaccount: int = 0) -> KalshiClient:
+    creds = Credentials.from_environment(env, repo_root, subaccount)
+    return KalshiClient(env, creds.account, creds.key_id, creds.signer(), subaccount=creds.subaccount)

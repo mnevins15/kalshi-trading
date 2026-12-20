@@ -34,11 +34,9 @@ MODE_ENVS = {
 }
 
 
-def fee_ceiling_for(fees: FeeBook, market, count, paid_limit):
-    """Fee ceiling for a market; unknown schedules and non-quadratic fee models are refused."""
-    if market.fee_type and not market.fee_type.startswith("quadratic"):
-        raise FeeScheduleMissing(f"fee model {market.fee_type!r} is not covered by the configured ceiling formula")
-    return fees.for_ticker(market.ticker).ceiling(count, paid_limit)
+def fee_ceiling_for(fees: FeeBook, market, count, paid_limit, env: str = "mock"):
+    """Fee reservation for a market; unknown, unsupported, mismatched or (in prod) unverified rules are refused."""
+    return fees.rule_for_market(market, env=env).ceiling(count, paid_limit)
 
 
 class StorageLost(Exception):
@@ -104,7 +102,7 @@ class Outcome:
 class Engine:
     def __init__(self, *, ledger: L.Ledger, api, mode: str, account: str, fees: FeeBook, scopes: dict,
                  permit: WritePermit, stop_file: str, run_id: str, model_pin: str,
-                 reconcile_attempts: int = 3, sleep=None):
+                 reconcile_attempts: int = 3, sleep=None, expected_user_id: str | None = None):
         if not ledger.is_writer:
             raise L.SingleWriterError("engine requires the single-writer ledger handle")
         if mode not in MODE_ENVS or api.env not in MODE_ENVS[mode]:
@@ -118,6 +116,7 @@ class Engine:
         self.reconcile_attempts = reconcile_attempts
         self.sleep = sleep or ((lambda s: None) if api.env == "mock" else time.sleep)
         self.dead = False
+        self.expected_user_id = expected_user_id
         self._guard(self._init_ledger)
 
     def _init_ledger(self):
@@ -126,7 +125,12 @@ class Engine:
         if bound is None:
             self.ledger.set_meta("binding", binding)
         elif bound != binding:
-            raise PermitError(f"ledger is bound to {bound}, refusing to use it for {binding}")
+            raise PermitError(f"ledger is bound to {bound}, refusing to use it for {binding}. If credentials were "
+                              "rotated on the same account, re-authorize deliberately with `kt rebind`.")
+        if identity := getattr(self.api, "account_identity", None):
+            uid = identity()
+            if uid and not self._confirm_identity(uid):
+                raise PermitError("exchange-confirmed account identity does not match this ledger")
         for scope, cap in self.scopes.items():
             self.ledger.ensure_budget(scope, dec(cap))
 
@@ -181,13 +185,18 @@ class Engine:
         except MoneyError as e:
             return self._block(sig, "invalid_terms", str(e))
         try:
-            fee_ceiling = fee_ceiling_for(self.fees, market, count, wire.paid_limit)
+            rule = self.fees.rule_for_market(market, env=self.env)
         except FeeScheduleMissing as e:
             return self._block(sig, "fee_schedule_missing", str(e))
+        # Economics and risk are separate: the edge check uses the EXPECTED actual fee at the limit price;
+        # the reservation below uses the conservative ceiling and never enters the edge calculation.
+        expected_fee = rule.expected(count, wire.paid_limit)
+        fee_ceiling = rule.ceiling(count, wire.paid_limit)
         if sig.fair_value is not None and sig.required_margin is not None:
-            edge = sig.fair_value - wire.paid_limit - fee_ceiling / count
+            edge = sig.fair_value - wire.paid_limit - expected_fee / count
             if edge < sig.required_margin:
-                return self._block(sig, "margin_erased_by_costs", f"edge {edge} < {sig.required_margin}")
+                return self._block(sig, "margin_erased_by_costs",
+                                   f"modeled edge after expected fees {edge} < required {sig.required_margin}")
         drift = self._account_drift(sig.ticker)
         if drift:
             return self._block(sig, "external_activity_or_drift", drift, halt=True)
@@ -198,7 +207,8 @@ class Engine:
             intent_id=intent_id, client_order_id=f"kt-{uuid.uuid4().hex}", run_id=self.run_id, mode=self.mode,
             env=self.env, account=self.account, model_pin=self.model_pin, ticker=sig.ticker, side=sig.side,
             count=count, economic_limit=wire.economic_limit, book_side=wire.book_side, wire_price=wire.wire,
-            max_cost=max_cost, fee_ceiling=fee_ceiling, reserved=max_cost + fee_ceiling, decision_ts=sig.decision_ts)
+            max_cost=max_cost, expected_fee=expected_fee, fee_ceiling=fee_ceiling, reserved=max_cost + fee_ceiling,
+            decision_ts=sig.decision_ts)
         try:
             self.ledger.reserve(intent, list(self.scopes))
         except L.CapExceeded as e:
@@ -271,6 +281,8 @@ class Engine:
         if state.client_order_id != row["client_order_id"] or state.ticker != row["ticker"]:
             self.ledger.halt(f"order {state.order_id} does not match intent {intent_id}")
             return False
+        if not self._confirm_identity(state.user_id):
+            return False
         if not row["order_id"]:
             self.ledger.update_intent(intent_id, order_id=state.order_id)
         cursor, seen = None, set()
@@ -295,6 +307,21 @@ class Engine:
         fee = sum((dec(f["fee"]) for f in fills), ZERO)
         status = L.ZERO_FILL if filled == ZERO else (L.FILLED if filled == dec(row["count"]) else L.PARTIAL)
         self._terminal(intent_id, status, filled=filled, cost=cost, fee=fee)
+        return True
+
+    def _confirm_identity(self, user_id) -> bool:
+        """Exchange-confirmed account identity: first sighting is pinned, any later difference halts."""
+        if not user_id:
+            return True                       # venue did not report one
+        want = self.expected_user_id or self.ledger.get_meta("exchange_user_id")
+        if want is None:
+            self.ledger.set_meta("exchange_user_id", user_id)
+            return True
+        if user_id != want:
+            self.ledger.halt("exchange-confirmed account identity does not match this ledger's account")
+            return False
+        if self.ledger.get_meta("exchange_user_id") is None:
+            self.ledger.set_meta("exchange_user_id", user_id)
         return True
 
     def expected_position(self, ticker) -> Decimal:

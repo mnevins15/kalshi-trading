@@ -17,7 +17,8 @@ not yet exercised against any Kalshi host. **Re-read before launch** (RUNBOOK se
 | Fills | `GET /portfolio/fills` with `order_id`, `cursor`; fields `fill_id`, `order_id`, `outcome_side`, `count_fp`, `yes_price_dollars`/`no_price_dollars`, `fee_cost`; no `client_order_id` | `KalshiClient.get_fills` |
 | Orders | `GET /portfolio/orders/{id}` (a new order can briefly 404); list has no `client_order_id` filter; status `resting`/`canceled`/`executed` | lookup by client id lists the ticker's orders and filters locally |
 | Market | status `active` means tradable; category is on the series (`GET /series/{ticker}`), which also reports `fee_type` and `fee_multiplier` | `KalshiClient.get_market`, unrelated-market check |
-| Fee rounding | fees are computed per fill to $0.000001, then a rounding fee aligns the balance ($0.0001 for direct members) with a per-order accumulator and rebates | reservation uses a cent-rounded-up per-contract ceiling plus slack; actual `fee_cost` is reconciled |
+| Fee rounding | fees are computed per fill to $0.000001, then a rounding fee aligns the balance ($0.0001 for direct members, $0.01 for FCM-cleared) with a per-order accumulator; rebates are capped so a fill's net fee is never negative | `fees.OrderFeeTracker` implements this for expected fees; the reservation assumes every possible fill keeps a full precision unit; actual `fee_cost` is reconciled |
+| Identity | only order objects carry `user_id`; requests accept a `subaccount` | ledger binding = environment + key fingerprint + subaccount; first `user_id` seen is pinned and a different one halts |
 | Signing | headers `KALSHI-ACCESS-KEY/TIMESTAMP/SIGNATURE`; sign `timestamp_ms + METHOD + path` (with `/trade-api/v2`, without query); RSA-PSS SHA-256 salt = digest length, or Ed25519 | `Credentials.signer` |
 | Scopes | order writes need `write::trade`; reads need `read` | use a read-only key for follow-ups if you can |
 | Rate limits | token buckets; 429 has no cooldown | a 429 on submit halts the engine |
@@ -25,8 +26,11 @@ not yet exercised against any Kalshi host. **Re-read before launch** (RUNBOOK se
 ## Not verified
 
 * **Fee schedule.** `kalshi.com/fee-schedule` returned a bot checkpoint, so the taker rate and
-  any series-specific rate were not read. No rate is built in: each traded series needs an
-  owner-entered `[[fees]]` row. Non-quadratic fee models are refused.
+  any series-specific rate were not read. Secondary sources describe the standard taker fee as
+  0.07 x contracts x P x (1 - P) and say some series carry non-standard multipliers; none
+  confirms the KXBTC15M terms. No rate is built in: each traded series needs an owner-entered,
+  owner-verified `[[fees]]` row, the multiplier must equal what the exchange reports for the
+  series, and non-quadratic fee models are refused.
 * Whether `fee_cost` on a fill is the net fee after rounding fee and rebate is not stated.
 * How `fee_multiplier` maps onto the published rate is not stated.
 * Nothing here has round-tripped against the demo host.

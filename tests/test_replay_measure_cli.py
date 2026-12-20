@@ -175,3 +175,23 @@ def test_cli_prodcheck_enabled_in_config_still_needs_production_credentials(tmp_
     cfg.write_text(f'state_dir = "{tmp_path}/state"\n[prodcheck]\nenabled = true\n')
     assert cli.main(["--config", str(cfg), "prodcheck", "execute", "--run-id", "x", "--approve", "y"]) == 2
     assert "credentials not configured" in capsys.readouterr().err
+
+
+def test_cli_phase2_commands(tmp_path, capsys):
+    cfg = tmp_path / "c.toml"
+    cfg.write_text(f'state_dir = "{tmp_path}/state"\n[fee_schedule]\nversion = "t1"\nmembership = "direct"\n'
+                   '[[fees]]\nseries = "KXFOO"\ntaker_rate = "0.07"\nsource = "s"\nas_of = "2026-12-20"\n')
+    base = ["--config", str(cfg)]
+    assert cli.main(base + ["fees", "--ticker", "KXFOO-1", "--count", "1", "--limit", "0.40"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert (D(out["expected_fee_single_fill_at_limit"]), D(out["reservation"]), out["schedule_version"]) == \
+        (D("0.0168"), D("0.04"), "t1")
+    assert cli.main(base + ["fees", "--ticker", "KXBTC15M-27JAN051500-00", "--count", "1", "--limit", "0.40"]) == 2
+    assert cli.main(base + ["replay"]) == 0
+    capsys.readouterr()
+    db = [p for p in os.listdir(tmp_path / "state") if p.startswith("replay-") and p.endswith(".db")][0]
+    db = str(tmp_path / "state" / db)
+    assert cli.main(base + ["resolve-unknown", "--db", db, "--intent", "x", "--evidence", "e" * 50, "--by", "o"]) == 2
+    assert "only demo/production" in capsys.readouterr().out
+    assert cli.main(base + ["rebind", "--db", db, "--env", "demo", "--by", "o"]) == 2          # no --confirm
+    assert cli.main(base + ["rebind", "--db", db, "--env", "demo", "--by", "o", "--confirm", "REBIND"]) == 2  # no creds

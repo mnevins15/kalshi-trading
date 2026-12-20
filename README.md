@@ -25,7 +25,7 @@ Without make: `pip install --require-hashes -r requirements/dev.lock && pip inst
 | `replay` (default) | nothing | in-process mock only | working, synthetic fixtures |
 | `demo` | Kalshi demo host | demo host (mock funds) | simulated scenarios working; real demo host untested (no demo credentials, schema unverified) |
 | `prodcheck` | Kalshi production, one unrelated market | one IOC, $5 hard ceiling, owner-approved | implemented, tested on the mock only, **disabled** |
-| `shadow` | BTC feeds, read-only | nothing | readiness gate only; feed adapters blocked until import |
+| `shadow` | BTC feeds, read-only | nothing | readiness gate, feed machinery and event loop tested on synthetic input; venue parsers blocked until import |
 | `pilot` | production KXBTC15M | one market, $5 total | caps, session logic and gates implemented and tested on the mock; live loop blocked |
 
 Mode permissions are enforced in code (`engine.MODE_ENVS`, `WritePermit`), not by flags.
@@ -47,10 +47,19 @@ src/kalshi_trading/
   importer.py       digest-first, safe extraction, manifest check, static review
   strategy.py       strategy interface + SYNTHETIC test adapter (not Strategy A)
   health.py         feed freshness / sequence / warm-up monitor
+  feeds.py          venue-independent feed machinery (reconnect, gap resync, drift, sync)
+  live_loop.py      per-second event loop shared by shadow and pilot
+  resolution.py     owner resolution of UNKNOWN orders (evidence + reconciliation)
+  sizing.py         sizing interface; only one fixed contract is allowed live
   modes/            replay, demo, prodcheck, shadow, pilot, pilot_core
 fixtures/synthetic/ generated numbers only; no market data
-docs/RUNBOOK.md     operator procedures and copy-ready commands
-docs/MAPPING.md     feed/feature/formula mapping and readiness (pending import)
+docs/RUNBOOK.md            operator procedures and copy-ready commands
+docs/MAPPING.md            feed/feature/formula mapping and readiness (pending import)
+docs/KALSHI_API_NOTES.md   API facts relied on, and what is unverified
+docs/DATA_SOURCES.md       BTC input accessibility and licensing blockers
+docs/DEMO_SETUP.md         creating a demo account and key safely
+docs/HOSTING.md            network allowlists, architecture, cost estimate
+docs/RESERVATION_IMPACT.md what the fee reservation costs (generated)
 ```
 
 ## Isolation rules this repo enforces

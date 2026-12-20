@@ -180,7 +180,8 @@ def test_duplicate_out_of_order_paginated_fills_are_deduplicated(tmp_path):
     o = rig.buy(limit="0.40", count="3")
     r = rig.ledger.intent(o.intent_id)
     assert o.status == L.FILLED and len(rig.ledger.fills()) == 3
-    assert D(r["actual_cost"]) == D("0.93") and D(r["actual_fee"]) == D("0.06")
+    # three fills on one order: per-order rounding accumulator rebates a cent (0.02 + 0.01 + 0.02)
+    assert D(r["actual_cost"]) == D("0.93") and D(r["actual_fee"]) == D("0.05")
     rig.engine.reconcile()
     assert len(rig.ledger.fills()) == 3
     rig.ledger.close()
@@ -232,9 +233,14 @@ def test_invalid_terms_and_missing_fee_schedule_block_before_submission(tmp_path
 
 
 def test_costs_that_erase_required_margin_block(rig):
-    o = rig.buy(limit="0.40", fair_value=D("0.44"), required_margin=D("0.02"))   # 0.44-0.40-0.03 < 0.02
+    # expected fee at 0.40 for a direct member is 0.0168: edge = 0.43 - 0.40 - 0.0168 = 0.0132 < 0.02
+    o = rig.buy(limit="0.40", fair_value=D("0.43"), required_margin=D("0.02"))
     assert o.reason.startswith("margin_erased") and rig.ex.create_calls == 0
-    assert rig.buy(limit="0.40", fair_value=D("0.50"), required_margin=D("0.02"), ts=2).status == L.FILLED
+    assert rig.ledger.blocked()[-1]["reason"] == "margin_erased_by_costs"          # rejected signal is recorded
+    # 0.44 - 0.40 - 0.0168 = 0.0232 >= 0.02: eligible. The 0.03 fee RESERVATION must not veto it.
+    o = rig.buy(limit="0.40", fair_value=D("0.44"), required_margin=D("0.02"), ts=2)
+    r = rig.ledger.intent(o.intent_id)
+    assert o.status == L.FILLED and D(r["expected_fee"]) == D("0.0168") and D(r["fee_ceiling"]) == D("0.03")
 
 
 def test_loss_of_durable_storage_stops_everything(rig):

@@ -94,15 +94,15 @@ def simulate_fill(d, book: dict | None, fee_fn) -> dict:
                 fee=str(fee_fn(take, ask)))
 
 
-def _run_pilot_ledger(fx, decisions, events, db_path, run_id, caps, delay_ms, fee_rate, model_pin):
+def _run_pilot_ledger(fx, decisions, events, db_path, run_id, caps, delay_ms, fee_rate, model_pin, fee_rule=None):
     m = fx["market"]
     clock = SimClock(m["open_ts"])
     ledger = Ledger(db_path, writer=True, clock=clock)
-    ex = MockExchange(cash=Decimal("100"), fee_rate=fee_rate, clock=clock)
+    ex = MockExchange(cash=Decimal("100"), fee_rate=fee_rate, clock=clock, precision=Decimal("0.0001"))  # direct member
     ex.add_market(m["ticker"], close_ts=m["close_ts"])
     ledger.set_meta("baseline_cash", ex.get_balance())
     series = m["ticker"].split("-")[0]
-    fees = FeeBook([FeeSchedule(series, fee_rate, "synthetic mock schedule", "n/a")])
+    fees = FeeBook([fee_rule or FeeSchedule(series, fee_rate, "synthetic mock schedule", "n/a")])
     scopes = {f"pilot:{run_id}": caps["pilot_total"], f"market:{m['ticker']}": caps["per_market"]}
     engine = Engine(ledger=ledger, api=ex, mode="replay", account="mock-account", fees=fees, scopes=scopes,
                     permit=WritePermit("mock", "mock-account", "replay", frozenset([m["ticker"]])),
@@ -124,7 +124,7 @@ def _run_pilot_ledger(fx, decisions, events, db_path, run_id, caps, delay_ms, fe
 
 
 def run_replay(fx: dict, state_dir: str, *, strategy_name="synthetic", caps=None, simulate_actual=False,
-               artifacts_dir="artifacts") -> dict:
+               artifacts_dir="artifacts", fee_rule=None) -> dict:
     validate_fixture(fx)
     caps = caps or {"pilot_total": Decimal("5"), "per_market": Decimal("5")}
     os.makedirs(state_dir, exist_ok=True)
@@ -142,7 +142,7 @@ def run_replay(fx: dict, state_dir: str, *, strategy_name="synthetic", caps=None
             frozen[(m["ticker"], d.ts, d.side)] = simulate_fill(d, book_at(events, d.ts + REGISTERED_DELAY_MS), strat.reference_fee)
     # Ledger 2: simulated pilot through the real engine with live caps and safety rules.
     ledger, ex = _run_pilot_ledger(fx, decisions, events, os.path.join(state_dir, f"{run_id}.db"), run_id, caps,
-                                   REGISTERED_DELAY_MS, fee_rate, strat.MODEL_PIN)
+                                   REGISTERED_DELAY_MS, fee_rate, strat.MODEL_PIN, fee_rule)
     for d in decisions:
         ledger.put_opportunity("decision", run_id, m["ticker"], d.ts, d.side or "", None, d.as_dict())
     for k, o in frozen.items():

@@ -10,7 +10,8 @@ import itertools
 from dataclasses import dataclass, field
 from decimal import Decimal
 
-from .money import CENT, ONE, ZERO, TickTable, ceil_to
+from .fees import OrderFeeTracker
+from .money import CENT, ONE, ZERO, TickTable
 
 
 class ExchangeError(Exception):
@@ -53,6 +54,7 @@ class OrderState:
     status: str           # 'resting' | 'canceled' | 'executed'
     count: Decimal
     filled: Decimal
+    user_id: str | None = None     # exchange-confirmed account identity, when the venue reports it
 
 
 @dataclass(frozen=True)
@@ -91,7 +93,9 @@ class _Book:
 class MockExchange:
     env = "mock"
 
-    def __init__(self, *, cash=Decimal("100"), fee_rate=Decimal("0.07"), page_size=100, clock=None):
+    def __init__(self, *, cash=Decimal("100"), fee_rate=Decimal("0.07"), page_size=100, clock=None,
+                 precision=CENT, user_id="mock-user"):
+        self.precision, self.user_id = precision, user_id     # balance precision: 0.01 non-direct, 0.0001 direct
         self.markets: dict[str, MarketInfo] = {}
         self.books: dict[str, _Book] = {}
         self.orders: dict[str, OrderState] = {}
@@ -148,12 +152,13 @@ class MockExchange:
         levels = book.yes_asks if side == "yes" else book.no_asks
         oid = f"MOCK-O{next(self._ids)}"
         remaining, new_levels = req.count, []
+        tracker = OrderFeeTracker(self.precision)       # documented per-order fee mechanics
         if fault == "partial":
             remaining = min(remaining, req.count / 2)
         for price, size in levels:
             take = min(size, remaining) if price <= limit else ZERO
             if take > ZERO:
-                fee = ceil_to(self.fee_rate * take * price * (ONE - price), CENT)
+                fee = tracker.fill(take, price, self.fee_rate * take * price * (ONE - price))["net_fee"]
                 cost = take * price + fee
                 if cost > self.cash:
                     raise Rejected("insufficient balance")
@@ -170,7 +175,8 @@ class MockExchange:
         self._net(req.ticker)
         filled = sum((f.count for f in self._fills if f.order_id == oid), ZERO)
         self.orders[oid] = OrderState(oid, req.client_order_id, req.ticker,
-                                      "executed" if filled == req.count else "canceled", req.count, filled)
+                                      "executed" if filled == req.count else "canceled", req.count, filled,
+                                      self.user_id)
         self.by_client[req.client_order_id] = oid
         if fault == "lost_ack":
             raise AmbiguousSubmit("timeout waiting for acknowledgement (order WAS processed)")

@@ -22,7 +22,8 @@ DEFAULT_FIXTURE = os.path.join(os.path.dirname(__file__), "..", "..", "fixtures"
 
 
 def _cfg(path):
-    cfg = {"state_dir": "state", "artifacts_dir": "artifacts", "fees": [], "prodcheck": {"enabled": False}}
+    cfg = {"state_dir": "state", "artifacts_dir": "artifacts", "fees": [], "fee_schedule": {}, "account": {},
+           "prodcheck": {"enabled": False}}
     if path:
         with open(path, "rb") as fh:
             cfg.update(tomllib.load(fh, parse_float=Decimal))
@@ -36,6 +37,15 @@ def _p(obj):
 
 def _db(cfg, name, **kw):
     return Ledger(os.path.join(cfg["state_dir"], name), **kw)
+
+
+def _fees(cfg):
+    return FeeBook.from_config(cfg["fees"], cfg["fee_schedule"])
+
+
+def _connect(cfg, env):
+    from . import kalshi_client
+    return kalshi_client.connect(env, subaccount=int(cfg["account"].get("subaccount", 0)))
 
 
 def _stop_file(cfg):
@@ -94,7 +104,10 @@ def cmd_status(a, cfg):
     out["pilot_blockers"] = pilot.gates(control, cfg["artifacts_dir"])
     out["production_check_enabled_in_config"] = bool(cfg["prodcheck"].get("enabled"))
     out["order_wire_schema_verified"] = kalshi_client.WIRE_SCHEMA_VERIFIED
-    out["fee_schedules"] = [f["series"] for f in cfg["fees"]]
+    out["fee_schedule"] = dict(version=cfg["fee_schedule"].get("version", "unversioned"),
+                               membership=cfg["fee_schedule"].get("membership", "direct"),
+                               membership_confirmed=bool(cfg["fee_schedule"].get("membership_confirmed", False)),
+                               rules=[f.get("event") or f.get("series") for f in cfg["fees"]])
     _p(out)
     return 0
 
@@ -132,6 +145,45 @@ def cmd_clear_halt(a, cfg):
     return 0
 
 
+def cmd_rebind(a, cfg):
+    if a.confirm != "REBIND":
+        print("refused: pass --confirm REBIND. This revokes every outstanding authorization on the ledger.")
+        return 2
+    api = _connect(cfg, a.env)
+    led = Ledger(a.db, writer=True)
+    old = led.rebind(f"{a.env}|{api.account}", a.by)
+    print(f"ledger re-bound from {old} to {a.env}|{api.account}; all authorizations revoked; nothing is armed")
+    return 0
+
+
+def cmd_resolve_unknown(a, cfg):
+    from . import resolution
+    led = Ledger(a.db, writer=True)
+    env = (led.get_meta("binding") or "").split("|")[0]
+    if env not in ("demo", "prod"):
+        print(f"refused: ledger is bound to {env!r}; only demo/production ledgers can be resolved against an exchange")
+        return 2
+    api = _connect(cfg, env)            # read-only use: no permit is bound, so no write is possible
+    _p(resolution.resolve_unknown_absent(led, api, a.intent, evidence=a.evidence, by=a.by, account=api.account))
+    print("reservation released. The halt is still in place; clear it separately with `kt clear-halt`.")
+    return 0
+
+
+def cmd_fees(a, cfg):
+    from decimal import Decimal as D
+    book = _fees(cfg)
+    rule = book.for_ticker(a.ticker, on_date=a.date)
+    count, limit = D(a.count), D(a.limit)
+    _p(dict(schedule_version=book.version, membership=book.membership, membership_confirmed=book.membership_confirmed,
+            rule=dict(key=rule.series, scope=rule.scope, taker_rate=rule.taker_rate, multiplier=rule.multiplier,
+                      verified=rule.verified, source=rule.source, as_of=rule.as_of),
+            expected_fee_single_fill_at_limit=rule.expected(count, limit),
+            worst_case_fee_any_fragmentation=rule.worst_case(count, limit),
+            reservation=rule.ceiling(count, limit),
+            reservation_minus_expected=rule.ceiling(count, limit) - rule.expected(count, limit)))
+    return 0
+
+
 def cmd_ack_release(a, cfg):
     guards.ack_release(_db(cfg, "control.db"), a.statement, a.by)
     print("release acknowledgment recorded. BTC modes still need import, parity, feeds and a separate arm.")
@@ -152,11 +204,10 @@ def cmd_demo(a, cfg):
         for r in res:
             print(f"[{'PASS' if r['passed'] else 'FAIL'}] {r['scenario']}: {r['detail']}   <{r['label']}>")
         return 0 if all(r["passed"] for r in res) else 1
-    from . import kalshi_client
-    api = kalshi_client.connect("demo")
+    api = _connect(cfg, "demo")
     led = _db(cfg, "demo.db", writer=True)
     if a.demo_cmd == "order":
-        _p(demo.demo_order(api, led, FeeBook.from_config(cfg["fees"]), ticker=a.ticker, side=a.side, count=a.count,
+        _p(demo.demo_order(api, led, _fees(cfg), ticker=a.ticker, side=a.side, count=a.count,
                            limit=a.limit, account=api.account, stop_file=_stop_file(cfg)))
     reconcile.sync_settlements(led, api, sorted({r["ticker"] for r in led.intents()}))
     rep = reconcile.build_report(led, api)
@@ -165,13 +216,12 @@ def cmd_demo(a, cfg):
 
 
 def cmd_prodcheck(a, cfg):
-    from . import kalshi_client
     from .modes import prodcheck
     if not cfg["prodcheck"].get("enabled"):
         print("REFUSED: the production connectivity check is disabled (prodcheck.enabled is false in config).")
         return 2
-    api = kalshi_client.connect("prod")
-    fees = FeeBook.from_config(cfg["fees"])
+    api = _connect(cfg, "prod")
+    fees = _fees(cfg)
     if a.pc_cmd == "preview":
         led = _db(cfg, "prodcheck.db", writer=True)
         p = prodcheck.preview(api, led, fees, ticker=a.ticker, side=a.side, count=a.count, limit=a.limit,
@@ -237,6 +287,23 @@ def main(argv=None):
     s.add_argument("--db", required=True)
     s.add_argument("--by", required=True)
     s.set_defaults(fn=cmd_clear_halt)
+    s = sub.add_parser("rebind", help="deliberately re-authorize a ledger after rotating credentials")
+    s.add_argument("--db", required=True)
+    s.add_argument("--env", required=True, choices=["demo", "prod"])
+    s.add_argument("--by", required=True)
+    s.add_argument("--confirm", default="")
+    s.set_defaults(fn=cmd_rebind)
+    s = sub.add_parser("resolve-unknown", help="owner resolution of an UNKNOWN intent as never-arrived (never resends)")
+    s.add_argument("--db", required=True)
+    s.add_argument("--intent", required=True)
+    s.add_argument("--evidence", required=True, help="what you checked on the exchange, where and when")
+    s.add_argument("--by", required=True)
+    s.set_defaults(fn=cmd_resolve_unknown)
+    s = sub.add_parser("fees", help="show expected fee vs worst case vs reservation for an order (offline)")
+    for n in ("ticker", "count", "limit"):
+        s.add_argument("--" + n, required=True)
+    s.add_argument("--date", help="YYYY-MM-DD for effective-dated rules")
+    s.set_defaults(fn=cmd_fees)
     s = sub.add_parser("ack-release", help="owner acknowledgment that the official read occurred")
     s.add_argument("--statement", required=True)
     s.add_argument("--by", required=True)

@@ -19,6 +19,9 @@ from . import shadow
 
 PER_MARKET_CAP = Decimal("5.00")
 PILOT_TOTAL_CAP = Decimal("5.00")
+# Owner decision: the live pilot enforces the strategy's minimum modeled edge after EXPECTED actual fees.
+# The 2-cent figure is as stated by the owner; confirm it against STRATEGY.md when the model is imported.
+REQUIRED_MARGIN = Decimal("0.02")
 KIND = "pilot"
 SERIES = "KXBTC15M"
 
@@ -61,6 +64,7 @@ def preview(api, control_ledger, pilot_ledger: L.Ledger, artifacts_dir: str, *, 
              max_contracts_per_second="1", per_market_cap=str(PER_MARKET_CAP), pilot_total_cap=str(PILOT_TOTAL_CAP),
              caps_basis="cumulative gross purchases including fees, both sides; never replenished",
              stop_conditions="first cap, expiry, fault or market close", auto_roll=False,
+             required_margin_after_expected_fees=str(REQUIRED_MARGIN), sizing="fixed: 1 contract (Kelly disabled)",
              end_ts=min(end_ts, m.close_ts), model_pin=shadow.approved_pin(artifacts_dir),
              expires_ts=pilot_ledger.now() + 300_000)
     h = hashlib.sha256(json.dumps(p, sort_keys=True).encode()).hexdigest()

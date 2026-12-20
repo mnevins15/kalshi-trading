@@ -79,7 +79,7 @@ def test_release_alone_is_not_enough_for_shadow_or_pilot(tmp_path):
     guards.ack_release(control, guards.RELEASE_STATEMENT, "owner")
     r = shadow.readiness(control, str(tmp_path))
     assert not r["ready"] and not any(b.startswith("release") for b in r["blockers"])
-    assert any("options_feature" in b for b in r["blockers"])               # no silent fallback
+    assert any("deribit_options" in b for b in r["blockers"])               # no silent fallback
     assert any(b.startswith("model") for b in r["blockers"]) and any(b.startswith("parity") for b in r["blockers"])
     g = pilot.gates(control, str(tmp_path))
     assert any(b.startswith("shadow:") for b in g) and any(b.startswith("safety:") for b in g)

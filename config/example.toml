@@ -8,16 +8,40 @@
 state_dir = "state"            # ledgers, STOP switch (git-ignored)
 artifacts_dir = "artifacts"    # verified private handoff (git-ignored)
 
+[account]
+subaccount = 0                 # every ledger and authorization is bound to environment + API key + subaccount
+
 [prodcheck]
 enabled = false                # the production connectivity check stays off until you turn it on locally
 
-# Fee ceilings used for pre-trade reservation. A market with no row here cannot be traded.
-# Re-check the rate against https://kalshi.com/fee-schedule on the day you use it and record the date.
-# The values below are placeholders for the example only.
+# ---- Exchange fee schedule (execution only; the research fee methodology lives with the strategy) ----
+[fee_schedule]
+version = "example-not-for-trading"
+membership = "direct"          # "direct": balance precision $0.0001 (account opened with Kalshi itself)
+                               # "non_direct": FCM-cleared, balance precision $0.01
+membership_confirmed = false   # production refuses to trade until you confirm this
+
+# One [[fees]] row per rule. A market with no applicable rule cannot be traded.
+#   series | event     which tickers the rule covers; an event rule overrides a series rule
+#   taker_rate         published base rate; fee model = taker_rate * multiplier * contracts * P * (1 - P)
+#   multiplier         series fee multiplier; must equal what GET /series/{ticker} reports or orders are blocked
+#   effective_from/to  YYYY-MM-DD, for scheduled fee changes (both optional)
+#   verified           you checked this exact series/event on the official schedule; required in production
+#   rounding_slack     reservation-only allowance on top of the worst-case bound
+#
+# Nothing is assumed for any series. In particular, add a KXBTC15M row only after reading its entry on
+# https://kalshi.com/fee-schedule and comparing with the series' fee_type / fee_multiplier.
 #
 # [[fees]]
-# series = "KXHIGHNY"          # ticker prefix (series)
-# taker_rate = "0.07"          # fee = rate * contracts * P * (1 - P), before exchange rounding
-# rounding_slack = "0.01"
+# series = "KXHIGHNY"
+# taker_rate = "0.07"
+# multiplier = "1"
+# effective_from = "2026-02-05"
 # source = "kalshi.com/fee-schedule"
 # as_of = "YYYY-MM-DD"
+# verified = false
+
+# ---- Sizing: live configurations accept only one fixed contract. Kelly variants are synthetic-only. ----
+[sizing]
+method = "fixed_contracts"
+contracts = "1"

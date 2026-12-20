@@ -45,7 +45,8 @@ class Rig:
         if T not in self.ex.markets:
             self.ex.add_market(T)
             self.ex.set_book(T, yes_asks=[(D("0.30"), D("10"))], no_asks=[(D("0.72"), D("10"))])
-        self.fees = FeeBook([FeeSchedule("SYNTH", D("0.07"), "test", "n/a")] if fees else [])
+        # whole-contract synthetic market: keeps the 1-contract reservation at limit + 0.03 in these tests
+        self.fees = FeeBook([FeeSchedule("SYNTH", D("0.07"), "test", "n/a", fractional_fills=False)] if fees else [])
         self.cap, self.mode = D(cap), mode
         self.open()
 

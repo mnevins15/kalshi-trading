@@ -16,6 +16,44 @@ kt --config $CFG resume --confirm REMOVE-STOP   # removes STOP only; arms nothin
 A halt is durable: it survives restarts and is cleared only by
 `kt clear-halt --db <ledger> --by <name>`, which refuses while any intent is unresolved.
 
+### UNKNOWN orders (never resent)
+
+An `UNKNOWN` intent keeps its full reservation and halts the engine. First try plain reconciliation
+(`kt demo reconcile`, `kt prodcheck status --order-id ...`): if the order turns up it resolves itself.
+If you have established that the order never reached the exchange:
+
+```
+kt --config $CFG resolve-unknown --db state/<ledger>.db --intent <INTENT_ID> --by "<name>" \
+   --evidence "<what you checked on the exchange, where, and when; at least 40 characters>"
+kt --config $CFG clear-halt --db state/<ledger>.db --by "<name>"
+```
+
+`resolve-unknown` is refused unless the intent is at least 10 minutes old, the client order id is absent on
+the exchange, every exchange fill on that market belongs to an order the ledger knows, the position matches
+the ledger and nothing is resting there. It releases the reservation and journals your evidence. It does not
+clear the halt and it can never send anything (no write permit is bound).
+
+### Rotated or replaced credentials
+
+A ledger is bound to environment + API key fingerprint + subaccount. A new key is refused until:
+
+```
+kt --config $CFG rebind --db state/<ledger>.db --env <demo|prod> --by "<name>" --confirm REBIND
+```
+
+Rebinding is refused while anything is unresolved and across environments, revokes every outstanding
+authorization, and keeps all spent budget. The exchange-confirmed user id seen on earlier orders stays
+pinned: if the new key belongs to a different exchange account, the engine halts.
+
+### Fees: expected vs reserved (offline)
+
+```
+kt --config $CFG fees --ticker <TICKER> --count 1 --limit 0.40
+```
+
+Shows the applicable rule and three separate numbers: the expected fee, the worst-case bound and the
+amount reserved. See `docs/RESERVATION_IMPACT.md`.
+
 ## 1. Offline verification (no network, no credentials)
 
 ```
@@ -54,6 +92,7 @@ closed on anything else; if it rejects the real manifest, fix the parser, do not
 
 Simulated scenarios (no network): `kt demo scenarios`
 
+Account and key setup: `docs/DEMO_SETUP.md`.
 Real demo host, needs a demo-only key (`KALSHI_DEMO_KEY_ID`, `KALSHI_DEMO_PRIVATE_KEY_FILE`),
 `make install-live`, a `[[fees]]` row for the ticker's series, and the wire-schema flag
 (section 7):
@@ -84,7 +123,9 @@ enters this repo, before or after release.
 Prerequisites, all owner actions: `[prodcheck] enabled = true` in the local config; a
 production key with the least privilege Kalshi offers, exported as `KALSHI_PROD_KEY_ID` /
 `KALSHI_PROD_PRIVATE_KEY_FILE` in that shell only; a `[[fees]]` row for the market's series
-re-checked that day; the wire-schema flag (section 7).
+re-checked that day and marked `verified = true`; `membership_confirmed = true` under
+`[fee_schedule]` once you have confirmed the account is a direct member; the wire-schema flag
+(section 8).
 
 ```
 kt --config $CFG prodcheck preview --ticker <UNRELATED-NON-CRYPTO-TICKER> --side <yes|no> --count <N> --limit <0.xx>
