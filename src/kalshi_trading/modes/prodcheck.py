@@ -20,7 +20,7 @@ from decimal import Decimal
 
 from .. import guards, reconcile
 from .. import ledger as L
-from ..engine import Engine, Signal, WritePermit
+from ..engine import Engine, Signal, WritePermit, fee_ceiling_for
 from ..fees import FeeBook
 from ..money import ZERO, dec, to_wire
 
@@ -54,7 +54,7 @@ def _terms(api, fees: FeeBook, ticker: str, side: str, count, limit) -> dict:
         raise CheckRefused("account already has a resting order in this market")
     wire = to_wire(side, limit, m.ticks)
     max_cost = count * wire.paid_limit
-    fee_bound = fees.for_ticker(ticker).ceiling(count, wire.paid_limit)     # raises if schedule missing
+    fee_bound = fee_ceiling_for(fees, m, count, wire.paid_limit)            # raises if schedule missing/unsupported
     total = max_cost + fee_bound
     if total > HARD_CEILING:
         raise CheckRefused(f"maximum total cost {total} exceeds the hard ${HARD_CEILING} ceiling")
@@ -63,7 +63,8 @@ def _terms(api, fees: FeeBook, ticker: str, side: str, count, limit) -> dict:
                 order=f"IOC {wire.book_side} (YES-perspective) at {wire.wire}", wire_price=wire.wire,
                 book_side=wire.book_side, count=str(count), economic_limit=str(wire.economic_limit),
                 max_purchase_cost=str(max_cost), fee_bound=str(fee_bound), max_total_cost=str(total),
-                possible_loss=str(total), max_payout=str(count))
+                possible_loss=str(total), max_payout=str(count),
+                exchange_fee_model=f"{m.fee_type or 'not reported'} x{m.fee_multiplier or '?'}")
 
 
 def _hash(p: dict) -> str:

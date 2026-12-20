@@ -78,6 +78,8 @@ class MarketInfo:
     ticks: TickTable
     close_ts: int | None = None
     result: str | None = None   # 'yes' | 'no' once settled
+    fee_type: str = ""          # exchange-reported series fee model, when known
+    fee_multiplier: str = ""
 
 
 @dataclass

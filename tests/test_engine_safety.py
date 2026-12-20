@@ -343,3 +343,11 @@ def test_report_flags_cash_and_position_mismatch(rig):
     rig.ex.pos[T]["yes"] += 1
     probs = reconcile.build_report(rig.ledger, rig.ex)["problems"]
     assert any("cash" in p for p in probs) and any("position" in p for p in probs)
+
+
+def test_non_quadratic_fee_model_is_refused_before_submission(rig):
+    from kalshi_trading.exchange import MarketInfo
+    m = rig.ex.markets[T]
+    rig.ex.markets[T] = MarketInfo(m.ticker, m.status, m.category, m.series, m.title, m.ticks, m.close_ts, None, "flat", "1")
+    o = rig.buy()
+    assert o.reason.startswith("fee_schedule_missing") and rig.ex.create_calls == 0

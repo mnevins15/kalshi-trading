@@ -79,17 +79,17 @@ def test_production_client_rejects_permit_without_owner_authorization():
 
 def test_host_allowlist_and_single_write_path(monkeypatch):
     monkeypatch.setattr(kc, "WIRE_SCHEMA_VERIFIED", True)
-    c, tr = client("demo", [(201, json.dumps({"order": {"order_id": "O1"}}).encode())])
+    c, tr = client("demo", [(201, json.dumps({"order_id": "O1", "fill_count": "1.00", "remaining_count": "0.00", "ts_ms": 1715793600123}).encode())])
     ack = c.create_order(req())
     method, host, path, headers, body = tr.calls[0]
-    assert (method, host, path) == ("POST", "demo-api.kalshi.co", "/trade-api/v2/portfolio/events/orders")
-    assert ack.order_id == "O1" and json.loads(body)["price"] == "0.1500"
+    assert (method, host, path) == ("POST", "external-api.demo.kalshi.co", "/trade-api/v2/portfolio/events/orders")
+    assert ack.order_id == "O1" and ack.exchange_ts == 1715793600123 and json.loads(body)["price"] == "0.1500"
     assert "KALSHI-ACCESS-SIGNATURE" in headers
     for method, path in (("DELETE", kc.ORDERS_PATH), ("POST", "/trade-api/v2/portfolio/orders/batched"),
                          ("PUT", kc.ORDERS_PATH), ("GET", "/other")):
         with pytest.raises(PermitError):
             c._call(method, path)
-    c.host = "api.elections.kalshi.com"          # a demo client pointed at the production host
+    c.host = "external-api.kalshi.com"          # a demo client pointed at the production host
     with pytest.raises(PermitError):
         c._call("GET", "/trade-api/v2/portfolio/balance")
     assert len(tr.calls) == 1
@@ -103,7 +103,7 @@ def test_host_allowlist_and_single_write_path(monkeypatch):
     ((429, b"{}"), RateLimited)])
 def test_write_is_attempted_exactly_once_whatever_happens(monkeypatch, response, exc):
     monkeypatch.setattr(kc, "WIRE_SCHEMA_VERIFIED", True)
-    c, tr = client("demo", [response, (201, b'{"order":{"order_id":"SHOULD-NOT-BE-REACHED"}}')])
+    c, tr = client("demo", [response, (201, b'{"order_id":"SHOULD-NOT-BE-REACHED"}')])
     with pytest.raises(exc):
         c.create_order(req())
     assert len(tr.calls) == 1
@@ -111,7 +111,7 @@ def test_write_is_attempted_exactly_once_whatever_happens(monkeypatch, response,
 
 def test_default_transport_is_disabled_offline():
     with pytest.raises(kc.OfflineError):
-        kc.https_transport("GET", "demo-api.kalshi.co", "/trade-api/v2/x", {}, None)
+        kc.https_transport("GET", "external-api.demo.kalshi.co", "/trade-api/v2/x", {}, None)
 
 
 def test_credentials_absent_and_key_must_live_outside_repo(tmp_path, monkeypatch):
@@ -134,11 +134,11 @@ def test_credentials_absent_and_key_must_live_outside_repo(tmp_path, monkeypatch
 
 
 def test_fill_parsing_requires_fee_cost_and_paginates():
-    page1 = {"fills": [{"fill_id": "F1", "order_id": "O1", "ticker": T, "side": "no", "count_fp": "0.50",
+    page1 = {"fills": [{"fill_id": "F1", "order_id": "O1", "ticker": T, "outcome_side": "no", "book_side": "ask", "count_fp": "0.50",
                         "no_price_dollars": "0.1500", "yes_price_dollars": "0.8500", "fee_cost": "0.0100",
                         "created_time": "2030-01-01T00:00:00Z"}], "cursor": "c2"}
     c, tr = client("demo", [(200, json.dumps(page1).encode()),
-                            (200, json.dumps({"fills": [{"fill_id": "F2", "order_id": "O1", "ticker": T, "side": "no",
+                            (200, json.dumps({"fills": [{"fill_id": "F2", "order_id": "O1", "ticker": T, "outcome_side": "no",
                                                          "count_fp": "1.00", "no_price_dollars": "0.15"}]}).encode())])
     fills, cur = c.get_fills(order_id="O1")
     assert cur == "c2" and fills[0].price == D("0.15") and fills[0].count == D("0.5") and fills[0].fee == D("0.01")
@@ -161,3 +161,60 @@ def test_rsa_pss_signer_roundtrip(tmp_path):
     key.public_key().verify(base64.b64decode(sig), b"1000GET/trade-api/v2/portfolio/balance",
                             padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=padding.PSS.DIGEST_LENGTH),
                             hashes.SHA256())
+
+
+def _j(obj):
+    return (200, json.dumps(obj).encode())
+
+
+def test_market_read_uses_series_category_price_ranges_and_fee_model():
+    market = {"market": {"ticker": T, "event_ticker": "KXWEATHER-TEST", "status": "active", "title": "Rain?",
+                         "close_time": "2030-01-01T00:15:00Z", "result": "",
+                         "price_ranges": [{"start": "0.0000", "end": "0.1000", "step": "0.0010"},
+                                          {"start": "0.1000", "end": "0.9000", "step": "0.0100"},
+                                          {"start": "0.9000", "end": "1.0000", "step": "0.0010"}]}}
+    event = {"event": {"event_ticker": "KXWEATHER-TEST", "series_ticker": "KXWEATHER", "title": "Weather"}}
+    series = {"series": {"category": "Climate and Weather", "fee_type": "quadratic", "fee_multiplier": 1}}
+    c, tr = client("demo", [_j(market), _j(event), _j(series)], permit=False)
+    m = c.get_market(T)
+    assert (m.status, m.series, m.category, m.fee_type, m.result) == ("active", "KXWEATHER", "Climate and Weather", "quadratic", None)
+    assert [x[2] for x in tr.calls] == ["/trade-api/v2/markets/" + T, "/trade-api/v2/events/KXWEATHER-TEST",
+                                        "/trade-api/v2/series/KXWEATHER"]
+    assert to_wire("yes", D("0.0557"), m.ticks).wire == "0.0550" and to_wire("no", D("0.0557"), m.ticks).wire == "0.9450"
+    from kalshi_trading.money import MoneyError
+    for side, lim in (("yes", "0.0009"), ("no", "0.0009")):     # would land on 0.00 / 1.00: never tradable
+        with pytest.raises(MoneyError):
+            to_wire(side, D(lim), m.ticks)
+    c, _ = client("demo", [_j({"market": dict(market["market"], price_ranges=[])}), _j(event), _j(series)], permit=False)
+    with pytest.raises(Exception, match="price_ranges"):
+        c.get_market(T)
+
+
+def test_account_reads_parse_fixed_point_fields():
+    c, _ = client("demo", [
+        _j({"order": {"order_id": "O1", "client_order_id": "kt-abc", "ticker": T, "status": "canceled",
+                      "initial_count_fp": "2.00", "fill_count_fp": "0.50", "remaining_count_fp": "0.00"}}),
+        (404, b"{}"),
+        _j({"market_positions": [{"ticker": T, "position_fp": "-3.00"}], "cursor": ""}),
+        _j({"balance": 1234, "balance_dollars": "12.3456"}),
+        _j({"settlements": [{"ticker": T, "market_result": "no", "revenue_dollars": "3.0000", "fee_cost": "0.0000",
+                             "settled_time": "2030-01-01T00:20:00Z"}], "cursor": ""})], permit=False)
+    o = c.get_order("O1")
+    assert (o.status, o.count, o.filled, o.client_order_id) == ("canceled", D("2"), D("0.5"), "kt-abc")
+    assert c.get_order("O2") is None                             # a just-created order can briefly 404
+    assert c.get_position(T) == D("-3") and c.get_balance() == D("12.3456")
+    s = c.get_settlement(T)
+    assert (s["result"], s["payout"]) == ("no", D("3"))
+
+
+def test_ed25519_signer_roundtrip(tmp_path):
+    pytest.importorskip("cryptography")
+    import base64
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+    key = ed25519.Ed25519PrivateKey.generate()
+    path = tmp_path / "k.pem"
+    path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                       serialization.NoEncryption()))
+    sig = kc.Credentials("demo", "kid", str(path)).signer()(b"1000POST/trade-api/v2/portfolio/events/orders")
+    key.public_key().verify(base64.b64decode(sig), b"1000POST/trade-api/v2/portfolio/events/orders")

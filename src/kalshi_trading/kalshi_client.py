@@ -5,9 +5,11 @@ There is no cancel, amend or batch call in this client at all, so it cannot
 touch unrelated orders. Writes need a bound WritePermit; a production permit
 only exists after a single-use owner authorization was consumed in the ledger.
 
-!! WIRE_SCHEMA_VERIFIED: the request/response field names below must be
-!! re-checked against the official docs before any non-mock write. While it
-!! is False every write to a real host is refused.
+Field names follow docs.kalshi.com as read on 2026-12-20 (Create Order V2,
+fixed-point representation, Get Fills/Order/Market/Event/Series, signing).
+They have NOT been exercised against the demo or production host, so
+WIRE_SCHEMA_VERIFIED stays False and every real-host write is refused until
+the owner re-reads the docs at launch and a demo order round-trips.
 """
 from __future__ import annotations
 
@@ -26,11 +28,12 @@ from .exchange import (AmbiguousSubmit, ExchangeError, Fill, MarketInfo, OrderAc
                        RateLimited, Rejected)
 from .money import ONE, ZERO, TickTable, dec, fmt_count, fmt_price
 
-HOSTS = {"demo": "demo-api.kalshi.co", "prod": "api.elections.kalshi.com"}
+# Recommended hosts per the docs (demo-api.kalshi.co / api.elections.kalshi.com are the older aliases).
+HOSTS = {"demo": "external-api.demo.kalshi.co", "prod": "external-api.kalshi.com"}
 API_PREFIX = "/trade-api/v2"
 ORDERS_PATH = API_PREFIX + "/portfolio/events/orders"       # the only write path
 WIRE_SCHEMA_VERIFIED = False
-SCHEMA_CHECKED_ON = None        # set to the date the official docs were last re-read
+SCHEMA_CHECKED_ON = "2026-12-20 (docs read; no host round-trip yet)"
 
 
 class OfflineError(ExchangeError):
@@ -70,9 +73,14 @@ class Credentials:
         with open(self.key_file, "rb") as fh:
             key = serialization.load_pem_private_key(fh.read(), password=None)
 
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+
         def sign(message: bytes) -> str:
-            sig = key.sign(message, padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=padding.PSS.DIGEST_LENGTH),
-                           hashes.SHA256())
+            if isinstance(key, ed25519.Ed25519PrivateKey):
+                sig = key.sign(message)                                    # Ed25519 keys sign the string directly
+            else:
+                sig = key.sign(message, padding.PSS(mgf=padding.MGF1(hashes.SHA256()),
+                                                    salt_length=padding.PSS.DIGEST_LENGTH), hashes.SHA256())
             return base64.b64encode(sig).decode()
         return sign
 
@@ -195,18 +203,17 @@ class KalshiClient:
             raise AmbiguousSubmit(f"HTTP {status} on submit")   # 5xx/408/409: outcome unknown
         try:
             o = json.loads(data, parse_float=Decimal)
-            o = o.get("order", o)
             oid = o["order_id"]
         except Exception as e:  # noqa: BLE001
             raise AmbiguousSubmit("unparseable submit response") from e
-        # A 201 only proves acceptance. Fills are established by reconciliation.
-        return OrderAck(oid, _ts(_first(o, "created_time", "last_update_time")), o)
+        # A 201 only proves acceptance (an unmatched IOC also returns 201 with remaining_count 0.00).
+        # fill_count in this response is informational; fills are established by reconciliation.
+        return OrderAck(oid, o.get("ts_ms"), o)
 
     # ---- reads -----------------------------------------------------------------
     @staticmethod
     def _order(o: dict) -> OrderState:
-        count = dec(str(_first(o, "initial_count_fp", "count_fp", "initial_count", "count")))
-        filled = dec(str(_first(o, "fill_count_fp", "fill_count") or "0"))
+        count, filled = dec(str(o["initial_count_fp"])), dec(str(o["fill_count_fp"]))
         return OrderState(o["order_id"], o.get("client_order_id", ""), o["ticker"], o["status"], count, filled)
 
     def get_order(self, order_id: str) -> OrderState | None:
@@ -233,13 +240,13 @@ class KalshiClient:
         d = self._get("/portfolio/fills", {"ticker": ticker, "order_id": order_id, "cursor": cursor, "limit": 200})
         out = []
         for f in d.get("fills", []):
-            side = f["side"]
-            price = dec(str(_first(f, f"{side}_price_dollars", f"{side}_price_fixed")))
+            side = _first(f, "outcome_side", "side")
+            price = dec(str(f[f"{side}_price_dollars"]))
             fee = _first(f, "fee_cost")
             if fee is None:
                 raise ExchangeError("fill record without fee_cost; cannot reconcile fees")
-            out.append(Fill(str(_first(f, "fill_id", "trade_id")), f["order_id"], f["ticker"], side,
-                            dec(str(_first(f, "count_fp", "count"))), price, dec(str(fee)),
+            out.append(Fill(str(f["fill_id"]), f["order_id"], f["ticker"], side,
+                            dec(str(f["count_fp"])), price, dec(str(fee)),
                             _ts(_first(f, "created_time", "ts")), f))
         return out, d.get("cursor") or None
 
@@ -249,29 +256,33 @@ class KalshiClient:
             raise ExchangeError(f"market {ticker} not found")
         ev = self._get(f"/events/{urllib.parse.quote(m['event_ticker'], safe='')}").get("event") or {}
         series = ev.get("series_ticker", "")
+        # Category lives on the series (the event-level field is deprecated).
+        ser = (self._get(f"/series/{urllib.parse.quote(series, safe='')}").get("series") or {}) if series else {}
         ranges = m.get("price_ranges")
         if not ranges:
             raise ExchangeError("market has no price_ranges; tick grid unknown")
         ticks = TickTable.from_rows([{"start": str(r["start"]), "end": str(r["end"]), "step": str(r["step"])} for r in ranges])
-        return MarketInfo(m["ticker"], m.get("status", ""), ev.get("category", ""), series,
-                          " ".join(str(m.get(k, "")) for k in ("title", "subtitle", "yes_sub_title", "rules_primary")),
-                          ticks, _ts(m.get("close_time")), m.get("result") or None)
+        category = " / ".join([str(ser.get("category", ""))] + [str(c) for c in ser.get("categories") or []]).strip(" /")
+        title = " ".join(str(x) for x in (ev.get("title", ""), ev.get("sub_title", ""), ser.get("title", ""),
+                                          m.get("title", ""), m.get("rules_primary", "")) if x)
+        return MarketInfo(m["ticker"], m.get("status", ""), category, series, title, ticks, _ts(m.get("close_time")),
+                          m.get("result") or None, str(ser.get("fee_type", "")), str(ser.get("fee_multiplier", "")))
 
     def get_position(self, ticker: str) -> Decimal:
         d = self._get("/portfolio/positions", {"ticker": ticker})
         for p in d.get("market_positions", []):
             if p.get("ticker") == ticker:
-                return dec(str(_first(p, "position_fp", "position")))
+                return dec(str(p["position_fp"]))
         return ZERO
 
     def get_balance(self) -> Decimal:
         d = self._get("/portfolio/balance")
-        return dec(str(d["balance"])) / 100          # cents
+        return dec(str(d["balance_dollars"]))
 
     def get_settlement(self, ticker: str) -> dict | None:
         for s in self._get("/portfolio/settlements", {"ticker": ticker}).get("settlements", []):
             if s.get("ticker") == ticker:
-                return dict(ticker=ticker, result=s.get("market_result"), payout=dec(str(s.get("revenue", 0))) / 100,
+                return dict(ticker=ticker, result=s.get("market_result"), payout=dec(str(s["revenue_dollars"])),
                             ts=_ts(s.get("settled_time")), raw=s)
         return None
 

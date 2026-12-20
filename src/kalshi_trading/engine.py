@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import time
 import uuid
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -31,6 +32,13 @@ MODE_ENVS = {
     "prodcheck": {"mock", "prod"},
     "pilot": {"mock", "prod"},
 }
+
+
+def fee_ceiling_for(fees: FeeBook, market, count, paid_limit):
+    """Fee ceiling for a market; unknown schedules and non-quadratic fee models are refused."""
+    if market.fee_type and not market.fee_type.startswith("quadratic"):
+        raise FeeScheduleMissing(f"fee model {market.fee_type!r} is not covered by the configured ceiling formula")
+    return fees.for_ticker(market.ticker).ceiling(count, paid_limit)
 
 
 class StorageLost(Exception):
@@ -96,7 +104,7 @@ class Outcome:
 class Engine:
     def __init__(self, *, ledger: L.Ledger, api, mode: str, account: str, fees: FeeBook, scopes: dict,
                  permit: WritePermit, stop_file: str, run_id: str, model_pin: str,
-                 reconcile_attempts: int = 3, sleep=lambda s: None):
+                 reconcile_attempts: int = 3, sleep=None):
         if not ledger.is_writer:
             raise L.SingleWriterError("engine requires the single-writer ledger handle")
         if mode not in MODE_ENVS or api.env not in MODE_ENVS[mode]:
@@ -106,7 +114,9 @@ class Engine:
         self.ledger, self.api, self.mode, self.account, self.fees = ledger, api, mode, account, fees
         self.env, self.permit, self.stop_file, self.run_id, self.model_pin = api.env, permit, stop_file, run_id, model_pin
         self.scopes = dict(scopes)
-        self.reconcile_attempts, self.sleep = reconcile_attempts, sleep
+        # Real hosts serve order reads asynchronously (a new order can briefly 404), so wait between attempts.
+        self.reconcile_attempts = reconcile_attempts
+        self.sleep = sleep or ((lambda s: None) if api.env == "mock" else time.sleep)
         self.dead = False
         self._guard(self._init_ledger)
 
@@ -171,7 +181,7 @@ class Engine:
         except MoneyError as e:
             return self._block(sig, "invalid_terms", str(e))
         try:
-            fee_ceiling = self.fees.for_ticker(sig.ticker).ceiling(count, wire.paid_limit)
+            fee_ceiling = fee_ceiling_for(self.fees, market, count, wire.paid_limit)
         except FeeScheduleMissing as e:
             return self._block(sig, "fee_schedule_missing", str(e))
         if sig.fair_value is not None and sig.required_margin is not None:

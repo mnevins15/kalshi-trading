@@ -124,8 +124,9 @@ Connectivity-check results live in their own ledger and are excluded from strate
 ## 8. Before any write to a real host: re-verify the wire schema
 
 `kalshi_client.WIRE_SCHEMA_VERIFIED` is `False`, which blocks every demo and production
-write. Before changing it, re-read the official pages and compare field by field with
-`kalshi_client.order_body` and the response parsers:
+write. The client follows the docs as read on 2026-12-20 (`docs/KALSHI_API_NOTES.md`) but has
+never talked to a Kalshi host. Before changing the flag, re-read the official pages and
+compare field by field with `kalshi_client.order_body` and the response parsers:
 
 * https://docs.kalshi.com/api-reference/orders/create-order-v2
 * https://docs.kalshi.com/getting_started/fixed_point_migration

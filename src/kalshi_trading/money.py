@@ -87,7 +87,8 @@ class TickTable:
         out = []
         for r in rows:
             s, e, st = dec(r["start"]), dec(r["end"]), dec(r["step"])
-            if not (ZERO < s <= e < ONE) or st <= ZERO or (e - s) % st != ZERO:
+            # Exchange ranges may span 0.00..1.00; 0 and 1 themselves are never tradable (see to_wire).
+            if not (ZERO <= s <= e <= ONE) or st <= ZERO or (e - s) % st != ZERO:
                 raise MoneyError(f"invalid tick range {r!r}")
             out.append(TickRange(s, e, st))
         if not out:
