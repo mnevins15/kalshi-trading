@@ -3,6 +3,10 @@
 Enough for subscribe-and-read market data. No compression, no extensions, no automatic reconnection (the caller owns
 that, so that every new connection is numbered and the strategy sees it). TLS is always used except for a loopback
 address in tests. It never sends anything except the subscribe messages it is given and protocol replies.
+
+A read gives up after `read_timeout` seconds without a byte. Kalshi sends a ping only after 10 seconds without a data
+message ("do not treat a missing Ping as a dead connection; treat the connection as idle only when neither messages
+nor Pings arrive"), so the wait must be well over 10 seconds or a quiet connection would be dropped for nothing.
 """
 from __future__ import annotations
 
@@ -31,10 +35,13 @@ class WsRefused(WsClosed):
 
 
 class WsClient:
-    def __init__(self, host: str, path: str = "/", *, port: int | None = None, headers: dict | None = None, timeout: float = 10.0, tls: bool | None = None, sock=None):
+    def __init__(self, host: str, path: str = "/", *, port: int | None = None, headers: dict | None = None, timeout: float = 10.0, tls: bool | None = None, sock=None,
+                 read_timeout: float | None = 30.0):
         if sock is not None:                                   # an already-connected socket (tests)
             self.sock = sock
             self._handshake(host, path, headers)
+            if read_timeout is not None:
+                self.sock.settimeout(read_timeout)
             return
         loopback = host in ("127.0.0.1", "localhost")
         tls = (not loopback) if tls is None else tls
@@ -42,7 +49,9 @@ class WsClient:
             raise ValueError("plain connections are allowed only to a loopback address")
         raw = socket.create_connection((host, port or (443 if tls else 80)), timeout=timeout)
         self.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=host) if tls else raw
-        self._handshake(host, path, headers)
+        self._handshake(host, path, headers)                   # connecting and the opening request: `timeout`
+        if read_timeout is not None:
+            self.sock.settimeout(read_timeout)
 
     def _handshake(self, host, path, headers) -> None:
         key = base64.b64encode(os.urandom(16)).decode()

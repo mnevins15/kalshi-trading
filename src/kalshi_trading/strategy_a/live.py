@@ -33,7 +33,10 @@ STREAMS = ("kalshi", "kalshi_rest", "coinbase", "kraken", "bitstamp")
 # How long each stream may be silent before the feed counts as stale for EXECUTION. The frozen rule has its own
 # freshness tests (5,000 ms: a venue leaves the flow, the index makes a second ineligible) and would go on with two
 # fresh venues; the pilot is stricter and treats any silent stream as a fault. An execution safeguard, not the rule.
-PILOT_SILENCE_MS = {"kalshi": 5_000, "coinbase": 5_000, "kraken": 5_000, "bitstamp": 5_000}
+# `kalshi_index` is the index channel inside Kalshi's stream: books can go on arriving while the index has stopped (a
+# subscription the key is not entitled to answers with an error and then sends nothing), so it has its own clock.
+PILOT_SILENCE_MS = {"kalshi": 5_000, "kalshi_index": 5_000, "coinbase": 5_000, "kraken": 5_000, "bitstamp": 5_000}
+INDEX_TYPE = "cfbenchmarks_value"
 
 
 class SourceBlocked(guards.IsolationError):
@@ -50,11 +53,12 @@ def open_source(name: str, control_ledger, *, tickers=None, headers=None, connec
     guards.require_release(control_ledger)                       # raises NotReleased while the window is sealed
     if spec["transport"] != "websocket":
         raise SourceBlocked(f"{name} is polled over REST, not opened here")
+    messages = [json.dumps(msg) for msg in sources.subscriptions(name, tickers=tickers)]    # before connecting: a bad request opens nothing
     if connect is None:
         from .wsclient import WsClient as connect
     ws = connect(spec["host"], spec["path"], headers=headers or {})
-    for msg in sources.subscriptions(name, tickers=tickers):
-        ws.send_text(json.dumps(msg))
+    for text in messages:
+        ws.send_text(text)
     return ws
 
 
@@ -100,6 +104,9 @@ class RawHub:
         self.kalshi_seq: dict[tuple[int, int], int] = {}        # (connection, subscription) -> last number seen
         self.gaps: list[dict] = []                               # every break in Kalshi's numbering; never cleared
         self.gap_conn: int | None = None                         # the connection whose numbering broke, until recovery
+        self.errors: list[dict] = []                             # every error message the exchange sent; never cleared
+        self.error_conn: int | None = None                       # the connection that received the last one
+        self.kalshi_conn: int | None = None                      # the connection of the latest Kalshi message
         self.checks: list = []                                   # further health tests, each `now_ms -> Health` (the connection runner's)
 
     def connected(self, stream: str) -> int:
@@ -135,6 +142,13 @@ class RawHub:
         if not isinstance(d, dict):
             return
         kind, sid, seq, sent = d.get("type"), d.get("sid"), d.get("seq"), d.get("sending_ts_ms")
+        self.kalshi_conn = conn
+        if kind == INDEX_TYPE:
+            self.last["kalshi_index"] = recv_ns // 1_000_000
+        elif kind == "error":                                    # a command was refused: this connection is not what was asked for
+            m = d.get("msg") if isinstance(d.get("msg"), dict) else {}
+            self.errors.append({"recv_ms": recv_ns // 1_000_000, "conn": conn, "code": m.get("code"), "msg": str(m.get("msg"))[:200]})
+            self.error_conn = conn
         if isinstance(sid, int) and isinstance(seq, int):
             last = self.kalshi_seq.get((conn, sid))
             if last is not None and seq != last + 1:
@@ -176,6 +190,9 @@ class RawHub:
                 return Health(False, f"{stream}: silent for {now - last} ms")
         if self.gap_conn is not None:
             return Health(False, self.gap_text(self.gaps[-1]) + "; reconnect and wait for a snapshot")
+        if self.error_conn is not None and self.error_conn == self.kalshi_conn:
+            e = self.errors[-1]
+            return Health(False, f"kalshi: the exchange answered a command with an error (code {e['code']}: {e['msg']})")
         if self.options_ok_ms is None or now - self.options_ok_ms > self.options_max_age_ms:
             return Health(False, "options input not current: the model is not allowed to fall back silently to its realized-variance value")
         for check in self.checks:

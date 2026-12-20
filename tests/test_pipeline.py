@@ -282,6 +282,26 @@ def test_a_silent_feed_inside_the_market_is_a_fault_even_when_no_signal_is_due(m
     assert out["unresolved"] == [] and budgets(out) == 0
 
 
+def test_an_index_that_stops_while_the_books_go_on_is_a_fault(make):
+    """A subscription the key is not entitled to, or an index channel that dies, leaves Kalshi's stream busy with
+    books. The pilot watches the index by itself."""
+    sc = standin.scenario()
+    first, last = sc["kalshi_ws"][0][0], sc["kalshi_ws"][-1][0]
+    tick = lambda n, at: [at, 1, json.dumps({"type": "cfbenchmarks_value", "sid": 2, "seq": n, "msg": {"index_id": "SYNIDX"}})]     # noqa: E731
+    seconds = [s for s in range(int(first) + 1, int(last)) if not 100 <= s < 400]          # the index is silent from second 100 of the market
+    sc["kalshi_ws"] = sorted(sc["kalshi_ws"] + [tick(n, s + 0.5) for n, s in enumerate(seconds, start=1)], key=lambda r: r[0])
+    r = make(scenario=sc)
+    assert r.watch == {"kalshi": 5_000, "kalshi_index": 5_000}
+    r.start()
+    out = r.run_all()
+    assert out["feed_faults"][0]["stopped"] == ["paper", "actual"] and out["feed_faults"][0]["reason"].startswith("kalshi_index: silent for 5")
+    assert (out["feed_faults"][0]["ts"] // 1000 - T0) in (105, 106) and out["actual_stopped"] == "fault" == out["paper_stopped"]
+    assert {s for s, _ in statuses(out) if statuses(out)[(s, _)] == "filled"} == {60, 61, 62}      # nothing after the index stopped
+    assert out["unresolved"] == [] and only_the_halt(out)
+    plain = make(sub="plain")                                    # the stand-in's own scenario has no index, and is not asked for one
+    assert plain.watch == {"kalshi": 5_000}
+
+
 def test_a_signal_decided_on_a_stale_feed_is_refused_by_the_engine_itself(make):
     r = make()
     r.start()

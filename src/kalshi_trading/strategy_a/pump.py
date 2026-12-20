@@ -20,11 +20,18 @@ Research, reading its record afterwards, would have used it one second earlier.
 Seconds are never skipped. If the process was held up, every missed second is still decided, in order, so that the
 rule's rolling windows have every row; the execution safeguards then block whatever was decided too late.
 
-Reconnection (Kalshi Developer Agreement 4.3: retries back off and are bounded). A reader that loses its connection
-waits 0.5 s, 1 s, 2 s ... up to 60 s between attempts and gives up for good after `max_failures` attempts in a row
-without a connection that stayed up; from then on the feed is unhealthy until the process is restarted by its
-operator. A refusal is never retried: a sealed window, a blocked host, an ended authorization, KT_OFFLINE, or an HTTP
-4xx answer to the opening request (bad credentials, forbidden, rate limited).
+Reconnection (Kalshi Developer Agreement 4.3: retries back off and are bounded; Kalshi's WebSocket documentation:
+"The server can close the connection at any time. Reconnect with exponential backoff and subscribe again;
+subscriptions and `sid` values do not carry over to a new connection"). A reader that loses its connection waits
+0.5 s, 1 s, 2 s ... up to 60 s between attempts and gives up for good after `max_failures` attempts in a row without a
+connection that stayed up; from then on the feed is unhealthy until the process is restarted by its operator. A
+refusal is never retried: a sealed window, a blocked host, an ended authorization, KT_OFFLINE, or an HTTP 4xx answer to
+the opening request (bad credentials, forbidden, rate limited). The documentation would allow a 429 to be retried
+after a wait; this engine's own rule is that a rate limit halts.
+
+After a break in the numbering the documentation offers a fresh snapshot on the same connection (`get_snapshot`, or
+unsubscribe and subscribe). This runner ends the connection instead: every new connection subscribes afresh and is
+sent snapshots, and the frozen passes already know what a new connection means.
 """
 from __future__ import annotations
 
@@ -406,13 +413,21 @@ class LadderFeed:
     """The handler of the hourly ladder's own connection. Its books are not the hub's concern, so the numbering of its
     messages is checked here: after a break nothing more from that connection is believed, what it had built is
     discarded, and a new connection is asked for. Until the next snapshot those strikes give no quote, and the rule
-    itself then gives no order ("no ladder value: no order")."""
+    itself then gives no order ("no ladder value: no order"). An error message from the exchange (a refused
+    subscription) discards the connection's quotes in the same way; no new connection is asked for, because the same
+    request would be refused again."""
 
     def __init__(self, pump: Pump, name: str, quotes):
         self.pump, self.name, self.quotes = pump, name, quotes
         self.seq: dict[tuple[int, int], int] = {}
         self.bad: set[int] = set()
         self.breaks = 0
+        self.errors: list[dict] = []
+
+    def _distrust(self, conn: int) -> None:
+        self.bad.add(conn)
+        self.quotes.held = [h for h in self.quotes.held if h[1] != conn]
+        self.quotes.reconnected()
 
     def __call__(self, raw: str, stamp: int, conn: int) -> None:
         if conn in self.bad:
@@ -421,15 +436,22 @@ class LadderFeed:
             d = json.loads(raw)
         except ValueError:
             return
-        sid, seq = (d.get("sid"), d.get("seq")) if isinstance(d, dict) else (None, None)
+        if not isinstance(d, dict):
+            return
+        if d.get("type") == "error":
+            m = d.get("msg") if isinstance(d.get("msg"), dict) else {}
+            self.errors.append({"ts": stamp // MS, "connection": conn, "code": m.get("code"), "msg": str(m.get("msg"))[:200]})
+            self.pump.log.append({"ts": stamp // MS, "source": self.name, "what": "error from the exchange", "connection": conn,
+                                  "detail": f"code {m.get('code')}: {str(m.get('msg'))[:200]}"})
+            self._distrust(conn)
+            return
+        sid, seq = d.get("sid"), d.get("seq")
         if isinstance(sid, int) and isinstance(seq, int):
             last = self.seq.get((conn, sid))
             self.seq[(conn, sid)] = seq
             if last is not None and seq != last + 1:
                 self.breaks += 1
-                self.bad.add(conn)
-                self.quotes.held = [h for h in self.quotes.held if h[1] != conn]
-                self.quotes.reconnected()
+                self._distrust(conn)
                 self.pump.reconnect(self.name, conn, "numbering broke on the hourly ladder: reconnecting for fresh snapshots")
                 return
         self.quotes.hold(stamp, conn, raw)

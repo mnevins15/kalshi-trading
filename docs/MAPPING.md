@@ -163,14 +163,16 @@ much the ladder's delivery time can matter. Shadow mode has to measure the real 
 | Margin | 2 cents after the modelled fee | preserved; the engine's reservation slack never enters the edge |
 | Size | 1 contract, uncapped count | pilot caps of $5 per market and $5 total; cap effects reported separately |
 | Blocks added by the engine (recorded, never altering a signal) | | unhealthy feed, options input not current, decision more than 300 ms after its second, market not seen from open, plus every existing engine gate |
-| Silence | a venue silent for 5,000 ms leaves the flow; the rule goes on with two fresh venues | pilot: **any** stream silent for 5 s is a fault and ends the run (`live.PILOT_SILENCE_MS`). Stricter than the rule; an execution safeguard the owner can change, not part of the strategy |
+| Silence | a venue silent for 5,000 ms leaves the flow; the rule goes on with two fresh venues | pilot: **any** stream silent for 5 s is a fault and ends the run (`live.PILOT_SILENCE_MS`). Stricter than the rule; an execution safeguard the owner can change, not part of the strategy. The index channel inside Kalshi's stream has its own 5 s clock, because books can go on arriving while the index has stopped or was never granted (research: such a second is only ineligible) |
+| An error message from the exchange | not a concept in research (the collector logs it) | a command was refused, so the connection is not what was asked for: feed unhealthy for as long as that connection is the current one (`RawHub.errors`); on the hourly ladder's connection its quotes are discarded (`pump.LadderFeed`) |
+| Subscriptions | the collector's fixed texts (handoff, `live/feeds.py`, shipped as reference, never run here) | `sources.subscriptions`. The three venues: the collector's own texts less Coinbase's `ticker`, which the frozen pass ignores (compared by a private test that parses the collector's file as text). Kalshi: as its documentation gives them, one command per channel, only the channels the rule reads, with `use_yes_price` stated as `false` (today's default, announced to change). None has been sent to a host by this engine |
 | Lost messages | a break in Kalshi's numbering is only counted | feed unhealthy from the break until a book snapshot arrives on a later connection |
 | Restart | not a concept in research | a fault: the pilot ends for good, budgets never reset, the frozen ledger of an interrupted market is reported as unavailable |
 | Where the frozen code runs | the research machine | a separate process with no network and no credentials; on the server a sandboxed unit under another user. The engine checks what the process reports before using it |
 | Receipt stamp | "the receipt time of a message on the recording machine (its monotonic clock plus a per-run offset)" (STRATEGY.md 3) | `pump.SteadyClock`, built the same way; each message is stamped by the thread that read it from its socket, and the wall clock is carried beside it. A wall clock that moves more than 250 ms away from the timeline makes the feed unhealthy |
 | What a second sees | "a message stamped exactly T is included; one stamped a nanosecond later is not" | `pump.Pump` decides T only after the timeline has passed T by 10 ms and every message stamped at or before T has been handed over, in stamp order across all sources. A message handed over later than that is moved to just after T, counted, and its delay kept (`late_handoffs`): research, reading the record afterwards, would have used it a second earlier. This cannot be removed, only measured |
 | A second the process missed | every second has a row | every second is still decided, in order, so the rolling windows are whole; the 300 ms safeguard blocks what was decided late |
-| Reconnection | the recorder's own; not part of the handoff | wait 0.5 s doubling to 60 s; give up for good after 30 attempts without a connection that lasted 30 s (about 23 minutes), after which the feed stays unhealthy until an operator restarts the process. Never asked again: a sealed window, a blocked host, an ended authorization, `KT_OFFLINE`, an HTTP 4xx answer (bad key, forbidden, rate limit). A break in Kalshi's numbering ends that connection; health returns with a book snapshot on the next. The hourly ladder's connection is checked the same way by `pump.LadderFeed` |
+| Reconnection | the collector's own (its module is shipped as reference; not part of the rule): a connection that had lived 60 s is replaced at once, one that failed sooner after a doubling wait of up to 30 s, without a bound; after a break in Kalshi's numbering it asks for a snapshot on the same connection | a connection that had lasted 30 s is replaced at once; otherwise wait 0.5 s doubling to 60 s; give up for good after 30 attempts without a connection that lasted 30 s (about 23 minutes), after which the feed stays unhealthy until an operator restarts the process. Never asked again: a sealed window, a blocked host, an ended authorization, `KT_OFFLINE`, an HTTP 4xx answer (bad key, forbidden, rate limit). A break in Kalshi's numbering ends that connection; health returns with a book snapshot on the next. The hourly ladder's connection is checked the same way by `pump.LadderFeed` |
 
 The whole path (raw messages, strategy process, safeguards, order engine, mock exchange, settlement,
 three-ledger report) is exercised by `kt pilot rehearse` and `tests/test_pipeline.py` on the handoff's
@@ -183,6 +185,12 @@ approved Strategy A gives the same 192 orders and the handoff's own expected led
 row, and the stand-in gives the same decisions, orders and fills as direct delivery. What that does not show:
 how real connections behave (keep-alives, bursts, the venues' own disconnect habits), and how often a real
 hand-over is late. Both are for shadow to measure.
+
+Kalshi's WebSocket documentation was read on 2026-12-20 (`KALSHI_API_NOTES.md`). It changed five things in this
+build: a read now waits 30 seconds, not 10 (the exchange pings only after 10 quiet seconds); a subscription with
+no market is refused before connecting; the price format is stated in every book subscription; an error message
+from the exchange and a silent index channel are faults. The field names the frozen parser reads in book,
+trade and index messages are the documented ones.
 
 ## 7. Readiness by mode
 

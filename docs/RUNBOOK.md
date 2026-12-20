@@ -252,6 +252,8 @@ ends the pilot, `STATUS: RECONCILED`, and the paper pilot identical to the mock 
 | restart of the process | the pilot ends for good; budgets do not reset; the frozen ledger of that market is reported as unavailable, not rebuilt from part of a stream |
 | a lost Kalshi message (a break in its numbering) | feed unhealthy from the break until a book snapshot arrives on a **later** connection; the pilot ends |
 | any stream silent for 5 s (Kalshi, Coinbase, Kraken, Bitstamp) | a fault even when no signal is due; the pilot ends. This is **stricter than the frozen rule**, which would go on with two fresh venues: an execution safeguard, owner-adjustable (`live.PILOT_SILENCE_MS`) |
+| the index channel silent for 5 s while Kalshi's books still arrive | the same fault, on its own clock (`kalshi_index`). A key without access to the index gets an error message or simply no values: both end the run. Research would only skip those seconds |
+| an error message from the exchange on a market-data connection (a refused subscription) | feed unhealthy for as long as that connection is the current one; the pilot ends. The message's code and text are in the run's report (`errors`) |
 | options input older than 10 minutes | every signal blocked; the pilot ends. There is no fallback to the realized-variance value |
 | clock drift beyond the monitor's limit | the pilot ends |
 | a decision made more than 300 ms after its second | that signal is blocked and recorded; **not** a fault |
@@ -271,7 +273,13 @@ up to six one-contract orders (`MAPPING.md`, section 5). They are inside the cap
 **Connections.** Each source has its own thread that connects, reads and reconnects; one other thread hands
 every message to the strategy in the order of its receipt stamp and decides each second 10 ms after it
 ends. The run's report counts the reconnections, the messages handed over too late for their second
-(`late_handoffs`, with the worst delay) and the seconds decided late. This part is tested on scripted
+(`late_handoffs`, with the worst delay) and the seconds decided late. A connection that ends after at least
+30 seconds is replaced at once, and that alone is not a fault: the strategy is told of the new connection and
+waits for its snapshot, as research's record did. (The research collector's code notes that the venues dropped
+settled connections about ten times a day each in early December.) It becomes a fault only if the stream is
+not back within the 5 seconds above. A connection is given up as dead after
+30 seconds without a byte (Kalshi pings after 10 quiet seconds, so a healthy quiet connection is never
+dropped for that); the 5-second silence faults above act long before. This part is tested on scripted
 connections only; it has never been connected to a host.
 
 ## Fault reference

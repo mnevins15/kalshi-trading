@@ -30,7 +30,7 @@ USE = "paper-trading"
 ARM_WITHIN_MS = 300_000
 MAX_WINDOW_MS = 31 * 24 * 3_600_000
 READS = frozenset({"get_market", "get_order", "find_order_by_client_id", "resting_orders", "get_fills", "get_position",
-                   "get_balance", "get_settlement", "account_identity", "ping_market", "get_limits"})
+                   "get_balance", "get_settlement", "account_identity", "ping_market", "get_limits", "ws_headers"})
 
 # Every input the rule reads (strategy_a/sources.py) and the history it needs before its first eligible second.
 INPUTS = {

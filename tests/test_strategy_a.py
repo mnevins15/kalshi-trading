@@ -235,8 +235,23 @@ def test_websocket_client_subscribes_reads_fragments_answers_pings_and_sees_the_
 
 def test_subscriptions_name_only_the_channels_the_rule_reads():
     k = sources.subscriptions("kalshi", tickers=["T"])
-    assert k[0]["params"]["channels"] == ["orderbook_delta", "trade"] and k[1]["params"] == {"channels": ["cfbenchmarks_value"], "index_ids": ["BRTI"]}
-    assert "matches" in sources.subscriptions("coinbase")[0]["channels"]
+    # as Kalshi's documentation gives them: one command per channel, the old NO-price format asked for by name
+    assert k == [{"id": 1, "cmd": "subscribe", "params": {"channels": ["orderbook_delta"], "market_tickers": ["T"], "use_yes_price": False}},
+                 {"id": 2, "cmd": "subscribe", "params": {"channels": ["trade"], "market_tickers": ["T"]}},
+                 {"id": 3, "cmd": "subscribe", "params": {"channels": ["cfbenchmarks_value"], "index_ids": ["BRTI"]}}]
+    assert json.dumps(k[0]).count('"use_yes_price": false') == 1
+    h = sources.subscriptions("kalshi_hourly", tickers=["H-1", "H-2"])
+    assert h == [{"id": 1, "cmd": "subscribe", "params": {"channels": ["orderbook_delta"], "market_tickers": ["H-1", "H-2"], "use_yes_price": False}}]
+    for name in ("kalshi", "kalshi_hourly"):
+        for none in (None, []):
+            with pytest.raises(ValueError, match="at least one market ticker"):
+                sources.subscriptions(name, tickers=none)
+    # the venues: the research collector's own texts, without the one channel the frozen pass ignores
+    assert sources.subscriptions("coinbase") == [{"type": "subscribe", "product_ids": ["BTC-USD"], "channels": ["level2_batch", "matches", "heartbeat"]}]
+    assert sources.subscriptions("kraken") == [{"method": "subscribe", "params": {"channel": "book", "symbol": ["BTC/USD"], "depth": 100, "snapshot": True}},
+                                               {"method": "subscribe", "params": {"channel": "trade", "symbol": ["BTC/USD"], "snapshot": False}}]
+    assert sources.subscriptions("bitstamp") == [{"event": "bts:subscribe", "data": {"channel": "live_trades_btcusd"}},
+                                                 {"event": "bts:subscribe", "data": {"channel": "order_book_btcusd"}}]
     assert all(v["status"] and v["rights"] for v in sources.SOURCES.values())
 
 
@@ -337,6 +352,31 @@ def test_engine_loop_over_the_scenario_gives_the_reference_decisions_exactly(art
     finally:
         strat.close()
     assert client.verify_payload(rec["extracted_to"])["files"] == rec["files"] - 1          # nothing was written into the handoff
+
+
+@private
+def test_private_venue_subscriptions_are_the_research_collectors_own_texts(art):
+    """The collector's module is shipped as reference and is read here as text: parsed, never imported or run."""
+    import ast
+    path = os.path.join(art[1]["extracted_to"], "frozen", "src", "kalshi_research", "live", "feeds.py")
+    with open(path) as fh:
+        tree = ast.parse(fh.read())
+    theirs = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "Venue" and len(node.args) >= 3 and isinstance(node.args[0], ast.Constant):
+            theirs[node.args[0].value] = [ast.literal_eval(call.args[0]) for call in node.args[2].elts]      # each element is _j({...})
+    assert {"coinbase", "kraken", "bitstamp"} <= set(theirs)
+    coinbase = dict(theirs["coinbase"][0], channels=[c for c in theirs["coinbase"][0]["channels"] if c != "ticker"])
+    assert sources.subscriptions("coinbase") == [coinbase] and len(theirs["coinbase"]) == 1
+    assert sources.subscriptions("kraken") == theirs["kraken"]
+    assert sources.subscriptions("bitstamp") == theirs["bitstamp"]
+    # and Kalshi's commands use only parameters and channels the collector was allowed to send, plus the one stated on purpose
+    allow = open(os.path.join(os.path.dirname(os.path.dirname(path)), "kalshi", "allowlist.py")).read()
+    for cmd in sources.subscriptions("kalshi", tickers=["T"]) + sources.subscriptions("kalshi_hourly", tickers=["H"]):
+        assert cmd["cmd"] == "subscribe"
+        for key in cmd["params"]:
+            assert key == "use_yes_price" or f'"{key}"' in allow
+        assert all(f'"{c}"' in allow for c in cmd["params"]["channels"])
 
 
 @private

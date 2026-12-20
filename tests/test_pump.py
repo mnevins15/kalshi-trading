@@ -545,6 +545,74 @@ def test_the_opener_reads_the_acknowledgment_from_the_file_at_every_attempt_and_
     control.close()
 
 
+def test_a_read_may_wait_longer_than_the_exchange_keeps_quiet():
+    """Kalshi pings only after 10 s without data, so a read that gave up at 10 s would drop a quiet connection."""
+    for kw, expect in (({}, 30.0), ({"read_timeout": 45.0}, 45.0), ({"read_timeout": None}, 5.0)):
+        a, b = socket.socketpair()
+        a.settimeout(5)
+        t = threading.Thread(target=_serve, args=(b, []), daemon=True)
+        t.start()
+        ws = WsClient("example.invalid", "/x", sock=a, **kw)
+        t.join(5)
+        assert a.gettimeout() == expect
+        ws.close()
+        b.close()
+
+
+def test_a_bad_subscription_opens_no_connection(tmp_path, monkeypatch):
+    monkeypatch.delenv("KT_OFFLINE")
+    control = released(tmp_path)
+    never = lambda *a, **k: pytest.fail("a connection was opened")       # noqa: E731
+    with pytest.raises(ValueError, match="at least one market ticker"):
+        live.open_source("kalshi", control, tickers=[], connect=never)
+    r = pump.Reader("kalshi", 0, queue.Queue(), Hand(), live.opener("kalshi", control.path, connect=never),
+                    wait=lambda s: pytest.fail("it waited to try again"))
+    r.run()
+    assert said(r.inbox) == [("gave_up", 0, "the source's thread failed (ValueError)")]
+    control.close()
+
+
+def test_an_error_message_from_the_exchange_makes_the_feed_unhealthy_until_another_connection():
+    p, run, clock = rig()
+    p.before_tick.append(lambda s: run.hub.options_polled(s * 1000))
+    put(p, "kalshi", BASE + 1 * MS, "connected")
+    put(p, "kalshi", BASE + 2 * MS, payload=kmsg(1, "orderbook_snapshot", sent_ms=T0 * 1000 + 2))
+    put(p, "kalshi", BASE + 3 * MS, payload=json.dumps({"id": 3, "type": "error", "msg": {"code": 9, "msg": "Authentication required"}}))
+    clock.at(T0 + 1, 10)
+    p.round()
+    assert not run.health.ok and run.health.reason == "kalshi: the exchange answered a command with an error (code 9: Authentication required)"
+    put(p, "kalshi", (T0 + 1) * NS + MS, payload=kmsg(2))
+    clock.at(T0 + 2, 10)
+    p.round()
+    assert not run.health.ok                                     # the books go on arriving; the connection is still not what was asked for
+    put(p, "kalshi", (T0 + 2) * NS + MS, "closed", "stopped")
+    put(p, "kalshi", (T0 + 2) * NS + 2 * MS, "connected", gen=2)
+    put(p, "kalshi", (T0 + 2) * NS + 3 * MS, payload=kmsg(1, "orderbook_snapshot", sent_ms=(T0 + 2) * 1000 + 3), gen=2)
+    clock.at(T0 + 3, 10)
+    p.round()
+    assert run.health.ok and len(run.hub.errors) == 1 and run.hub.errors[0]["conn"] == 1      # kept on record
+
+
+def test_the_index_has_its_own_silence_clock():
+    hub = live.RawHub(max_silence_ms={"kalshi_index": live.PILOT_SILENCE_MS["kalshi_index"]})
+    hub.options_polled(T0 * 1000)
+    assert live.PILOT_SILENCE_MS["kalshi_index"] == 5_000
+    index = lambda seq, ms: json.dumps({"type": "cfbenchmarks_value", "sid": 2, "seq": seq, "sending_ts_ms": ms,                     # noqa: E731
+                                        "msg": {"index_id": "SYNIDX", "data": '{"time": %d, "value": "50000.00"}' % ms}})
+    hub.on_raw("kalshi", kmsg(1, "orderbook_snapshot", sent_ms=T0 * 1000), BASE, conn=1)
+    assert hub.status(T0 * 1000 + 1).reason == "kalshi_index: nothing received yet"
+    hub.on_raw("kalshi", index(1, T0 * 1000 + 100), BASE + 100 * MS, conn=1)
+    assert hub.status(T0 * 1000 + 200).ok
+    for s in range(1, 8):                                        # the books go on; the index has stopped
+        hub.on_raw("kalshi", kmsg(1 + s), BASE + s * NS, conn=1)
+        hub.options_polled((T0 + s) * 1000)
+    assert hub.status((T0 + 5) * 1000).ok
+    h = hub.status((T0 + 7) * 1000)
+    assert not h.ok and h.reason == "kalshi_index: silent for 6900 ms"
+    hub.on_raw("kalshi", index(2, (T0 + 7) * 1000 + 100), (T0 + 7) * NS + 100 * MS, conn=1)
+    assert hub.status((T0 + 7) * 1000 + 200).ok
+
+
 def test_abort_wakes_a_read_that_is_waiting():
     a, b = socket.socketpair()
     hold = threading.Event()
@@ -634,6 +702,14 @@ def test_a_break_in_the_ladder_numbering_discards_that_connection_and_asks_for_a
     quotes.advance((T0 + 3) * NS)
     assert [r["yes_bid"]["close_dollars"] for r in quotes.minute_rows(T0 + 3)] == ["0.6000"]
     assert [e["what"] for e in p.log] == ["connected", "dropped", "connected"]
+    # a refused subscription: what that connection had built is discarded, and the same request is not made again
+    put(p, "kalshi_hourly", (T0 + 3) * NS + 1, payload=json.dumps({"id": 1, "type": "error", "msg": {"code": 26, "msg": "Too many markets"}}), gen=2)
+    put(p, "kalshi_hourly", (T0 + 3) * NS + 2, payload=snap(2), gen=2)
+    clock.at(T0 + 4, 10)
+    p.round()
+    quotes.advance((T0 + 4) * NS)
+    assert quotes.minute_rows(T0 + 4) == [] and len(dropped) == 1 and feed.errors[0]["code"] == 26
+    assert p.log[-1]["what"] == "error from the exchange" and p.log[-1]["detail"] == "code 26: Too many markets"
 
 
 # ------------------------------------------------------------------------------------------ the whole path, through the pump

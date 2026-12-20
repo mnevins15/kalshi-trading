@@ -11,7 +11,7 @@ and several could not be read in full; each is marked. The adapters exist in
 | 1 | KXBTC15M book and trades | Kalshi WebSocket, `external-api-ws.kalshi.com`, authenticated | your Kalshi API key, read scope | adapter built; no rights issue found |
 | 2 | Hourly BTC ladder quotes | Kalshi books for the hourly event, same socket | same | built. The handoff says a live system must read the hourly books itself at each minute end (research used candles); this is replacement R10 in `MAPPING.md` |
 | 3 | BRTI index seconds (strike, settlement average) | Kalshi's authenticated `cfbenchmarks_value` channel | same key | built; **permission question below** |
-| 4 | Signed spot trades | Coinbase `ws-feed.exchange.coinbase.com` (`matches`), Kraken `ws.kraken.com`, Bitstamp `ws.bitstamp.net` | public market data, no account | built; payloads follow the docs but have never met the hosts. Each venue's market-data terms should be read once before continuous use |
+| 4 | Signed spot trades | Coinbase `ws-feed.exchange.coinbase.com` (`matches`), Kraken `ws.kraken.com`, Bitstamp `ws.bitstamp.net` | public market data, no account | built; the subscription texts are the research collector's own (shipped in the handoff as reference), but this engine has never met the hosts. Each venue's market-data terms should be read once before continuous use |
 | 5 | One-minute spot candles (realized volatility, 7-day and seasonal means) | Coinbase REST candles `api.exchange.coinbase.com`, and minutes built from the trade feed | public | built (R9: the handoff notes minutes built from trades will differ slightly from exchange candles) |
 | 6 | Option trades with IV, index price and block flag | Deribit public trades | **blocked: rights unresolved** | adapter refuses to open; model cannot arm |
 
@@ -50,8 +50,15 @@ it. The draft, with where to send it, is `KALSHI_SUPPORT_QUESTION.md`; **it has 
 contacting a third party, so it is yours to send). Do not publish or share the values in any case.
 
 Technical caveats independent of rights: whether the channel delivers BRTI once per second without gaps is
-unmeasured (the model needs every second of the strike and settlement windows); the adapter treats a missing
-second as missing and the model's own rules then skip or void. This can only be measured after release.
+unmeasured and not stated in Kalshi's documentation (the model needs every second of the strike and settlement
+windows); the adapter treats a missing second as missing and the model's own rules then skip or void. This can
+only be measured after release.
+
+What Kalshi's documentation does say about the channel (read 2026-12-20, `KALSHI_API_NOTES.md`): it is
+subscribed by index name; "A successful `subscribe` response alone does not confirm that a requested index is
+available", and a key without access to a restricted feed gets an error. So whether your key receives BRTI is
+only known once values arrive. The engine therefore watches the index on its own clock: no value for 5 seconds
+is a fault even while books arrive, and an error message from the exchange is a fault.
 
 ## Deribit options input (item 6 and owner question 4)
 

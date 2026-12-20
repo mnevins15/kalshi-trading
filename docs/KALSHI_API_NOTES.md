@@ -1,7 +1,7 @@
 # Kalshi API facts this build relies on
 
-Source: docs.kalshi.com, read on 2026-12-20 through a separate read-only helper session
-(this build's own environment could not reach the docs host). Second-hand and
+Source: docs.kalshi.com (the pages and its AsyncAPI file), read on 2026-12-20 through a separate read-only
+helper session (this build's own environment could not reach the docs host). Second-hand and
 not yet exercised against any Kalshi host. **Re-read before launch** (RUNBOOK section 8).
 
 | Topic | What the docs say | Where it is used |
@@ -22,6 +22,38 @@ not yet exercised against any Kalshi host. **Re-read before launch** (RUNBOOK se
 | Signing | headers `KALSHI-ACCESS-KEY/TIMESTAMP/SIGNATURE`; sign `timestamp_ms + METHOD + path` (with `/trade-api/v2`, without query); RSA-PSS SHA-256 salt = digest length, or Ed25519 | `Credentials.signer` |
 | Scopes | order writes need `write::trade`; reads need `read` | use a read-only key for follow-ups if you can |
 | Rate limits | token buckets; 429 has no cooldown | a 429 on submit halts the engine |
+
+## WebSocket (market data)
+
+Documentation only: this engine has never opened a connection to Kalshi. Quotation marks are the documentation's
+own words.
+
+| Topic | What the docs say | Where it is used |
+|---|---|---|
+| Address | production `wss://external-api-ws.kalshi.com/trade-api/ws/v2` (an older alias is still served); a separate address serves only the account's own `fill` and `user_orders` channels | `sources.KALSHI_WS_HOST`; the account channels are not used (fills come from REST reconciliation) |
+| Opening request | the same three headers as REST; the signed text is `timestamp + "GET" + "/trade-api/ws/v2"` (no query, no host); the timestamp "must be within 30 seconds of Kalshi's clock" (401 `header_timestamp_expired`); a 429 on opening means too many connections or opening too quickly | `KalshiClient.ws_headers`: new headers for every attempt; signs and sends nothing. Any 4xx answer to the opening request is a refusal and is never retried |
+| Keep-alive | "Kalshi sends a Ping frame (`0x9`) with body `heartbeat` after 10 seconds without sending a data message"; "Do not treat a missing Ping as a dead connection; treat the connection as idle only when neither messages nor Pings arrive"; clients should answer with Pong | `wsclient.WsClient` answers every ping; a read gives up after 30 seconds without a byte (it was 10, which would have dropped quiet connections) |
+| Slow reader | a client that does not read is closed (code 1008) after 15 seconds | each source has its own reading thread that does nothing but read and stamp |
+| Closing | "The server can close the connection at any time. Reconnect with exponential backoff and subscribe again; subscriptions and `sid` values do not carry over to a new connection." | `pump.Reader`: 0.5 s doubling to 60 s, bounded; every new connection subscribes afresh and is numbered |
+| Subscribe | `{"id": 1, "cmd": "subscribe", "params": {"channels": ["orderbook_delta"], "market_tickers": [...]}}`; a first market subscription without a market is an error; "a connection holds at most one subscription to each channel" | `sources.subscriptions`: one command per channel; an empty ticker list is refused before any connection is opened |
+| Price format | `use_yes_price` (default false: the NO side is reported at NO prices); the default "will be flipped to `true` in a future release" | sent explicitly as `false`, the format the frozen parser and the handoff's fixtures read. If the old format is ever refused, the refusal is an error message and the feed is unhealthy; it cannot arrive as silently different prices |
+| Index channel | `{"cmd": "subscribe", "params": {"channels": ["cfbenchmarks_value"], "index_ids": ["BRTI"]}}`; "A successful `subscribe` response alone does not confirm that a requested index is available"; error 9 covers a key without access to a restricted feed | the index has its own silence clock (`live.PILOT_SILENCE_MS["kalshi_index"]`): books arriving do not hide an index that never starts or stops |
+| Replies | `{"id": 1, "type": "subscribed", "msg": {"channel": ..., "sid": 1}}`; errors `{"id": 1, "type": "error", "msg": {"code": 2, "msg": "..."}}` | any `error` message makes the feed unhealthy for as long as that connection is the current one (`RawHub.errors`, `LadderFeed.errors`) |
+| Numbering | `seq` on book snapshots, book changes, trades and index values; it "counts messages on one subscription only". After a gap: ask for `get_snapshot`, or unsubscribe and subscribe again | a break is counted per connection and subscription. This engine ends the connection instead and takes the snapshots of the next one: stricter than the documentation requires, and the pilot ends on it anyway |
+| Book messages | snapshot: `market_ticker`, `yes_dollars_fp`, `no_dollars_fp` (price and count as strings; a side with no orders is absent); change: `price_dollars`, `delta_fp`, `side`, optional `ts_ms`; every message may carry `sending_ts_ms` | parsed by the frozen code itself, never by the engine. The field names it reads are these (checked against `frozen/.../replay/table.py`) |
+| Index message | `index_id`, `received_at`, `data` (the provider's frame as text), `avg_60s_data` (the ticks in `[t - 60 s, t)`), and in the last minute before a quarter-hour `last_60s_windowed_average_15min` (`(close - 60 s, close]`) | the frozen code sums the sixty values itself. The handoff says settlement is the average over `[close - 60 s, close)` and that the feed's own "last 60 s" field is **not** the settlement value; the two documented windows agree with that distinction |
+| Listing | `GET /trade-api/v2/markets` with `series_ticker`, `event_ticker`, `status`, `tickers`, `limit` (up to 1000), `cursor`; market fields `open_time`, `close_time`, `floor_strike`, `status`, `result`, `expiration_value` | the raw answer goes to the frozen `on_rest` |
+| Candles | `GET /trade-api/v2/series/{series}/markets/{ticker}/candlesticks` with `start_ts`, `end_ts`, `period_interval` (1, 60 or 1440 minutes) | what research used for the hourly ladder a day later; the live engine reads the hourly books instead (replacement R10 in `MAPPING.md`) |
+| Read budget | token buckets per second by access tier; on a 429 "apply exponential backoff"; no `Retry-After`, no cooldown | the engine's own rule is stricter: a 429 halts, on a read as on a write |
+
+Not stated in the documentation (so measured in shadow, or asked in `KALSHI_SUPPORT_QUESTION.md`):
+
+* whether `seq` starts at 1 and always steps by exactly 1 (the frozen code and this engine both assume a step of 1;
+  the frozen code also reads a `seq` of 1 on a known subscription as a new connection);
+* whether the index channel sends BRTI exactly once a second without gaps, and whether anything is re-sent after
+  a reconnection;
+* which of the two documented 60-second averages, if either, is the official KXBTC15M settlement value and strike;
+* when the default of `use_yes_price` will change.
 
 ## Not verified
 
@@ -47,6 +79,6 @@ kalshi.com/developer-agreement could not be opened from the build session, so co
 | 3.3 | no spoofing, wash sales or other rule violations | immediate-or-cancel buys only: nothing rests, so the engine cannot trade with itself, and nothing is cancelled. Opposing fills net on the exchange and are accounted for, never used to recycle budget |
 | 3.5 | no use of the API to monitor the "availability, performance, or functionality" of Kalshi's services "or for any other benchmarking or competitive purposes" | Stage A times five of its own requests, and each order's own send and acknowledgment are recorded, to operate the engine's own limits. Read as own trading, not benchmarking; question 7 of the draft asks Kalshi to confirm |
 | 4.1.3, 4.4 | contact details must be current; Kalshi may ask about and audit your API use | owner's account settings |
-| 4.3 | retries on errors must back off and be bounded | writes are never retried; reads are one attempt each; a 429 halts |
+| 4.3 | retries on errors must back off and be bounded | writes are never retried; reads are one attempt each; a 429 halts. Market-data connections reconnect with a doubling wait and give up after 30 attempts (`strategy_a/pump.py`) |
 | 5, 8 | Kalshi may limit, suspend or end API access at any time | a refused or rate-limited request halts the engine; it does not work around a limit |
 | 6.4 | public statements about Kalshi or its API need Kalshi's prior written approval | relevant if you ever publish results |

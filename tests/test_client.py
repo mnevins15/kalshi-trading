@@ -38,6 +38,25 @@ def stage_a(env="demo", account="acct", ts=1000, passed=True):
     return dict(env=env, account=account, ts=ts, passed=passed)
 
 
+def test_socket_headers_are_signed_like_a_read_and_send_nothing():
+    from kalshi_trading.modes import shadow
+    from kalshi_trading.strategy_a import sources
+    signed, now = [], [1_795_000_000.123]
+    tr = Transport([])
+    c = kc.KalshiClient("prod", "acct", "key-id", lambda m: signed.append(m) or "sig", transport=tr, clock=lambda: now[0])
+    h = c.ws_headers()
+    # the documentation: timestamp + "GET" + "/trade-api/ws/v2", no query, no host
+    assert signed == [b"1795000000123GET/trade-api/ws/v2"] and kc.WS_PATH == sources.KALSHI_WS_PATH
+    assert h == {"KALSHI-ACCESS-KEY": "key-id", "KALSHI-ACCESS-TIMESTAMP": "1795000000123", "KALSHI-ACCESS-SIGNATURE": "sig"}
+    now[0] += 40                                                  # a later attempt needs a later timestamp (the exchange allows 30 seconds)
+    assert c.ws_headers()["KALSHI-ACCESS-TIMESTAMP"] == "1795000040123" and len(signed) == 2
+    assert tr.calls == [] and c.requests_made == 0                # nothing was sent
+    ro = shadow.ReadOnlyApi(c)                                    # shadow may sign for the data socket, and still cannot write
+    assert ro.ws_headers()["KALSHI-ACCESS-KEY"] == "key-id"
+    with pytest.raises(PermitError, match="read-only"):
+        ro.create_order
+
+
 def req(side="yes", limit="0.15"):
     w = to_wire(side, D(limit), TickTable.linear_cent())
     return OrderRequest(T, w.book_side, w.yes_price, D("1"), "kt-abc")

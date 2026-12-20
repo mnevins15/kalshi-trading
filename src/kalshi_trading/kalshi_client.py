@@ -40,6 +40,7 @@ from .money import ONE, ZERO, TickTable, dec, fmt_count, fmt_price
 HOSTS = {"demo": "external-api.demo.kalshi.co", "prod": "external-api.kalshi.com"}
 API_PREFIX = "/trade-api/v2"
 ORDERS_PATH = API_PREFIX + "/portfolio/events/orders"       # the only write path
+WS_PATH = "/trade-api/ws/v2"                                # market data; read only
 SCHEMA_CHECKED_ON = "2026-12-20 (docs read; no host round-trip yet)"
 STAGE_A_MAX_AGE_MS = 24 * 3600 * 1000
 # Documented Create Order V2 request schema, restricted to what this engine is allowed to send.
@@ -225,6 +226,15 @@ class KalshiClient:
         self.requests_made += 1
         status, data = self._transport(method, self.host, full, headers, raw)
         return status, data
+
+    def ws_headers(self) -> dict:
+        """Signed headers for the opening request of the market-data WebSocket. Per the documentation the signature
+        "follows the same pattern as REST API requests": timestamp + "GET" + "/trade-api/ws/v2", no query, no host.
+        Good for one attempt only (the timestamp must be within 30 seconds of the exchange's clock), so a caller asks
+        for new ones at every connection. This sends nothing and is not a write."""
+        ts = str(int(self._clock() * 1000))
+        return {"KALSHI-ACCESS-KEY": self._key_id, "KALSHI-ACCESS-TIMESTAMP": ts,
+                "KALSHI-ACCESS-SIGNATURE": self._sign((ts + "GET" + WS_PATH).encode())}
 
     def _get(self, path: str, query: dict | None = None) -> dict:
         try:

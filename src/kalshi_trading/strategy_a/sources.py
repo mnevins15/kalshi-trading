@@ -7,7 +7,8 @@ receipt, numbers its connections and hands the raw text on. What the rule cannot
 adapters in `live.py` (spot minutes from Coinbase trades, the hourly ladder's minute quotes from its books).
 
 Every BTC source is refused by `live.open_source` until the owner has acknowledged the release of the protected window.
-Subscription payloads are from each venue's public documentation and are UNVERIFIED against a live host.
+Subscription payloads: Kalshi's follow its documentation (read 2026-12-20); the venues' are the research collector's own
+texts, shipped in the handoff as reference. This engine has sent none of them to a host.
 """
 from __future__ import annotations
 
@@ -67,18 +68,36 @@ STAGE_C_HOSTS = sorted({v["host"] for k, v in SOURCES.items() if k != "deribit"}
 BLOCKED_HOSTS = {"www.deribit.com": SOURCES["deribit"]["rights"]}
 
 
+def _markets(source: str, tickers) -> list[str]:
+    tickers = [str(t) for t in (tickers or [])]
+    if not tickers:                                    # the exchange answers a first subscribe without a market with an error
+        raise ValueError(f"{source}: a subscription needs at least one market ticker")
+    return tickers
+
+
 def subscriptions(source: str, *, tickers: list[str] | None = None) -> list[dict]:
-    """The subscribe messages of one WebSocket source (UNVERIFIED against a live host)."""
+    """The subscribe messages of one WebSocket source. Kalshi's are as its documentation gives them (read 2026-12-20);
+    none has been sent to a host.
+
+    `use_yes_price` is sent as false on purpose. It is today's default (the NO side is reported at NO prices, which is
+    what the frozen parser and the handoff's fixtures read), and the documentation says the default "will be flipped to
+    `true` in a future release": stating it keeps the wire format the parser was written for, and if the exchange ever
+    refuses the old format the refusal arrives as an error message, which makes the feed unhealthy, rather than as
+    silently different prices. One command per channel: "a connection holds at most one subscription to each channel"."""
     if source == "kalshi":
-        return [{"id": 1, "cmd": "subscribe", "params": {"channels": ["orderbook_delta", "trade"], "market_tickers": list(tickers or [])}},
-                {"id": 2, "cmd": "subscribe", "params": {"channels": ["cfbenchmarks_value"], "index_ids": ["BRTI"]}}]
+        markets = _markets(source, tickers)
+        return [{"id": 1, "cmd": "subscribe", "params": {"channels": ["orderbook_delta"], "market_tickers": markets, "use_yes_price": False}},
+                {"id": 2, "cmd": "subscribe", "params": {"channels": ["trade"], "market_tickers": markets}},
+                {"id": 3, "cmd": "subscribe", "params": {"channels": ["cfbenchmarks_value"], "index_ids": ["BRTI"]}}]
     if source == "kalshi_hourly":
-        return [{"id": 3, "cmd": "subscribe", "params": {"channels": ["orderbook_delta"], "market_tickers": list(tickers or [])}}]
+        return [{"id": 1, "cmd": "subscribe", "params": {"channels": ["orderbook_delta"], "market_tickers": _markets(source, tickers), "use_yes_price": False}}]
+    # The three venues: the research collector's own texts (handoff, frozen/src/kalshi_research/live/feeds.py, VENUES),
+    # which have met the hosts, less Coinbase's `ticker` channel, which the frozen per-second pass ignores.
     if source == "coinbase":
-        return [{"type": "subscribe", "product_ids": ["BTC-USD"], "channels": ["matches", "level2_batch", "heartbeat"]}]
+        return [{"type": "subscribe", "product_ids": ["BTC-USD"], "channels": ["level2_batch", "matches", "heartbeat"]}]
     if source == "kraken":
-        return [{"method": "subscribe", "params": {"channel": "trade", "symbol": ["BTC/USD"], "snapshot": False}},
-                {"method": "subscribe", "params": {"channel": "book", "symbol": ["BTC/USD"], "depth": 100}}]
+        return [{"method": "subscribe", "params": {"channel": "book", "symbol": ["BTC/USD"], "depth": 100, "snapshot": True}},
+                {"method": "subscribe", "params": {"channel": "trade", "symbol": ["BTC/USD"], "snapshot": False}}]
     if source == "bitstamp":
         return [{"event": "bts:subscribe", "data": {"channel": "live_trades_btcusd"}}, {"event": "bts:subscribe", "data": {"channel": "order_book_btcusd"}}]
     raise KeyError(source)

@@ -32,6 +32,18 @@ use of the values. That is the gap the question closes. Section 3.5 is why quest
 times its own requests (`PRODUCTION_SETUP.md`, Stage A), which I read as part of operating your own trading
 and not as benchmarking Kalshi, but it costs one sentence to confirm.
 
+What the WebSocket documentation says about the channel (docs.kalshi.com, read 2026-12-20 through the helper
+session; `KALSHI_API_NOTES.md`):
+
+* It is subscribed with `index_ids` (for example `BRTI`), and "A successful `subscribe` response alone does not
+  confirm that a requested index is available". One of the documented error codes covers a key without access
+  to a restricted data feed. So access can differ between accounts: that is question 3.
+* Each message carries two 60-second averages besides the value itself: one over the ticks before the
+  message, `[t - 60 s, t)`, and, in the last minute before a quarter-hour, one over `(close - 60 s, close]`.
+  The documentation does not say which of them, if either, settles KXBTC15M: that is question 5.
+* It does not say that a value arrives every second, or that anything is sent again after a reconnection:
+  that is question 4.
+
 ## Where to send it
 
 Kalshi's help pages are reported (by search summaries; the pages themselves could not be opened from the build
@@ -60,13 +72,16 @@ channel is public: fine for question 4, not the place for the rest.
 > 2. May I store those values on my own server for my own records only (reconciling my orders, and rebuilding
 >    the program's state after a restart)? If there is a limit on how much or for how long, what is it?
 > 3. Is the channel available to every member with an API key, or does it need a particular access tier or
->    entitlement? If something has to be enabled on my account, how do I request it?
-> 4. What does the channel deliver for BRTI: one value per second? Is the timestamp in each message the
->    index's own publication time? After a reconnect, are missed values re-sent, or is there another way to
->    fetch the most recent values through the API?
+>    entitlement? The documentation says a successful subscribe response does not confirm that an index is
+>    available: how can I tell whether `BRTI` is enabled for my key, and if it is not, how do I request it?
+> 4. What does the channel deliver for BRTI: one value per second, without gaps? Is the timestamp in each
+>    message the index's own publication time? After a reconnect, are missed values re-sent, or is there
+>    another way to fetch the most recent values through the API?
 > 5. For KXBTC15M, are the values on this channel the ones Kalshi uses to set the market's strike and to
->    compute its settlement average? Where is the exact settlement calculation documented (which seconds are
->    averaged)?
+>    compute its settlement average? The messages carry two 60-second averages (`avg_60s_data` and, before a
+>    quarter-hour, `last_60s_windowed_average_15min`) whose windows differ by one tick. Which seconds exactly
+>    are averaged for settlement, is either of those two fields that official value, and where is the
+>    calculation documented?
 > 6. Which fee rate and fee multiplier apply to taker orders in KXBTC15M for a direct individual member, and
 >    where is that published? Is the fee multiplier returned by the API for the series authoritative?
 > 7. My program records how long its own requests take, to keep its own safety limits. I understand section

@@ -293,6 +293,8 @@ class Rehearsal:
         # Every stream of the scenario that the pilot watches for silence (the stand-in has Kalshi's only).
         self.watch = {stream: live.PILOT_SILENCE_MS[stream] for key, stream in STREAMS
                       if stream in live.PILOT_SILENCE_MS and scenario.get(key)}
+        if any(f'"{live.INDEX_TYPE}"' in raw for _, _, raw in scenario.get("kalshi_ws", [])):
+            self.watch["kalshi_index"] = live.PILOT_SILENCE_MS["kalshi_index"]
         self.clock = SimClock(self.first_s * 1000)
         grid = scenario.get("price_grid")
         self.ticks = (TickTable.from_rows([{"start": Decimal(a) * PRICE_UNIT, "end": Decimal(b) * PRICE_UNIT, "step": Decimal(s) * PRICE_UNIT} for a, b, s in grid])
