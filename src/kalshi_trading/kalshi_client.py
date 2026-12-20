@@ -32,7 +32,7 @@ from decimal import Decimal
 
 from . import CODE_ROOT
 from .engine import PermitError, WritePermit
-from .exchange import (AmbiguousSubmit, ExchangeError, Fill, MarketInfo, OrderAck, OrderRequest, OrderState,
+from .exchange import (AmbiguousSubmit, ExchangeError, Fill, MarketInfo, OfflineError, OrderAck, OrderRequest, OrderState,
                        RateLimited, Rejected)
 from .money import ONE, ZERO, TickTable, dec, fmt_count, fmt_price
 
@@ -62,10 +62,6 @@ def validate_order_body(body: dict):
     for k, ok in ORDER_BODY_SCHEMA.items():
         if not ok(body[k]):
             raise PermitError(f"order body field {k!r} does not match the verified schema")
-
-
-class OfflineError(ExchangeError):
-    pass
 
 
 class Credentials:

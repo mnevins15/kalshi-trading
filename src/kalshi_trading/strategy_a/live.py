@@ -11,6 +11,7 @@
                   change one, and every blocked signal is returned for the record.
   open_source     the only place a BTC data connection could be opened. Refuses until the owner has acknowledged the
                   release of the protected window, refuses Deribit outright, refuses under KT_OFFLINE.
+  opener          `open_source` as a call for the thread that owns one source's connections (`pump.Reader`).
 """
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ from decimal import Decimal
 from .. import guards
 from ..engine import Health
 from ..feeds import ClockDriftMonitor
+from ..ledger import Ledger, LedgerError
 from ..money import ONE
 from . import sources
 
@@ -56,6 +58,27 @@ def open_source(name: str, control_ledger, *, tickers=None, headers=None, connec
     return ws
 
 
+def opener(name: str, control_path: str, *, tickers=None, headers=None, connect=None, check=None):
+    """`open_source` as a call without arguments, safe in any thread. The release is read afresh from the control
+    ledger's FILE at every attempt (a ledger object belongs to the thread that made it, and an acknowledgment must be
+    on record at the moment of each connection, not once at start). `headers` and `tickers` may be functions, called
+    per attempt: a signed header is good for one attempt only. `check`, if given, runs first and refuses by raising
+    (an authorization whose window is over)."""
+    def open_():
+        if check is not None:
+            check()
+        try:
+            control = Ledger(control_path, readonly=True)
+        except LedgerError as e:
+            raise guards.NotReleased(f"BTC modes are sealed: no control ledger to read an acknowledgment from ({e})") from e
+        try:
+            return open_source(name, control, tickers=tickers() if callable(tickers) else tickers,
+                               headers=headers() if callable(headers) else headers, connect=connect)
+        finally:
+            control.close()
+    return open_
+
+
 class RawHub:
     """Stands where `feeds.Synchronizer` stands for `LiveLoop`: `drain()` and `status(now_ms)`."""
 
@@ -77,6 +100,7 @@ class RawHub:
         self.kalshi_seq: dict[tuple[int, int], int] = {}        # (connection, subscription) -> last number seen
         self.gaps: list[dict] = []                               # every break in Kalshi's numbering; never cleared
         self.gap_conn: int | None = None                         # the connection whose numbering broke, until recovery
+        self.checks: list = []                                   # further health tests, each `now_ms -> Health` (the connection runner's)
 
     def connected(self, stream: str) -> int:
         """A transport calls this for every new connection; the number travels with each message so that the frozen
@@ -154,6 +178,10 @@ class RawHub:
             return Health(False, self.gap_text(self.gaps[-1]) + "; reconnect and wait for a snapshot")
         if self.options_ok_ms is None or now - self.options_ok_ms > self.options_max_age_ms:
             return Health(False, "options input not current: the model is not allowed to fall back silently to its realized-variance value")
+        for check in self.checks:
+            h = check(now)
+            if not h.ok:
+                return h
         return self.drift.status()
 
 

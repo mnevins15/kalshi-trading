@@ -71,7 +71,9 @@ src/kalshi_trading/
   resolution.py     owner resolution of UNKNOWN orders (evidence + reconciliation)
   sizing.py         sizing interface; only one fixed contract is allowed live
   strategy_a/       Strategy A: isolated worker running the frozen code, live chain wrapper,
-                    hole handling, parity, source adapters, socket client (see docs/MAPPING.md)
+                    hole handling, parity, source adapters, socket client, and the connection
+                    runner (one timeline, second-by-second hand-over, bounded reconnection);
+                    see docs/MAPPING.md
   modes/            replay, demo, prodread (Stage A), prodcheck (Stage B), shadow, pilot gates,
                     pilot_core, pilot_run (the pilot path and its rehearsal), standin
 deploy/             server set-up: bootstrap.sh (idempotent), systemd units, operator commands,

@@ -1,0 +1,767 @@
+"""The connection runner (`strategy_a/pump.py`): on scripted connections, on socket pairs inside this process, and
+against the rehearsal's own direct delivery. No test here opens a network connection (conftest forbids it), and every
+message is made up.
+"""
+import base64
+import glob
+import hashlib
+import json
+import os
+import queue
+import socket
+import struct
+import threading
+import time
+from datetime import datetime, timezone
+from decimal import Decimal
+
+import pytest
+
+from kalshi_trading import guards
+from kalshi_trading import ledger as L
+from kalshi_trading.exchange import ExchangeError, OfflineError, RateLimited
+from kalshi_trading.feeds import Backoff
+from kalshi_trading.modes import pilot_run, standin
+from kalshi_trading.modes.pilot_run import Rehearsal
+from kalshi_trading.strategy_a import live, pump
+from kalshi_trading.strategy_a.wsclient import GUID, WsClient, WsClosed, WsRefused
+
+D = Decimal
+NS, MS = pump.NS, pump.MS
+T0 = standin.T0_S                                    # 18 November 2026: outside the protected window
+BASE = T0 * NS
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HAVE = (bool(glob.glob(os.path.join(ROOT, "artifacts", "IMPORT_RECORD-*.json")))
+        and os.path.exists(os.path.join(ROOT, "artifacts", "PARITY_VERIFIED.json"))
+        and os.path.exists(os.path.join(ROOT, ".venv-strategy", "bin", "python")))
+private = pytest.mark.skipif(not HAVE, reason="the private handoff, its approval or the strategy environment is not present")
+
+
+class Hand:
+    """A timeline moved by hand. `step` moves the wall clock away from it."""
+
+    def __init__(self, s: int = T0):
+        self.t, self.step = s * NS, 0
+
+    def at(self, s: int, ms: int = 0):
+        self.t = s * NS + ms * MS
+        return self
+
+    def now_ns(self):
+        return self.t
+
+    def wall_ns(self):
+        return self.t + self.step
+
+    def __call__(self):
+        return self.t // MS
+
+    def stepped_ms(self):
+        return self.step // MS
+
+
+class Recorder:
+    """Stands where a MarketRun stands: a real hub, and a list of everything the pump did to it."""
+
+    def __init__(self):
+        self.hub = live.RawHub()
+        self.calls, self.health = [], None
+
+    def on_raw(self, stream, raw, recv_ns, *, conn=None, wall_ns=None):
+        self.hub.on_raw(stream, raw, recv_ns, wall_ns, conn)
+        e = self.hub.queue[-1]
+        self.calls.append(("raw", stream, e["recv_ns"], e["conn"], raw))
+
+    def tick(self, now_ms):
+        self.calls.append(("tick", now_ms))
+        self.health = self.hub.status(now_ms)
+
+    def raws(self):
+        return [c[4] for c in self.calls if c[0] == "raw"]
+
+
+def rig(*names):
+    """A pump on a hand clock with unstarted sources; its first second to decide is T0 + 1."""
+    clock, run = Hand(), Recorder()
+    p = pump.Pump(run, clock)
+    for name in names or ("kalshi",):
+        p.add_reader(name, None, stream=name)
+    assert p.round() == 0 and p.next_s == T0 + 1
+    return p, run, clock
+
+
+def put(p, name, stamp, kind="raw", payload=None, gen=1):
+    """What a source's thread would put in the inbox, with a stamp of the test's choosing."""
+    src = p.sources[name]
+    src._count += 1
+    p.inbox.put((stamp, src.index, src._count, kind, name, gen, payload, stamp))
+
+
+def kmsg(seq, kind="orderbook_delta", sid=1, sent_ms=None, ticker="SYN-A", **msg):
+    d = {"type": kind, "sid": sid, "seq": seq, "msg": {"market_ticker": ticker, **msg}}
+    if sent_ms is not None:
+        d["sending_ts_ms"] = sent_ms
+    return json.dumps(d)
+
+
+def released(tmp_path):
+    control = L.Ledger(str(tmp_path / "control.db"), writer=True, clock=lambda: guards.EARLIEST_ACK_MS + 1)
+    guards.ack_release(control, guards.RELEASE_STATEMENT, "owner")
+    return control
+
+
+# ------------------------------------------------------------------------------------------ the timeline
+def test_the_timeline_is_the_monotonic_clock_plus_one_offset_and_a_stepped_wall_clock_does_not_move_it():
+    wall, mono = [1_000 * NS], [5 * NS]
+    c = pump.SteadyClock(wall_ns=lambda: wall[0], mono_ns=lambda: mono[0])
+    assert c.now_ns() == 1_000 * NS and c() == 1_000_000 and c.stepped_ms() == 0
+    mono[0] += 2 * NS
+    wall[0] += 2 * NS
+    assert c.now_ns() == 1_002 * NS and c.stepped_ms() == 0
+    wall[0] += 3 * NS                                            # the wall clock is set forward
+    assert c.now_ns() == 1_002 * NS and c.wall_ns() == 1_005 * NS and c.stepped_ms() == 3000
+    real = pump.SteadyClock()
+    a = real.now_ns()
+    assert real.now_ns() >= a and abs(real.stepped_ms()) <= 5
+
+
+# ------------------------------------------------------------------------------------------ the hand-over
+def test_messages_of_different_sources_reach_the_strategy_in_stamp_order_whatever_order_they_were_handed_over():
+    p, run, clock = rig("kalshi", "coinbase", "kraken")
+    for name, at in (("kraken", 30), ("kalshi", 10), ("coinbase", 20)):
+        put(p, name, BASE + at, "connected")
+    put(p, "kraken", BASE + 300, payload="k1")
+    put(p, "coinbase", BASE + 200, payload="c1")
+    put(p, "kalshi", BASE + 100, payload="a1")
+    put(p, "kalshi", BASE + 250, payload="a2")
+    clock.at(T0 + 1, 10)
+    assert p.round() == 1
+    assert run.raws() == ["a1", "c1", "a2", "k1"] and run.calls[-1] == ("tick", (T0 + 1) * 1000 + 10)
+    stamps = [c[2] for c in run.calls if c[0] == "raw"]
+    assert stamps == sorted(stamps) == [BASE + 100, BASE + 200, BASE + 250, BASE + 300]
+    assert p.counts["messages"] == 4 and p.counts["seconds"] == 1 and p.counts["late_handoffs"] == 0
+
+
+def test_a_second_is_decided_after_its_grace_and_after_exactly_the_messages_stamped_by_it():
+    p, run, clock = rig()
+    edge = (T0 + 1) * NS
+    put(p, "kalshi", BASE + 1, "connected")
+    for name, stamp in (("before", edge - 1), ("on", edge), ("after", edge + 1)):
+        put(p, "kalshi", stamp, payload=name)
+    clock.at(T0 + 1, 9)
+    assert p.round() == 0 and run.calls == []                    # the grace has not passed: nothing decided, nothing handed over
+    clock.at(T0 + 1, 10)
+    assert p.round() == 1
+    # the handoff's rule: "a message stamped exactly T is included; one stamped a nanosecond later is not"
+    assert [c[:1] + c[4:] if c[0] == "raw" else c for c in run.calls] == [("raw", "before"), ("raw", "on"), ("tick", (T0 + 1) * 1000 + 10)]
+    assert p.round() == 0                                        # the same second is never decided twice
+    clock.at(T0 + 2, 10)
+    assert p.round() == 1 and run.calls[-2][4] == "after" and run.calls[-1] == ("tick", (T0 + 2) * 1000 + 10)
+
+
+def test_a_message_handed_over_after_its_second_was_decided_is_moved_past_it_and_counted():
+    p, run, clock = rig()
+    edge = (T0 + 1) * NS
+    put(p, "kalshi", BASE + 1, "connected")
+    put(p, "kalshi", BASE + 5, payload="in time")
+    clock.at(T0 + 1, 10)
+    assert p.round() == 1
+    put(p, "kalshi", edge - 2 * MS, payload="late")              # read 2 ms before the second ended, handed over after its decision
+    put(p, "kalshi", edge + 5 * MS, payload="fine")
+    clock.at(T0 + 2, 10)
+    assert p.round() == 1
+    after = [c for c in run.calls[run.calls.index(("tick", (T0 + 1) * 1000 + 10)) + 1:] if c[0] == "raw"]
+    assert [(c[4], c[2]) for c in after] == [("late", edge + 1), ("fine", edge + 5 * MS)]
+    assert p.counts["late_handoffs"] == 1 and p.report()["worst_handoff_ms"] == 2.0
+    # nothing the strategy is given after a decision carries a stamp inside a decided second
+    decided = 0
+    for c in run.calls:
+        if c[0] == "tick":
+            decided = c[1] // 1000 * NS
+        else:
+            assert c[2] > decided
+
+
+def test_a_held_up_process_decides_every_missed_second_in_order_and_counts_them_late():
+    p, run, clock = rig()
+    put(p, "kalshi", BASE + 1, "connected")
+    for i in (0, 1, 2):
+        put(p, "kalshi", (T0 + i) * NS + 500 * MS, payload=f"m{i}")
+    clock.at(T0 + 3, 400)                                        # nothing ran for more than three seconds
+    assert p.round() == 3
+    shape = [c[4] if c[0] == "raw" else c[1] for c in run.calls]
+    assert shape == ["m0", (T0 + 1) * 1000 + 999, "m1", (T0 + 2) * 1000 + 999, "m2", (T0 + 3) * 1000 + 400]
+    assert p.counts["seconds"] == 3 and p.counts["late_seconds"] == 3
+
+
+def test_connections_are_numbered_by_the_hub_and_a_reconnection_is_seen():
+    p, run, clock = rig()
+    put(p, "kalshi", BASE + 1, "connected", gen=1)
+    put(p, "kalshi", BASE + 2, payload="x", gen=1)
+    put(p, "kalshi", BASE + 3, "closed", "closed by the server", gen=1)
+    put(p, "kalshi", BASE + 4, "failed", "TimeoutError", gen=1)
+    put(p, "kalshi", BASE + 5, "connected", gen=2)
+    put(p, "kalshi", BASE + 6, payload="y", gen=2)
+    clock.at(T0 + 1, 10)
+    p.round()
+    assert [(c[4], c[3]) for c in run.calls if c[0] == "raw"] == [("x", 1), ("y", 2)]
+    assert run.hub.reconnects == {"kalshi": 1} and p.report()["connections"] == {"kalshi": 2}
+    assert [(e["what"], e["connection"]) for e in p.log] == [("connected", 1), ("closed", 1), ("failed", 1), ("connected", 2)]
+    with pytest.raises(ValueError, match="already attached"):
+        p.add_reader("kalshi", None, stream="kalshi")
+
+
+def test_a_break_in_kalshi_numbering_ends_that_connection_and_health_returns_with_a_snapshot_on_the_next():
+    p, run, clock = rig()
+    p.before_tick.append(lambda s: run.hub.options_polled(s * 1000))
+    dropped = []
+    p.sources["kalshi"].drop = lambda gen, why: dropped.append((gen, why)) or True
+    put(p, "kalshi", BASE + 1 * MS, "connected")
+    put(p, "kalshi", BASE + 2 * MS, payload=kmsg(1, "orderbook_snapshot", sent_ms=T0 * 1000 + 2))
+    put(p, "kalshi", BASE + 3 * MS, payload=kmsg(2))
+    clock.at(T0 + 1, 10)
+    p.round()
+    assert run.health.ok and dropped == []
+    put(p, "kalshi", (T0 + 1) * NS + 100 * MS, payload=kmsg(4))  # number 3 never arrived
+    clock.at(T0 + 2, 10)
+    p.round()
+    assert not run.health.ok and "numbering broke on subscription 1 (expected 3, got 4)" in run.health.reason
+    assert dropped == [(1, "numbering broke: reconnecting for a fresh snapshot")] and p.counts["reconnections_asked"] == 1
+    put(p, "kalshi", (T0 + 2) * NS + 100 * MS, payload=kmsg(5))  # the old connection is still talking
+    clock.at(T0 + 3, 10)
+    p.round()
+    assert not run.health.ok and len(dropped) == 1               # asked once, not once a second
+    put(p, "kalshi", (T0 + 3) * NS + 100 * MS, "closed", "numbering broke: reconnecting for a fresh snapshot")
+    put(p, "kalshi", (T0 + 3) * NS + 200 * MS, "connected", gen=2)
+    put(p, "kalshi", (T0 + 3) * NS + 300 * MS, payload=kmsg(1), gen=2)
+    clock.at(T0 + 4, 10)
+    p.round()
+    assert not run.health.ok and "wait for a snapshot" in run.health.reason      # a new connection alone proves nothing about the book
+    put(p, "kalshi", (T0 + 4) * NS + 100 * MS, payload=kmsg(2, "orderbook_snapshot", sent_ms=(T0 + 4) * 1000 + 100), gen=2)
+    clock.at(T0 + 5, 10)
+    p.round()
+    assert run.health.ok and len(run.hub.gaps) == 1 and p.report()["numbering_breaks"] == 1
+
+
+def test_a_source_that_ended_or_a_stepped_clock_makes_the_feed_unhealthy():
+    p, run, clock = rig("kalshi", "coinbase")
+    p.before_tick.append(lambda s: run.hub.options_polled(s * 1000))
+    put(p, "kalshi", BASE + 1 * MS, "connected")
+    put(p, "kalshi", BASE + 2 * MS, payload=kmsg(1, "orderbook_snapshot", sent_ms=T0 * 1000 + 2))
+    clock.at(T0 + 1, 10)
+    p.round()
+    assert run.health.ok
+    clock.step = 300 * MS                                        # the machine's clock was set 0.3 s forward
+    put(p, "kalshi", (T0 + 1) * NS + MS, payload=kmsg(2))
+    clock.at(T0 + 2, 10)
+    p.round()
+    assert not run.health.ok and "moved 300 ms away from this run's timeline" in run.health.reason
+    clock.step = 0
+    put(p, "kalshi", (T0 + 2) * NS + MS, payload=kmsg(3))
+    put(p, "coinbase", (T0 + 2) * NS + 2 * MS, "gave_up", "30 attempts in a row without a lasting connection")
+    clock.at(T0 + 3, 10)
+    p.round()
+    assert not run.health.ok and run.health.reason == "coinbase: gave up: 30 attempts in a row without a lasting connection"
+    assert p.report()["ended"] == {"coinbase": "gave up: 30 attempts in a row without a lasting connection"}
+
+
+# ------------------------------------------------------------------------------------------ a reader, step by step
+class FakeWs:
+    """A scripted connection: strings are messages, callables run between them, an exception is raised."""
+
+    def __init__(self, *script):
+        self.script, self.aborted, self.closed, self.sent = list(script), False, False, []
+
+    def send_text(self, text):
+        self.sent.append(text)
+
+    def recv(self):
+        while True:
+            if self.aborted or not self.script:
+                raise WsClosed("the connection ended")
+            x = self.script.pop(0)
+            if isinstance(x, BaseException):
+                raise x
+            if callable(x):
+                x()
+                continue
+            return x
+
+    def abort(self):
+        self.aborted = True
+
+    def close(self):
+        self.closed = True
+
+
+def reader(outcomes, clock=None, **kw):
+    """A Reader whose opener plays `outcomes` and whose waits are recorded; it stops when the script is used up."""
+    inbox, waits, opened = queue.Queue(), [], []
+
+    def opener():
+        opened.append(1)
+        x = outcomes.pop(0)
+        if isinstance(x, BaseException):
+            raise x
+        return x
+    r = pump.Reader("kalshi", 0, inbox, clock or Hand(), opener, wait=lambda s: waits.append(s) or not outcomes, **kw)
+    return r, inbox, waits, opened
+
+
+def said(inbox):
+    out = []
+    while not inbox.empty():
+        i = inbox.get_nowait()
+        out.append((i[3], i[5], i[6]))
+    return out
+
+
+def test_a_reader_waits_longer_after_each_failure_up_to_a_cap_and_gives_up_after_its_bound():
+    r, inbox, waits, opened = reader([OSError("down")] * 40, max_failures=12)
+    r._loop()
+    assert len(opened) == 12 and waits == [0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0, 60.0, 60.0]
+    events = said(inbox)
+    assert events[:-1] == [("failed", 0, "OSError")] * 12
+    assert events[-1] == ("gave_up", 0, "12 attempts in a row without a lasting connection")
+    minutes = sum(pump.RECONNECT.delay(n) for n in range(1, pump.MAX_FAILURES)) / 60_000
+    assert 20 < minutes < 30                                     # the default bound: about 23 minutes of trying, then it stops
+
+
+def test_a_lasting_connection_clears_the_count_and_one_that_drops_at_once_does_not():
+    clock = Hand()
+    long = FakeWs("a", lambda: clock.at(T0 + 40), "b")           # up for 40 s
+    short1 = FakeWs(lambda: clock.at(T0 + 41), "c")              # up for 1 s
+    short2 = FakeWs("d")
+    r, inbox, waits, opened = reader([OSError(), OSError(), long, short1, short2], clock=clock)
+    r._loop()
+    assert waits == [0.5, 1.0, 0.5, 1.0]                         # two failures; a lasting connection; then two short ones
+    assert said(inbox) == [("failed", 0, "OSError"), ("failed", 0, "OSError"), ("connected", 1, None), ("raw", 1, "a"), ("raw", 1, "b"),
+                           ("closed", 1, "WsClosed: the connection ended"), ("connected", 2, None), ("raw", 2, "c"),
+                           ("closed", 2, "WsClosed: the connection ended"), ("connected", 3, None), ("raw", 3, "d"),
+                           ("closed", 3, "WsClosed: the connection ended")]
+    assert long.closed and short1.closed and short2.closed
+
+
+def test_a_refusal_is_never_asked_again(tmp_path, monkeypatch):
+    never = lambda *a, **k: pytest.fail("a connection was opened")       # noqa: E731
+    sealed = L.Ledger(str(tmp_path / "sealed.db"), writer=True)
+    open_ = lambda name, control: (lambda: live.open_source(name, control, tickers=["KXBTC15M-X"], connect=never))   # noqa: E731
+    cases = [("offline", open_("kalshi", sealed), "SourceBlocked: KT_OFFLINE=1")]
+    for label, opener, expect in cases:
+        r = pump.Reader("kalshi", 0, queue.Queue(), Hand(), opener, wait=lambda s: pytest.fail("it waited to try again"))
+        r._loop()
+        assert [(k, p[:len(expect)]) for k, _, p in said(r.inbox)] == [("refused", expect)], label
+    monkeypatch.delenv("KT_OFFLINE")
+    ok = released(tmp_path)
+    cases = [("the window is sealed", open_("kalshi", sealed), "NotReleased: BTC modes are sealed"),
+             ("Deribit, even after a release", open_("deribit", ok), "SourceBlocked: deribit: BLOCKED"),
+             ("bad credentials", lambda: (_ for _ in ()).throw(WsRefused("HTTP/1.1 401 Unauthorized")), "handshake refused: HTTP/1.1 401"),
+             ("forbidden", lambda: (_ for _ in ()).throw(WsRefused("HTTP/1.1 403 Forbidden")), "handshake refused: HTTP/1.1 403"),
+             ("rate limited", lambda: (_ for _ in ()).throw(WsRefused("HTTP/1.1 429 Too Many Requests")), "handshake refused: HTTP/1.1 429")]
+    for label, opener, expect in cases:
+        r = pump.Reader("kalshi", 0, queue.Queue(), Hand(), opener, wait=lambda s: pytest.fail("it waited to try again"))
+        r._loop()
+        assert [(k, p[:len(expect)]) for k, _, p in said(r.inbox)] == [("refused", expect)], label
+    # a server-side error is not a refusal: it is tried again, after a wait
+    r, inbox, waits, opened = reader([WsRefused("HTTP/1.1 503 Service Unavailable"), FakeWs("x")])
+    r._loop()
+    assert waits == [0.5, 1.0] and [e[0] for e in said(inbox)] == ["failed", "connected", "raw", "closed"]
+    sealed.close()
+    ok.close()
+
+
+def test_a_source_never_ends_in_silence():
+    r, inbox, _, _ = reader([RuntimeError("something nobody expected")])
+    r.run()                                                      # the thread's own entry point, called here directly
+    assert said(inbox) == [("gave_up", 0, "the source's thread failed (RuntimeError)")]
+    bad = FakeWs("ok", UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"))
+    r, inbox, waits, _ = reader([bad, FakeWs("again")])
+    r._loop()
+    assert said(inbox) == [("connected", 1, None), ("raw", 1, "ok"), ("closed", 1, "unreadable message (UnicodeDecodeError)"),
+                           ("connected", 2, None), ("raw", 2, "again"), ("closed", 2, "WsClosed: the connection ended")]
+    assert waits == [0.5, 1.0]
+
+
+def test_drop_ends_only_the_connection_it_names():
+    box = {}
+    ws = FakeWs("a", lambda: box.update(wrong=box["r"].drop(7, "not this one"), right=box["r"].drop(1, "numbering broke")), "never read")
+    r, inbox, _, _ = reader([ws])
+    box["r"] = r
+    r._loop()
+    assert box == {"r": r, "wrong": False, "right": True} and ws.aborted
+    assert said(inbox) == [("connected", 1, None), ("raw", 1, "a"), ("closed", 1, "numbering broke")]
+    assert r.drop(1, "again") is False                           # nothing is connected any more
+
+
+def test_a_poller_keeps_its_interval_backs_off_on_failures_and_stops_on_a_rate_limit_or_a_refusal():
+    def poller(outcomes, **kw):
+        inbox, waits = queue.Queue(), []
+
+        def fetch():
+            x = outcomes.pop(0)
+            if isinstance(x, BaseException):
+                raise x
+            return x
+        return pump.Poller("kalshi_rest", 0, inbox, Hand(), fetch, 200, wait=lambda s: waits.append(s) or not outcomes, **kw), inbox, waits
+    p, inbox, waits = poller(["a", ExchangeError("read failed"), OSError(), "b", RateLimited("rate limited on read"), "never asked"])
+    p._loop()
+    assert said(inbox) == [("connected", 1, None), ("raw", 1, "a"), ("failed", 1, "ExchangeError"), ("failed", 1, "OSError"), ("raw", 1, "b"),
+                           ("refused", 1, "rate limited: rate limited on read")]
+    assert waits == [0.2, 0.5, 1.0, 0.2]
+    for refusal, text in ((OfflineError("network disabled (KT_OFFLINE=1)"), "OfflineError: network disabled (KT_OFFLINE=1)"),
+                          (guards.NotReleased("sealed"), "NotReleased: sealed")):
+        p, inbox, waits = poller([refusal, "never asked"])
+        p._loop()
+        assert said(inbox) == [("connected", 1, None), ("refused", 1, text)] and waits == []
+    p, inbox, waits = poller([ExchangeError("x")] * 9, max_failures=3)
+    p._loop()
+    assert said(inbox)[-1] == ("gave_up", 1, "3 failed requests in a row") and waits == [0.5, 1.0]
+
+
+# ------------------------------------------------------------------------------------------ real sockets, real threads
+def _serve(sock, steps, status="101 Switching Protocols"):
+    """A scripted WebSocket server on one end of a socket pair."""
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        buf += sock.recv(4096)
+    if not status.startswith("101"):
+        sock.sendall(f"HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n".encode())
+        return
+    key = [ln.split(": ", 1)[1] for ln in buf.decode().split("\r\n") if ln.lower().startswith("sec-websocket-key")][0]
+    accept = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
+    sock.sendall(f"HTTP/1.1 {status}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n".encode())
+
+    def frame(op, data):
+        n = len(data)
+        sock.sendall(bytes([0x80 | op]) + (bytes([n]) if n < 126 else bytes([126]) + struct.pack(">H", n)) + data)
+    for step in steps:
+        step(frame, sock)
+
+
+def _client_frame(sock):
+    b0, b1 = sock.recv(2)
+    n = b1 & 0x7F
+    mask = sock.recv(4)
+    data = b""
+    while len(data) < n:
+        data += sock.recv(n - len(data))
+    return bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+
+
+def serving(scripts, **kw):
+    """A `connect` for `live.open_source`: each call makes a socket pair and serves the next script on its far end."""
+    def connect(host, path, headers=None):
+        a, b = socket.socketpair()
+        a.settimeout(5)
+        b.settimeout(5)
+        threading.Thread(target=_serve, args=(b, scripts.pop(0)), kwargs=kw, daemon=True).start()
+        return WsClient(host, path, headers=headers, sock=a)
+    return connect
+
+
+def test_real_sockets_and_threads_a_dropped_connection_is_replaced_and_every_message_arrives_in_order(tmp_path, monkeypatch):
+    monkeypatch.delenv("KT_OFFLINE")
+    control = released(tmp_path)
+    subs, hold = [], threading.Event()
+
+    def first(frame, sock):
+        subs.append(_client_frame(sock))
+        for i in (1, 2, 3):
+            frame(0x1, b'{"n":%d}' % i)
+        frame(0x8, b"")                                          # the server closes
+
+    def second(frame, sock):
+        subs.append(_client_frame(sock))
+        for i in (4, 5, 6):
+            frame(0x1, b'{"n":%d}' % i)
+        hold.wait(10)                                            # and this one stays up
+    mono0 = time.monotonic_ns()
+    clock = pump.SteadyClock(wall_ns=lambda: BASE + time.monotonic_ns() - mono0)       # real speed, begun on a date outside the window
+    run = Recorder()
+    p = pump.Pump(run, clock)
+    connect = serving([[first], [second]])
+    # `control` stays open in this thread: the reader's thread reads the acknowledgment from the file itself
+    src = p.add_reader("coinbase", live.opener("coinbase", control.path, connect=connect), stream="coinbase", backoff=Backoff(base_ms=50, cap_ms=50))
+    halt = threading.Event()
+    loop = threading.Thread(target=p.run_forever, args=(halt,), daemon=True)
+    loop.start()
+    deadline = time.monotonic() + 10
+    while len(run.raws()) < 6 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    halt.set()
+    hold.set()
+    loop.join(5)
+    assert not loop.is_alive() and not src.is_alive()            # stopping the pump stops its sources
+    assert [json.loads(x)["n"] for x in run.raws()] == [1, 2, 3, 4, 5, 6]
+    assert [c[3] for c in run.calls if c[0] == "raw"] == [1, 1, 1, 2, 2, 2] and run.hub.reconnects == {"coinbase": 1}
+    stamps = [c[2] for c in run.calls if c[0] == "raw"]
+    assert stamps == sorted(stamps) and all(BASE <= s < BASE + 200 * NS for s in stamps)
+    assert [e["what"] for e in p.log][:3] == ["connected", "closed", "connected"] and "closed by the server" in p.log[1]["detail"]
+    assert [json.loads(s)["type"] for s in subs] == ["subscribe", "subscribe"]          # each connection subscribed for itself
+    ticks = [c[1] // 1000 for c in run.calls if c[0] == "tick"]
+    assert ticks == list(range(ticks[0], ticks[0] + len(ticks))) and len(ticks) >= 1     # every second, in order
+    control.close()
+
+
+def test_a_refused_opening_request_carries_its_status_and_ends_the_reader(tmp_path, monkeypatch):
+    monkeypatch.delenv("KT_OFFLINE")
+    control = released(tmp_path)
+    a, b = socket.socketpair()
+    threading.Thread(target=_serve, args=(b, []), kwargs={"status": "401 Unauthorized"}, daemon=True).start()
+    with pytest.raises(WsRefused) as e:
+        WsClient("example.invalid", "/x", sock=a)
+    assert e.value.status == 401 and "401" in str(e.value)
+    connect = serving([[]], status="429 Too Many Requests")
+    signed = []
+    r = pump.Reader("kalshi", 0, queue.Queue(), Hand(),
+                    live.opener("kalshi", control.path, tickers=lambda: ["KXBTC15M-X"], headers=lambda: signed.append(1) or {"X-Test": "1"}, connect=connect),
+                    wait=lambda s: pytest.fail("it waited to try again"))
+    r._loop()
+    assert said(r.inbox) == [("refused", 0, "handshake refused: HTTP/1.1 429 Too Many Requests")] and signed == [1]
+    control.close()
+
+
+def test_the_opener_reads_the_acknowledgment_from_the_file_at_every_attempt_and_in_any_thread(tmp_path, monkeypatch):
+    monkeypatch.delenv("KT_OFFLINE")
+    never = lambda *a, **k: pytest.fail("a connection was opened")       # noqa: E731
+    path = str(tmp_path / "control.db")
+    with pytest.raises(guards.NotReleased, match="no control ledger"):
+        live.opener("coinbase", path, connect=never)()
+    control = L.Ledger(path, writer=True, clock=lambda: guards.EARLIEST_ACK_MS + 1)
+    open_ = live.opener("coinbase", path, connect=lambda host, path, headers=None: FakeWs())
+    with pytest.raises(guards.NotReleased, match="sealed"):
+        open_()                                                  # the ledger exists; nothing is acknowledged
+    guards.ack_release(control, guards.RELEASE_STATEMENT, "owner")
+    got = []
+    t = threading.Thread(target=lambda: got.append(open_()))    # another thread than the one that holds the ledger
+    t.start()
+    t.join(5)
+    assert len(got) == 1 and isinstance(got[0], FakeWs) and json.loads(got[0].sent[0])["type"] == "subscribe"
+    over = lambda: (_ for _ in ()).throw(guards.IsolationError("the shadow authorization's window is over"))     # noqa: E731
+    with pytest.raises(guards.IsolationError, match="window is over"):
+        live.opener("coinbase", path, connect=never, check=over)()
+    with pytest.raises(live.SourceBlocked, match="Deribit"):
+        live.opener("deribit", path, connect=never)()
+    control.close()
+
+
+def test_abort_wakes_a_read_that_is_waiting():
+    a, b = socket.socketpair()
+    hold = threading.Event()
+    threading.Thread(target=_serve, args=(b, [lambda frame, sock: hold.wait(10)]), daemon=True).start()
+    ws = WsClient("example.invalid", "/x", sock=a)
+    seen = []
+
+    def read():
+        try:
+            ws.recv()
+        except WsClosed as e:
+            seen.append(str(e))
+    t = threading.Thread(target=read, daemon=True)
+    t.start()
+    time.sleep(0.05)
+    ws.abort()
+    t.join(5)
+    hold.set()
+    assert not t.is_alive() and seen == ["the connection ended"]
+    ws.close()
+
+
+# ------------------------------------------------------------------------------------------ inputs built from the streams
+def test_minutes_and_ladder_quotes_are_handed_over_at_the_second_they_are_complete():
+    p, run, clock = rig("kalshi", "coinbase")
+    minute = T0 // 60 * 60 + 60                                  # the first whole minute after T0
+    builder, quotes = live.MinuteBuilder(), live.HourlyQuotes()
+    p.routes["coinbase"] = ("coinbase", lambda raw, stamp, conn: builder.on_raw(raw, stamp))
+    p.add_reader("kalshi_hourly", None, handler=pump.LadderFeed(p, "kalshi_hourly", quotes))
+    events = {"H11-T100": "H11", "H11-T200": "H11", "H12-T100": "H12"}
+    p.before_tick += [pump.minutes_from(run.hub, builder), pump.ladder_from(run.hub, quotes, events.get)]
+    iso = lambda s: datetime.fromtimestamp(s, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000000Z")      # noqa: E731
+    put(p, "coinbase", (minute + 5) * NS, "connected")
+    for s, px in ((5, "50000.5"), (30, "50010.0"), (59, "50004.25"), (61, "50007.0")):
+        put(p, "coinbase", (minute + s) * NS + MS, payload=json.dumps({"type": "match", "price": px, "time": iso(minute + s)}))
+    put(p, "kalshi_hourly", (minute + 1) * NS, "connected")
+    for n, (ticker, yes, no) in enumerate((("H11-T100", "0.6000", "0.3500"), ("H11-T200", "0.3000", "0.6500"), ("H12-T100", "0.5500", "0.4000"),
+                                           ("OTHER-T1", "0.5000", "0.4500")), start=1):
+        put(p, "kalshi_hourly", (minute + 2) * NS + n, payload=kmsg(n, "orderbook_snapshot", sid=3, ticker=ticker,
+                                                                    yes_dollars_fp=[[yes, "10.00"]], no_dollars_fp=[[no, "10.00"]]))
+    put(p, "kalshi_hourly", (minute + 61) * NS, payload=kmsg(5, sid=3, ticker="H11-T100", side="yes", price_dollars="0.6100", delta_fp="5.00"))
+    slow = []
+    for s in range(T0 + 1, minute + 121):
+        clock.at(s, 10)
+        p.round()
+        slow += [(s, e) for e in run.hub.drain() if e["source"] in ("minutes", "ladder_candles")]
+    assert [(s - minute, e["source"]) for s, e in slow] == [(60, "minutes"), (60, "ladder_candles"), (60, "ladder_candles"),
+                                                            (120, "minutes"), (120, "ladder_candles"), (120, "ladder_candles")]
+    first = slow[0][1]
+    assert first["rows"] == [[minute, 50000.5, 50010.0, 50000.5, 50004.25]] and first["received_s"] == minute + 60
+    assert slow[3][1]["rows"] == [[minute + 60, 50007.0, 50007.0, 50007.0, 50007.0]]
+    h11, h12 = slow[1][1], slow[2][1]
+    assert (h11["event"], h12["event"]) == ("H11", "H12") and h11["received_s"] == minute + 60
+    assert [(r["ticker"], r["end_period_ts"], r["yes_bid"]["close_dollars"], r["yes_ask"]["close_dollars"]) for r in h11["rows"]] == [
+        ("H11-T100", minute + 60, "0.6000", "0.6500"), ("H11-T200", minute + 60, "0.3000", "0.3500")]
+    assert [r["ticker"] for r in h12["rows"]] == ["H12-T100"]                       # a strike of no known event is left out
+    assert slow[4][1]["rows"][0]["yes_bid"]["close_dollars"] == "0.6100"            # the change of the second minute is in its close only
+
+
+def test_a_break_in_the_ladder_numbering_discards_that_connection_and_asks_for_another():
+    p, run, clock = rig()
+    quotes = live.HourlyQuotes()
+    feed = pump.LadderFeed(p, "kalshi_hourly", quotes)
+    src = p.add_reader("kalshi_hourly", None, handler=feed)
+    dropped = []
+    src.drop = lambda gen, why: dropped.append((gen, why)) or True
+    snap = lambda seq, ticker="H11-T100": kmsg(seq, "orderbook_snapshot", sid=3, ticker=ticker, yes_dollars_fp=[["0.6000", "10.00"]],      # noqa: E731
+                                               no_dollars_fp=[["0.3500", "10.00"]])
+    put(p, "kalshi_hourly", BASE + 1, "connected")
+    put(p, "kalshi_hourly", BASE + 2, payload=snap(1))
+    put(p, "kalshi_hourly", BASE + 3, payload=kmsg(2, sid=3, ticker="H11-T100", side="yes", price_dollars="0.6100", delta_fp="5.00"))
+    clock.at(T0 + 1, 10)
+    p.round()
+    quotes.advance((T0 + 1) * NS)
+    assert [r["yes_bid"]["close_dollars"] for r in quotes.minute_rows(T0 + 1)] == ["0.6100"]
+    put(p, "kalshi_hourly", (T0 + 1) * NS + 1, payload=kmsg(4, sid=3, ticker="H11-T100", side="yes", price_dollars="0.6200", delta_fp="5.00"))
+    put(p, "kalshi_hourly", (T0 + 1) * NS + 2, payload=kmsg(5, sid=3, ticker="H11-T100", side="yes", price_dollars="0.6300", delta_fp="5.00"))
+    clock.at(T0 + 2, 10)
+    p.round()
+    quotes.advance((T0 + 2) * NS)
+    assert feed.breaks == 1 and dropped == [(1, "numbering broke on the hourly ladder: reconnecting for fresh snapshots")]
+    assert quotes.minute_rows(T0 + 2) == [] and quotes.held == []           # nothing of that connection is believed any more
+    put(p, "kalshi_hourly", (T0 + 2) * NS + 1, "connected", gen=2)
+    put(p, "kalshi_hourly", (T0 + 2) * NS + 2, payload=snap(1), gen=2)
+    clock.at(T0 + 3, 10)
+    p.round()
+    quotes.advance((T0 + 3) * NS)
+    assert [r["yes_bid"]["close_dollars"] for r in quotes.minute_rows(T0 + 3)] == ["0.6000"]
+    assert [e["what"] for e in p.log] == ["connected", "dropped", "connected"]
+
+
+# ------------------------------------------------------------------------------------------ the whole path, through the pump
+class SimTime:
+    """The rehearsal's own clock (milliseconds), read by the pump in nanoseconds."""
+
+    def __init__(self, sim):
+        self.sim = sim
+
+    def now_ns(self):
+        return self.sim.t * MS
+
+    wall_ns = now_ns
+
+    def __call__(self):
+        return self.sim.t
+
+    def stepped_ms(self):
+        return 0
+
+
+def through_the_pump(r):
+    """Run a started rehearsal by handing its scenario to the pump as the sources' threads would: each message with
+    its own stamp, everything read up to the moment of each decision already in the inbox."""
+    p = pump.Pump(r.run, SimTime(r.clock), grace_ms=r.lag_ms)
+    for key, stream in pilot_run.STREAMS:
+        if r.sc.get(key):
+            p.add_reader(stream, None, stream=stream)
+    p.before_tick.append(lambda s: r.run.hub.options_polled(r.clock.t))
+    r.clock.t = (r.first_s - 1) * 1000
+    assert p.round() == 0 and p.next_s == r.first_s
+    seen, i = set(), 0
+    for t in range(r.first_s, r.last_s + 1):
+        r.clock.t = t * 1000 + r.lag_ms
+        while i < len(r.events) and r.events[i][0] <= r.clock.t * MS:
+            t_ns, _, _, stream, conn, raw = r.events[i]
+            i += 1
+            if (stream, conn) not in seen:
+                seen.add((stream, conn))
+                put(p, stream, t_ns, "connected", gen=conn)
+            put(p, stream, t_ns, payload=raw, gen=conn)
+        assert p.round() == 1
+    assert i == len(r.events) or all(e[0] > r.clock.t * MS for e in r.events[i:])
+    assert p.hub.conn == {stream: max(c for s, c in seen if s == stream) for stream in {s for s, _ in seen}}      # numbered as the scenario numbers them
+    return p
+
+
+def essence(out):
+    """What a run decided, sent and booked, without the identifiers that differ from run to run."""
+    strip = lambda book: {k: {a: b for a, b in o.items() if a != "intent_id"} for k, o in book.items()}       # noqa: E731
+    return dict(seconds=out["seconds_decided"], by_rule=out["orders_decided_by_the_rule"], skips=out["skips_by_reason"],
+                sent=out["orders_sent_to_the_mock_exchange"], stopped=(out["actual_stopped"], out["paper_stopped"]),
+                faults=out["feed_faults"], breaks=out["numbering_breaks"], blocks=out["safeguard_blocks"], frozen_ledger=out["frozen_ledger"],
+                frozen=strip(out["frozen"]), paper=strip(out["paper"]), actual=strip(out["actual"]),
+                same=out["paper_vs_frozen_on_the_same_orders"], charged=sorted(str(v["charged"]) for v in out["budgets"].values()),
+                reconciled=out["reconciliation"]["reconciled"], unresolved=out["unresolved"])
+
+
+def test_the_pump_gives_the_same_decisions_orders_and_fills_as_direct_delivery(tmp_path):
+    direct = Rehearsal(standin.scenario(), str(tmp_path / "direct"), standin.ScriptedStrategy, ticker=standin.TICKER, label=pilot_run.STANDIN_LABEL)
+    piped = Rehearsal(standin.scenario(), str(tmp_path / "piped"), standin.ScriptedStrategy, ticker=standin.TICKER, label=pilot_run.STANDIN_LABEL)
+    try:
+        direct.start()
+        a = direct.run_all()
+        piped.start()
+        p = through_the_pump(piped)
+        b = piped.finish()
+        assert essence(a) == essence(b)
+        assert b["orders_decided_by_the_rule"] == 6 == b["orders_sent_to_the_mock_exchange"] and b["reconciliation"]["reconciled"]
+        assert b["frozen_ledger"] == "6 orders through the frozen one-second code"
+        rep = p.report()
+        assert rep["seconds"] == b["seconds_decided"] and rep["late_handoffs"] == 0 == rep["late_seconds"] and rep["ended"] == {}
+        due = sum(1 for e in piped.events if e[0] <= piped.last_s * NS)
+        assert rep["messages"] == due                             # nothing stamped after the last decided second was handed over
+    finally:
+        direct.close()
+        piped.close()
+
+
+def test_a_message_held_back_by_the_pump_is_not_seen_a_second_early(tmp_path):
+    """The stand-in's first order is decided at second 60 of the market from the book as it stood then. The same
+    scenario with every message of the market's first minute stamped 30 ms after the second it was written for must
+    still decide each second from the messages stamped by it, although the pump already holds the later ones."""
+    sc = standin.scenario()
+    sc["kalshi_ws"] = [[at + 0.03, conn, raw] for at, conn, raw in sc["kalshi_ws"]]
+    r = Rehearsal(sc, str(tmp_path / "shifted"), standin.ScriptedStrategy, ticker=standin.TICKER, label=pilot_run.STANDIN_LABEL)
+    twin = Rehearsal(sc, str(tmp_path / "twin"), standin.ScriptedStrategy, ticker=standin.TICKER, label=pilot_run.STANDIN_LABEL)
+    try:
+        twin.start()
+        a = twin.run_all()
+        r.start()
+        through_the_pump(r)
+        b = r.finish()
+        assert essence(a) == essence(b)
+    finally:
+        r.close()
+        twin.close()
+
+
+@private
+def test_private_strategy_a_through_the_pump_matches_the_handoff_ledger(tmp_path):
+    from kalshi_trading.strategy import require_scope
+    from kalshi_trading.strategy_a.client import StrategyA
+    art = os.path.join(ROOT, "artifacts")
+    pin = require_scope(art, "offline-replay")
+    path = pin["path"] if os.path.isabs(pin["path"]) else os.path.join(ROOT, pin["path"])
+    r = Rehearsal(pilot_run.handoff_scenario(path), str(tmp_path / "state"),
+                  lambda market: StrategyA(market, art, repo_root=ROOT, use="offline-replay"), ticker="SYN15M-A", artifacts_dir=art)
+    try:
+        r.start()
+        p = through_the_pump(r)
+        out = r.finish()
+        assert out["orders_decided_by_the_rule"] == 192 and out["frozen_ledger"] == "192 orders through the frozen one-second code"
+        assert out["orders_sent_to_the_mock_exchange"] == 8 and out["actual_stopped"] == "cap" == out["paper_stopped"]
+        assert out["paper_vs_frozen_on_the_same_orders"] == {"orders_given_to_both": 8, "identical_fill_and_price": 8, "first_difference": None}
+        assert out["feed_faults"] == [] and out["numbering_breaks"] == [] and out["safeguard_blocks"] == []
+        assert out["unresolved"] == [] and out["reconciliation"]["reconciled"]
+        with open(os.path.join(art, "strategy-a-43df7dbed5b592de", "fixtures", "scenario", "expected.json")) as fh:
+            exp = json.load(fh)["ledgers"]["S3, one second (the registered primary accounting)"]
+        rows = [i for i, tk in enumerate(exp["ticker"]) if tk == "SYN15M-A"]
+        assert len(rows) == 192 == len(out["frozen"])
+        for i in rows:
+            o = out["frozen"][("SYN15M-A", exp["t_ms"][i], ("yes", "no")[exp["side"][i]])]
+            filled = D(exp["got_hundredths"][i]) / 100
+            assert D(o["filled"]) == filled and D(o["limit"]) == D(exp["limit_px"][i]) / 10000 and D(o["fee"]) == D(exp["fee_direct_micro"][i]) / 10**6
+            assert (o["arrival_ms"], o["frozen_status"], o["flagged"]) == (exp["a_ms"][i], exp["status"][i], exp["flagged"][i])
+        rep = p.report()
+        assert rep["late_handoffs"] == 0 and rep["messages"] == sum(1 for e in r.events if e[0] <= r.last_s * NS) and rep["ended"] == {}
+        assert rep["connections"]["kalshi"] >= 1 and set(rep["connections"]) == {"kalshi", "kalshi_rest", "coinbase", "kraken", "bitstamp"}
+    finally:
+        r.close()

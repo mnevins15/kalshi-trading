@@ -167,11 +167,22 @@ much the ladder's delivery time can matter. Shadow mode has to measure the real 
 | Lost messages | a break in Kalshi's numbering is only counted | feed unhealthy from the break until a book snapshot arrives on a later connection |
 | Restart | not a concept in research | a fault: the pilot ends for good, budgets never reset, the frozen ledger of an interrupted market is reported as unavailable |
 | Where the frozen code runs | the research machine | a separate process with no network and no credentials; on the server a sandboxed unit under another user. The engine checks what the process reports before using it |
+| Receipt stamp | "the receipt time of a message on the recording machine (its monotonic clock plus a per-run offset)" (STRATEGY.md 3) | `pump.SteadyClock`, built the same way; each message is stamped by the thread that read it from its socket, and the wall clock is carried beside it. A wall clock that moves more than 250 ms away from the timeline makes the feed unhealthy |
+| What a second sees | "a message stamped exactly T is included; one stamped a nanosecond later is not" | `pump.Pump` decides T only after the timeline has passed T by 10 ms and every message stamped at or before T has been handed over, in stamp order across all sources. A message handed over later than that is moved to just after T, counted, and its delay kept (`late_handoffs`): research, reading the record afterwards, would have used it a second earlier. This cannot be removed, only measured |
+| A second the process missed | every second has a row | every second is still decided, in order, so the rolling windows are whole; the 300 ms safeguard blocks what was decided late |
+| Reconnection | the recorder's own; not part of the handoff | wait 0.5 s doubling to 60 s; give up for good after 30 attempts without a connection that lasted 30 s (about 23 minutes), after which the feed stays unhealthy until an operator restarts the process. Never asked again: a sealed window, a blocked host, an ended authorization, `KT_OFFLINE`, an HTTP 4xx answer (bad key, forbidden, rate limit). A break in Kalshi's numbering ends that connection; health returns with a book snapshot on the next. The hourly ladder's connection is checked the same way by `pump.LadderFeed` |
 
 The whole path (raw messages, strategy process, safeguards, order engine, mock exchange, settlement,
 three-ledger report) is exercised by `kt pilot rehearse` and `tests/test_pipeline.py` on the handoff's
 synthetic scenario: the rule decides 192 orders in the first market, the capped pilot sends 8 before the
 $5 cap ends it, the paper pilot and the mock agree on every one, and the account reconciles.
+
+The connection runner (`strategy_a/pump.py`) is tested in `tests/test_pump.py` on scripted connections and on
+socket pairs inside the test process, never against a host. Driven through it message by message, the
+approved Strategy A gives the same 192 orders and the handoff's own expected ledger for that market, row for
+row, and the stand-in gives the same decisions, orders and fills as direct delivery. What that does not show:
+how real connections behave (keep-alives, bursts, the venues' own disconnect habits), and how often a real
+hand-over is late. Both are for shadow to measure.
 
 ## 7. Readiness by mode
 
@@ -179,5 +190,5 @@ $5 cap ends it, the paper pilot and the mock agree on every one, and the account
 |---|---|
 | Replay / parity | none (offline) |
 | Pilot rehearsal (mock exchange) | none (offline) |
-| BTC shadow | release acknowledgment; a persistent host; Kalshi read key; permission to use the index channel (`KALSHI_SUPPORT_QUESTION.md`); the options input (rights); 7 days of fresh spot minutes; socket adapters proven against the hosts; then the single-use shadow authorization. (Done: limited owner approval, verified parity) |
+| BTC shadow | release acknowledgment; a persistent host; Kalshi read key; permission to use the index channel (`KALSHI_SUPPORT_QUESTION.md`); the options input (rights); 7 days of fresh spot minutes; socket adapters proven against the hosts; the command that runs shadow from market to market (not built: it needs the listing request, the hourly ladder's subscription and the options carrier settled first); then the single-use shadow authorization. (Done: limited owner approval, verified parity, the connection runner on scripted connections) |
 | BTC pilot | all of the above, a separate real-money approval of the model, healthy shadow, Stage A and a reconciled Stage B, verified KXBTC15M fee terms, separate owner arm |

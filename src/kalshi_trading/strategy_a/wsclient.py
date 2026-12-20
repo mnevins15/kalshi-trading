@@ -20,6 +20,16 @@ class WsClosed(ConnectionError):
     pass
 
 
+class WsRefused(WsClosed):
+    """The server answered the opening request with something other than "switching protocols". `status` is the HTTP
+    status it gave (401 and 403: credentials; 429: rate limit), or None when the answer could not be read."""
+
+    def __init__(self, status_line: str):
+        super().__init__(f"handshake refused: {status_line}")
+        parts = status_line.split()
+        self.status = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+
+
 class WsClient:
     def __init__(self, host: str, path: str = "/", *, port: int | None = None, headers: dict | None = None, timeout: float = 10.0, tls: bool | None = None, sock=None):
         if sock is not None:                                   # an already-connected socket (tests)
@@ -43,9 +53,12 @@ class WsClient:
         head = self._until(b"\r\n\r\n").decode("latin-1")
         status = head.split("\r\n")[0]
         accept = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
-        if " 101 " not in status + " " or accept.lower() not in head.lower():
+        if " 101 " not in status + " ":
             self.sock.close()
-            raise WsClosed(f"handshake refused: {status}")
+            raise WsRefused(status)
+        if accept.lower() not in head.lower():
+            self.sock.close()
+            raise WsClosed("handshake refused: the server's accept key is wrong")
         self.open = True
 
     def _fill(self) -> None:
@@ -106,6 +119,13 @@ class WsClient:
                     if kind == 0x1:
                         return b"".join(parts).decode()
                     parts, kind = [], None          # binary messages are not expected: dropped
+
+    def abort(self) -> None:
+        """For another thread: end a `recv` that is waiting. The reading thread then sees the connection end."""
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
     def close(self) -> None:
         if self.open:

@@ -259,11 +259,20 @@ ends the pilot, `STATUS: RECONCILED`, and the paper pilot identical to the mock 
 | ambiguous send | the order stays `UNKNOWN` with its money reserved; never resent; owner resolution only |
 | partial fill | booked at its actual cost; the rest is never chased |
 | the strategy process dies, hangs or answers nonsense | a fault; no decision follows |
+| a source gives up reconnecting, or is refused | feed unhealthy until the process is restarted by you; the pilot ends. A source gives up after 30 attempts in a row without a connection that lasted 30 seconds (waits of 0.5 s doubling to 60 s: about 23 minutes). A refusal is never asked again: a sealed window, a blocked host, an ended authorization, a bad key, a rate limit |
+| the server's clock is stepped more than 250 ms | feed unhealthy; the pilot ends. Decisions live on a timeline fixed when the run began, and a restart takes a new one |
+| the engine itself falls behind | every missed second is still decided, in order, and anything decided more than 300 ms late is blocked and recorded |
 
 **The first seconds of an outage.** The frozen rule drops seconds inside a long hole in the record only
 with hindsight, when the stream resumes. Live, the rule can still decide in the first seconds after a
 stream goes quiet, until the 5-second silence fault ends the pilot: on the synthetic hole records that was
 up to six one-contract orders (`MAPPING.md`, section 5). They are inside the caps like any other order.
+
+**Connections.** Each source has its own thread that connects, reads and reconnects; one other thread hands
+every message to the strategy in the order of its receipt stamp and decides each second 10 ms after it
+ends. The run's report counts the reconnections, the messages handed over too late for their second
+(`late_handoffs`, with the worst delay) and the seconds decided late. This part is tested on scripted
+connections only; it has never been connected to a host.
 
 ## Fault reference
 

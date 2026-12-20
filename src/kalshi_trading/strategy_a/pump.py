@@ -1,0 +1,435 @@
+"""The connections of a live run: who connects, who reconnects, and how each message reaches the strategy.
+
+Nothing here knows a host. A `Reader` is given an `opener` (in practice `live.open_source` with its arguments bound,
+which refuses until the owner has acknowledged the release of the protected window, refuses Deribit and refuses under
+KT_OFFLINE); a `Poller` is given a `fetch`. Tests give both fakes. Nothing in this module is started by a test, CI,
+replay, parity or any startup path, and nothing here can send an order.
+
+Time (handoff STRATEGY.md section 3). Decisions live on the collector's timeline: "the receipt time of a message on
+the recording machine (its monotonic clock plus a per-run offset)". `SteadyClock` is that clock. A message is stamped
+by the thread that read it from its socket, the moment it was read. One thread, the pump, then hands the messages to
+the strategy in stamp order and decides second S only after
+
+  * the timeline has passed S by `grace_ms` (time for a reader to hand over what it stamped just before S), and
+  * every message stamped at or before S has been handed over.
+
+A message that reaches the pump after its second was decided is the one case that cannot be put right: the decision
+is made. It is handed over as received just after that second, counted, and its delay kept (`late_handoffs`).
+Research, reading its record afterwards, would have used it one second earlier.
+
+Seconds are never skipped. If the process was held up, every missed second is still decided, in order, so that the
+rule's rolling windows have every row; the execution safeguards then block whatever was decided too late.
+
+Reconnection (Kalshi Developer Agreement 4.3: retries back off and are bounded). A reader that loses its connection
+waits 0.5 s, 1 s, 2 s ... up to 60 s between attempts and gives up for good after `max_failures` attempts in a row
+without a connection that stayed up; from then on the feed is unhealthy until the process is restarted by its
+operator. A refusal is never retried: a sealed window, a blocked host, an ended authorization, KT_OFFLINE, or an HTTP
+4xx answer to the opening request (bad credentials, forbidden, rate limited).
+"""
+from __future__ import annotations
+
+import heapq
+import json
+import queue
+import threading
+import time
+from collections import deque
+
+from .. import guards
+from ..engine import Health
+from ..exchange import ExchangeError, OfflineError, RateLimited
+from ..feeds import Backoff
+from .wsclient import WsClosed, WsRefused
+
+NS, MS = 1_000_000_000, 1_000_000
+GRACE_MS = 10                    # after a second ends, how long the pump waits for readers to hand over what they stamped before it
+MAX_STEP_MS = 250                # how far the machine's wall clock may move away from the run's timeline
+RECONNECT = Backoff(base_ms=500, cap_ms=60_000)
+MAX_FAILURES = 30                # attempts in a row without a lasting connection before a source gives up (about 25 minutes)
+STABLE_MS = 30_000               # a connection that lasted this long clears the count of failures
+
+
+class SteadyClock:
+    """The run's timeline: the monotonic clock plus the offset to the wall clock read once, when the run begins. It
+    never jumps. `wall_ns` is the machine's wall clock, which can; the two are carried side by side on every
+    message, as the research record carried them."""
+
+    def __init__(self, *, wall_ns=time.time_ns, mono_ns=time.monotonic_ns):
+        self._wall, self._mono = wall_ns, mono_ns
+        self.offset_ns = wall_ns() - mono_ns()
+
+    def now_ns(self) -> int:
+        return self._mono() + self.offset_ns
+
+    def wall_ns(self) -> int:
+        return self._wall()
+
+    def __call__(self) -> int:
+        """Milliseconds on the timeline: the clock the sessions and the safeguards are given."""
+        return self.now_ns() // MS
+
+    def stepped_ms(self) -> int:
+        """How far the wall clock has moved away from the timeline since the run began (a step, not a slew)."""
+        return (self._wall() - self.now_ns()) // MS
+
+
+class _Source(threading.Thread):
+    """One input's own thread. Everything it learns goes to the pump's inbox as
+    (stamp, source index, count, kind, source, connection, payload, wall clock); it touches nothing else."""
+
+    def __init__(self, name: str, index: int, inbox: queue.Queue, clock, *, backoff: Backoff = RECONNECT,
+                 max_failures: int = MAX_FAILURES, wait=None):
+        super().__init__(name=f"kt-feed-{name}", daemon=True)
+        self.source, self.index, self.inbox, self.clock = name, index, inbox, clock
+        self.backoff, self.max_failures = backoff, max_failures
+        self._halt = threading.Event()
+        self._wait = wait or self._halt.wait             # wait(seconds) -> True when asked to stop
+        self._count = 0
+        self.gen = 0                                     # this source's own count of its connections
+
+    def _emit(self, kind: str, payload=None) -> None:
+        self._count += 1
+        self.inbox.put((self.clock.now_ns(), self.index, self._count, kind, self.source, self.gen, payload, self.clock.wall_ns()))
+
+    def run(self) -> None:
+        try:
+            self._loop()
+        except Exception as e:  # noqa: BLE001 - a source must never end without saying so: silence would look like a quiet market
+            self._emit("gave_up", f"the source's thread failed ({type(e).__name__})")
+
+    def stop(self) -> None:
+        self._halt.set()
+
+    def drop(self, gen: int, why: str) -> bool:
+        return False
+
+
+class Reader(_Source):
+    """A WebSocket source: connect, read, and connect again when the connection ends."""
+
+    def __init__(self, name, index, inbox, clock, opener, *, stable_ms: int = STABLE_MS, **kw):
+        super().__init__(name, index, inbox, clock, **kw)
+        self.opener, self.stable_ns = opener, stable_ms * MS
+        self._lock = threading.Lock()
+        self._ws = None
+        self._why = None
+
+    def _loop(self) -> None:
+        failures = 0
+        while not self._halt.is_set():
+            if failures:
+                if failures >= self.max_failures:
+                    self._emit("gave_up", f"{failures} attempts in a row without a lasting connection")
+                    return
+                if self._wait(self.backoff.delay(failures) / 1000):
+                    return
+            try:
+                ws = self.opener()
+            except guards.IsolationError as e:           # sealed window, blocked host, offline, authorization over
+                self._emit("refused", f"{type(e).__name__}: {e}")
+                return
+            except WsRefused as e:
+                if e.status is not None and 400 <= e.status < 500:
+                    self._emit("refused", str(e))        # credentials, forbidden, rate limited: asking again cannot help
+                    return
+                failures += 1
+                self._emit("failed", str(e))
+                continue
+            except (OSError, WsClosed) as e:
+                failures += 1
+                self._emit("failed", type(e).__name__)
+                continue
+            with self._lock:
+                self.gen += 1
+                self._ws, self._why = ws, None
+            up = self.clock.now_ns()
+            self._emit("connected")
+            why = "stopped"
+            try:
+                while not self._halt.is_set():
+                    self._emit("raw", ws.recv())
+            except (OSError, WsClosed) as e:
+                why = self._why or f"{type(e).__name__}: {e}"
+            except ValueError as e:                      # a message that is not text: the connection is not to be trusted
+                why = f"unreadable message ({type(e).__name__})"
+            finally:
+                with self._lock:
+                    self._ws = None
+                try:
+                    ws.close()
+                except OSError:
+                    pass
+            self._emit("closed", why)
+            failures = 0 if self.clock.now_ns() - up >= self.stable_ns else failures + 1
+
+    def _end(self, why: str) -> None:
+        ws = self._ws
+        if ws is not None:
+            self._why = why
+            getattr(ws, "abort", ws.close)()             # wakes the read that is waiting
+
+    def drop(self, gen: int, why: str) -> bool:
+        """End connection number `gen` of this source (if it is still the current one) so that a new one is made."""
+        with self._lock:
+            if self._ws is None or self.gen != gen:
+                return False
+            self._end(why)
+            return True
+
+    def stop(self) -> None:
+        self._halt.set()
+        with self._lock:
+            self._end("stopped")
+
+
+class Poller(_Source):
+    """A source that is asked at a fixed interval. One failure waits at least the interval, then longer; a rate
+    limit or a refusal ends it."""
+
+    def __init__(self, name, index, inbox, clock, fetch, interval_ms: int, **kw):
+        super().__init__(name, index, inbox, clock, **kw)
+        self.fetch, self.interval_ms = fetch, interval_ms
+
+    def _loop(self) -> None:
+        self.gen = 1
+        self._emit("connected")
+        failures = 0
+        while not self._halt.is_set():
+            pause = self.interval_ms
+            try:
+                text = self.fetch()
+            except (guards.IsolationError, OfflineError) as e:
+                self._emit("refused", f"{type(e).__name__}: {e}")
+                return
+            except RateLimited as e:
+                self._emit("refused", f"rate limited: {e}")
+                return
+            except (ExchangeError, OSError) as e:
+                failures += 1
+                self._emit("failed", type(e).__name__)
+                if failures >= self.max_failures:
+                    self._emit("gave_up", f"{failures} failed requests in a row")
+                    return
+                pause = max(pause, self.backoff.delay(failures))
+            else:
+                failures = 0
+                self._emit("raw", text)
+            if self._wait(pause / 1000):
+                return
+
+
+class Pump:
+    """The one thread that owns the strategy's input. `run` is a `MarketRun` (or anything with `on_raw`, `tick` and
+    `hub`): the pump calls nothing else on it."""
+
+    def __init__(self, run, clock, *, grace_ms: int = GRACE_MS, max_step_ms: int = MAX_STEP_MS, lag_ms: int = 300):
+        self.run, self.hub, self.clock = run, run.hub, clock
+        self.grace_ns, self.max_step_ms, self.lag_ms = grace_ms * MS, max_step_ms, lag_ms
+        self.inbox: queue.Queue = queue.Queue()
+        self.sources: dict[str, _Source] = {}
+        self.routes: dict[str, tuple] = {}               # source -> (stream of the hub or None, handler(raw, stamp, connection) or None)
+        self.before_tick: list = []                      # each `second -> None`: slow inputs due at this second (minutes, ladder rows)
+        self.held: list = []                             # a heap by stamp: what has arrived and is not yet due
+        self.conn: dict[tuple[str, int], int] = {}       # (source, its own connection count) -> the hub's connection number
+        self.next_s: int | None = None                   # the next second to decide
+        self.decided_ns: int | None = None               # the boundary of the last decided second
+        self.ended: dict[str, str] = {}                  # sources that stopped for good, and why
+        self.log: deque = deque(maxlen=1000)             # connected / closed / failed / refused / gave_up / dropped
+        self.counts = {"messages": 0, "seconds": 0, "late_seconds": 0, "late_handoffs": 0, "reconnections_asked": 0}
+        self.worst_handoff_ns = 0
+        self._asked: set = set()
+        self.hub.checks.append(self._health)
+
+    # ---- assembly ----------------------------------------------------------------------------------
+    def _add(self, src: _Source, stream, handler) -> _Source:
+        if src.source in self.sources:
+            raise ValueError(f"source {src.source!r} is already attached")
+        self.sources[src.source], self.routes[src.source] = src, (stream, handler)
+        return src
+
+    def add_reader(self, name: str, opener, *, stream: str | None = None, handler=None, **kw) -> Reader:
+        return self._add(Reader(name, len(self.sources), self.inbox, self.clock, opener, **kw), stream, handler)
+
+    def add_poller(self, name: str, fetch, interval_ms: int, *, stream: str | None = None, handler=None, **kw) -> Poller:
+        return self._add(Poller(name, len(self.sources), self.inbox, self.clock, fetch, interval_ms, **kw), stream, handler)
+
+    # ---- health ------------------------------------------------------------------------------------
+    def _health(self, now_ms: int) -> Health:
+        for name, why in self.ended.items():
+            return Health(False, f"{name}: {why}")
+        step = self.clock.stepped_ms()
+        if abs(step) > self.max_step_ms:
+            return Health(False, f"the machine's clock moved {step} ms away from this run's timeline; restart to take a new offset")
+        return Health(True)
+
+    # ---- one pass ----------------------------------------------------------------------------------
+    def _take(self) -> None:
+        """Everything the sources have handed over so far, into stamp order."""
+        while True:
+            try:
+                item = self.inbox.get_nowait()
+            except queue.Empty:
+                return
+            if self.decided_ns is not None and item[0] <= self.decided_ns:
+                if item[3] == "raw":
+                    self.counts["late_handoffs"] += 1
+                    self.worst_handoff_ns = max(self.worst_handoff_ns, self.decided_ns - item[0])
+                item = (self.decided_ns + 1,) + item[1:]
+            heapq.heappush(self.held, item)
+
+    def _route(self, item) -> None:
+        stamp, _, _, kind, name, gen, payload, wall = item
+        stream, handler = self.routes[name]
+        if kind == "raw":
+            number = self.conn.get((name, gen), gen)
+            self.counts["messages"] += 1
+            if stream is not None:
+                self.run.on_raw(stream, payload, stamp, conn=number, wall_ns=wall)
+            if handler is not None:
+                handler(payload, stamp, number)
+            return
+        if kind == "connected":
+            for key in [k for k in self.conn if k[0] == name]:
+                del self.conn[key]
+            self.conn[(name, gen)] = self.hub.connected(stream) if stream is not None else gen
+        elif kind in ("refused", "gave_up"):
+            self.ended[name] = f"{kind.replace('_', ' ')}: {payload}"
+        self.log.append({"ts": stamp // MS, "source": name, "what": kind, "connection": self.conn.get((name, gen)), "detail": payload})
+
+    def round(self) -> int:
+        """Hand over what is due and decide every second that is due. Returns the number of seconds decided."""
+        now = self.clock.now_ns()
+        if self.next_s is None:
+            self.next_s = now // NS + 1
+        self._take()
+        done = 0
+        while self.next_s * NS + self.grace_ns <= now:
+            second, boundary = self.next_s, self.next_s * NS
+            while self.held and self.held[0][0] <= boundary:
+                self._route(heapq.heappop(self.held))
+            for hook in self.before_tick:
+                hook(second)
+            now_ms = self.clock.now_ns() // MS
+            if now_ms - second * 1000 > self.lag_ms:
+                self.counts["late_seconds"] += 1
+            self.run.tick(min(now_ms, second * 1000 + 999))      # a missed second is decided as itself; the session's clock shows it is late
+            self.decided_ns, self.next_s = boundary, second + 1
+            self.counts["seconds"] += 1
+            done += 1
+            self._mend()
+        return done
+
+    def _mend(self) -> None:
+        """A break in Kalshi's numbering means messages were lost: that connection is ended, and the hub stays
+        unhealthy until a book snapshot arrives on the next one."""
+        broken = self.hub.gap_conn
+        if broken is None or broken in self._asked:
+            return
+        for (name, gen), number in list(self.conn.items()):
+            if self.routes[name][0] == "kalshi" and number == broken:
+                self._asked.add(broken)
+                self.counts["reconnections_asked"] += 1
+                asked = self.sources[name].drop(gen, "numbering broke: reconnecting for a fresh snapshot")
+                self.log.append({"ts": self.clock.now_ns() // MS, "source": name, "what": "dropped" if asked else "drop not needed",
+                                 "connection": number, "detail": "numbering broke"})
+
+    def reconnect(self, name: str, connection: int, why: str) -> bool:
+        """For a handler that finds its own source's connection unusable (sources the hub does not follow)."""
+        asked = self.sources[name].drop(connection, why)
+        self.counts["reconnections_asked"] += 1
+        self.log.append({"ts": self.clock.now_ns() // MS, "source": name, "what": "dropped" if asked else "drop not needed",
+                         "connection": connection, "detail": why})
+        return asked
+
+    # ---- running -----------------------------------------------------------------------------------
+    def start(self) -> None:
+        if self.next_s is None:
+            self.next_s = self.clock.now_ns() // NS + 1
+        for src in self.sources.values():
+            src.start()
+
+    def stop(self, timeout: float = 5.0) -> None:
+        for src in self.sources.values():
+            src.stop()
+        for src in self.sources.values():
+            if src.is_alive():
+                src.join(timeout)
+
+    def run_forever(self, halt: threading.Event) -> None:
+        """Until `halt` is set. An error from the run (a refused authorization, a closed market) ends the loop and is
+        raised to the caller after the sources have been stopped."""
+        self.start()
+        try:
+            while not halt.is_set():
+                wait_ns = self.next_s * NS + self.grace_ns - self.clock.now_ns()
+                if wait_ns > 0:
+                    halt.wait(wait_ns / NS)
+                else:
+                    self.round()
+        finally:
+            self.stop()
+
+    def report(self) -> dict:
+        return dict(self.counts, worst_handoff_ms=self.worst_handoff_ns / MS, ended=dict(self.ended), connections=dict(self.hub.conn),
+                    reconnections=dict(self.hub.reconnects), clock_stepped_ms=self.clock.stepped_ms(), numbering_breaks=len(self.hub.gaps),
+                    events=list(self.log)[-50:])
+
+
+# ---- slow inputs made from the streams (the replacements the handoff asks a live system to build) -------------
+def minutes_from(hub, builder):
+    """One-minute spot closes from Coinbase trades (`live.MinuteBuilder`), handed over at the second each minute ends."""
+    def hook(second: int) -> None:
+        rows = builder.finished(second)
+        if rows:
+            hub.on_slow("minutes", second * 1000, rows=rows)
+    return hook
+
+
+def ladder_from(hub, quotes, event_of):
+    """Minute-end quotes of the hourly ladder (`live.HourlyQuotes`), read at each minute's last instant and grouped by
+    hourly event. `event_of(ticker)` gives a strike's event, or None to leave it out."""
+    def hook(second: int) -> None:
+        if second % 60:
+            return
+        quotes.advance(second * NS)
+        by_event: dict = {}
+        for row in quotes.minute_rows(second):
+            event = event_of(row["ticker"])
+            if event is not None:
+                by_event.setdefault(event, []).append(row)
+        for event in sorted(by_event):
+            hub.on_slow("ladder_candles", second * 1000, event=event, rows=by_event[event])
+    return hook
+
+
+class LadderFeed:
+    """The handler of the hourly ladder's own connection. Its books are not the hub's concern, so the numbering of its
+    messages is checked here: after a break nothing more from that connection is believed, what it had built is
+    discarded, and a new connection is asked for. Until the next snapshot those strikes give no quote, and the rule
+    itself then gives no order ("no ladder value: no order")."""
+
+    def __init__(self, pump: Pump, name: str, quotes):
+        self.pump, self.name, self.quotes = pump, name, quotes
+        self.seq: dict[tuple[int, int], int] = {}
+        self.bad: set[int] = set()
+        self.breaks = 0
+
+    def __call__(self, raw: str, stamp: int, conn: int) -> None:
+        if conn in self.bad:
+            return
+        try:
+            d = json.loads(raw)
+        except ValueError:
+            return
+        sid, seq = (d.get("sid"), d.get("seq")) if isinstance(d, dict) else (None, None)
+        if isinstance(sid, int) and isinstance(seq, int):
+            last = self.seq.get((conn, sid))
+            self.seq[(conn, sid)] = seq
+            if last is not None and seq != last + 1:
+                self.breaks += 1
+                self.bad.add(conn)
+                self.quotes.held = [h for h in self.quotes.held if h[1] != conn]
+                self.quotes.reconnected()
+                self.pump.reconnect(self.name, conn, "numbering broke on the hourly ladder: reconnecting for fresh snapshots")
+                return
+        self.quotes.hold(stamp, conn, raw)

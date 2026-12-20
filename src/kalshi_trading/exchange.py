@@ -26,6 +26,10 @@ class RateLimited(Rejected):
     pass
 
 
+class OfflineError(ExchangeError):
+    """KT_OFFLINE=1: the process is not allowed a network. Never a failure to retry."""
+
+
 class AmbiguousSubmit(ExchangeError):
     """Outcome unknown (timeout, disconnect, 5xx). The order may or may not exist."""
 
