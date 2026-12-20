@@ -108,7 +108,7 @@ no order.
 kt status                         # switches, halts, gates, what is armed (nothing)
 sudo kt-server-check              # the read-only check of the whole server
 journalctl -u kt -n 20 --no-pager # the service's last lines (a heartbeat every 30 s)
-sudo kt-emergency-stop            # STOP switch, stop the service, revoke every authorization
+sudo kt-emergency-stop            # STOP switch, stop the service and a shadow run, revoke every authorization
 sudo kt-update main               # move to another branch, tag or commit; the service comes back disarmed
 ```
 
@@ -116,7 +116,8 @@ sudo kt-update main               # move to another branch, tag or commit; the s
 the frozen strategy code are refused there and go through `sudo kt-offline` (step 9), which has no network.
 
 **Emergency stop.** `sudo kt-emergency-stop` sets the STOP switch first (every engine checks it before every
-order), then stops the processes, then revokes every authorization in the ledgers. It sells nothing and
+order), then stops the processes (a read-only shadow run among them, step 10), then revokes every
+authorization in the ledgers and ends the shadow run on record. It sells nothing and
 cancels nothing: every order the engine sends is immediate-or-cancel, so nothing rests on the exchange, and
 positions already held stay until settlement. If the terminal itself is unreachable, **Stop** the instance in
 the Lightsail console; after any start it is disarmed. Coming back is deliberate:
@@ -125,7 +126,10 @@ authorization for whatever you want to run.
 
 **Restarts.** A crash, a hang (no heartbeat for two minutes), a reboot or an update all end the same way:
 the service starts again and its first act is recovery: every outstanding authorization revoked, an armed
-pilot stopped for good, nothing resent, STOP switch left as it was. Budgets never reset.
+pilot stopped for good, a shadow run ended unless its own authorization lets it resume (step 10), nothing
+resent, STOP switch left as it was. Budgets never reset. If recovery cannot read or disarm a file of the
+state folder, the service does not report itself started: it sets the STOP switch, says which file in the
+journal, and tries again every ten seconds. `kt status` names such a file under `unreadable`.
 
 **Snapshots.** Restoring an old snapshot gives the engine an old ledger: orders sent after the snapshot are
 not in it, and money it shows as unspent may be spent. Never arm anything on a restored machine until the
@@ -243,7 +247,86 @@ The strategy is not needed for stages A and B. When you want it on the server:
 The approval covers infrastructure development, offline replay and paper trading. It does not release the
 protected window and does not permit real-money trading of the strategy; those are separate, later records.
 
-## 10. Stop paying
+## 10. The read-only shadow run on the server (later; after the official read; sends no order)
+
+This is the long-running process that reads the BTC inputs. It cannot send an order: its authorization is not
+one the order engine accepts, and it holds the exchange client through a wrapper that only reads. **Nothing in
+this step is possible before the official read of 30 December 2026 has happened and you have recorded that on
+this machine**; a date alone enables nothing. `RUNBOOK.md` section 4 explains the two phases. Only the
+**observe** phase can be armed today: it keeps counts about the inputs and fills the spot-minute record, and
+keeps no decision, no paper order and no profit and loss.
+
+What must already be true on the server: step 7 (the read-only key is installed and
+`read_enabled = true`, because the authorization is bound to that key), and step 9 (the handoff imported,
+your approval recorded here, and `parity` ending in `PASS`).
+
+1. Record the release. This is your statement, made once, on or after 30 December 2026, after the official
+   read. Any other wording, or an earlier date, is refused.
+
+   ```sh
+   kt ack-release --by "YOUR NAME" --statement "I confirm the official December 30 2026 read of the frozen test has occurred and the protected window is closed"
+   ```
+
+2. Remove the STOP switch (nothing starts while it exists; removing it arms nothing), and see what the observe
+   phase still needs. The last line must read `SHADOW (observe phase): ready`.
+
+   ```sh
+   kt resume --confirm REMOVE-STOP
+   kt shadow check --phase observe
+   ```
+
+3. Preview. Put a UTC end time at most 31 days ahead in place of the placeholder, in the form
+   `2027-01-15T00:00`. The preview contacts no host. It reads the key installed on this server, to bind the
+   run to that key, and prints exactly what would be authorized: the sources it will read, the one it never
+   opens (the options source), the window, where the spot history may begin, and an approval phrase.
+
+   ```sh
+   kt shadow preview --phase observe --until PUT-THE-END-TIME-HERE
+   ```
+
+   Two optional additions, both shown in the preview before anything is armed: `--resume-after-restart` lets
+   this one run go on after its process or the server restarts (without it, any restart ends the run and you
+   make a new preview); `--history-from` followed by a UTC time lets the spot-minute history begin earlier
+   than the release, never inside 7 to 29 December 2026.
+
+4. Arm it within five minutes with the run id and the phrase the preview printed, then start the process.
+
+   ```sh
+   kt shadow arm --run-id PUT-THE-RUN-ID-HERE --approve "PUT THE PHRASE FROM THE PREVIEW HERE"
+   sudo systemctl start kt-shadow.service
+   ```
+
+5. Look. All three read files or the journal only.
+
+   ```sh
+   kt shadow status
+   kt shadow report
+   journalctl -u kt-shadow -n 20 --no-pager
+   ```
+
+   `kt shadow status` shows the run, the last status the process wrote (rewritten every minute: which
+   connections are up, which stream is silent, error replies, numbering breaks) and how much of the
+   spot-minute record is on hand. `sudo kt-server-check` shows whether the process is running.
+
+**Stopping it.** `sudo systemctl stop kt-shadow.service` stops the process and leaves the run on record: a
+later `sudo systemctl start kt-shadow.service` is a restart, which goes on only if the preview said
+`--resume-after-restart`. `kt disarm` ends the run for good and sets the STOP switch. `sudo kt-emergency-stop`
+does both and stops everything else. The run also ends by itself when its window is over.
+
+**What is never done for you.** The set-up script installs the unit and neither enables nor starts it.
+`sudo kt-update` refuses while a run is on record unless you add `--even-if-armed`; it and `sudo kt-set-key`
+stop the unit and do not start it again (a run does not go on across a change of code without a restart,
+and never under another key: a changed key needs a new preview). After a reboot
+it starts by itself only if you ran `sudo systemctl enable kt-shadow.service`, and then only a run that may
+resume goes on. A start that is refused (nothing armed, a gate no longer met, a changed key) is not retried;
+a fault is retried up to five times in fifteen minutes.
+
+**Unproven until this first run.** No part of the shadow run has met a real host from the build session: the
+connections, the subscription commands and the two history requests were written from the venues' public
+documentation and exercised on stand-ins. The first observe run is where a wrong assumption shows, in
+`kt shadow status`. The hosts it needs are listed in `PRODUCTION_SETUP.md`.
+
+## 11. Stop paying
 
 Lightsail console: delete the instance, then the static IP (an unattached static IP is billed) and the
 snapshots. Delete the deploy key on GitHub and any API key at Kalshi.
@@ -257,7 +340,8 @@ snapshots. Delete the deploy key on GitHub and any API key at Kalshi.
 | `bootstrap.sh`: users, folders, permissions, hash-locked Python and libraries, configuration, commands | **run for real** (Ubuntu 24.04, as root) | not run |
 | `bootstrap.sh` twice; `kt-update` to a new commit | **run for real**: second run writes nothing | not run |
 | `apt-get`, `ufw`, `sshd`, `systemctl` steps | recorded only (replaced by recorders) | not run |
-| Service units under a running systemd (sandboxing, watchdog, restart, socket activation) | units accepted by `systemd-analyze verify`; **never started** | not run |
+| Service units under a running systemd (sandboxing, watchdog, restart, socket activation), the shadow unit included | units accepted by `systemd-analyze verify`; **never started** | not run |
+| The shadow run's process (`kt shadow run`): begins only an armed run, stops on the STOP switch, a disarm, a signal and the end of its window | **run for real** on stand-in connections (no host was contacted) | not run |
 | Engine service command: recovery first, heartbeat, clean stop, second instance refused | **run for real** as user `kt` | not run |
 | Strategy process as another user, no network, behind a socket; pilot rehearsal through it | **run for real**, with `systemd-socket-activate` and `unshare -n` standing in for the units | not run |
 | Import, approval record, complete parity as user `kt` with no network on the server's Python 3.13.14 | **run for real** (a rehearsal approval record in the container, not yours) | not run |

@@ -13,6 +13,8 @@
   open_source     the only place a BTC data connection could be opened. Refuses until the owner has acknowledged the
                   release of the protected window, refuses Deribit outright, refuses under KT_OFFLINE.
   opener          `open_source` as a call for the thread that owns one source's connections (`pump.Reader`).
+  candle_fetch    the only place the venue's candle history could be asked: one guarded GET per call, for a poller.
+  listing_fetch   the only place a BTC listing could be asked of Kalshi: one guarded, read-only call, for a poller.
 """
 from __future__ import annotations
 
@@ -25,10 +27,11 @@ from decimal import Decimal
 
 from .. import guards
 from ..engine import Health
+from ..exchange import ExchangeError, RateLimited
 from ..feeds import ClockDriftMonitor
 from ..ledger import Ledger, LedgerError
 from ..money import ONE
-from . import sources
+from . import sources, store
 
 NS = 1_000_000_000
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -87,6 +90,114 @@ def opener(name: str, control_path: str, *, tickers=None, headers=None, connect=
     return open_
 
 
+def _released(control_path: str, check=None) -> dict:
+    """The gates every guarded read passes at EVERY call, before anything leaves this machine: not offline, the
+    caller's authorization still open (`check` raises otherwise), and the owner's release acknowledgment on record in
+    the control ledger's file at this moment. Returns the acknowledgment."""
+    if os.environ.get("KT_OFFLINE") == "1":
+        raise SourceBlocked("KT_OFFLINE=1: no data request is made")
+    if check is not None:
+        check()
+    try:
+        control = Ledger(control_path, readonly=True)
+    except LedgerError as e:
+        raise guards.NotReleased(f"BTC modes are sealed: no control ledger to read an acknowledgment from ({e})") from e
+    try:
+        return guards.require_release(control)
+    finally:
+        control.close()
+
+
+def https_get(host: str, path: str, timeout: float) -> tuple[int, bytes]:
+    """One unauthenticated GET: one attempt, no redirect followed, at most 4 MB read."""
+    import http.client
+    conn = http.client.HTTPSConnection(host, timeout=timeout)
+    try:
+        conn.request("GET", path, headers={"Accept": "application/json", "User-Agent": "kt-engine"})
+        resp = conn.getresponse()
+        return resp.status, resp.read(4_000_000)
+    finally:
+        conn.close()
+
+
+def _iso(s: int) -> str:
+    return datetime.fromtimestamp(s, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def candle_fetch(control_path: str, want, *, earliest_s: int, get=https_get, check=None, timeout: float = 10.0):
+    """`fetch()` for the poller of Coinbase's public one-minute candle history (`pump.Poller`). `want()` gives the
+    minutes [a, b) the record lacks (`store.Backfill.request`) or None. The answer is the text
+    `{"asked": [a, b], "candles": [[time, low, high, open, close, volume], ...]}`, or `{}` when nothing was wanted.
+
+    Before any request, at every call: the gates of `_released`; whole minutes, at most `store.Backfill.CHUNK` of
+    them; nothing before `earliest_s` (the owner's choice of where the history may begin); nothing inside the
+    protected window, whatever was asked. A rate limit ends the poller (`RateLimited`), as everywhere in this engine.
+
+    The request asks for the candles from `a` to `b`. Whether the venue counts the candle that begins at `b` is not
+    known to this engine (the handoff does not ship the code that fetched research's candles), so the range is one
+    short of the venue's limit of 300, which is within the limit under either reading, and whoever reads the answer
+    keeps only [a, b). NEVER SENT TO THE HOST by this engine: the request is a reading of the venue's documentation."""
+    spec = sources.SOURCES["coinbase_candles"]
+
+    def fetch() -> str:
+        _released(control_path, check)
+        asked = want()
+        if asked is None:
+            return "{}"
+        a, b = int(asked[0]), int(asked[1])
+        if a % 60 or b % 60 or not 0 < (b - a) // 60 <= store.Backfill.CHUNK:
+            raise SourceBlocked(f"candles: [{a}, {b}) is not a range of 1 to {store.Backfill.CHUNK} whole minutes")
+        if a < earliest_s:
+            raise SourceBlocked("candles: the range begins before the history is allowed to begin")
+        if store.outside_window(a, b) != [(a, b)]:
+            raise SourceBlocked("candles: the range touches the protected window; nothing is asked")
+        status, body = get(spec["host"], f"{spec['path']}?granularity=60&start={_iso(a)}&end={_iso(b)}", timeout)
+        if status == 429:
+            raise RateLimited("candles: rate limited")
+        if status != 200:
+            raise ExchangeError(f"candles: HTTP {status}")
+        try:
+            candles = json.loads(body)
+        except ValueError as e:
+            raise ExchangeError("candles: the answer is not JSON") from e
+        if not isinstance(candles, list):
+            raise ExchangeError("candles: the answer is not a list")
+        return json.dumps({"asked": [a, b], "candles": candles}, separators=(",", ":"))
+    return fetch
+
+
+def listing_fetch(control_path: str, api, query, *, check=None, pages: bool = False):
+    """`fetch()` for a poller of a Kalshi listing (`pump.Poller`): the 15-minute series, or the hourly ladder with
+    `pages=True` (its listing may take several requests and must be whole, `roll.paged`). `api` is a read-only view of
+    the exchange client (`modes.shadow.ReadOnlyApi`); `query()` gives the filters for this moment. The gates of
+    `_released` are passed at every call, and the acknowledgment read there is shown to the client, which refuses a
+    BTC listing without it. A close-time filter that reaches back into the protected window is moved to its end:
+    a market that closed inside it is not asked for."""
+    from . import roll
+    floor_s = guards.PROTECTED_END_MS // 1000
+
+    def fetch() -> str:
+        shown = _Ack(_released(control_path, check))
+        q = dict(query())
+        for k in ("min_close_ts", "max_close_ts"):
+            if q.get(k) is not None and guards.is_protected_ts(int(q[k]) * 1000):
+                q[k] = floor_s
+        if pages:
+            return roll.paged(lambda one: api.markets_text(one, control_ledger=shown), q)
+        return api.markets_text(q, control_ledger=shown)
+    return fetch
+
+
+class _Ack:
+    """The acknowledgment just read from the control ledger's file, in the shape `guards.require_release` reads."""
+
+    def __init__(self, ack: dict):
+        self._raw = json.dumps(ack)
+
+    def get_meta(self, key: str):
+        return self._raw if key == "release_ack" else None
+
+
 class RawHub:
     """Stands where `feeds.Synchronizer` stands for `LiveLoop`: `drain()` and `status(now_ms)`."""
 
@@ -95,9 +206,13 @@ class RawHub:
     # synthetic scenario). UNVERIFIED against the real host: shadow must measure what each stamp means.
     DRIFT_TYPES = ("orderbook_delta", "orderbook_snapshot")
 
-    def __init__(self, *, max_silence_ms: dict | None = None, options_max_age_ms: int = 600_000, drift: ClockDriftMonitor | None = None):
+    def __init__(self, *, max_silence_ms: dict | None = None, options_max_age_ms: int = 600_000, drift: ClockDriftMonitor | None = None,
+                 options_required: bool = True):
         self.max_silence_ms = {"kalshi": 5_000, **(max_silence_ms or {})}
         self.options_max_age_ms = options_max_age_ms
+        # False only for a run that records no decision at all (the observe phase of `modes/series.py`): there the
+        # options input is known to be absent, and saying so every second would hide every other fault of the feed.
+        self.options_required = options_required
         self.drift = drift or ClockDriftMonitor()
         self.queue: list[dict] = []
         self.last: dict[str, int] = {}
@@ -197,7 +312,7 @@ class RawHub:
         if self.error_conn is not None and self.error_conn == self.kalshi_conn:
             e = self.errors[-1]
             return Health(False, f"kalshi: the exchange answered a command with an error (code {e['code']}: {e['msg']})")
-        if self.options_ok_ms is None or now - self.options_ok_ms > self.options_max_age_ms:
+        if self.options_required and (self.options_ok_ms is None or now - self.options_ok_ms > self.options_max_age_ms):
             return Health(False, "options input not current: the model is not allowed to fall back silently to its realized-variance value")
         for check in self.checks:
             h = check(now)

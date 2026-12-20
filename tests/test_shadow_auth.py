@@ -4,6 +4,7 @@ made up."""
 import fcntl
 import json
 import os
+import sqlite3
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -76,7 +77,7 @@ def test_shadow_needs_release_scope_parity_and_every_input_all_at_once(tmp_path)
     w = World(tmp_path / "ok")
     assert shadow.readiness(w.control, w.art, w.feeds) == dict(
         ready=True, blockers=[], inputs=[dict(input=n, carries=shadow.INPUTS[n][0], ready=True, detail="checked in this test") for n in shadow.INPUTS],
-        model_pin=shadow.approved_pin(w.art), approval_scope=list(im.LIMITED_SCOPE), can_send_orders=False)
+        model_pin=shadow.approved_pin(w.art), approval_scope=list(im.LIMITED_SCOPE), can_send_orders=False, phase="paper")
     cases = [(World(tmp_path / "sealed", released=False), "release:"),                       # a date alone enables nothing: it is January 2027 here
              (World(tmp_path / "nopin", scope=None, parity=None), "model: Strategy A artifact not imported and approved"),
              (World(tmp_path / "scope", scope=("infrastructure-development", "offline-replay")), "does not cover paper trading"),
@@ -95,6 +96,56 @@ def test_shadow_needs_release_scope_parity_and_every_input_all_at_once(tmp_path)
     assert "fall back silently" in shadow.INPUTS["options"][1] and "8-28 December 2026 can never be read" in shadow.INPUTS["warmup"][1]
     assert set(shadow.INPUTS) == {"kalshi", "kalshi_rest", "kalshi_hourly", "coinbase", "kraken", "bitstamp", "coinbase_candles", "options", "warmup"}
     assert w.led.armed() == []
+
+
+def test_the_observe_phase_is_authorized_without_ready_inputs_and_for_nothing_but_observation(tmp_path):
+    """Before every input is ready there is nothing to paper-trade, but the inputs can only be checked by receiving
+    them. The observe authorization allows exactly that, after release, and is refused for anything else."""
+    w = World(tmp_path / "ok")
+    none_ready = {}
+    with pytest.raises(shadow.ShadowBlocked, match="input options:"):                         # the paper phase stays blocked
+        w.preview(feed_status=none_ready)
+    r = shadow.readiness(w.control, w.art, none_ready, phase="observe")
+    assert r["ready"] and r["blockers"] == [] and not any(i["ready"] for i in r["inputs"]) and r["phase"] == "observe"
+    for world, why in ((World(tmp_path / "sealed", released=False), "release:"),             # a date alone enables nothing
+                       (World(tmp_path / "nopin", scope=None, parity=None), "model: Strategy A artifact not imported and approved"),
+                       (World(tmp_path / "scope", scope=("offline-replay", "paper-trading")), "does not cover infrastructure development"),
+                       (World(tmp_path / "noparity", parity=None), "parity: replay equivalence"),
+                       (World(tmp_path / "oldwrap", parity="old"), "parity: the wrapper changed")):
+        with pytest.raises(shadow.ShadowBlocked, match=why):
+            world.preview(feed_status=none_ready, phase="observe")
+        assert world.led.armed() == [] and world.control.exposures() == []
+    with pytest.raises(shadow.ShadowBlocked, match="unknown phase"):
+        w.preview(phase="live")
+    ack_s = -(-guards.require_release(w.control)["ts"] // 1000)
+    for inside in (ms(2026, 12, 7) // 1000, ms(2026, 12, 20, 12) // 1000, ms(2026, 12, 29, 23, 59) // 1000):
+        with pytest.raises(guards.IsolationError, match="protected"):                         # the history may never begin inside the window
+            w.preview(feed_status=none_ready, phase="observe", history_from_s=inside)
+    assert w.led.armed() == []
+    p = w.preview(feed_status=none_ready, phase="observe")
+    assert p["phase"] == "observe" and p["can_send_orders"] is False and p["what_it_does"].startswith("OBSERVATION ONLY")
+    assert p["candle_history_from_s"] == ack_s                                               # by default nothing older than the acknowledgment
+    assert p["sources_it_connects_to"] == list(shadow.OBSERVE_SOURCES) and "deribit" not in " ".join(p["sources_it_connects_to"])
+    assert p["sources_it_never_opens"] == ["deribit (options): rights unresolved"]
+    assert set(p["inputs_not_ready"]) == set(shadow.INPUTS)                                   # the owner sees what is not known yet
+    with pytest.raises(shadow.ShadowBlocked, match="does not match"):
+        w.arm(p, feed_status=none_ready, approval=p["approval_phrase"] + "x")
+    permit = w.arm(p, feed_status=none_ready)
+    assert permit.phase == "observe" and permit.CAN_SEND_ORDERS is False and shadow.active(w.led) == permit
+    assert w.led.get_meta("candle_history_from_s") == str(ack_s)
+    assert [e["note"] for e in map(dict, w.control.exposures())] == ["shadow interval (observe phase): observed read-only; exposed; exclude from any future untouched test window"]
+    with pytest.raises(shadow.ShadowBlocked):                                                 # single use
+        w.arm(p, feed_status=none_ready)
+    # an authorization recorded before phases existed is a paper authorization
+    old = {k: v for k, v in json.loads(w.led.get_meta("shadow_run")).items() if k != "phase"}
+    assert shadow.ShadowPermit(**old).phase == "paper"
+    # the owner may let the history begin before the acknowledgment (a date before the window): it is then part of what was approved
+    w2 = World(tmp_path / "earlier")
+    early = ms(2026, 11, 1) // 1000
+    p2 = w2.preview(feed_status=none_ready, phase="observe", history_from_s=early)
+    assert p2["candle_history_from_s"] == early and p2["approval_phrase"] != p["approval_phrase"]
+    w2.arm(p2, feed_status=none_ready)
+    assert w2.led.get_meta("candle_history_from_s") == str(early)
 
 
 def test_the_shadow_window_must_be_short_in_the_future_and_outside_the_protected_days(tmp_path):
@@ -366,6 +417,126 @@ def test_the_service_recovers_first_beats_and_sends_nothing(tmp_path, capsys):
     assert "REFUSED: another service instance holds the lock" in capsys.readouterr().out
 
 
+def _tables(path) -> list[str]:
+    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        return sorted(r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'"))
+    finally:
+        db.close()
+
+
+def test_a_ledger_is_known_by_its_tables_and_one_bad_file_never_hides_or_spares_the_others(tmp_path, capsys, monkeypatch):
+    """The state folder also holds the shadow run's spot-minute record, an SQLite file that is not a ledger. `kt status`,
+    `kt disarm` and the start-up recovery handle every ledger whatever else lies beside it, change nothing in a file
+    that is not one, and say so loudly when a file cannot be read."""
+    from kalshi_trading.strategy_a import store
+    path, cfg = _cfg(tmp_path)
+    state = cfg["state_dir"]
+    cli._db(cfg, "control.db").close()
+    minutes = os.path.join(state, "spot-minutes.db")
+    m = store.MinuteStore(minutes)
+    m.put([[T0_MS // 1000 // 60 * 60, 1.0, 2.0, 1.5, 1.6]], sorted(store.ORIGINS)[0], T0_MS // 1000)
+    m.close()
+    open(os.path.join(state, "empty.db"), "w").close()                                       # an SQLite file with nothing in it yet
+    broken = os.path.join(state, "aaa-broken.db")                                            # sorts before every ledger
+    with open(broken, "w") as fh:
+        fh.write("this is not an SQLite file " * 8)
+
+    def arm_two():
+        for name in ("pilot.db", "zz.db"):                                                   # one before and one after the minute record
+            led = L.Ledger(os.path.join(state, name))
+            led.create_authorization(run_id=f"x-{name}-{len(led.db.execute('SELECT 1 FROM authorizations').fetchall())}", kind="pilot",
+                                     preview_hash="h", account="a", env="prod", expires_ts=4 * 10**12, preview={})
+            led.close()
+
+    def armed_now():
+        return {name: len(v["armed_authorizations"]) for name, v in cli._status(cfg)["ledgers"].items()}
+    arm_two()
+    assert L.is_ledger(os.path.join(state, "pilot.db")) and not L.is_ledger(minutes) and not L.is_ledger(os.path.join(state, "empty.db"))
+    with pytest.raises(L.LedgerError, match="not readable as an SQLite file"):
+        L.is_ledger(broken)
+    st = cli._status(cfg)
+    assert sorted(st["ledgers"]) == ["control.db", "pilot.db", "zz.db"] and armed_now() == {"control.db": 0, "pilot.db": 1, "zz.db": 1}
+    assert st["not_ledgers"] == ["empty.db", "spot-minutes.db"] and list(st["unreadable"]) == ["aaa-broken.db"]
+    assert "not readable as an SQLite file" in st["unreadable"]["aaa-broken.db"]
+    assert cli.main(["--config", path, "status"]) == 0                                       # the command itself: it used to die of the minute record
+    assert json.loads(capsys.readouterr().out)["not_ledgers"] == ["empty.db", "spot-minutes.db"]
+
+    # the owner's disarm: every ledger is disarmed, the others are left exactly as they were, and the unreadable one is named
+    assert cli.main(["--config", path, "disarm"]) == 1
+    out = capsys.readouterr().out
+    assert "pilot.db: revoked 1 outstanding authorization(s)" in out and "zz.db: revoked 1 outstanding authorization(s)" in out
+    assert "spot-minutes.db: not a ledger, left alone" in out and "empty.db: not a ledger, left alone" in out
+    assert "aaa-broken.db: COULD NOT BE READ (not readable as an SQLite file" in out
+    assert "DISARM INCOMPLETE: nothing is known to be revoked in aaa-broken.db. The STOP switch is set" in out
+    assert armed_now() == {"control.db": 0, "pilot.db": 0, "zz.db": 0} and os.path.exists(os.path.join(state, "STOP"))
+    assert _tables(minutes) == ["absent", "minutes", "notes"] and os.path.getsize(os.path.join(state, "empty.db")) == 0
+    assert open(broken).read() == "this is not an SQLite file " * 8
+    m = store.MinuteStore(minutes, readonly=True)
+    assert len(m.load(0)) == 1                                                               # the record itself is as it was
+    m.close()
+
+    # recovery at start: the same, and a start that could not disarm everything is not a start
+    os.remove(os.path.join(state, "STOP"))
+    arm_two()
+    notes = []
+    monkeypatch.setattr(cli, "_sd_notify", notes.append)
+
+    class A:
+        interval = 30
+    assert cli.cmd_service(A(), cfg, sleep=lambda s: None, beats=1) == 1
+    out = capsys.readouterr().out
+    assert out.startswith("RECOVERY INCOMPLETE: nothing is known to be revoked in aaa-broken.db. The STOP switch was set")
+    assert "heartbeat" not in out and "service stopped cleanly" not in out and notes == []   # never reported ready, never beat
+    assert armed_now() == {"control.db": 0, "pilot.db": 0, "zz.db": 0} and os.path.exists(os.path.join(state, "STOP"))
+    assert cli.main(["--config", path, "recover"]) == 1 and "stop switch: SET" in capsys.readouterr().out
+    os.remove(broken)                                                                        # the owner looked at it and took it away
+    assert cli.main(["--config", path, "recover"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("RECOVERY: nothing is armed") and "stop switch: SET" in out        # the switch stays until the owner removes it
+    assert cli.cmd_service(A(), cfg, sleep=lambda s: None, beats=1) == 0 and notes == ["READY=1", "WATCHDOG=1", "STOPPING=1"]
+    beat = [json.loads(x) for x in capsys.readouterr().out.splitlines() if x.startswith("{")][0]
+    assert beat["unreadable"] == [] and beat["armed"] == 0 and beat["stop_switch"] is True
+
+    # a ledger that fails while it is being disarmed (held by another process): the next one is disarmed all the same
+    arm_two()
+    real = L.Ledger.revoke_authorizations
+
+    def held(self):
+        if self.path.endswith("pilot.db"):
+            raise sqlite3.OperationalError("database is locked")
+        return real(self)
+    monkeypatch.setattr(L.Ledger, "revoke_authorizations", held)
+    assert cli.main(["--config", path, "disarm"]) == 1
+    out = capsys.readouterr().out
+    assert "pilot.db: FAILED (OperationalError: database is locked): nothing is known to be revoked in it" in out
+    assert "zz.db: revoked 1 outstanding authorization(s)" in out and "DISARM INCOMPLETE: nothing is known to be revoked in pilot.db." in out
+    assert armed_now() == {"control.db": 0, "pilot.db": 1, "zz.db": 0}
+    monkeypatch.setattr(L.Ledger, "revoke_authorizations", real)
+    assert cli.main(["--config", path, "disarm"]) == 0 and armed_now() == {"control.db": 0, "pilot.db": 0, "zz.db": 0}
+
+
+def test_the_heartbeat_outlives_a_status_that_cannot_be_read(tmp_path, capsys, monkeypatch):
+    """A crash of the service is followed by a restart, and a restart ends every run that may not survive one. A
+    status that could not be read for one beat is no reason for that: it is reported in the beat."""
+    path, cfg = _cfg(tmp_path)
+    real, calls = cli._status, []
+
+    def flaky(c):
+        calls.append(1)
+        if len(calls) == 2:
+            raise sqlite3.OperationalError("database is locked")
+        return real(c)
+    monkeypatch.setattr(cli, "_status", flaky)
+
+    class A:
+        interval = 1
+    assert cli.cmd_service(A(), cfg, sleep=lambda s: None, beats=3) == 0
+    beats = [json.loads(x) for x in capsys.readouterr().out.splitlines() if x.startswith("{")]
+    assert [b["heartbeat"] for b in beats] == [0, 1, 2] and all(b["trading"].startswith("none:") for b in beats)
+    assert "status_error" not in beats[0] and beats[1]["status_error"] == "OperationalError: database is locked" and beats[2]["armed"] == 0
+
+
 def test_the_shadow_and_pilot_commands_refuse_before_anything_connects(tmp_path, capsys, monkeypatch):
     path, cfg = _cfg(tmp_path)
     monkeypatch.setattr(cli, "_connect", lambda *a, **k: pytest.fail("a connection was attempted"))
@@ -378,7 +549,7 @@ def test_the_shadow_and_pilot_commands_refuse_before_anything_connects(tmp_path,
     assert cli.main(base + ["shadow", "status"]) == 0
     assert json.loads(capsys.readouterr().out) == {"can_send_orders": False, "shadow_run": None}
     assert cli.main(base + ["shadow", "check"]) == 1
-    assert "SHADOW: BLOCKED, model unarmed   (shadow can never send an order)" in capsys.readouterr().out
+    assert "SHADOW (paper phase): BLOCKED, model unarmed   (shadow can never send an order)" in capsys.readouterr().out
     assert cli.main(base + ["pilot", "gates"]) == 1
     out = capsys.readouterr().out
     assert "PILOT: BLOCKED, disarmed" in out and "stage B:" in out and "release:" in out

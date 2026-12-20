@@ -10,6 +10,12 @@ Shadow has its own authorization kind and its own permit type, and neither can s
 Arming shadow needs, all at once: the owner's release acknowledgment, an artifact the owner approved for paper
 trading, verified parity for the wrapper as it is on disk now, every input the rule reads reported ready, and the
 exact phrase of a fresh preview. A calendar date enables nothing. There is no fallback input and no substitute model.
+
+The OBSERVE phase is a smaller authorization of the same kind, for the time before every input is ready. It needs
+the release acknowledgment, the owner's approval of the artifact for infrastructure development and verified parity,
+but not ready inputs: finding out whether they are is what it is for. A run armed for it receives the permitted
+sources, fills the spot record and counts what each market's inputs looked like. It records no decision, no paper
+order and no profit or loss (`modes/series.py`), and the model stays unarmed. It never opens the options source.
 """
 from __future__ import annotations
 
@@ -26,11 +32,14 @@ from ..strategy_a import sources
 
 KIND = "shadow"
 SERIES = "KXBTC15M"
+LADDER_SERIES = "KXBTCD"
 USE = "paper-trading"
+PHASES = {"paper": USE, "observe": "infrastructure-development"}       # phase -> what the owner's approval must cover
+OBSERVE_SOURCES = ("kalshi", "kalshi_rest", "kalshi_hourly", "coinbase", "kraken", "bitstamp", "coinbase_candles")
 ARM_WITHIN_MS = 300_000
 MAX_WINDOW_MS = 31 * 24 * 3_600_000
 READS = frozenset({"get_market", "get_order", "find_order_by_client_id", "resting_orders", "get_fills", "get_position",
-                   "get_balance", "get_settlement", "account_identity", "ping_market", "get_limits", "ws_headers"})
+                   "get_balance", "get_settlement", "account_identity", "ping_market", "get_limits", "ws_headers", "markets_text"})
 
 # Every input the rule reads (strategy_a/sources.py) and the history it needs before its first eligible second.
 INPUTS = {
@@ -58,6 +67,7 @@ class ShadowPermit:
     end_ts: int
     model_pin: str
     resume_after_restart: bool = False
+    phase: str = "paper"
 
     CAN_SEND_ORDERS = False
 
@@ -96,8 +106,11 @@ def parity_blocker(artifacts_dir: str, pin: dict | None) -> str | None:
     return None
 
 
-def readiness(control_ledger, artifacts_dir: str, feed_status: dict | None = None) -> dict:
-    """List every blocker. `feed_status` maps an input's name to (ok, detail) from a check of the real source."""
+def readiness(control_ledger, artifacts_dir: str, feed_status: dict | None = None, *, phase: str = "paper") -> dict:
+    """List every blocker. `feed_status` maps an input's name to (ok, detail) from a check of the real source. For
+    the observe phase an input that is not ready is listed but does not block: observing is how it is checked."""
+    if phase not in PHASES:
+        raise ShadowBlocked(f"unknown phase {phase!r}")
     blockers = []
     try:
         guards.require_release(control_ledger)
@@ -107,8 +120,8 @@ def readiness(control_ledger, artifacts_dir: str, feed_status: dict | None = Non
     scope = approval_scope(artifacts_dir)
     if pin is None:
         blockers.append("model: Strategy A artifact not imported and approved")
-    elif USE not in scope:
-        blockers.append(f"model: the owner's approval does not cover paper trading (it covers: {', '.join(scope) or 'nothing'})")
+    elif PHASES[phase] not in scope:
+        blockers.append(f"model: the owner's approval does not cover {PHASES[phase].replace('-', ' ')} (it covers: {', '.join(scope) or 'nothing'})")
     why = parity_blocker(artifacts_dir, pin)
     if why:
         blockers.append(why)
@@ -116,15 +129,15 @@ def readiness(control_ledger, artifacts_dir: str, feed_status: dict | None = Non
     for name, (carries, default) in INPUTS.items():
         ok, detail = (feed_status or {}).get(name, (False, default))
         inputs.append(dict(input=name, carries=carries, ready=bool(ok), detail=detail))
-        if not ok:
+        if not ok and phase == "paper":
             blockers.append(f"input {name}: {detail}")
-    return dict(ready=not blockers, blockers=blockers, inputs=inputs, model_pin=pin, approval_scope=list(scope), can_send_orders=False)
+    return dict(ready=not blockers, blockers=blockers, inputs=inputs, model_pin=pin, approval_scope=list(scope), can_send_orders=False, phase=phase)
 
 
-def require_ready(control_ledger, artifacts_dir: str, feed_status: dict | None = None) -> dict:
-    r = readiness(control_ledger, artifacts_dir, feed_status)
+def require_ready(control_ledger, artifacts_dir: str, feed_status: dict | None = None, *, phase: str = "paper") -> dict:
+    r = readiness(control_ledger, artifacts_dir, feed_status, phase=phase)
     if not r["ready"]:
-        raise ShadowBlocked("shadow mode blocked:\n  - " + "\n  - ".join(r["blockers"]))
+        raise ShadowBlocked(f"shadow mode blocked ({phase} phase):\n  - " + "\n  - ".join(r["blockers"]))
     return r
 
 
@@ -137,9 +150,11 @@ def phrase(run_id: str, preview_hash: str) -> str:
 
 
 def preview(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, env: str, account: str, end_ts: int,
-            feed_status: dict | None = None, resume_after_restart: bool = False) -> dict:
-    """What the owner is asked to authorize. Read-only; creates an unused authorization that expires in five minutes."""
-    r = require_ready(control_ledger, artifacts_dir, feed_status)
+            feed_status: dict | None = None, resume_after_restart: bool = False, phase: str = "paper", history_from_s: int | None = None) -> dict:
+    """What the owner is asked to authorize. Read-only; creates an unused authorization that expires in five minutes.
+    `history_from_s` is where the spot record's candle history may begin (observe phase): never inside the protected
+    window, and by default not before the owner's release acknowledgment."""
+    r = require_ready(control_ledger, artifacts_dir, feed_status, phase=phase)
     now = shadow_ledger.now()
     if not now < end_ts <= now + MAX_WINDOW_MS:
         raise ShadowBlocked("the shadow window must end in the future and within 31 days")
@@ -149,7 +164,7 @@ def preview(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, env:
         raise ShadowBlocked("a shadow run is already authorized on this ledger; end it with `kt disarm` first")
     run_id = "shadow-" + uuid.uuid4().hex[:16]
     pin = r["model_pin"]
-    p = dict(run_id=run_id, kind=KIND, env=env, account=account, series=SERIES, can_send_orders=False,
+    p = dict(run_id=run_id, kind=KIND, env=env, account=account, series=SERIES, can_send_orders=False, phase=phase,
              what_it_does="reads the listed inputs, runs the pinned rule every second and records paper results: the frozen "
                           "one-second simulation and a capped paper pilot on an in-process mock exchange",
              what_it_cannot_do="send, amend or cancel any order; it holds no write permit and the order engine refuses a shadow permit",
@@ -157,6 +172,22 @@ def preview(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, env:
              window_end_ts=int(end_ts), resume_after_restart=bool(resume_after_restart),
              exposure="the observed interval is recorded as exposed for future research; shadow results never feed a registered test",
              expires_ts=now + ARM_WITHIN_MS)
+    if phase == "observe":
+        ack_s = -(-int(guards.require_release(control_ledger)["ts"]) // 1000)
+        first = ack_s if history_from_s is None else int(history_from_s)
+        guards.assert_ts_allowed(first * 1000, "the first minute of the candle history")
+        p.update(what_it_does="OBSERVATION ONLY: connects to the sources listed, fills the spot-minute record and counts what each market's "
+                              "inputs looked like. The model stays unarmed: no decision, paper order or profit and loss is recorded",
+                 sources_it_connects_to=list(OBSERVE_SOURCES), ladder_series=LADDER_SERIES,
+                 kalshi_channels=[*sources.KALSHI_MARKET_CHANNELS, *sources.KALSHI_INDEX_COMMAND["channels"]],
+                 open_question="the index channel (BRTI, through Kalshi's own API) is among the channels read: whether an automated reader may "
+                               "use it has not been asked of Kalshi (the drafted question is docs/KALSHI_SUPPORT_QUESTION.md). Arming this "
+                               "authorization is the owner's decision to read it for observation",
+                 sources_it_never_opens=["deribit (options): rights unresolved"],
+                 inputs_not_ready={i["input"]: i["detail"] for i in r["inputs"] if not i["ready"]},
+                 candle_history_from_s=first,
+                 candle_history_note="minutes before this second are never asked of the venue; minutes of the protected window are never "
+                                     "asked or stored whatever this says")
     h = _hash(p)
     shadow_ledger.create_authorization(run_id=run_id, kind=KIND, preview_hash=h, account=account, env=env,
                                        expires_ts=p["expires_ts"], preview=p)
@@ -172,18 +203,20 @@ def arm(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, run_id: 
     stored = json.loads(row["preview"])
     if approval.strip() != phrase(run_id, row["preview_hash"]) or _hash(stored) != row["preview_hash"]:
         raise ShadowBlocked("approval does not match this exact preview")
-    require_ready(control_ledger, artifacts_dir, feed_status)
+    require_ready(control_ledger, artifacts_dir, feed_status, phase=stored.get("phase", "paper"))
     try:
         shadow_ledger.consume_authorization(run_id=run_id, kind=KIND, preview_hash=row["preview_hash"], account=account, env=env)
     except L.AuthorizationError as e:
         raise ShadowBlocked(str(e)) from e
     now = shadow_ledger.now()
     permit = ShadowPermit(run_id, env, account, stored["series"], now, stored["window_end_ts"], stored["model_pin"],
-                          stored["resume_after_restart"])
+                          stored["resume_after_restart"], stored.get("phase", "paper"))
     shadow_ledger.set_meta("shadow_run", json.dumps(asdict(permit), sort_keys=True))
-    shadow_ledger.journal("shadow_armed", {"run_id": run_id, "end_ts": permit.end_ts})
+    if stored.get("candle_history_from_s") is not None:
+        shadow_ledger.set_meta("candle_history_from_s", int(stored["candle_history_from_s"]))
+    shadow_ledger.journal("shadow_armed", {"run_id": run_id, "end_ts": permit.end_ts, "phase": permit.phase})
     control_ledger.record_exposure(now, permit.end_ts, SERIES,
-                                   "shadow interval: observed read-only; exposed; exclude from any future untouched test window")
+                                   f"shadow interval ({permit.phase} phase): observed read-only; exposed; exclude from any future untouched test window")
     return permit
 
 
@@ -214,5 +247,5 @@ def resume(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, feed_sta
     if not permit.resume_after_restart:
         end(shadow_ledger, "restart (the authorization did not allow resuming)")
         raise ShadowBlocked("the shadow authorization did not allow resuming after a restart; it is ended")
-    require_ready(control_ledger, artifacts_dir, feed_status)
+    require_ready(control_ledger, artifacts_dir, feed_status, phase=permit.phase)
     return permit

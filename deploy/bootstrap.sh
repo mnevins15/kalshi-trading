@@ -254,7 +254,9 @@ configuration() {
 services() {
     step "services: engine (starts disarmed) and the strategy sandbox"
     local name
-    for name in kt.service kt-strategy.socket kt-strategy@.service; do
+    # kt-shadow.service (the read-only shadow run) is installed here and never enabled or started here: the owner
+    # starts it after arming a shadow run.
+    for name in kt.service kt-strategy.socket kt-strategy@.service kt-shadow.service; do
         put 0644 root:root "$SRC/deploy/systemd/$name" "/etc/systemd/system/$name"
     done
     if changed /etc/systemd/system/; then sys systemctl daemon-reload; fi

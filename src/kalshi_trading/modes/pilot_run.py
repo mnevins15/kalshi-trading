@@ -40,10 +40,10 @@ def paper_session(state_dir: str, run_id: str, market: dict, *, clock, fees: Fee
     """The capped PAPER pilot: the real engine, the real caps and the real safety rules on an in-process exchange.
     Reopened after a restart it is stopped, as the live pilot would be."""
     ticker = market["ticker"]
+    rule = fees.for_ticker(ticker)                                 # no fee rule: refused before any file is made
     path = os.path.join(state_dir, f"{run_id}-paper.db")
     reopened = os.path.exists(path)
     ledger = Ledger(path, writer=True, clock=clock)
-    rule = fees.for_ticker(ticker)
     ex = MockExchange(cash=Decimal("1000000"), fee_rate=rule.taker_rate * rule.multiplier, clock=clock, precision=fees.precision)
     ex.add_market(ticker, ticks=ticks, close_ts=market["close_ts"])
     for f in ledger.fills("ticker=?", (ticker,)):                  # a new process: the paper exchange holds what the ledger says

@@ -17,7 +17,7 @@ a real host. Nothing has contacted Kalshi or any BTC feed.
 
 ```
 make install      # clean venv, hash-locked
-make verify       # tests + offline end-to-end replay + simulated demo scenarios
+make verify       # tests + offline end-to-end replay + simulated demo scenarios + both rehearsals (stand-in strategy)
 ```
 
 With the private handoff present (never in git):
@@ -28,11 +28,12 @@ make install-strategy     # separate hash-locked venv for the frozen research co
 kt model-summary          # what the owner reviews before `kt approve-model`
 kt parity                 # reference parity (about 5 minutes); writes artifacts/PARITY_REPORT-*.json
 kt pilot rehearse         # the whole pilot path, Strategy A to the order engine, on the MOCK exchange
+kt shadow rehearse        # the read-only run over a series, market after market, on the handoff's scenario
 ```
 
-`kt pilot rehearse --stand-in` runs the same path with a scripted stand-in when the handoff is not
-there (CI does); it is not Strategy A. The frozen research code is only ever started without a
-network: where that cannot be arranged the command refuses.
+`kt pilot rehearse --stand-in` and `kt shadow rehearse --stand-in` run the same paths with a scripted
+stand-in when the handoff is not there (CI does); it is not Strategy A. The frozen research code is
+only ever started without a network: where that cannot be arranged the command refuses.
 
 Without make: `pip install --require-hashes -r requirements/dev.lock && pip install --no-deps -e . && KT_OFFLINE=1 python -m pytest && kt replay`.
 
@@ -44,7 +45,7 @@ Without make: `pip install --require-hashes -r requirements/dev.lock && pip inst
 | `demo` | Kalshi demo host | demo host (mock funds) | simulated scenarios only; the real demo host is not used (owner decision 2026-12-20) |
 | `prod read-check` (Stage A) | Kalshi production, read-only | nothing (no write permit exists) | implemented, tested on a fake transport only, **disabled** |
 | `prodcheck` (Stage B) | Kalshi production, one unrelated market | one IOC, $5 hard ceiling, owner-approved, needs a passing Stage A | implemented, tested on the mock only, **disabled** |
-| `shadow` | BTC feeds, read-only | nothing: its own authorization (`kt shadow preview` / `arm`) cannot send an order | adapters, loop and authorization built, tested on synthetic input only; sealed until release; options input blocked |
+| `shadow` | BTC feeds, read-only | nothing: its own authorization (`kt shadow preview` / `arm`) cannot send an order | the run from market to market (`kt shadow run`) and its two phases are built and tested on made-up input and fake connections only; sealed until release. Observe phase (inputs only, model unarmed): can be armed after release. Paper phase: blocked, the options input has no permitted source |
 | `pilot` | production KXBTC15M | one market, $5 total | whole path rehearsed on the mock (`kt pilot rehearse`), with restarts, feed faults, partial fills, stale signals and exchange errors injected; the real pilot is blocked |
 
 Mode permissions are enforced in code (`engine.MODE_ENVS`, `WritePermit`), not by flags.
@@ -71,13 +72,17 @@ src/kalshi_trading/
   resolution.py     owner resolution of UNKNOWN orders (evidence + reconciliation)
   sizing.py         sizing interface; only one fixed contract is allowed live
   strategy_a/       Strategy A: isolated worker running the frozen code, live chain wrapper,
-                    hole handling, parity, source adapters, socket client, and the connection
-                    runner (one timeline, second-by-second hand-over, bounded reconnection);
+                    hole handling, parity, source adapters, socket client, the connection
+                    runner (one timeline, second-by-second hand-over, bounded reconnection),
+                    the market roll and subscriptions, the durable spot-minute record;
                     see docs/MAPPING.md
-  modes/            replay, demo, prodread (Stage A), prodcheck (Stage B), shadow, pilot gates,
-                    pilot_core, pilot_run (the pilot path and its rehearsal), standin
-deploy/             server set-up: bootstrap.sh (idempotent), systemd units, operator commands,
-                    configuration template with everything off
+  modes/            replay, demo, prodread (Stage A), prodcheck (Stage B), shadow (the
+                    authorization), series (the read-only run over a series), shadow_run (the
+                    process that holds it), series_rehearsal, pilot gates, pilot_core, pilot_run
+                    (the pilot path and its rehearsal), standin
+deploy/             server set-up: bootstrap.sh (idempotent), systemd units (engine, strategy
+                    sandbox, the read-only shadow run), operator commands, configuration
+                    template with everything off
 fixtures/synthetic/ generated numbers only; no market data
 docs/RUNBOOK.md            operator procedures and copy-ready commands
 docs/MAPPING.md            every input, formula, threshold, replacement and parity result

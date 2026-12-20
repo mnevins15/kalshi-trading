@@ -78,7 +78,7 @@ Owner decision 2026-12-20: production credentials live only on the persistent se
 | Purpose | Hosts | Where | When |
 |---|---|---|---|
 | Stage A and Stage B | `external-api.kalshi.com` and nothing else | the server | when you run them |
-| Stage C | `external-api.kalshi.com`, `external-api-ws.kalshi.com`, `ws-feed.exchange.coinbase.com`, `api.exchange.coinbase.com`, `ws.kraken.com`, `ws.bitstamp.net` (`strategy_a.sources.STAGE_C_HOSTS`) | the server | **only after the release acknowledgment** |
+| The read-only shadow run (`kt shadow run`) and Stage C | `external-api.kalshi.com`, `external-api-ws.kalshi.com`, `ws-feed.exchange.coinbase.com`, `api.exchange.coinbase.com`, `ws.kraken.com`, `ws.bitstamp.net` (`strategy_a.sources.STAGE_C_HOSTS`) | the server | **only after the release acknowledgment**; every one of these connections refuses on its own until it is on record |
 | Blocked | `www.deribit.com` (rights unresolved), every kalshi-research resource, the demo host | | |
 | Cloud sessions (code and docs) | package registries, `docs.kalshi.com`, `kalshi.com` | cloud environment | in place; unchanged |
 

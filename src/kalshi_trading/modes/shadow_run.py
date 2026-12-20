@@ -1,0 +1,193 @@
+"""`kt shadow run`: the one process that holds an armed shadow run. READ-ONLY.
+
+It begins only what the owner armed (`kt shadow preview`, then `kt shadow arm`), for the key, subaccount and
+environment that authorization is bound to, and it begins it once: a later start of the same run is a restart, which
+goes on only if the authorization itself says it may resume. The run has begun when its sources are about to be
+attached; a start that failed before that (the strategy process, the spot record) read nothing and is not the
+beginning. It ends when it is told to (SIGTERM, SIGINT), when the
+STOP switch appears, when `kt disarm` ends the run, or when the authorization's window is over. The exchange client is
+held through `shadow.ReadOnlyApi` and no write permit exists here; nothing in this file can lead to an order.
+
+NEVER RUN AGAINST A HOST by this engine. Tests call `start` with fake transports (`**fakes` goes on to
+`series.live_run`); with KT_OFFLINE=1 every source refuses.
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import signal
+import threading
+
+from .. import guards
+from .. import ledger as L
+from . import series, shadow
+
+WATCH_EVERY_S = 5                           # the STOP switch and the run's record are looked at this often; so is the watchdog fed
+NOT_ARMED = "no shadow run is authorized on this ledger (none armed, or ended, or its window is over): `kt shadow preview`, then `kt shadow arm`"
+
+
+def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: str, repo_root: str | None = None, notify=None,
+          halt: threading.Event | None = None, signals: bool = True, **fakes) -> dict:
+    """Run the armed shadow run until it ends; returns its last status with `ended` saying why. Every refusal is
+    raised (`shadow.ShadowBlocked`, `guards.NotReleased`) before anything connects. `connect_api()` gives the exchange
+    client (it is called only after every gate has passed); `notify` is given systemd's READY, WATCHDOG and STOPPING."""
+    notify = notify or (lambda msg: None)
+    halt = halt or threading.Event()
+    extra = fakes.pop("on_ready", None)
+    lock = open(os.path.join(state_dir, "shadow.lock"), "a+")
+    control = led = None
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise shadow.ShadowBlocked("another shadow process holds the lock: one run, one process") from None
+        if os.path.exists(stop_file):
+            raise shadow.ShadowBlocked("the STOP switch is set: nothing starts while it exists")
+        control_path, shadow_path = os.path.join(state_dir, "control.db"), os.path.join(state_dir, "shadow.db")
+        if not os.path.exists(shadow_path):
+            raise shadow.ShadowBlocked(NOT_ARMED)
+        control = L.Ledger(control_path, readonly=True) if os.path.exists(control_path) else None
+        led = L.Ledger(shadow_path, **({"clock": fakes["clock"]} if fakes.get("clock") is not None else {}))
+        permit = shadow.active(led)
+        if permit is None:
+            raise shadow.ShadowBlocked(NOT_ARMED)
+        restart = led.get_meta("shadow_started") is not None
+        if restart:
+            permit = shadow.resume(control, led, artifacts_dir)  # ends the run for good unless its authorization allows resuming
+        else:
+            shadow.require_ready(control, artifacts_dir, phase=permit.phase)
+        api = connect_api()
+        if (api.env, getattr(api, "account", None)) != (permit.env, permit.account):
+            raise shadow.ShadowBlocked("the authorization is bound to another key, subaccount or environment: after a credential change "
+                                       "shadow needs a new preview and phrase")
+        if control is not None:
+            control.close()
+            control = None
+        why = {"ended": None}
+
+        def on_ready(a):
+            # The run begins HERE, once: everything local is in place (the strategy process, the spot record, the
+            # assembly) and the sources are about to be attached. A start that failed before this point connected
+            # to nothing and read nothing, so it is not the run's one beginning and may be tried again.
+            if not restart:
+                led.set_meta("shadow_started", led.now())
+            led.journal("shadow_process_started", {"run_id": permit.run_id, "phase": permit.phase, "restart": restart})
+
+            def watch(second: int) -> None:                      # in the pump's thread, which is this one
+                if second % WATCH_EVERY_S:
+                    return
+                notify("WATCHDOG=1")
+                now = shadow.active(led)
+                if os.path.exists(stop_file):
+                    why["ended"] = "the STOP switch was set"
+                elif now is None or now.run_id != permit.run_id:
+                    why["ended"] = "the run was ended (`kt disarm`), or its window is over"
+                if why["ended"]:
+                    halt.set()
+            a.run.after.append(watch)
+            notify("READY=1")
+            if extra is not None:
+                extra(a)
+
+        def on_signal(*_):
+            why["ended"] = why["ended"] or "stopped by a signal"
+            halt.set()
+        if signals:
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                try:
+                    signal.signal(sig, on_signal)
+                except ValueError:                               # not the main thread (tests)
+                    pass
+        try:
+            status = series.live_run(permit=permit, control_path=control_path, shadow_ledger=led, artifacts_dir=artifacts_dir, state_dir=state_dir,
+                                     api=shadow.ReadOnlyApi(api), fees=fees, halt=halt, repo_root=repo_root, on_ready=on_ready, **fakes)
+        except shadow.ShadowBlocked:
+            if led.now() < permit.end_ts:                        # refused for another reason: a fault, not the natural end
+                raise
+            why["ended"] = "the authorization's window is over"
+            status = _last_status(state_dir) or {"run_id": permit.run_id, "phase": permit.phase, "can_send_orders": False}
+        finally:
+            notify("STOPPING=1")
+        ended = why["ended"] or "stopped"
+        led.journal("shadow_process_stopped", {"run_id": permit.run_id, "why": ended})
+        return dict(status, ended=ended, restart=restart)
+    except BaseException as e:
+        if led is not None and led.get_meta("shadow_started") is None and not isinstance(e, guards.IsolationError):
+            try:                                                 # a fault before the run began: on record, and the run is still to begin
+                led.journal("shadow_process_failed_before_it_began", {"error": f"{type(e).__name__}: {e}"[:300]})
+            except Exception:  # noqa: BLE001 - the record is a courtesy; the fault itself is what is raised
+                pass
+        raise
+    finally:
+        for x in (control, led):
+            if x is not None:
+                x.close()
+        lock.close()
+
+
+def _last_status(state_dir: str) -> dict | None:
+    path = os.path.join(state_dir, "shadow", "status.json")
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def status(state_dir: str, now_s: int) -> dict:
+    """What is on record, read from files only: the run and its authorization, the last status the process wrote,
+    and how much of the spot record the clock would be given now. No network; nothing is written."""
+    from ..strategy_a import store
+    out: dict = {"shadow_run": None, "can_send_orders": False}
+    path = os.path.join(state_dir, "shadow.db")
+    if os.path.exists(path):
+        led = L.Ledger(path, readonly=True)
+        try:
+            run, raw = shadow.active(led), led.get_meta("shadow_run")
+            out["shadow_run"] = run and dict(run_id=run.run_id, phase=run.phase, env=run.env, end_ts=run.end_ts, resume_after_restart=run.resume_after_restart)
+            out["last_run_on_record"] = json.loads(raw)["run_id"] if raw else None
+            out["ended"] = led.get_meta("shadow_ended")
+            out["a_process_has_begun_it"] = led.get_meta("shadow_started") is not None
+        finally:
+            led.close()
+    last = _last_status(state_dir)
+    if last is not None:
+        out["last_status_written"] = {k: last.get(k) for k in ("run_id", "phase", "at_s", "stopped", "counts", "feed", "markets_running", "markets_left_unreported",
+                                                                "strategy_process", "contract_check", "paper", "what_this_is") if k in last}
+        p = last.get("pump") or {}
+        out["last_status_written"]["connections"] = {k: p.get(k) for k in ("connections", "reconnections", "ended", "late_seconds", "late_handoffs",
+                                                                          "numbering_breaks", "worst_handoff_ms") if k in p}
+        out["last_status_written"]["age_s"] = now_s - int(last["at_s"]) if last.get("at_s") is not None else None
+    minutes = os.path.join(state_dir, "spot-minutes.db")
+    if os.path.exists(minutes):
+        st = store.MinuteStore(minutes, readonly=True)
+        try:
+            out["spot_record"] = st.coverage(now_s)
+        finally:
+            st.close()
+    return out
+
+
+def report(state_dir: str, run_id: str | None = None, *, markets: bool = False) -> dict:
+    """The markets a shadow run reported (`<state>/shadow/<run id>.markets.jsonl`), summed. Files only."""
+    folder = os.path.join(state_dir, "shadow")
+    if run_id is None:
+        path = os.path.join(state_dir, "shadow.db")
+        if os.path.exists(path):
+            led = L.Ledger(path, readonly=True)
+            try:
+                raw = led.get_meta("shadow_run")
+            finally:
+                led.close()
+            run_id = json.loads(raw)["run_id"] if raw else None
+    on_disk = sorted(f[:-len(".markets.jsonl")] for f in (os.listdir(folder) if os.path.isdir(folder) else []) if f.endswith(".markets.jsonl"))
+    if run_id is None:
+        return {"markets": 0, "note": "no shadow run is on record", "runs_with_reports_on_disk": on_disk, "can_send_orders": False}
+    if not all(c.isalnum() or c in "-_" for c in run_id):
+        raise ValueError("a run id is letters, digits, '-' and '_'")
+    rows = series.read_markets(os.path.join(folder, f"{run_id}.markets.jsonl"))
+    out = dict(series.summarize(rows), run_id=run_id, runs_with_reports_on_disk=on_disk, can_send_orders=False)
+    if markets:
+        out["each_market"] = rows
+    return out

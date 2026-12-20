@@ -105,6 +105,25 @@ no fallback to the two-source or plain-value variants.
   The protected window can never be filled in, so a 63-day history with no hole exists from 3 March 2027
   at the earliest. Before that the seasonal profile rests on fewer days than research's.
 
+## The observe phase: how the open points above get measured
+
+After the release acknowledgment, and not before, the read-only shadow run can be armed in its **observe**
+phase (`RUNBOOK.md` section 4, `SERVER_SETUP.md` step 10). It reads items 1 to 5 and never opens item 6. It
+keeps counts only: no decision, no paper order, no profit and loss. What it settles is what this file could
+not:
+
+* whether your key receives the index values at all, and whether a value arrives for every second of the
+  strike and settlement windows (the listed strike and settlement value are compared with the ones computed
+  from the received seconds, market by market);
+* whether each host accepts the subscription and history requests as written from its documentation;
+* how the minutes built from the trade stream compare with the venue's candle history;
+* how long the strategy process takes at each minute boundary on the server.
+
+Two things about it are yours to decide, and the preview states both before anything is armed. The run reads
+the index channel of item 3 while the permission question is still open: the preview names the channel and
+says the question has not been sent. And the candle history begins at the release acknowledgment unless you
+give `--history-from` an earlier time; it can never begin, or be filled in, inside the protected window.
+
 ## What blocks arming, in order
 
 1. Release acknowledgment (owner, after the 30 December read). Nothing below can even be measured before it.

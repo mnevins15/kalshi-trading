@@ -114,6 +114,8 @@ echo "== services =="
 check "engine service is enabled at boot" systemctl is-enabled kt.service
 check "engine service is running" systemctl is-active kt.service
 check "strategy socket is listening" systemctl is-active kt-strategy.socket
+shadow=$(systemctl is-active kt-shadow.service 2>/dev/null)
+if [ "$shadow" = active ]; then pass "shadow run (read-only) is running: kt shadow status"; else warn "shadow run (read-only) is not running (${shadow:-unknown}); it starts only when you start it, after arming one"; fi
 check "journal is kept across reboots" test -d /var/log/journal
 beat=$(journalctl -u kt.service -o cat -n 40 --no-pager 2>/dev/null | grep '"heartbeat"' | tail -1)
 [ -n "$beat" ] && pass "last heartbeat: ${beat:0:200}" || warn "no heartbeat in the journal yet (the first comes within 30 s of a start)"
@@ -125,7 +127,9 @@ st = json.load(sys.stdin)
 armed = sum(len(v["armed_authorizations"]) + bool(v["pilot_armed"] and not v["pilot_stopped"]) for v in st["ledgers"].values())
 unresolved = sum(v["unresolved"] for v in st["ledgers"].values())
 halted = sorted(k for k, v in st["ledgers"].items() if v["halted"])
-rows = [("PASS" if armed == 0 else "WARN", f"armed authorizations or pilots: {armed}"),
+bad = sorted(st["unreadable"])
+rows = [("PASS" if not bad else "FAIL", f"files in the state folder that could not be read: {bad or None}"),
+        ("PASS" if armed == 0 else "WARN", f"armed authorizations or pilots: {armed}"),
         ("PASS" if unresolved == 0 else "FAIL", f"unresolved orders: {unresolved}"),
         ("PASS" if not halted else "WARN", f"halted ledgers: {halted or None}"),
         ("PASS" if st["stop_switch"] else "WARN", "STOP switch is " + ("set: no order can be sent" if st["stop_switch"] else "NOT set")),

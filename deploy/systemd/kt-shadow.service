@@ -1,0 +1,83 @@
+# The READ-ONLY shadow run. Installed by deploy/bootstrap.sh as /etc/systemd/system/kt-shadow.service and NEVER
+# enabled or started by it. The owner starts it, after `kt shadow preview` and `kt shadow arm`, with
+#     sudo systemctl start kt-shadow
+#
+# `kt shadow run` begins only an armed run, for the key its authorization is bound to. It holds the exchange client
+# read-only: there is no write permit in this process and the order engine refuses a shadow permit. It ends by itself
+# when the authorization's window is over, when the STOP switch is set, or when `kt disarm` ends the run
+# (sudo kt-emergency-stop does both and stops this unit).
+#
+# Restarting. A refusal (nothing armed, a gate no longer met, a changed key, a run that may not resume) is exit 2
+# and is NOT retried. A fault (exit 3, a crash, a hang of 120 s) is restarted, and the new process goes on only if
+# the owner's authorization said the run may resume after a restart; otherwise the run is over and that start is a
+# refusal. After a reboot the unit starts on its own only if the owner enabled it (sudo systemctl enable kt-shadow).
+#
+# Logs:  journalctl -u kt-shadow -f        Status:  kt shadow status        Report:  kt shadow report
+[Unit]
+Description=Kalshi shadow run (read-only; cannot send an order)
+Documentation=file:/opt/kalshi-trading/docs/RUNBOOK.md
+# After the engine service: its start-up recovery ends every run that may not survive a restart before this looks.
+After=network-online.target time-sync.target kt.service kt-strategy.socket
+Wants=network-online.target kt-strategy.socket
+AssertPathIsDirectory=/var/lib/kt/state
+AssertPathIsReadWrite=/var/lib/kt/state
+AssertPathExists=/var/lib/kt/state/.kt-state
+StartLimitIntervalSec=900
+StartLimitBurst=5
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=kt
+Group=kt
+UMask=0077
+WorkingDirectory=/var/lib/kt
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+# The read-only API key, when the owner has installed it with `sudo kt-set-key`.
+EnvironmentFile=-/etc/kt/env
+ExecStart=/opt/kalshi-trading/.venv/bin/kt --config /etc/kt/local.toml shadow run
+
+WatchdogSec=120
+Restart=on-failure
+RestartPreventExitStatus=2
+RestartSec=30
+TimeoutStartSec=300
+TimeoutStopSec=60
+KillSignal=SIGTERM
+KillMode=control-group
+
+# Logging: the journal (persistent; see journald-kt.conf). Nothing secret is ever printed.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=kt-shadow
+
+# Storage: the run may write under the state folder (its record, the spot minutes, paper ledgers) and nothing else.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/kt/state
+ProtectHome=yes
+PrivateTmp=yes
+
+# No privileges, now or later.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

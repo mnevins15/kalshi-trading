@@ -272,17 +272,18 @@ def test_the_newest_gap_is_asked_for_first_one_request_at_a_time(tmp_path):
     now = M + 30
     assert f.request() is None
     f.plan(now)
-    assert f.request() == (M - 300 * 60, M)                              # the last 300 minutes that have ended
+    C = store.Backfill.CHUNK                                             # one short of the venue's 300: fits whether or not the range's end is counted
+    assert C == 299 and f.request() == (M - C * 60, M)                   # the newest minutes that have ended
     f.plan(now + 1)
-    assert f.request() == (M - 300 * 60, M)                              # nothing more is asked while that is out
-    answer(f, M - 300 * 60, M, at_s=now + 2)
-    assert f.request() is None and len(s.load(0)) == 300 and f.counts["minutes_stored"] == 300
+    assert f.request() == (M - C * 60, M)                                # nothing more is asked while that is out
+    answer(f, M - C * 60, M, at_s=now + 2, extra=[[M, 89_995.0, 90_005.0, 89_999.0, 90_000.0, 1.5]])   # the venue counted the end too
+    assert f.request() is None and len(s.load(0)) == C and f.counts["minutes_stored"] == C               # the candle at the end is not kept
     kind, recv_ms, payload = hub.slow[-1]
-    assert kind == "minutes" and recv_ms == (now + 2) * 1000 and [r[0] for r in payload["rows"]] == list(range(M - 300 * 60, M, 60))
-    assert payload["rows"][0] == [M - 300 * 60, 89_995.0, 90_005.0, 89_999.0, 90_000.0]
+    assert kind == "minutes" and recv_ms == (now + 2) * 1000 and [r[0] for r in payload["rows"]] == list(range(M - C * 60, M, 60))
+    assert payload["rows"][0] == [M - C * 60, 89_995.0, 90_005.0, 89_999.0, 90_000.0]
     f.plan(now + 3)
-    assert f.request() == (M - 600 * 60, M - 300 * 60)
-    answer(f, M - 600 * 60, M - 300 * 60, at_s=now + 4)
+    assert f.request() == (M - 2 * C * 60, M - C * 60)
+    answer(f, M - 2 * C * 60, M - C * 60, at_s=now + 4)
     for _ in range(2):
         f.plan(now + 5)
         a, b = f.request()

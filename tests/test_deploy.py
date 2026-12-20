@@ -21,7 +21,7 @@ from kalshi_trading import cli
 REPO = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
 DEPLOY = os.path.join(REPO, "deploy")
 SCRIPTS = ["bootstrap.sh", "bin/kt", "bin/kt-offline", "bin/kt-emergency-stop", "bin/kt-update", "bin/kt-set-key", "bin/kt-server-check", "bin/kt-scan-keys"]
-UNITS = ["kt.service", "kt-strategy.socket", "kt-strategy@.service"]
+UNITS = ["kt.service", "kt-strategy.socket", "kt-strategy@.service", "kt-shadow.service"]
 
 
 def unit(name: str) -> dict:
@@ -133,9 +133,11 @@ def test_what_bootstrap_would_run_on_a_server_arms_nothing_and_contacts_no_excha
     assert "make -C /opt/kalshi-trading install install-live PY=/opt/kt-python/cpython-3.13.14-linux-x86_64-gnu/bin/python3.13" in text
     assert "make -C /opt/kalshi-trading install-strategy" in text
     # nothing that arms, trades, releases, or talks to an exchange or a data source
-    for forbidden in ("kalshi.com", "ack-release", "prodcheck", "prod read-check", "approve-model", "pilot", "shadow arm", "resume", "clear-halt",
-                      "coinbase", "kraken", "bitstamp", "deribit", "cfbenchmarks", "curl ", "wget ", "ufw default deny outgoing", "KALSHI_"):
+    for forbidden in ("kalshi.com", "ack-release", "prodcheck", "prod read-check", "approve-model", "pilot", "shadow arm", "shadow run", "shadow preview",
+                      "resume", "clear-halt", "coinbase", "kraken", "bitstamp", "deribit", "cfbenchmarks", "curl ", "wget ", "ufw default deny outgoing", "KALSHI_"):
         assert forbidden not in text, forbidden
+    # the shadow unit's file is put in place, and that is all: no command enables, starts or otherwise names it
+    assert [c for c in cmds if "shadow" in c] == ["chown root:root /etc/systemd/system/kt-shadow.service"]
     # outgoing filtering is opt-in, and then DHCP, DNS and time stay open
     strict = "\n".join(bootstrap(tmp_path / "strict", "--restrict-outbound"))
     for needed in ("ufw default deny outgoing", "ufw allow out 53", "ufw allow out 67:68/udp", "ufw allow out 123/udp", "ufw allow out 443/tcp", "ufw allow out 22/tcp"):
@@ -168,6 +170,41 @@ def test_the_engine_service_starts_disarmed_restarts_itself_and_may_write_only_i
     import inspect
     body = inspect.getsource(cli.cmd_service)
     assert body.index("cmd_recover(a, cfg)") < body.index('_sd_notify("READY=1")')
+
+
+def test_the_shadow_unit_runs_the_read_only_command_is_never_started_for_the_owner_and_never_retries_a_refusal(capsys, tmp_path):
+    u = unit("kt-shadow.service")
+    svc, engine = u["Service"], unit("kt.service")["Service"]
+    words = svc["ExecStart"][0].split()
+    assert words == ["/opt/kalshi-trading/.venv/bin/kt", "--config", "/etc/kt/local.toml", "shadow", "run"]
+    with pytest.raises(SystemExit) as e:                                    # the command line exists exactly as written
+        cli.main(words[3:] + ["--help"])
+    assert e.value.code == 0 and "usage: kt shadow run" in capsys.readouterr().out
+    # a refusal is exit 2 and is not retried; a fault is restarted, where the resume rule of the authorization decides
+    assert svc["Restart"] == ["on-failure"] and svc["RestartPreventExitStatus"] == ["2"] and int(u["Unit"]["StartLimitBurst"][0]) <= 5
+    import inspect
+    from kalshi_trading.modes import shadow_run
+    body = inspect.getsource(cli.cmd_shadow)
+    assert "return 3" in body and "except (guards.IsolationError, PermitError)" in body
+    # the watchdog is fed from the loop that decides seconds, many times within its limit
+    assert svc["Type"] == ["notify"] and int(svc["WatchdogSec"][0]) >= 20 * shadow_run.WATCH_EVERY_S
+    run = inspect.getsource(shadow_run.start)
+    assert 'notify("WATCHDOG=1")' in run and 'notify("READY=1")' in run
+    assert run.index("shadow.require_ready(") < run.index("api = connect_api()") < run.index("series.live_run(")    # every gate, then the client, then the run
+    # the same confinement as the engine service: its own user, the state folder and nothing else, no privilege
+    for key in ("User", "Group", "UMask", "EnvironmentFile", "ReadWritePaths", "ProtectSystem", "NoNewPrivileges", "CapabilityBoundingSet",
+                "RestrictAddressFamilies", "SystemCallFilter", "PrivateTmp", "ProtectHome", "StandardOutput"):
+        assert svc[key] == engine[key], key
+    assert not any("KALSHI" in v for v in svc.get("Environment", []))
+    assert "kt.service" in u["Unit"]["After"][0].split()                     # the engine's start-up recovery runs first
+    # installed by the bootstrap, and neither enabled nor started by it or by anything else here
+    cmds = bootstrap(tmp_path / "root")
+    assert os.path.exists(tmp_path / "root/etc/systemd/system/kt-shadow.service")
+    assert [c for c in cmds if "shadow" in c] == ["chown root:root /etc/systemd/system/kt-shadow.service"]          # its file's owner, nothing else
+    for name in ("kt-emergency-stop", "kt-update", "kt-set-key"):           # what touches the unit only ever stops it
+        code = open(os.path.join(DEPLOY, "bin", name)).read()
+        uses = [line.strip() for line in code.splitlines() if "kt-shadow" in line and not line.lstrip().startswith("#")]
+        assert uses and all("systemctl stop kt-shadow.service" in x or "is-active kt-shadow.service" in x for x in uses), (name, uses)
 
 
 def test_the_strategy_unit_has_no_network_no_credentials_and_runs_the_approved_folder_only():
@@ -231,11 +268,62 @@ def test_the_pinned_github_host_key_has_the_fingerprint_the_setup_guide_tells_th
 def test_the_emergency_stop_sets_the_switch_before_anything_else_and_sells_nothing():
     text = open(os.path.join(DEPLOY, "bin", "kt-emergency-stop")).read()
     code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
-    order = [code.index("/STOP'"), code.index("systemctl stop kt.service"), code.index(" disarm")]
+    order = [code.index("/STOP'"), code.index("systemctl stop kt-shadow.service"), code.index("systemctl stop kt.service"), code.index(" disarm")]
     assert order == sorted(order)                                           # the switch, then the processes, then the durable revoke
     assert "set -e" not in code                                             # a failing step never prevents the next one
     for forbidden in ("prodcheck", "execute", "cancel", "sell", "resume", "clear-halt", "rm -"):
         assert forbidden not in code.replace("sells nothing", "").replace("Nothing was sold or cancelled", "").replace("kt resume --confirm REMOVE-STOP", ""), forbidden
+
+
+def _status_programs(script: str) -> list[str]:
+    """The Python a server script feeds `kt status` into: the single-quoted argument of its `python -I -c`."""
+    text = open(os.path.join(DEPLOY, "bin", script)).read()
+    return [p for p in re.findall(r"-I -c '\n(.*?)'", text, flags=re.S) if "json.load(sys.stdin)" in p]
+
+
+def test_the_server_scripts_read_the_status_the_engine_really_prints(tmp_path, capsys):
+    """kt-emergency-stop, kt-update and kt-server-check each feed `kt status` into a few lines of Python. Those lines
+    are run here on the engine's real output: a quiet state folder that also holds a shadow run's spot-minute record,
+    then something armed, then a file that cannot be read."""
+    import sys
+
+    from kalshi_trading import ledger as L
+    from kalshi_trading.strategy_a import store
+    state = tmp_path / "state"
+    state.mkdir()
+    conf = tmp_path / "c.toml"
+    conf.write_text(f'state_dir = "{state}"\nartifacts_dir = "{tmp_path}/artifacts"\n')
+    programs = {name: _status_programs(name) for name in ("kt-emergency-stop", "kt-update", "kt-server-check")}
+    assert {name: len(found) for name, found in programs.items()} == {"kt-emergency-stop": 1, "kt-update": 1, "kt-server-check": 1}
+
+    def fed(name) -> tuple[int, str]:
+        assert cli.main(["--config", str(conf), "status"]) == 0
+        run = subprocess.run([sys.executable, "-I", "-c", programs[name][0]], input=capsys.readouterr().out, capture_output=True, text=True)
+        assert run.stderr == "", run.stderr
+        return run.returncode, run.stdout
+    L.Ledger(str(state / "control.db")).close()
+    store.MinuteStore(str(state / "spot-minutes.db")).close()
+    assert fed("kt-update") == (0, "0\n")                                    # nothing armed: an update may go ahead
+    assert fed("kt-emergency-stop") == (0, "  armed authorizations  0\n  unresolved orders     0\n")
+    code, out = fed("kt-server-check")
+    assert code == 0 and "PASS  files in the state folder that could not be read: None" in out and "PASS  armed authorizations or pilots: 0" in out
+    assert "WARN  STOP switch is NOT set" in out and "PASS  release acknowledged: False" in out
+    # something armed: a pilot authorization, and a shadow run
+    led = L.Ledger(str(state / "pilot.db"))
+    led.create_authorization(run_id="x", kind="pilot", preview_hash="h", account="a", env="prod", expires_ts=4 * 10**12, preview={})
+    led.close()
+    led = L.Ledger(str(state / "shadow.db"))
+    led.set_meta("shadow_run", '{"run_id": "s", "env": "prod", "account": "a", "series": "KXBTC15M", "start_ts": 0, "end_ts": 4000000000000, "model_pin": "m"}')
+    led.close()
+    assert fed("kt-update") == (0, "2\n")                                    # refused unless the owner insists
+    assert fed("kt-emergency-stop")[1].startswith("  armed authorizations  1\n")
+    assert "WARN  armed authorizations or pilots: 1" in fed("kt-server-check")[1]
+    # a file that cannot be read: nobody knows what it holds, so nothing counts as quiet
+    (state / "junk.db").write_text("not an SQLite file " * 10)
+    assert fed("kt-update") == (0, "3\n")
+    assert "  unreadable files      junk.db   <- nothing is known about them" in fed("kt-emergency-stop")[1]
+    code, out = fed("kt-server-check")
+    assert code == 1 and "FAIL  files in the state folder that could not be read: ['junk.db']" in out
 
 
 def test_the_key_scan_finds_a_private_key_and_does_not_cry_wolf(tmp_path):
@@ -306,10 +394,11 @@ def test_a_cannot_check_of_the_server_check_passes_only_when_the_test_really_ran
 
 @pytest.mark.skipif(not shutil.which("systemd-analyze"), reason="systemd-analyze is not installed here")
 def test_systemd_accepts_the_unit_files(tmp_path):
-    """systemd's own verifier on the three units. It only reads them: nothing is started here."""
+    """systemd's own verifier on the units. It only reads them: nothing is started here."""
     for name in UNITS:
         shutil.copy(os.path.join(DEPLOY, "systemd", name), tmp_path / name)
-    run = subprocess.run(["systemd-analyze", "verify", str(tmp_path / "kt.service"), str(tmp_path / "kt-strategy.socket"), str(tmp_path / "kt-strategy@x.service")],
+    run = subprocess.run(["systemd-analyze", "verify", str(tmp_path / "kt.service"), str(tmp_path / "kt-strategy.socket"), str(tmp_path / "kt-strategy@x.service"),
+                          str(tmp_path / "kt-shadow.service")],
                          capture_output=True, text=True, env=dict(os.environ, SYSTEMD_UNIT_PATH=f"{tmp_path}:"))
     complaints = [line for line in (run.stderr + run.stdout).splitlines() if line.strip()
                   and "is not executable: No such file or directory" not in line]       # the server's own paths do not exist here

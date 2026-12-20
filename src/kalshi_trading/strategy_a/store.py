@@ -209,7 +209,8 @@ class Backfill:
     `plan` and `on_answer` run in the pump's thread; `request` is all the poller's thread reads. The newest gap is
     filled first: the short windows come back before the week does."""
 
-    CHUNK = 300                      # candles one request may return (Coinbase Exchange)
+    CHUNK = 299                      # minutes asked at once: the venue returns at most 300 candles, and whether it counts the
+                                     # candle at the range's end is not known here (`live.candle_fetch`); 299 fits either way
     SETTLE_S = 5                     # a minute is asked for this long after it ended, not before
     ABSENT_AFTER_S = 300             # not in the history this long after it ended: the venue has no candle for it
     AGAIN_S = 15                     # a minute asked for and not answered is not asked for again sooner

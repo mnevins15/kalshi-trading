@@ -19,13 +19,17 @@ install-strategy:   ## the separate, hash-locked environment the private Strateg
 parity:             ## offline: live wrapper against the handoff's synthetic scenario (needs the imported handoff)
 	KT_OFFLINE=1 $(VENV)/bin/kt parity
 
-verify:             ## offline tests + offline end-to-end replay + the pilot path on the mock exchange (stand-in strategy)
+verify:             ## offline tests + offline end-to-end replay + the pilot path and the read-only series run (stand-in strategy)
 	KT_OFFLINE=1 $(VENV)/bin/python -m pytest
 	KT_OFFLINE=1 $(VENV)/bin/kt replay --simulate-actual
 	KT_OFFLINE=1 $(VENV)/bin/kt demo scenarios
 	KT_OFFLINE=1 $(VENV)/bin/kt pilot rehearse --stand-in
+	KT_OFFLINE=1 $(VENV)/bin/kt shadow rehearse --stand-in
+	KT_OFFLINE=1 $(VENV)/bin/kt shadow rehearse --stand-in --phase observe
 
-rehearse:           ## offline: the whole pilot path with Strategy A itself on the mock exchange (needs the imported handoff)
+rehearse:           ## offline: the pilot path and the read-only series run with Strategy A itself (needs the imported handoff)
 	KT_OFFLINE=1 $(VENV)/bin/kt pilot rehearse
+	KT_OFFLINE=1 $(VENV)/bin/kt shadow rehearse
+	KT_OFFLINE=1 $(VENV)/bin/kt shadow rehearse --phase observe
 
 .PHONY: install install-live install-strategy parity verify rehearse

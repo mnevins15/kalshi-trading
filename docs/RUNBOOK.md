@@ -17,9 +17,18 @@ kt --config $CFG resume --confirm REMOVE-STOP   # removes STOP only; arms nothin
 ```
 
 `stop`/`disarm` do not need the writer lock, so they work while another process is running.
-`disarm` also stops an armed pilot for good and ends a shadow run.
+`disarm` also stops an armed pilot for good and ends a shadow run; a running `kt shadow run` notices within
+five seconds and stops (so does it when only the STOP switch is set).
 A halt is durable: it survives restarts and is cleared only by
 `kt clear-halt --db <ledger> --by <name>`, which refuses while any intent is unresolved.
+
+These commands look at every `*.db` file of the state folder and know a ledger by its tables, not its name.
+The shadow run's spot-minute record (`spot-minutes.db`) lies in the same folder: `status` lists it under
+`not_ledgers`, `disarm` prints `not a ledger, left alone`, and nothing is ever written into it by looking.
+Every ledger is handled on its own, so one that fails never keeps the next from being disarmed. A file that
+cannot be read, or a ledger that could not be disarmed, is named (`unreadable` in `status`; `COULD NOT BE READ`
+or `FAILED` from `disarm`), and `disarm` then ends with `DISARM INCOMPLETE` and exit 1: the STOP switch is
+set by then, run it again and look at the file before anything is armed.
 
 ### Restarts and the service
 
@@ -31,10 +40,17 @@ kt --config $CFG service     # recovery, a single-instance lock, then a heartbea
 **A restart is a fault, by design.** Recovery revokes every unused authorization, stops an armed pilot for
 good (`pilot_stopped = restart`; it is never re-armed and its budget never resets), ends a shadow run unless
 its own authorization said it may resume, resends nothing, and leaves halts and the STOP switch exactly as
-they were. An order that was in flight when the process died is found by reading the exchange
+they were. (The shadow run has a process of its own, `kt shadow run`; section 4 says when a restarted one
+goes on.) An order that was in flight when the process died is found by reading the exchange
 (`ACKED`/`FILLED`) or stays `UNKNOWN` with its money reserved; it is never sent again. On the server the
 service is restarted by systemd after a crash, a hang (no heartbeat for two minutes) or a reboot, and always
 through this recovery. The service of this build reads no feed and sends no order.
+
+If recovery cannot read or disarm a file of the state folder it prints `RECOVERY INCOMPLETE`, **sets the STOP
+switch** and fails: the service does not report itself started on a state it could not disarm, and systemd
+tries again every ten seconds. The switch stays until you remove it. A status that cannot be read for one
+heartbeat is a different matter: the beat says `status_error` and the service goes on, because a restart
+would end runs for nothing.
 
 ### UNKNOWN orders (never resent)
 
@@ -64,6 +80,8 @@ kt --config $CFG rebind --db state/<ledger>.db --env <demo|prod> --by "<name>" -
 Rebinding is refused while anything is unresolved and across environments, revokes every outstanding
 authorization, and keeps all spent budget. The exchange-confirmed user id seen on earlier orders stays
 pinned: if the new key belongs to a different exchange account, the engine halts.
+A shadow run is bound the same way and has no rebind: under another key `kt shadow run` refuses, and shadow
+needs a new preview and phrase. On the server `sudo kt-set-key` stops the shadow unit for that reason.
 
 ### Fees: expected vs reserved (offline)
 
@@ -81,7 +99,8 @@ make install
 make verify
 ```
 
-Or individually: `KT_OFFLINE=1 python -m pytest`, `kt replay --simulate-actual`, `kt demo scenarios`.
+Or individually: `KT_OFFLINE=1 python -m pytest`, `kt replay --simulate-actual`, `kt demo scenarios`,
+`kt pilot rehearse --stand-in`, `kt shadow rehearse --stand-in` (both phases).
 The replay report must end `STATUS: RECONCILED`. It always prints `BTC PARITY: NOT VERIFIED`
 because the synthetic adapter is not Strategy A.
 
@@ -137,31 +156,103 @@ is refused by the client's write gate. Exchange integration is tested on product
 
 ```
 kt --config $CFG ack-release --by "<owner>" --statement "I confirm the official December 30 2026 read of the frozen test has occurred and the protected window is closed"
-kt --config $CFG shadow check
+kt --config $CFG shadow check                    # the paper phase: every blocker
+kt --config $CFG shadow check --phase observe    # the observe phase: every blocker
 ```
 
-`ack-release` is refused before 2026-12-30 and with any other wording. After it, `shadow check`
-lists the remaining blockers (import, parity, each feed adapter). Warm-up starts from fresh
-post-release data; a full rolling window on day one is not assumed. December 8-28 data never
-enters this repo, before or after release.
+`ack-release` is refused before 2026-12-30 and with any other wording. A calendar date enables
+nothing. December 8-28 data never enters this repo, before or after release: no listing dated
+inside the protected window is used, no candle of it is asked for or stored, and no clock inside
+it is decided on.
 
-Shadow has its own authorization, and it cannot send an order:
+Shadow is one long read-only run over the KXBTC15M series, market after market, in one of two
+phases. Each phase has its own authorization, and neither can send an order.
+
+| | observe | paper |
+|---|---|---|
+| What it is for | proving the inputs against their hosts and filling the spot-minute record | the three-ledger measurement on paper |
+| Needs | release acknowledgment; model approved for infrastructure development; verified parity | the same with approval for paper trading, and every input reported ready |
+| Connects to | Kalshi (the 15-minute books and trades, the index channel, the hourly ladder, the two listings); Coinbase, Kraken and Bitstamp trades; Coinbase one-minute candle history | the same, and an options source once one is permitted |
+| Never opens | the options source (rights unresolved) | |
+| Keeps for each market | counts about its inputs: seconds with a book, an index, a value, a ladder value, flow; seconds the feed was unhealthy; the listed strike and settlement value against the ones computed from the index | those counts, the rule's decisions, the frozen one-second simulation of them, and a capped paper pilot on an in-process exchange |
+| Never keeps | a side, a limit, an order count, a fill or a profit and loss: the model is unarmed | |
+| Today | can be armed after the release acknowledgment | cannot be armed: the options input has no permitted source, and there is no fallback |
 
 ```
-kt --config $CFG shadow preview --until 2027-01-15T00:00 [--resume-after-restart]   # refused until every gate is met
+kt --config $CFG shadow preview --until 2027-01-15T00:00 --phase observe [--history-from 2026-12-30T00:00] [--resume-after-restart]
 kt --config $CFG shadow arm --run-id <RUN_ID> --approve "<PHRASE FROM PREVIEW>"      # single use, within 5 minutes
-kt --config $CFG shadow status
+kt --config $CFG shadow run                      # the process that holds the run (on the server: sudo systemctl start kt-shadow)
+kt --config $CFG shadow status                   # files only: the run, the last status it wrote, the spot record's coverage
+kt --config $CFG shadow report [--markets]       # files only: the markets the run reported, summed by UTC day
 ```
 
-The preview needs, all at once: the release acknowledgment, a model approved for paper trading,
-verified parity for the wrapper as it is on disk, and every input reported ready. The window is at
-most 31 days, in the future and outside the protected days. What it grants is a `ShadowPermit`:
-the order engine and the Kalshi client accept only a `WritePermit`, "shadow" is not a mode the
-engine knows, and a shadow run reaches the exchange only through a read-only facade. Its ledgers
-are paper: the rule's decisions, the frozen one-second simulation and a capped paper pilot on an
-in-process exchange. A restart ends a shadow run unless that authorization was previewed with
-`--resume-after-restart`; `disarm` always ends it. In this build both commands refuse: no input has
-been proven against its host and the options input is blocked.
+The preview shows exactly what would be authorized: the phase, the sources it connects to, the one
+it never opens, the window (at most 31 days, in the future, outside the protected days), whether
+the run may resume after a restart, and where the candle history may begin. It needs
+`[production] read_enabled = true` and the production key, because the authorization is bound to
+that key, subaccount and environment. What it grants is a `ShadowPermit`: the order engine and
+the Kalshi client accept only a `WritePermit`, "shadow" is not a mode the engine knows, and the
+run holds the exchange client through a facade that passes reads on and refuses everything else.
+
+`shadow run` begins only an armed run, and begins it once.
+
+- It refuses, before anything connects, when nothing is armed, the STOP switch is set, a gate is
+  no longer met (the wrapper changed, the approval was withdrawn), another shadow process holds
+  the lock, or the key is not the one the authorization is bound to. After a credential change
+  shadow needs a new preview and phrase.
+- A later start of the same run is a restart. It goes on only if that authorization was previewed
+  with `--resume-after-restart`; otherwise the run is ended and a new preview is needed. The run has
+  begun once its sources are about to be attached: a start that failed before that (the strategy
+  process did not come up, the spot record could not be opened) connected to nothing, is journaled
+  as `shadow_process_failed_before_it_began`, and leaves the same authorization to be started.
+- It ends by itself when the window is over, when the STOP switch appears, or when `kt disarm`
+  ends the run (it looks every five seconds). `SIGTERM` stops it cleanly; the last status is
+  written on the way out.
+- Exit 0 is a clean end, 2 a refusal, 3 a fault of the run. The server's unit never retries a
+  refusal and restarts after a fault, where the rule above decides.
+
+On disk, under the state folder: `shadow/status.json` (rewritten each minute),
+`shadow/<run id>.markets.jsonl` (one line per market, written when the market's result is known or
+fifteen minutes after its close without one), `spot-minutes.db` (the one-minute spot record, kept
+across processes) and, in the paper phase, one paper ledger per market under `shadow/paper/`.
+
+**The spot record and warm-up.** A new start is never assumed to be warm. The record is filled from
+the Coinbase trade stream (only minutes this process received whole) and from the venue's public
+candle history (299 minutes a request, the newest gap first; every stream-built minute is later
+checked against it). By default the history begins at the release acknowledgment;
+`--history-from` lets it begin earlier, never inside the protected window, and the preview shows
+the second it would begin at. The frozen clock needs 10,081 consecutive minutes (seven days)
+before the rule has its first value, and its seasonal profile reads 63 whole days: with a history
+that begins on 30 December 2026 the rule's inputs are as research had them from 3 March 2027.
+`shadow status` shows how much of that is on hand. The micro-pilot's own minimum (seven days, or
+the full 63) is an owner decision that is still open.
+
+**Each paper market is its own micro-pilot replica**: the live caps ($5 a market), one contract a
+second, nothing carried to the next market. A paper pilot stops for good at its market's first
+fault; the frozen ledger of the same market is still computed, so cap effects stay separate from
+faults. A market without a verified fee rule or a listed price grid gets no paper pilot and the
+report says why.
+
+**Limits of this build, stated plainly.** No part of this has met a host: the sockets, the
+subscription commands, the listing and candle requests are written from public documentation and
+exercised on fakes. The first observe run is where they are proven, and `shadow status` is where a
+wrong assumption shows (a stream that never speaks, an error reply, a numbering break). A market
+that was running when a process stopped is not reported by the next process. With a full spot
+record the strategy process takes about a quarter of a second at the first second of each minute,
+close to the 300 ms decision-lag safeguard; the observe run measures it on the server.
+
+### Rehearsal (offline, made-up input)
+
+```
+kt --config $CFG shadow rehearse                         # the approved Strategy A on its handoff's synthetic scenario
+kt --config $CFG shadow rehearse --phase observe
+kt --config $CFG shadow rehearse --stand-in              # no private handoff needed; NOT Strategy A
+```
+
+The whole run over a series, through the connection runner, with one strategy process for every
+market. With the approved model the outcome is compared with the handoff's own expected output,
+decision for decision and order for order (both markets: 900 of 900 seconds, 192 and 134 orders).
+The exchange's subscription answers in a rehearsal are made up from its documentation.
 
 ## 5. Stage A: read-only production check, then the Stage B preview (both read-only)
 

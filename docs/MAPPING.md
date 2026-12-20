@@ -111,7 +111,7 @@ back: **63 whole days**. Research had every minute of those days from the venue'
 What the engine does:
 
 * **The record is the venue's candle history.** `store.Backfill` asks Coinbase's public candle history for
-  every minute not held, newest gap first, one request at a time, 300 minutes a request, and writes the
+  every minute not held, newest gap first, one request at a time, 299 minutes a request, and writes the
   answers to `store.MinuteStore` (sqlite). A minute the history does not have is asked again after 5, 10,
   20 … minutes (at most 6 hours apart) for 8 days, because one missing minute costs the 7-day mean a week.
 * **The minute just ended comes from trades.** The history lags, so `live.MinuteBuilder` builds the last
@@ -256,6 +256,14 @@ row, and the stand-in gives the same decisions, orders and fills as direct deliv
 how real connections behave (keep-alives, bursts, the venues' own disconnect habits), and how often a real
 hand-over is late. Both are for shadow to measure.
 
+The run over the whole series (`modes/series.py`: one hub, one strategy process, a market begun when the
+listing first shows it and reported when the listing gives its result) is tested in `tests/test_series.py` and
+by `kt shadow rehearse`. Through it the approved Strategy A decides both markets of the handoff's scenario as
+the handoff's own expected output has them: 900 of 900 seconds in each, 192 and 134 orders, every order's
+fill, cost, fee, arrival and flag as in the handoff's primary ledger, 94.7382 in total (synthetic numbers, not
+a market result). The same run on the real sources (`series.live_run`, started by `kt shadow run`) attaches
+each source behind its guard; tests drive it on fake transports, and it has never met a host.
+
 Kalshi's WebSocket documentation was read on 2026-12-20 (`KALSHI_API_NOTES.md`). It changed five things in this
 build: a read now waits 30 seconds, not 10 (the exchange pings only after 10 quiet seconds); a subscription with
 no market is refused before connecting; the price format is stated in every book subscription; an error message
@@ -268,5 +276,6 @@ trade and index messages are the documented ones.
 |---|---|
 | Replay / parity | none (offline) |
 | Pilot rehearsal (mock exchange) | none (offline) |
-| BTC shadow | release acknowledgment; a persistent host; Kalshi read key; permission to use the index channel (`KALSHI_SUPPORT_QUESTION.md`); the options input (rights); spot history (section 4a: 7 unbroken days before S3 exists); socket adapters and the candle request proven against the hosts; the command that runs shadow from market to market (not built yet); then the single-use shadow authorization. (Done: limited owner approval, verified parity, the connection runner, the market roll and the hourly ladder's subscriptions on scripted connections, the spot-minute record) |
-| BTC pilot | all of the above, a separate real-money approval of the model, healthy shadow, Stage A and a reconciled Stage B, verified KXBTC15M fee terms, separate owner arm |
+| BTC shadow, observe phase | release acknowledgment; a persistent host; the Kalshi read key with `production.read_enabled`; then the single-use observe authorization. It runs with these still open, and shows each in its status instead of assuming it: the socket adapters, the subscription commands, the listing and candle requests against their hosts; permission to use the index channel (`KALSHI_SUPPORT_QUESTION.md`; the preview names the channel). (Done, on scripted or fake connections: limited owner approval, verified parity, the connection runner, the market roll, the hourly ladder's subscriptions, the spot-minute record, the run from market to market and `kt shadow run`) |
+| BTC shadow, paper phase | the observe phase's findings; the options input (rights; no poller is built, and there is no fallback); spot history (section 4a: 7 unbroken days before S3 exists); a verified KXBTC15M fee row (a market without one gets no paper pilot); then the single-use paper authorization |
+| BTC pilot | all of the above, the pilot's live assembly (the series run with one owner-approved market and the real order engine: not built yet; its path is rehearsed on the mock exchange), a separate real-money approval of the model, healthy shadow, Stage A and a reconciled Stage B, verified KXBTC15M fee terms, separate owner arm |

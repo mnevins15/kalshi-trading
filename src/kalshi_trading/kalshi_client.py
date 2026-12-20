@@ -30,7 +30,7 @@ import urllib.parse
 from datetime import datetime
 from decimal import Decimal
 
-from . import CODE_ROOT
+from . import CODE_ROOT, guards
 from .engine import PermitError, WritePermit
 from .exchange import (AmbiguousSubmit, ExchangeError, Fill, MarketInfo, OfflineError, OrderAck, OrderRequest, OrderState,
                        RateLimited, Rejected)
@@ -43,6 +43,8 @@ ORDERS_PATH = API_PREFIX + "/portfolio/events/orders"       # the only write pat
 WS_PATH = "/trade-api/ws/v2"                                # market data; read only
 SCHEMA_CHECKED_ON = "2026-12-20 (docs read; no host round-trip yet)"
 STAGE_A_MAX_AGE_MS = 24 * 3600 * 1000
+# The documented filters of `GET /markets` that a listing request here may carry.
+LISTING_KEYS = frozenset({"series_ticker", "event_ticker", "tickers", "status", "limit", "cursor", "min_close_ts", "max_close_ts"})
 # Documented Create Order V2 request schema, restricted to what this engine is allowed to send.
 ORDER_BODY_SCHEMA = {
     "ticker": lambda v: isinstance(v, str) and len(v) >= 1,
@@ -248,6 +250,35 @@ class KalshiClient:
         if status != 200:
             raise ExchangeError(f"read {path} returned HTTP {status}")
         return json.loads(data, parse_float=Decimal)
+
+    def markets_text(self, query: dict, *, control_ledger=None) -> str:
+        """One page of `GET /markets` exactly as the exchange sent it: the frozen strategy code and `strategy_a.roll`
+        each read the text themselves. A read; no permit is involved. Three refusals come before anything is sent:
+        a listing that names no series, event or ticker (no scan of the exchange); a ticker dated inside the
+        protected window, or a close-time filter inside it; and a listing of anything crypto-related unless the
+        owner's release acknowledgment is shown WITH THIS CALL (such a listing is BTC market data)."""
+        unknown = sorted(set(query) - LISTING_KEYS)
+        if unknown:
+            raise PermitError(f"listing filter not allowed: {unknown}")
+        named = [t for k in ("series_ticker", "event_ticker", "tickers") if query.get(k) for t in str(query[k]).split(",")]
+        if not named:
+            raise PermitError("a listing must name a series, an event or tickers")
+        for t in named:
+            guards.assert_ticker_allowed(t)
+        for k in ("min_close_ts", "max_close_ts"):
+            if query.get(k) is not None:
+                guards.assert_ts_allowed(int(query[k]) * 1000, f"listing filter {k}")
+        if any(guards.is_crypto_ticker(t) for t in named):
+            guards.require_release(control_ledger)           # raises NotReleased while the window is sealed
+        try:
+            status, data = self._call("GET", API_PREFIX + "/markets", query)
+        except (OSError, http.client.HTTPException) as e:
+            raise ExchangeError(f"read failed: {type(e).__name__}") from e
+        if status == 429:
+            raise RateLimited("rate limited on read")
+        if status != 200:
+            raise ExchangeError(f"read /markets returned HTTP {status}")
+        return data.decode("utf-8")
 
     # ---- the single write ------------------------------------------------------
     def create_order(self, req: OrderRequest) -> OrderAck:

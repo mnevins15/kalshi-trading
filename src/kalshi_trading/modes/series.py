@@ -1,0 +1,781 @@
+"""A READ-ONLY run over a whole series, market after market: one timeline, one hub, one strategy process.
+
+Shadow only. Nothing here holds a write permit, an order engine for a real exchange, or a way to get one; the only
+"exchange" is the in-process paper mock of `pilot_run.paper_session`.
+
+Two phases, each needing its own authorization (`modes/shadow.py`):
+
+  observe   the inputs, and nothing else. Every stream is received, the spot record is filled, the strategy process is
+            fed and prices every second, and what is kept of each market is COUNTS about its inputs: was there a
+            book, an index, a value, a ladder value, flow; was the feed healthy; did the strike and the settlement
+            value the exchange listed equal the ones computed from the index (the frozen `contract_check`). No side,
+            no limit, no order count and no profit or loss is recorded: the model is unarmed, and while an input is
+            missing (the options input is) its numbers are not the registered rule's.
+  paper     the three-ledger measurement, market by market: the rule's decisions, the frozen one-second simulation of
+            them (run in a second strategy process so that the one pricing seconds is never held up) and a capped
+            paper pilot. Each market is its own micro-pilot with the live caps; nothing is carried from one market
+            to the next, and a market's paper pilot stops for good at its first fault.
+
+A market begins when the listing first shows it and ends when the listing gives its result (or fifteen minutes after
+its close without one: then it is reported unsettled, never guessed). A market first listed after its open is
+reported as not seen from its open and the rule's own safeguard blocks its signals.
+
+`assemble` attaches the sources to the connection runner; `live_run` is that assembly on the real sources, and it has
+never met a host. `modes/series_rehearsal.py` plays the whole of this from a scenario, offline.
+"""
+from __future__ import annotations
+
+import json
+import os
+import queue
+import re
+import threading
+from collections import deque
+from decimal import Decimal
+
+from .. import guards, measure
+from ..engine import Health
+from ..fees import FeeScheduleMissing
+from ..money import TickTable
+from ..strategy_a import live, pump, roll, sources, store
+from . import pilot_run, shadow
+
+NS, MS = 1_000_000_000, 1_000_000
+PHASES = ("observe", "paper")
+RESULT_WAIT_S = roll.LISTED_BACK_S          # the listing shows a closed market for this long: a result not seen by then is not coming
+AFTER_CLOSE_S = 2                           # seconds after the close before a market is settled: the last paper arrival is at close - 1
+STATUS_EVERY_S = 60
+TICKERS = re.compile(r'"(?:ticker|event_ticker)"\s*:\s*"([^"]+)"')
+class SeriesFault(RuntimeError):
+    """The strategy process failed: nothing more can be decided or measured by this process."""
+
+
+OBSERVE_NOTE = ("OBSERVATION ONLY: counts about the inputs. The model is unarmed; no side, limit, order count or profit and loss is "
+                "recorded, and nothing here may be read as a strategy result.")
+
+
+def protected_names(raw: str) -> list[str]:
+    """Tickers in a listing answer that are dated inside the protected window. One is enough for the whole answer
+    to go unused: nothing about such a market reaches the strategy process, the subscriptions or any record."""
+    return sorted({t for t in TICKERS.findall(raw) if guards.ticker_in_protected_window(t)})
+
+
+# ----------------------------------------------------------------------------------- the frozen simulation, off the clock
+class _Holds:
+    def __init__(self, worker):
+        self.worker = worker
+
+
+class InlineSim:
+    """The frozen one-second simulation of a finished market, done at once by the caller: rehearsals and tests."""
+
+    def __init__(self, worker):
+        self.strategy, self.out = _Holds(worker), []
+
+    def submit(self, key, record, market, orders) -> None:
+        try:
+            self.out.append((key, pilot_run.frozen_simulation(self.strategy, record, market, orders)))
+        except Exception as e:  # noqa: BLE001 - the measurement must not take the run down
+            self.out.append((key, e))
+
+    def done(self) -> list:
+        out, self.out = self.out, []
+        return out
+
+    def close(self) -> None:
+        pass
+
+
+class SimThread(threading.Thread):
+    """The same, in a thread of its own with a strategy process of its own: a market's whole recorded stream goes
+    through the frozen fill code, which can take seconds, and the process that prices seconds must not wait for it."""
+
+    def __init__(self, worker):
+        super().__init__(name="kt-frozen-sim", daemon=True)
+        self.strategy, self.jobs, self.results = _Holds(worker), queue.Queue(), queue.Queue()
+
+    def submit(self, key, record, market, orders) -> None:
+        self.jobs.put((key, record, market, orders))
+
+    def run(self) -> None:
+        while True:
+            job = self.jobs.get()
+            if job is None:
+                return
+            key, record, market, orders = job
+            try:
+                out = pilot_run.frozen_simulation(self.strategy, record, market, orders)
+            except Exception as e:  # noqa: BLE001
+                out = e
+            self.results.put((key, out))
+
+    def done(self) -> list:
+        out = []
+        while True:
+            try:
+                out.append(self.results.get_nowait())
+            except queue.Empty:
+                return out
+
+    def close(self) -> None:
+        self.jobs.put(None)
+        if self.is_alive():
+            self.join(30)
+        getattr(self.strategy.worker, "close", lambda: None)()
+
+
+# ----------------------------------------------------------------------------------- one market, observed
+class Watch:
+    """What one market's inputs looked like, second by second, as counts."""
+
+    def __init__(self, market: dict):
+        self.market = market
+        self.c = {"seconds": 0, "seconds_with_a_row": 0, "eligible_seconds": 0, "seconds_with_a_book_mid": 0, "seconds_with_a_value": 0,
+                  "seconds_the_value_fell_back_to_realized_variance": 0, "seconds_with_a_ladder_value": 0, "seconds_with_flow": 0,
+                  "seconds_the_feed_was_unhealthy": 0}
+        self.value_blockers: dict = {}
+        self.unhealthy: dict = {}
+        self.strike_sources: dict = {}
+        self.seen_from_open = None
+        self.reconnections = 0
+        self.hole = False
+
+    def on_second(self, row: dict | None, health) -> None:
+        c = self.c
+        c["seconds"] += 1
+        if not health.ok:
+            c["seconds_the_feed_was_unhealthy"] += 1
+            if len(self.unhealthy) < 20 or health.reason in self.unhealthy:
+                self.unhealthy[health.reason] = self.unhealthy.get(health.reason, 0) + 1
+        if row is None:
+            return
+        c["seconds_with_a_row"] += 1
+        c["eligible_seconds"] += bool(row.get("eligible"))
+        c["seconds_with_a_book_mid"] += row.get("mid") is not None
+        c["seconds_with_a_value"] += row.get("S3") is not None
+        c["seconds_the_value_fell_back_to_realized_variance"] += row.get("S3") is not None and bool(row.get("S3_took_the_realized_value"))
+        c["seconds_with_a_ladder_value"] += row.get("ladder_value") is not None
+        c["seconds_with_flow"] += row.get("flow_30") is not None
+        if row.get("value_blocker"):
+            self.value_blockers[row["value_blocker"]] = self.value_blockers.get(row["value_blocker"], 0) + 1
+        src = str(row.get("strike_source"))
+        self.strike_sources[src] = self.strike_sources.get(src, 0) + 1
+        if self.seen_from_open is None:
+            self.seen_from_open = row.get("seen_from_open")
+        self.reconnections = max(self.reconnections, int(row.get("kalshi_reconnections") or 0))
+        self.hole = self.hole or bool(row.get("kalshi_hole_in_market"))
+
+    def report(self) -> dict:
+        return dict(self.c, seen_from_open=self.seen_from_open, strike_taken_from=self.strike_sources, why_no_value=self.value_blockers,
+                    why_unhealthy=self.unhealthy, kalshi_reconnections_in_market=self.reconnections, kalshi_hole_in_market=self.hole)
+
+
+# ----------------------------------------------------------------------------------- the run the pump drives
+class SeriesRun:
+    """`on_raw`, `tick` and `hub`: what `pump.Pump` asks of a run. Everything here happens in the pump's thread."""
+
+    def __init__(self, *, core, view, hub, clock, series: roll.Series, phase: str, permit=None, state_dir: str | None = None,
+                 fees=None, ticks_of=None, control_ledger=None, parity_verified: bool = False, sim=None, sink=None,
+                 result_wait_s: int = RESULT_WAIT_S, run_id: str | None = None, label: str | None = None, detail=None):
+        if phase not in PHASES:
+            raise ValueError(f"phase must be one of {PHASES}")
+        if guards.is_crypto_ticker(series.series):
+            if permit is None:
+                raise guards.IsolationError("a BTC series needs a shadow authorization")
+            if not getattr(core, "APPROVED", False):
+                raise shadow.ShadowBlocked("a BTC series needs the imported, approved Strategy A; a stand-in or a candidate is refused")
+            if permit.phase != phase:
+                raise shadow.ShadowBlocked(f"the authorization on record is for the {permit.phase} phase, not {phase}")
+            permit.require_live(clock())
+            guards.require_release(control_ledger)               # raises NotReleased while the window is sealed
+            if not parity_verified:
+                raise shadow.ShadowBlocked("reference parity is not verified for the pinned model")
+        if phase == "paper" and (state_dir is None or fees is None or ticks_of is None or sim is None):
+            raise ValueError("the paper phase needs a state folder, a fee book, the markets' price grids and a simulator")
+        self.core, self.view, self.hub, self.clock, self.series, self.phase, self.permit = core, view, hub, clock, series, phase, permit
+        self.state_dir, self.fees, self.ticks_of, self.sim, self.sink = state_dir, fees, ticks_of, sim, sink
+        self.control_ledger, self.parity_verified, self.result_wait_s = control_ledger, parity_verified, result_wait_s
+        self.run_id = run_id or (permit.run_id if permit is not None else "series")
+        self.label = label
+        self.detail = detail                                     # `(ticker, the market run's full result, the run)`: rehearsals compare with it
+        self.mirror = live.BookMirror()                          # every market's book, for the paper exchange only
+        self.record: list = []                                   # Kalshi's stream as received: the frozen simulation's input (paper phase)
+        self.base = 0                                            # index in the whole stream of record[0]
+        self.live: dict[str, dict] = {}                          # markets begun and not yet reported
+        self.reported: set = set()
+        self.finished: deque = deque(maxlen=200)                 # the latest market reports
+        self.counts = {"seconds": 0, "markets_begun": 0, "markets_reported": 0, "markets_settled": 0, "markets_without_a_result": 0,
+                       "markets_listed_after_their_close": 0, "markets_first_listed_after_their_open": 0, "markets_without_a_paper_pilot": 0,
+                       "listings_unused_because_they_name_the_protected_window": 0, "seconds_without_a_market": 0, "seconds_the_feed_was_unhealthy": 0}
+        self.totals = {"frozen": Decimal(0), "pilot": Decimal(0), "frozen_orders": 0, "pilot_orders": 0, "orders_decided_by_the_rule": 0,
+                       "safeguard_blocks": 0, "markets_with_a_frozen_ledger": 0}
+        self.by_day: dict = {}
+        self.contract: dict | None = None                        # the frozen contract check, as of the last market reported
+        self.last_health = None
+        self.after: list = []                                    # each `second -> None`, once the second is decided (status, upkeep)
+        if phase == "observe" and hub.options_required:
+            raise ValueError("the observe phase records no decision and takes a hub that does not ask for the options input")
+        if phase == "paper" and not hub.options_required:
+            raise ValueError("the paper phase needs a hub that requires the options input: no silent fallback")
+
+    # ---- input ---------------------------------------------------------------------------------
+    def on_raw(self, stream: str, raw: str, recv_ns: int, *, conn: int | None = None, wall_ns: int | None = None) -> None:
+        self.hub.on_raw(stream, raw, recv_ns, wall_ns, conn)
+        if stream == "kalshi":
+            e = self.hub.queue[-1]
+            self.mirror.hold(e["recv_ns"], e["conn"], raw)
+            if self.phase == "paper" and self.live:              # with no market begun there is nothing to simulate: nothing is kept
+                self.record.append([e["recv_ns"], e["wall_ns"], e["conn"], raw])
+
+    def on_listing(self, raw: str, stamp: int, number: int = 0) -> None:
+        """The handler of the 15-minute series' listing poll. An answer that names a market dated inside the protected
+        window is not used at all; any other goes, untouched, to the strategy process and to the engine's own reading."""
+        if protected_names(raw):
+            self.counts["listings_unused_because_they_name_the_protected_window"] += 1
+            return
+        self.on_raw("kalshi_rest", raw, stamp, conn=number or 1)
+        self.series.on_listing(raw, stamp, number)
+
+    # ---- one second ------------------------------------------------------------------------------
+    def tick(self, now_ms: int) -> None:
+        second = now_ms - now_ms % 1000
+        s = second // 1000
+        if self.permit is not None:
+            self.permit.require_live(now_ms)                     # the window is over: the run ends here
+        guards.assert_ts_allowed(now_ms, "the clock")
+        for ev in self.hub.drain():
+            guards.assert_ts_allowed(ev["recv_ts"])
+            self.core.on_event(ev)
+        rows = self.core.step(second)                            # every market priced once; each market reads its own row
+        if rows is None:
+            raise SeriesFault(f"the strategy process failed: {self.core.fault}")
+        health = self.last_health = self.hub.status(now_ms)
+        self.mirror.advance(second * MS)
+        self._begin_listed(s)
+        self.counts["seconds"] += 1
+        self.counts["seconds_the_feed_was_unhealthy"] += not health.ok
+        in_life = 0
+        for e in list(self.live.values()):
+            m = e["market"]
+            if e.get("closing") or not m["open_ts"] <= second < m["close_ts"]:
+                continue
+            in_life += 1
+            e["watch"].on_second(rows.get(m["ticker"]), health)
+            if e["run"] is not None:
+                e["run"].tick(now_ms)                            # the rule's last second is 897 and its paper order arrives at 898
+        self.counts["seconds_without_a_market"] += not in_life
+        self._settle(s)
+        self._collect()
+        for fn in self.after:
+            fn(s)
+
+    # ---- a market's beginning ----------------------------------------------------------------------
+    def _begin_listed(self, s: int) -> None:
+        for listed in self.series.take_fresh():
+            ticker = listed["ticker"]
+            if ticker in self.live or ticker in self.reported:
+                continue
+            if guards.ticker_in_protected_window(ticker):       # cannot be reached: such a listing is not used. Kept as a second lock
+                continue
+            if listed["close_s"] <= s:
+                self.counts["markets_listed_after_their_close"] += 1
+                continue
+            market = {"ticker": ticker, "open_ts": listed["open_s"] * 1000, "close_ts": listed["close_s"] * 1000}
+            e = {"market": market, "watch": Watch(market), "run": None, "first_listed_s": s, "i0": self.base + len(self.record), "note": None,
+                 "listed_after_open": listed["open_s"] < s}
+            self.counts["markets_begun"] += 1
+            self.counts["markets_first_listed_after_their_open"] += e["listed_after_open"]
+            if self.phase == "paper":
+                try:
+                    e["run"], e["restarted"] = self._paper(market, listed)
+                except (ValueError, KeyError, ArithmeticError, FeeScheduleMissing) as err:   # no price grid, no fee rule: no paper pilot, and the reason is kept
+                    e["note"] = f"no paper pilot: {type(err).__name__}: {err}"
+                    self.counts["markets_without_a_paper_pilot"] += 1
+            self.live[ticker] = e
+
+    def _paper(self, market: dict, listed: dict):
+        ticks = self.ticks_of(listed)
+        if ticks is None:
+            raise ValueError("the listing gives no price grid for this market")
+        strategy = self.view(market)
+        run_id = f"{self.run_id}-{market['ticker']}"
+        folder = os.path.join(self.state_dir, "paper")
+        os.makedirs(folder, exist_ok=True)
+        restarted = os.path.exists(os.path.join(folder, f"{run_id}-paper.db"))
+        paper = pilot_run.paper_session(folder, run_id, market, clock=self.clock, fees=self.fees, ticks=ticks, model_pin=strategy.MODEL_PIN,
+                                        required_margin=strategy.required_margin, stop_file=os.path.join(self.state_dir, "STOP"))
+        try:
+            run = pilot_run.MarketRun(strategy=strategy, market=market, paper=paper, clock=self.clock, hub=self.hub, control_ledger=self.control_ledger,
+                                      parity_verified=self.parity_verified, shadow_permit=self.permit, frozen_sim=None)
+        except Exception:
+            paper.ledger.close()
+            raise
+        run.mirror = self.mirror                                 # one mirror for every market: it is advanced once a second, here
+        return run, restarted
+
+    # ---- a market's end ------------------------------------------------------------------------------
+    def _settle(self, s: int) -> None:
+        for ticker, e in list(self.live.items()):
+            close_s = e["market"]["close_ts"] // 1000
+            if e.get("closing") or s < close_s + AFTER_CLOSE_S:
+                continue
+            listed = self.series.markets.get(ticker) or {}
+            result = listed.get("result") if listed.get("result") in ("yes", "no") else None
+            if result is None and s < close_s + self.result_wait_s:
+                continue
+            e["closing"], e["result"], e["settled_s"] = True, result, s
+            e["listed"] = {k: (str(listed[k]) if listed.get(k) is not None else None) for k in ("floor_strike", "expiration_value", "status")}
+            run = e["run"]
+            if run is None:
+                self._report(ticker, e, None)
+            elif e.get("restarted"):
+                self._report(ticker, e, RuntimeError("the process restarted inside this market and the recorded stream was lost"))
+            else:
+                run.record = self.record[max(0, e["i0"] - self.base):]
+                self.sim.submit(ticker, run.record, e["market"], list(run.orders))
+
+    def _collect(self) -> None:
+        for ticker, out in self.sim.done() if self.sim is not None else ():
+            e = self.live.get(ticker)
+            if e is not None:
+                self._report(ticker, e, out)
+
+    def _report(self, ticker: str, e: dict, frozen) -> None:
+        m, result = e["market"], e["result"]
+        rep = {"run_id": self.run_id, "ticker": ticker, "phase": self.phase, "open_ts": m["open_ts"], "close_ts": m["close_ts"],
+               "first_listed_s": e["first_listed_s"], "first_listed_after_its_open": e["listed_after_open"], "note": e["note"],
+               "result": result, "result_known": result is not None,
+               "result_seen_s_after_close": (e["settled_s"] - m["close_ts"] // 1000) if result is not None else None,
+               "listed": e["listed"], "inputs": e["watch"].report()}
+        if self.label:
+            rep["label"] = self.label
+        run = e["run"]
+        if run is None:
+            if self.phase == "observe":
+                rep["what_this_is"] = OBSERVE_NOTE
+        else:
+            note = None
+            if isinstance(frozen, Exception):
+                note = f"unavailable: {type(frozen).__name__}: {frozen}"
+            else:
+                run.frozen_sim = lambda *a, _out=frozen: _out
+            try:
+                r = run.finish(result, actual_label="none", frozen_note=note)
+            finally:
+                run.paper.ledger.close()
+            if self.detail is not None:
+                self.detail(ticker, r, run)
+            zero = Decimal(0)                                    # a market without an order has no row in the measurement: its sums are zero
+            mk = r["measurement"]["by_market"].get(ticker) or {"frozen": zero, "pilot": zero, "cap_effect": zero}
+            rep.update(model_pin=r["model_pin"], seconds_decided=r["seconds_decided"], orders_decided_by_the_rule=r["orders_decided_by_the_rule"],
+                       skips_by_reason=r["skips_by_reason"], safeguard_blocks=len(r["safeguard_blocks"]),
+                       safeguard_blocks_by_reason=_tally(b["why"] for b in r["safeguard_blocks"]), feed_faults=r["feed_faults"][:5],
+                       unhealthy_seconds_in_market=r["unhealthy_seconds_in_market"], frozen_ledger=r["frozen_ledger"],
+                       paper_vs_frozen_on_the_same_orders=r["paper_vs_frozen_on_the_same_orders"], paper_stopped=r["paper_stopped"],
+                       frozen=_per(r["measurement"]["frozen"]), pilot=_per(r["measurement"]["pilot"]),
+                       frozen_pnl=_s(mk.get("frozen")) if result is not None and note is None else None,
+                       pilot_pnl=_s(mk.get("pilot")) if result is not None else None,
+                       cap_effect=_s(mk.get("cap_effect")) if result is not None and note is None else None,
+                       paper_ledger=run.paper.ledger.path, disclaimer=measure.DISCLAIMER)
+            self._add(rep, r, note is None)
+        got = self.core.ask({"op": "contract", "last": 0}) if hasattr(self.core, "ask") else None
+        if got is not None and "contract" in got:
+            self.contract = got["contract"]
+        self.counts["markets_reported"] += 1
+        self.counts["markets_settled" if result is not None else "markets_without_a_result"] += 1
+        del self.live[ticker]
+        self.reported.add(ticker)
+        if len(self.reported) > 5000:
+            self.reported = set(sorted(self.reported)[-2500:])
+        self.mirror.books.pop(ticker, None)
+        self._trim()
+        self.finished.append(rep)
+        if self.sink is not None:
+            self.sink(rep)
+
+    def _add(self, rep: dict, r: dict, has_frozen: bool) -> None:
+        t = self.totals
+        t["orders_decided_by_the_rule"] += rep["orders_decided_by_the_rule"]
+        t["safeguard_blocks"] += rep["safeguard_blocks"]
+        t["pilot_orders"] += r["measurement"]["pilot"]["opportunities"]
+        if has_frozen:
+            t["markets_with_a_frozen_ledger"] += 1
+            t["frozen_orders"] += r["measurement"]["frozen"]["opportunities"]
+        if rep["result"] is None:
+            return
+        day = measure._day(rep["close_ts"] - 1)
+        d = self.by_day.setdefault(day, {"frozen": Decimal(0), "pilot": Decimal(0), "markets": 0})
+        d["markets"] += 1
+        for name in ("frozen", "pilot"):
+            if rep.get(f"{name}_pnl") is not None:
+                t[name] += Decimal(rep[f"{name}_pnl"])
+                d[name] += Decimal(rep[f"{name}_pnl"])
+
+    def _trim(self) -> None:
+        """Drop the part of the recorded stream that no market still running began before."""
+        keep = min((e["i0"] for e in self.live.values()), default=self.base + len(self.record))
+        if keep > self.base:
+            del self.record[:keep - self.base]
+            self.base = keep
+
+    # ---- reporting -----------------------------------------------------------------------------------
+    def close(self) -> list[str]:
+        """The end of the process: markets still running are not reported (their paper ledgers stay on disk, stopped
+        by the restart rule if the run is resumed). Returns their tickers."""
+        left = sorted(self.live)
+        for e in self.live.values():
+            if e["run"] is not None:
+                e["run"].paper.ledger.close()
+        self.live.clear()
+        return left
+
+    def report(self) -> dict:
+        out = dict(run_id=self.run_id, phase=self.phase, series=self.series.series, counts=dict(self.counts),
+                   markets_running=sorted(self.live), feed=None if self.last_health is None else dict(ok=self.last_health.ok, reason=self.last_health.reason),
+                   strategy_process=dict(fault=self.core.fault, requests_declined=list(getattr(self.core, "refusals", []))[-5:]),
+                   contract_check=self.contract, can_send_orders=False)
+        if self.label:
+            out["label"] = self.label
+        if self.phase == "observe":
+            out["what_this_is"] = OBSERVE_NOTE
+        else:
+            t = self.totals
+            out["paper"] = dict(orders_decided_by_the_rule=t["orders_decided_by_the_rule"], safeguard_blocks=t["safeguard_blocks"],
+                                frozen_orders=t["frozen_orders"], pilot_orders=t["pilot_orders"], markets_with_a_frozen_ledger=t["markets_with_a_frozen_ledger"],
+                                frozen_pnl=str(t["frozen"]), pilot_pnl=str(t["pilot"]), cap_effect=str(t["frozen"] - t["pilot"]),
+                                by_day={d: {k: str(v) for k, v in row.items()} for d, row in sorted(self.by_day.items())},
+                                disclaimer=measure.DISCLAIMER)
+        return out
+
+
+def _s(v):
+    return None if v is None else str(v)
+
+
+def _per(p: dict) -> dict:
+    return {k: (str(v) if isinstance(v, Decimal) else v) for k, v in p.items()}
+
+
+def _tally(items) -> dict:
+    out: dict = {}
+    for x in items:
+        out[x] = out.get(x, 0) + 1
+    return out
+
+
+def ticks_from_listing(listed: dict) -> TickTable | None:
+    """The market's price grid as the listing gives it (`price_ranges`), or None: without one no paper order is priced."""
+    ranges = listed.get("price_ranges")
+    if not ranges:
+        return None
+    return TickTable.from_rows([{"start": str(r["start"]), "end": str(r["end"]), "step": str(r["step"])} for r in ranges])
+
+
+# ----------------------------------------------------------------------------------- putting a run together
+class Assembly:
+    """A series run with everything attached to it: the pump, its sources, and the parts that feed on them. Building
+    one opens nothing: sources start in `pump.run_forever` (or never, in a test that hands the messages in itself)."""
+
+    def __init__(self, run: SeriesRun, p: pump.Pump):
+        self.run, self.pump = run, p
+        self.subs: dict = {}
+        self.builder = self.store = self.backfill = self.ladder = self.quotes = self.ladder_feed = None
+        self.status_path: str | None = None
+        self._status_s = 0
+
+    def status(self) -> dict:
+        out = dict(self.run.report(), pump=self.pump.report(), subscriptions={k: v.report() for k, v in self.subs.items()})
+        if self.builder is not None:
+            out["spot_minutes_from_the_stream"] = self.builder.report()
+        if self.store is not None:
+            out["spot_record"] = self.store.coverage(self.pump.clock.now_ns() // NS)
+        if self.backfill is not None:
+            out["candle_history"] = self.backfill.report()
+        if self.ladder_feed is not None:
+            out["hourly_ladder"] = dict(listings=self.ladder.listings, strikes_listed=len(self.ladder.strikes), numbering_breaks=self.ladder_feed.breaks,
+                                        errors=self.ladder_feed.errors[-5:])
+        return out
+
+    def write_status(self, second: int) -> None:
+        if self.status_path is None or second - self._status_s < STATUS_EVERY_S:
+            return
+        self._status_s = second
+        tmp = self.status_path + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(dict(self.status(), at_s=second), fh, default=str)
+        os.replace(tmp, self.status_path)
+
+
+def assemble(run: SeriesRun, clock, *, openers: dict, fetchers: dict, ladder_series: str | None = None, minute_store: store.MinuteStore | None = None,
+             earliest_minute_s: int | None = None, listing_ms: int = 15_000, ladder_listing_ms: int = 60_000, candles_ms: int = 2_000,
+             status_path: str | None = None, lag_ms: int = 300, listing_silence_ms: int | None = None) -> Assembly:
+    """Attach the sources of a series run to a pump. `openers` maps a WebSocket source's name to its opener: for the
+    three venues the opener itself, for "kalshi" and "kalshi_hourly" a function that is given the list of tickers the
+    connection must name when it opens and returns the opener; None in a test that plays the source's thread
+    itself. `fetchers` maps "kalshi_rest", "kalshi_hourly_rest" and "coinbase_candles" to their `fetch` (the ones
+    given are attached). Only sources named are attached: a run without a ladder, venues or a spot record is a
+    smaller run, and the hub's own silence rules say what is missing."""
+    p = pump.Pump(run, clock, lag_ms=lag_ms)
+    a = Assembly(run, p)
+    a.status_path = status_path
+    hub, series = run.hub, run.series
+    listing_silence_ms = 4 * listing_ms if listing_silence_ms is None else listing_silence_ms
+
+    # the 15-minute series: its connection's subscriptions follow the listing
+    sub = a.subs["kalshi"] = roll.Subscriber(p, "kalshi", sources.KALSHI_MARKET_CHANNELS)
+    series.sub = sub
+    levels = {"index": None}
+
+    def on_kalshi(raw, stamp, number):
+        sub.on_message(raw, stamp, number)
+        v = roll.index_value(raw)
+        if v is not None:
+            levels["index"] = v
+
+    def made(name, tickers):
+        """An opener is made with the list its connection must name when it opens: `openers[name](tickers)`."""
+        return openers[name](tickers) if openers.get(name) is not None else None
+    p.add_reader("kalshi", made("kalshi", sub.tickers), stream="kalshi", handler=on_kalshi)
+    hub.checks.append(sub.check)
+    p.before_tick.append(lambda s: sub.service(s * 1000))
+    if "kalshi_rest" in fetchers:
+        p.add_poller("kalshi_rest", fetchers["kalshi_rest"], listing_ms, handler=run.on_listing)
+
+        def listing_heard(now_ms: int) -> Health:                # without the listing the next market is never subscribed
+            if series.last_ms is None:
+                return Health(False, "kalshi_rest: no listing received yet")
+            if now_ms - series.last_ms > listing_silence_ms:
+                return Health(False, f"kalshi_rest: no listing for {now_ms - series.last_ms} ms")
+            return Health(True)
+        hub.checks.append(listing_heard)
+
+    # the three venues
+    for name in ("coinbase", "kraken", "bitstamp"):
+        if name in openers:
+            handler = None
+            if name == "coinbase" and minute_store is not None:
+                a.builder = live.MinuteBuilder()
+                handler = a.builder.on_raw
+            p.add_reader(name, openers[name], stream=name, handler=handler)
+
+    # the spot record: the minute just ended from the stream, everything else from the venue's candle history
+    if minute_store is not None:
+        a.store = minute_store
+        if a.builder is not None:
+            p.before_tick.append(pump.minutes_from(hub, a.builder, minute_store))
+        if "coinbase_candles" in fetchers:
+            if earliest_minute_s is None:
+                raise ValueError("the candle history needs the second it may begin at")
+            a.backfill = store.Backfill(minute_store, hub, earliest_s=earliest_minute_s)
+            p.add_poller("coinbase_candles", fetchers["coinbase_candles"], candles_ms, handler=a.backfill.on_answer)
+            p.before_tick.append(a.backfill.plan)
+
+    # the hourly ladder: its own connection, its own listing, strikes held around the strike and the index
+    if ladder_series is not None:
+        sub_h = a.subs["kalshi_hourly"] = roll.Subscriber(p, "kalshi_hourly", ("orderbook_delta",), first_id=1000)
+        a.ladder = roll.Ladder(ladder_series, sub_h)
+        a.quotes = live.HourlyQuotes()
+        a.ladder_feed = pump.LadderFeed(p, "kalshi_hourly", a.quotes)
+        seen = {"version": -1}
+
+        def on_hourly(raw, stamp, number):
+            sub_h.on_message(raw, stamp, number)
+            a.ladder_feed(raw, stamp, number)
+
+        def on_ladder_listing(raw, stamp, number=0):
+            if protected_names(raw):
+                run.counts["listings_unused_because_they_name_the_protected_window"] += 1
+                return
+            a.ladder.on_listing(raw, stamp, number)
+            if a.ladder.version != seen["version"]:              # handed to the rule whole, and only when it changed
+                seen["version"] = a.ladder.version
+                hub.on_slow("ladder_listing", stamp // MS, markets=a.ladder.listing_rows())
+
+        def follow(second):
+            coming = series.coming(second)
+            strikes = [float(m["floor_strike"]) for m in coming if m.get("floor_strike") is not None]
+            a.ladder.update(second, [m["close_s"] for m in coming], strikes + [levels["index"]])
+            sub_h.service(second * 1000)
+        p.add_reader("kalshi_hourly", made("kalshi_hourly", sub_h.tickers), stream=None, handler=on_hourly)
+        hub.checks.append(sub_h.check)
+        if "kalshi_hourly_rest" in fetchers:
+            p.add_poller("kalshi_hourly_rest", fetchers["kalshi_hourly_rest"], ladder_listing_ms, handler=on_ladder_listing)
+        a.on_ladder_listing = on_ladder_listing
+        p.before_tick.append(follow)
+        p.before_tick.append(pump.ladder_from(hub, a.quotes, a.ladder.event_of))
+    run.after.append(a.write_status)
+    return a
+
+
+def reload_minutes(core, minute_store: store.MinuteStore, now_s: int) -> int:
+    """Hand a new strategy process the spot record kept from earlier processes: the last `store.LOAD_DAYS` days, a
+    day at a time, as received now. Returns the number of minutes handed over."""
+    n = 0
+    rows = minute_store.load(minute_store.load_from(now_s), now_s // 60 * 60)
+    for i in range(0, len(rows), 1440):
+        core.on_event({"source": "minutes", "rows": rows[i:i + 1440], "received_s": now_s})
+        n += len(rows[i:i + 1440])
+    return n
+
+
+# ----------------------------------------------------------------------------------- reports on disk
+class MarketLog:
+    """One line of JSON per market reported, appended and flushed: the record `kt shadow report` reads."""
+
+    def __init__(self, path: str):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self.path = path
+
+    def __call__(self, rep: dict) -> None:
+        with open(self.path, "a") as fh:
+            fh.write(json.dumps(rep, default=str, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+
+
+def read_markets(path: str) -> list[dict]:
+    out = []
+    if os.path.exists(path):
+        with open(path) as fh:
+            for line in fh:
+                line = line.strip()
+                if line:
+                    try:
+                        out.append(json.loads(line))
+                    except ValueError:
+                        continue                         # a line cut short by a crash: the market is simply not in the record
+    return out
+
+
+def summarize(markets: list[dict]) -> dict:
+    """Totals of a list of market reports, by UTC day of each market's close. Observation reports give counts about
+    the inputs; paper reports give the frozen ledger, the capped paper pilot and the difference between them (the cap
+    effect), in dollars. Markets without a result, or without a frozen ledger, are counted and left out of the sums
+    they cannot be part of."""
+    if not markets:
+        return {"markets": 0}
+    phase = markets[-1].get("phase")
+    days: dict = {}
+    tot = {"markets": 0, "with_a_result": 0, "seconds": 0, "eligible_seconds": 0, "seconds_with_a_value": 0, "seconds_with_a_ladder_value": 0,
+           "seconds_with_flow": 0, "seconds_the_feed_was_unhealthy": 0, "first_listed_after_their_open": 0}
+    paper = {"orders_decided_by_the_rule": 0, "safeguard_blocks": 0, "markets_with_a_frozen_ledger": 0, "frozen_pnl": Decimal(0), "pilot_pnl": Decimal(0),
+             "pilot_pnl_where_there_is_a_frozen_ledger": Decimal(0), "paper_pilots_stopped": {}}
+    for m in markets:
+        day = measure._day(m["close_ts"] - 1)
+        d = days.setdefault(day, {"markets": 0, "with_a_result": 0, "eligible_seconds": 0, "seconds_the_feed_was_unhealthy": 0,
+                                  **({"frozen_pnl": Decimal(0), "pilot_pnl": Decimal(0), "orders_decided_by_the_rule": 0} if phase == "paper" else {})})
+        inputs = m.get("inputs") or {}
+        for bucket in (tot, d):
+            bucket["markets"] += 1
+            bucket["with_a_result"] += bool(m.get("result_known"))
+            bucket["eligible_seconds"] += inputs.get("eligible_seconds", 0)
+            bucket["seconds_the_feed_was_unhealthy"] += inputs.get("seconds_the_feed_was_unhealthy", 0)
+        for k in ("seconds", "seconds_with_a_value", "seconds_with_a_ladder_value", "seconds_with_flow"):
+            tot[k] += inputs.get(k, 0)
+        tot["first_listed_after_their_open"] += bool(m.get("first_listed_after_its_open"))
+        if phase != "paper" or "orders_decided_by_the_rule" not in m:
+            continue
+        paper["orders_decided_by_the_rule"] += m["orders_decided_by_the_rule"]
+        d["orders_decided_by_the_rule"] += m["orders_decided_by_the_rule"]
+        paper["safeguard_blocks"] += m.get("safeguard_blocks", 0)
+        if m.get("paper_stopped"):
+            paper["paper_pilots_stopped"][m["paper_stopped"]] = paper["paper_pilots_stopped"].get(m["paper_stopped"], 0) + 1
+        if m.get("pilot_pnl") is not None:
+            paper["pilot_pnl"] += Decimal(m["pilot_pnl"])
+            d["pilot_pnl"] += Decimal(m["pilot_pnl"])
+        if m.get("frozen_pnl") is not None:
+            paper["markets_with_a_frozen_ledger"] += 1
+            paper["frozen_pnl"] += Decimal(m["frozen_pnl"])
+            d["frozen_pnl"] += Decimal(m["frozen_pnl"])
+            if m.get("pilot_pnl") is not None:
+                paper["pilot_pnl_where_there_is_a_frozen_ledger"] += Decimal(m["pilot_pnl"])
+    out = dict(phase=phase, run_ids=sorted({m.get("run_id") for m in markets}), first_market=markets[0]["ticker"], last_market=markets[-1]["ticker"],
+               totals=tot, by_day={k: {a: (str(b) if isinstance(b, Decimal) else b) for a, b in v.items()} for k, v in sorted(days.items())},
+               can_send_orders=False)
+    if phase == "paper":
+        out["paper"] = {k: (str(v) if isinstance(v, Decimal) else v) for k, v in paper.items()}
+        out["paper"]["cap_effect"] = str(paper["frozen_pnl"] - paper["pilot_pnl_where_there_is_a_frozen_ledger"])
+        out["disclaimer"] = measure.DISCLAIMER
+    else:
+        out["what_this_is"] = OBSERVE_NOTE
+    return out
+
+
+# ----------------------------------------------------------------------------------- the live assembly
+def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, state_dir: str, api, fees, halt, repo_root: str | None = None,
+             clock=None, connect=None, get=live.https_get, core=None, view=None, sim=None, on_ready=None) -> dict:
+    """The series run on the real sources: READ-ONLY, after release, for the phase the owner's authorization names.
+
+    NEVER RUN AGAINST A HOST by this engine: no test, CI job, rehearsal or startup path calls it with real transports,
+    and every source it attaches refuses on its own until the release acknowledgment is on record (`live.opener`,
+    `live.listing_fetch`, `live.candle_fetch`), refuses under KT_OFFLINE, and refuses once the authorization's window
+    is over. `api` is a `shadow.ReadOnlyApi`: it has no way to write. Deribit is not among the sources; a paper-phase
+    run therefore stays unhealthy on the options input (the gates of `kt shadow arm` do not let one be armed today).
+
+    `connect`, `get`, `core`, `view` and `sim` exist so that a test can stand fakes in their places. Returns the last status
+    when `halt` is set; an error of the run (the window over, the strategy process failed) is raised after everything
+    has been stopped and closed."""
+    from ..ledger import Ledger
+    from ..strategy import approved_pin
+    from ..strategy_a import client
+    phase, use = permit.phase, shadow.PHASES[permit.phase]
+    clock = clock or pump.SteadyClock()
+    control = Ledger(control_path, readonly=True)
+    ack = guards.require_release(control)                        # raises NotReleased while the window is sealed
+    permit.require_live(clock())
+    verified = shadow.parity_blocker(artifacts_dir, approved_pin(artifacts_dir)) is None
+    own_core, own_sim = core is None, sim is None and phase == "paper"
+
+    def check():                                                 # every connection and every request asks this first
+        permit.require_live(clock())
+
+    minutes = None
+    try:
+        if own_core:
+            core = client.Core(artifacts_dir, repo_root=repo_root, use=use)
+        if own_sim:
+            worker, _ = client.start_verified(artifacts_dir, repo_root=repo_root, use=use)
+            sim = SimThread(worker)
+            sim.start()
+        folder = os.path.join(state_dir, "shadow")
+        os.makedirs(folder, exist_ok=True)
+        series = roll.Series(permit.series)
+        hub = live.RawHub(max_silence_ms=live.PILOT_SILENCE_MS, options_required=phase == "paper")
+        run = SeriesRun(core=core, view=view or (lambda market: client.StrategyA(market, core=core)), hub=hub, clock=clock, series=series, phase=phase, permit=permit,
+                        state_dir=folder if phase == "paper" else None, fees=fees, ticks_of=ticks_from_listing, control_ledger=control,
+                        parity_verified=verified, sim=sim, sink=MarketLog(os.path.join(folder, f"{permit.run_id}.markets.jsonl")))
+        minutes = store.MinuteStore(os.path.join(state_dir, "spot-minutes.db"))
+        earliest = shadow_ledger.get_meta("candle_history_from_s")
+        earliest = -(-int(ack["ts"]) // 1000) if earliest is None else int(earliest)
+        handed = reload_minutes(core, minutes, clock() // 1000)
+        ladder_query = roll.Ladder(shadow.LADDER_SERIES).query
+        holder: dict = {}
+        openers = {"kalshi": lambda tickers: live.opener("kalshi", control_path, tickers=tickers, headers=api.ws_headers, connect=connect, check=check),
+                   "kalshi_hourly": lambda tickers: live.opener("kalshi_hourly", control_path, tickers=tickers, headers=api.ws_headers, connect=connect, check=check),
+                   **{name: live.opener(name, control_path, connect=connect, check=check) for name in ("coinbase", "kraken", "bitstamp")}}
+        fetchers = {"kalshi_rest": live.listing_fetch(control_path, api, lambda: series.query(clock() // 1000), check=check),
+                    "kalshi_hourly_rest": live.listing_fetch(control_path, api, lambda: ladder_query(clock() // 1000), check=check, pages=True),
+                    "coinbase_candles": live.candle_fetch(control_path, lambda: holder["a"].backfill.request(), earliest_s=earliest, get=get, check=check)}
+        a = holder["a"] = assemble(run, clock, openers=openers, fetchers=fetchers, ladder_series=shadow.LADDER_SERIES, minute_store=minutes,
+                                   earliest_minute_s=earliest, status_path=os.path.join(folder, "status.json"))
+        a.spot_minutes_handed_over_at_start = handed
+        if on_ready is not None:
+            on_ready(a)
+        try:
+            a.pump.run_forever(halt)
+        finally:
+            left = run.close()
+            status = dict(a.status(), markets_left_unreported=left, stopped=True)
+            tmp = a.status_path + ".tmp"
+            with open(tmp, "w") as fh:
+                json.dump(dict(status, at_s=clock() // 1000), fh, default=str)
+            os.replace(tmp, a.status_path)
+        return status
+    finally:
+        if own_sim and sim is not None:
+            sim.close()
+        if own_core and core is not None:
+            core.close()
+        if minutes is not None:
+            minutes.close()
+        control.close()

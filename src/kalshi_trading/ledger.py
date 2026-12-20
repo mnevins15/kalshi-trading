@@ -59,6 +59,10 @@ RESOLVED_ABSENT = "RESOLVED_ABSENT"      # owner-resolved UNKNOWN: documented ev
 NON_TERMINAL = (RESERVED, SENT, ACKED, UNKNOWN)
 TERMINAL = (FILLED, PARTIAL, ZERO_FILL, REJECTED, UNSENT, RESOLVED_ABSENT)
 
+# What makes an SQLite file one of this engine's ledgers. Other SQLite files live in the same state folder (the
+# spot-minute record), so a ledger is known by its tables and never by its name.
+LEDGER_TABLES = frozenset(("meta", "journal", "budgets", "intents", "authorizations"))
+
 
 class LedgerError(Exception):
     pass
@@ -76,6 +80,20 @@ class CapExceeded(LedgerError):
 
 class AuthorizationError(LedgerError):
     pass
+
+
+def is_ledger(path: str) -> bool:
+    """Whether the file holds a ledger's tables. READ-ONLY: nothing is created or changed in the file. A file that is
+    not SQLite, or cannot be read, raises LedgerError: the caller decides what an unreadable file means."""
+    try:
+        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            names = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        finally:
+            db.close()
+    except sqlite3.Error as e:
+        raise LedgerError(f"not readable as an SQLite file: {e}") from e
+    return LEDGER_TABLES <= names
 
 
 class Ledger:

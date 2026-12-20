@@ -1,9 +1,10 @@
 #!/bin/bash
 # /usr/local/sbin/kt-emergency-stop: stop everything, now, and leave it stopped.
 #
-#   sudo kt-emergency-stop                  STOP switch, stop the service and every strategy process, revoke every
-#                                           authorization, show what is left
-#   sudo kt-emergency-stop --keep-service   STOP switch and revocation only; the (disarmed) service keeps running
+#   sudo kt-emergency-stop                  STOP switch, stop the service, the shadow run and every strategy process,
+#                                           revoke every authorization, show what is left
+#   sudo kt-emergency-stop --keep-service   STOP switch, the shadow run and revocation only; the (disarmed) engine
+#                                           service keeps running
 #
 # What it does NOT do, by design: it sells nothing and cancels nothing. Every order the engine sends is
 # immediate-or-cancel, so nothing rests on the exchange; positions already held stay until the market settles.
@@ -28,6 +29,7 @@ say "EMERGENCY STOP $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 # 1. The independent stop switch: a file every engine checks before every order. One system call.
 step "STOP switch set ($STATE/STOP)" sh -c ": >> '$STATE/STOP' && chown kt:kt '$STATE/STOP'"
 # 2. Stop the processes. systemd ends everything in the units, by force if they do not stop within their limits.
+step "shadow run stopped (read-only; it also ends itself within seconds of the switch)" systemctl stop kt-shadow.service
 if [ "$keep" = no ]; then
     step "engine service stopped" systemctl stop kt.service
     step "strategy socket closed" systemctl stop kt-strategy.socket
@@ -41,6 +43,7 @@ say
 say "State now:"
 [ -e "$STATE/STOP" ] && say "  STOP switch        present" || say "  STOP switch        MISSING"
 say "  engine service     $(systemctl is-active kt.service 2>/dev/null)"
+say "  shadow run         $(systemctl is-active kt-shadow.service 2>/dev/null)"
 say "  strategy socket    $(systemctl is-active kt-strategy.socket 2>/dev/null)"
 sudo -u kt -H "$KT" --config "$CONF" status 2>/dev/null | sudo -u kt -H /opt/kalshi-trading/.venv/bin/python -I -c '
 import json, sys
@@ -53,6 +56,9 @@ armed = sum(len(v["armed_authorizations"]) for v in st["ledgers"].values())
 unresolved = sum(v["unresolved"] for v in st["ledgers"].values())
 print(f"  armed authorizations  {armed}")
 print(f"  unresolved orders     {unresolved}" + ("   <- reconcile read-only before anything else (docs/RUNBOOK.md)" if unresolved else ""))
+bad = sorted(st.get("unreadable", {}))
+if bad:
+    print("  unreadable files      " + ", ".join(bad) + "   <- nothing is known about them: run `kt status`")
 ' || failed=1
 say
 say "Nothing was sold or cancelled. Positions already held stay until settlement: check the Kalshi app."

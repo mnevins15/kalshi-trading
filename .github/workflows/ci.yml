@@ -35,3 +35,5 @@ jobs:
           kt replay --simulate-actual
           kt demo scenarios
           kt pilot rehearse --stand-in
+          kt shadow rehearse --stand-in
+          kt shadow rehearse --stand-in --phase observe
