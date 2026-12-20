@@ -80,13 +80,17 @@ every file. Nothing from the archive is executed. Re-running on a clean `artifac
 is the reproducible install. The manifest parser accepts the common shapes and fails
 closed on anything else; if it rejects the real manifest, fix the parser, do not bypass it.
 
-3. Review: read `STRATEGY.md`, `RESEARCH_NOTES.md`, the `static_review` findings in the
-   import record (imports of pickle/subprocess/network modules, eval/exec/open calls),
-   `env/requirements-reference.txt` and `frozen/uv.lock`. Run reference code only in an
-   isolated environment with no network and no credentials.
-4. `kt --config $CFG approve-model --digest <outer_sha256> --reviewed-by <name>` pins version + digest.
-5. Fill in `docs/MAPPING.md`, write the wrapper, run parity. BTC stays blocked until parity
-   is verified for the pinned digest.
+3. `make install-strategy` builds `.venv-strategy` (hash-locked numpy/pandas/pyarrow from the
+   handoff's own lock). The frozen code only ever runs there, as a child process with an empty
+   environment and, where the kernel allows, no network.
+4. `kt --config $CFG model-summary` prints what to review: digests, registration, the handoff's
+   stated scope, static-review findings, wrapper replacements. Read `STRATEGY.md` and
+   `RESEARCH_NOTES.md` in the extracted directory as well.
+5. `kt --config $CFG parity` (about 2.5 minutes) reruns the reference comparison and writes
+   `artifacts/PARITY_REPORT-<digest16>.json`. `--quick` is a smoke run and verifies nothing.
+6. Owner only: `kt --config $CFG approve-model --digest <outer_sha256> --reviewed-by <name>`,
+   then `kt parity` again; only then is `PARITY_VERIFIED.json` written. A changed wrapper file or
+   artifact invalidates it. BTC stays blocked without it.
 
 ## 3. Simulated exchange scenarios (no network)
 

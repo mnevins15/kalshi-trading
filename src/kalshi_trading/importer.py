@@ -125,6 +125,26 @@ def manifest_hashes(obj) -> dict[str, str]:
     return found
 
 
+def payload_listing(man) -> tuple[dict[str, str], dict[str, int], dict[str, str]]:
+    """(payload path -> sha256, payload path -> size, provenance path -> sha256).
+
+    A manifest with a top-level "files" list of {path, sha256, bytes} names its payload exactly; any other
+    path-like digest in it refers to something outside the archive (provenance) and is reported, not required.
+    A manifest without that list falls back to treating every path-like digest as payload.
+    """
+    everything = manifest_hashes(man)
+    files = man.get("files") if isinstance(man, dict) else None
+    if not isinstance(files, list):
+        return everything, {}, {}
+    listed, sizes = {}, {}
+    for f in files:
+        if (not isinstance(f, dict) or not isinstance(f.get("path"), str) or not isinstance(f.get("sha256"), str)
+                or not _HEX64.match(f["sha256"].lower()) or not isinstance(f.get("bytes"), int) or f["path"] in listed):
+            raise ImportRejected("manifest 'files' entry is malformed or duplicated")
+        listed[f["path"]], sizes[f["path"]] = f["sha256"].lower(), f["bytes"]
+    return listed, sizes, {k: v for k, v in everything.items() if k not in listed}
+
+
 def static_review(root: str) -> dict:
     """Static facts for the human review: imports, risky calls, non-text payloads. Parses, never executes."""
     report = {"python_files": 0, "findings": [], "third_party_imports": set(), "data_files": []}
@@ -189,14 +209,16 @@ def import_archive(zip_path: str, expected_sha256: str, artifacts_dir: str) -> d
             os.chmod(target, 0o444)       # read-only, never executable
             hashes[i.filename] = h.hexdigest()
     with open(os.path.join(dest, MANIFEST), encoding="utf-8") as fh:
-        listed = manifest_hashes(json.load(fh))
+        listed, sizes, provenance = payload_listing(json.load(fh))
     payload = {k: v for k, v in hashes.items() if k != MANIFEST}
     missing = sorted(set(payload) - set(listed))
     extra = sorted(set(listed) - set(payload))
-    bad = sorted(k for k in payload if k in listed and listed[k] != payload[k])
+    bad = sorted(k for k in payload if k in listed and (listed[k] != payload[k] or (
+        k in sizes and sizes[k] != os.path.getsize(os.path.join(dest, *k.split("/"))))))
     record = dict(outer_sha256=actual, source_name=os.path.basename(zip_path), extracted_to=dest, files=len(hashes),
                   manifest_ok=not (missing or extra or bad), not_in_manifest=missing, missing_from_archive=extra,
-                  hash_mismatch=bad, status="EXTRACTED_PENDING_REVIEW")
+                  hash_mismatch=bad, status="EXTRACTED_PENDING_REVIEW",
+                  provenance_digests_not_in_archive=sorted(provenance))
     if not record["manifest_ok"]:
         record["status"] = "REJECTED_MANIFEST"
     else:

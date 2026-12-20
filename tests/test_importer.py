@@ -14,7 +14,7 @@ def build(tmp_path, files=None, manifest=None, extra=None, name="h.zip"):
     files = files if files is not None else {"STRATEGY.md": b"# s", "frozen/model.json": b"{}",
                                              "reference/strategy_a_reference/decision.py": b"import pickle\nx = eval('1')\n"}
     if manifest is None:
-        manifest = {"files": [{"path": p, "sha256": hashlib.sha256(b).hexdigest()} for p, b in files.items()]}
+        manifest = {"files": [{"path": p, "sha256": hashlib.sha256(b).hexdigest(), "bytes": len(b)} for p, b in files.items()]}
     path = tmp_path / name
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
         for p, b in files.items():
@@ -46,8 +46,8 @@ def test_good_archive_imports_pending_review_then_approval_pins_digest(tmp_path)
         im.import_archive(z, digest, art)                    # never extracts over an existing directory
     pin = im.approve(art, digest, "owner")
     assert pin["outer_sha256"] == digest and approved_pin(art)["version"] == "strategy-a-v1"
-    with pytest.raises(ModelNotAvailable, match="wrapper"):
-        load_strategy("strategy-a", {}, art)                 # approved, but wrapper/parity not done: still disabled
+    with pytest.raises(ModelNotAvailable, match="parity"):
+        load_strategy("strategy-a", {}, art)                 # approved, but parity not verified: still disabled
 
 
 def test_digest_mismatch_or_missing_digest_never_opens_archive(tmp_path, monkeypatch):

@@ -1,35 +1,96 @@
-# Data sources for BTC shadow / pilot: accessibility and blockers
+# Data sources for Stage C (BTC shadow and pilot): rights, access, blockers
 
-Status as of 2026-12-20. Compiled from web search and Kalshi's docs, **without connecting to any feed**.
-Nothing here is confirmed by an actual connection, and the exact channel/field each model input uses is
-defined in the private handoff, which is not imported. Treat every row as "to confirm".
+Status 2026-12-20. Compiled from the private handoff (which names every input exactly; see `MAPPING.md`),
+vendor documentation and web search results. **No feed was connected, no vendor or exchange was contacted,
+nothing was bought.** Statements about terms are from public pages and search summaries, not legal advice,
+and several could not be read in full; each is marked. The adapters exist in
+`src/kalshi_trading/strategy_a/` and are tested on synthetic input and the handoff's synthetic scenario only.
 
-| Input | Likely source | Access for a US individual | Open issues |
-|---|---|---|---|
-| Kalshi KXBTC15M book | Kalshi WebSocket, authenticated | Available with your Kalshi API key | Read scope only is enough. Demo-market prices are not representative, so shadow needs production read access after release. |
-| Kalshi hourly BTC ladder | Kalshi WebSocket / REST, authenticated | Same | Same. Exact series ticker comes from the handoff. |
-| BRTI (strike and settlement windows) | CF Benchmarks | **Licence required.** CF Benchmarks states use of its data needs a licence; API keys are issued on licence and historical values need a separate permission. No public individual price found. | Kalshi's docs list an authenticated `cfbenchmarks-value` WebSocket channel that carries CF Benchmarks values. Whether it carries BRTI at the cadence the model needs, and whether your Kalshi terms permit using it for trading decisions, must be confirmed. This is the most likely licensing blocker. |
-| Coinbase signed spot trades | Coinbase Exchange `matches` channel, `wss://ws-feed.exchange.coinbase.com` | Public, no authentication required for `matches` | Docs say matches can be dropped and recommend the heartbeat channel to detect gaps. Aggressor side is on the message. |
-| Kraken signed spot trades | Kraken public WebSocket trade channel | Believed public; **not verified against current docs** | Confirm aggressor-side field and sequence semantics. |
-| Bitstamp signed spot trades | Bitstamp public WebSocket live trades | Believed public; **not verified against current docs** | Same. |
-| Deribit options input | Deribit public market-data API | **Unconfirmed.** Third-party sources list the US as a restricted jurisdiction for Deribit accounts. Deribit's docs say public requests are rate-limited per IP and that it prefers authenticated requests even for public data. Whether public endpoints are served to US IP addresses was not established. | If US access to public data is blocked or disallowed by Deribit's terms, the exact options feature cannot be reproduced and the model stays unarmed. A licensed redistributor (e.g. a market-data vendor) is the alternative to investigate; that is a paid service and a change of input source that needs your decision and its own parity check. |
-| Realized volatility / rolling history | Derived from the spot feeds | No entitlement of its own | Warm-up must be collected fresh after release. December 8-28 history is never backfilled into this repo. The window length (hence the minimum warm-up time before the first eligible decision) comes from the handoff. |
+| # | Input (handoff name) | Source and host | Access for a US individual | Status |
+|---|---|---|---|---|
+| 1 | KXBTC15M book and trades | Kalshi WebSocket, `external-api-ws.kalshi.com`, authenticated | your Kalshi API key, read scope | adapter built; no rights issue found |
+| 2 | Hourly BTC ladder quotes | Kalshi books for the hourly event, same socket | same | built. The handoff says a live system must read the hourly books itself at each minute end (research used candles); this is replacement R10 in `MAPPING.md` |
+| 3 | BRTI index seconds (strike, settlement average) | Kalshi's authenticated `cfbenchmarks_value` channel | same key | built; **permission question below** |
+| 4 | Signed spot trades | Coinbase `ws-feed.exchange.coinbase.com` (`matches`), Kraken `ws.kraken.com`, Bitstamp `ws.bitstamp.net` | public market data, no account | built; payloads follow the docs but have never met the hosts. Each venue's market-data terms should be read once before continuous use |
+| 5 | One-minute spot candles (realized volatility, 7-day and seasonal means) | Coinbase REST candles `api.exchange.coinbase.com`, and minutes built from the trade feed | public | built (R9: the handoff notes minutes built from trades will differ slightly from exchange candles) |
+| 6 | Option trades with IV, index price and block flag | Deribit public trades | **blocked: rights unresolved** | adapter refuses to open; model cannot arm |
 
-## What this means
+## BRTI (items 3 and owner questions 3 and 5)
 
-* Two inputs can block the model outright: **BRTI licensing** and **Deribit access from the US**. Neither can be
-  resolved by engineering. No substitute input will be wired in silently; each would be a model change.
-* The spot venues look unproblematic but two of three are unverified.
-* Historical warm-up cannot start before release, so the first eligible decision after release is delayed by
-  the longest rolling window in the model.
+**Buying it directly.** CF Benchmarks licenses BRTI; real-time API keys are issued under a licence and
+historical values need a separate permission. There is **no public price list**: pricing is by quote, and
+commercial index licences of this kind are normally priced for institutions. To request a quote (not done):
+the "Contact" / licensing enquiry form on cfbenchmarks.com (BRTI page), stating use case "non-display,
+internal, automated trading by one individual, real-time BRTI, no redistribution". CME Group also distributes
+BRTI in its market-data feeds; that route means a CME data licence plus a distributor and is not cheaper for
+one person.
 
-## Engineering status
+**Using the copy Kalshi already sends.** Kalshi publishes CF Benchmarks values to authenticated members on its
+`cfbenchmarks_value` WebSocket channel, and Kalshi settles these markets on BRTI. What I could establish:
 
-`feeds.py` contains the venue-independent machinery (reconnect/backoff, snapshot-then-live, sequence-gap
-resync, signed-trade normalization, clock drift, cross-feed sync, warm-up tracking), tested on synthetic input.
-Venue parsers and sockets are not written: every entry in `feeds.VENUES` is BLOCKED until the mapping in
-`docs/MAPPING.md` exists, and no live BTC connection will be made before the owner's release acknowledgment.
+* The channel is part of Kalshi's member API, so receiving it needs only your API key.
+* Kalshi's Developer Agreement is reported to limit use of API data to facilitating your own trading on
+  Kalshi and to forbid redistribution. Using the index value inside your own process to decide your own
+  Kalshi orders fits that description; storing it for the engine's own records does too.
+* I found **no explicit statement** from Kalshi or CF Benchmarks that receiving BRTI through Kalshi carries a
+  CF Benchmarks licence for automated (non-display) use. I also could not read the full agreement text.
 
-Sources: cfbenchmarks.com/data/indices/BRTI, docs.cfbenchmarks.com, docs.kalshi.com/websockets/cfbenchmarks-value,
-docs.cdp.coinbase.com/exchange/websocket-feed, docs.deribit.com/articles/rate-limits,
-docs.deribit.com/articles/api-usage-policy.
+Conclusion: it is **plausible but unconfirmed** that the Kalshi channel is sufficient without a separate
+subscription. It is not something engineering can settle. One written question to Kalshi support would close
+it: "May I use the CF Benchmarks values delivered on the cfbenchmarks_value API channel as an input to my
+own automated trading on Kalshi, without a separate CF Benchmarks licence?" (That is contacting a third
+party, so it waits for your go-ahead.) Do not publish or share the values in any case.
+
+Technical caveats independent of rights: whether the channel delivers BRTI once per second without gaps is
+unmeasured (the model needs every second of the strike and settlement windows); the adapter treats a missing
+second as missing and the model's own rules then skip or void. This can only be measured after release.
+
+## Deribit options input (item 6 and owner question 4)
+
+* Deribit does not accept US residents as customers; the US is on its restricted list.
+* Deribit's API terms (as summarised by search; full text not read) allow market data for personal use and
+  require prior written approval for other use; public requests are rate-limited per IP and Deribit prefers
+  authenticated requests, which a US resident cannot obtain.
+* Whether unauthenticated public market data is served to US addresses, and whether reading it from the US is
+  consistent with those terms, is **not established**. Reliability is therefore also not established: an
+  unauthenticated, tolerated-at-best feed is a weak base for a model that cannot run without it.
+* The handoff itself records this as unresolved for a US operator.
+
+Authorized alternatives to investigate (none confirmed to deliver what the model reads: every option trade
+with its implied volatility, the index price at the trade and the block-trade flag, in real time, with rights
+for automated internal use):
+
+| Vendor | What is known | Cost signal |
+|---|---|---|
+| Tardis.dev | Deribit trades, historical and a real-time relay; widely used | historical plans from a few hundred dollars a month; real-time and usage rights need checking |
+| Amberdata | Deribit options analytics and trades, institutional | quote |
+| Kaiko | licensed derivatives data, institutional | quote |
+| Laevitas, Block Scholes | options analytics; may expose derived surfaces rather than raw trades | subscription / quote |
+| CoinAPI | aggregated market data incl. Deribit | tiered subscription |
+
+Rules that apply whichever is chosen: the same rows from another carrier are a change of *adapter*, to be
+shown equal by its own parity run; a vendor's own volatility surface or any other derived substitute is a
+change of *model input* and is not permitted for the frozen strategy. Until one route is cleared in writing,
+`sources.SOURCES["deribit"]` stays BLOCKED, the hub reports unhealthy, and the model stays unarmed. There is
+no fallback to the two-source or plain-value variants.
+
+## Historical warm-up
+
+* The model's volatility inputs use 7 days of complete one-minute history, and the seasonal term uses up to
+  56 days. A single missing minute makes the 7-day mean undefined for 7 days (measured on the wrapper).
+* December 8–28 data may never enter this repository. So warm-up can use only minutes dated after the
+  protected window, collected or downloaded after the release acknowledgment: at the earliest, the first
+  eligible decision is about 7 days after collection starts if only post-window data is used, and the full
+  seasonal window fills after 56 days. Whether public candles for dates **after** the window may be
+  backfilled rather than waited for is an owner decision; nothing is fetched either way before release.
+* Research used exchange candles; live minutes are built from trades (R9). The two will differ slightly.
+
+## What blocks arming, in order
+
+1. Release acknowledgment (owner, after the 30 December read). Nothing below can even be measured before it.
+2. Options input rights (owner decision on route; possibly paid).
+3. BRTI permission through Kalshi (one written confirmation).
+4. Warm-up history (time).
+5. Model approval and the handoff's own scope: its manifest grants "research and paper trading only" and
+   states it gives no authority to place orders or release a model for production. Real-money use of this
+   model is a decision the research side has not yet made; see the approval summary.

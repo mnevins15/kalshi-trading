@@ -90,6 +90,32 @@ def cmd_approve(a, cfg):
     return 0
 
 
+def cmd_model_summary(a, cfg):
+    from .strategy_a import client
+    text = client.approval_summary(cfg["artifacts_dir"], a.digest)
+    with open(os.path.join(cfg["artifacts_dir"], "MODEL_APPROVAL_SUMMARY.txt"), "w") as fh:
+        fh.write(text + "\n")
+    print(text)
+    return 0
+
+
+def cmd_parity(a, cfg):
+    from .strategy_a import client
+    r = client.run_parity(cfg["artifacts_dir"], a.digest, quick=a.quick)
+    ps = r["per_second"]
+    print(f"MODE: parity (offline, SYNTHETIC scenario of the handoff)   artifact {r['outer_sha256'][:16]}   {r['wrapper']}")
+    print(f"network removed for the run: {r['network_removed_for_the_run']}   files re-verified: {r['files_verified']}")
+    print(f"per-second records {ps['rows_from_the_chain']}/{ps['rows_expected']}, {len(ps['columns'])} columns; earliest divergence: {ps['earliest_divergence']}")
+    print(f"decisions {r['decisions']['orders_from_the_chain']}/{r['decisions']['orders_expected']}")
+    for name, f in r["fills"].items():
+        print(f"fills [{name}] {f['orders_from_the_chain']}/{f['orders_expected']} orders; earliest divergence: {f['earliest_divergence']}")
+    for x in r["later_changes"] + r["late_hourly_updates"]:
+        print(f"later data: {x['result']}  {x['name']}")
+    print(f"engine arithmetic: {r['engine_checks']['result']} {r['engine_checks']['wire_price_problems'] + r['engine_checks']['fee_problems']}")
+    print(f"RESULT: {r['result']}   BTC PARITY VERIFIED: {r['btc_parity_verified']} {r['why_not_verified'] or ''}")
+    return 0 if r["result"] == "PASS" and r["engine_checks"]["result"] == "PASS" else 1
+
+
 def cmd_status(a, cfg):
     from .modes import pilot, shadow
     from . import kalshi_client
@@ -343,6 +369,13 @@ def main(argv=None):
     s.add_argument("--digest", required=True)
     s.add_argument("--reviewed-by", required=True)
     s.set_defaults(fn=cmd_approve)
+    s = sub.add_parser("model-summary", help="what the owner is asked to approve: digests, review findings, parity")
+    s.add_argument("--digest", default=None)
+    s.set_defaults(fn=cmd_model_summary)
+    s = sub.add_parser("parity", help="offline: the live wrapper against the handoff's synthetic scenario, second by second")
+    s.add_argument("--digest", default=None)
+    s.add_argument("--quick", action="store_true", help="skip the later-change replays (never counts as verified)")
+    s.set_defaults(fn=cmd_parity)
     sub.add_parser("status", help="read-only overview of switches, halts, gates").set_defaults(fn=cmd_status)
     sub.add_parser("stop", help="set the independent stop switch").set_defaults(fn=cmd_stop)
     sub.add_parser("disarm", help="stop switch + revoke every outstanding authorization").set_defaults(fn=cmd_disarm)

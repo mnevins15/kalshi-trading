@@ -4,16 +4,27 @@ A small, inspectable execution engine for Kalshi event contracts, built to run
 **Strategy A** (the frozen three-source KXBTC15M rule) once it is released,
 imported and verified. Standard-library Python, one process, one SQLite ledger.
 
-**Current state: everything real is off.** The strategy handoff has not been
-imported, BTC modes are sealed, the production check is disabled, and the
-order wire schema is flagged unverified so no order can reach a real host.
-What runs today is the offline pipeline on synthetic data.
+**Current state: everything real is off.** The Strategy A handoff is imported,
+verified and reproduced offline (`kt parity`: every per-second value, decision and
+simulated fill of the handoff's synthetic scenario), but it is **not approved**
+(owner action), BTC modes are sealed until the release acknowledgment, the options
+input is blocked on data rights, and no order can reach a real host. Nothing has
+contacted Kalshi or any BTC feed.
 
 ## Quick start (offline)
 
 ```
 make install      # clean venv, hash-locked
 make verify       # tests + offline end-to-end replay + simulated demo scenarios
+```
+
+With the private handoff present (never in git):
+
+```
+kt import-model --zip incoming/strategy-a-v1.zip --expected "<EXPECTED_SHA256 line>"
+make install-strategy     # separate hash-locked venv for the frozen research code
+kt model-summary          # what the owner reviews before `kt approve-model`
+kt parity                 # reference parity; writes artifacts/PARITY_REPORT-*.json
 ```
 
 Without make: `pip install --require-hashes -r requirements/dev.lock && pip install --no-deps -e . && KT_OFFLINE=1 python -m pytest && kt replay`.
@@ -26,7 +37,7 @@ Without make: `pip install --require-hashes -r requirements/dev.lock && pip inst
 | `demo` | Kalshi demo host | demo host (mock funds) | simulated scenarios only; the real demo host is not used (owner decision 2026-12-20) |
 | `prod read-check` (Stage A) | Kalshi production, read-only | nothing (no write permit exists) | implemented, tested on a fake transport only, **disabled** |
 | `prodcheck` (Stage B) | Kalshi production, one unrelated market | one IOC, $5 hard ceiling, owner-approved, needs a passing Stage A | implemented, tested on the mock only, **disabled** |
-| `shadow` | BTC feeds, read-only | nothing | readiness gate, feed machinery and event loop tested on synthetic input; venue parsers blocked until import |
+| `shadow` | BTC feeds, read-only | nothing | adapters and loop built, tested on synthetic input only; sealed until release; options input blocked |
 | `pilot` | production KXBTC15M | one market, $5 total | caps, session logic and gates implemented and tested on the mock; live loop blocked |
 
 Mode permissions are enforced in code (`engine.MODE_ENVS`, `WritePermit`), not by flags.
@@ -52,15 +63,17 @@ src/kalshi_trading/
   live_loop.py      per-second event loop shared by shadow and pilot
   resolution.py     owner resolution of UNKNOWN orders (evidence + reconciliation)
   sizing.py         sizing interface; only one fixed contract is allowed live
+  strategy_a/       Strategy A: isolated worker running the frozen code, live chain wrapper,
+                    parity, source adapters, socket client (see docs/MAPPING.md)
   modes/            replay, demo, prodcheck, shadow, pilot, pilot_core
 fixtures/synthetic/ generated numbers only; no market data
 docs/RUNBOOK.md            operator procedures and copy-ready commands
-docs/MAPPING.md            feed/feature/formula mapping and readiness (pending import)
+docs/MAPPING.md            every input, formula, threshold, replacement and parity result
 docs/KALSHI_API_NOTES.md   API facts relied on, and what is unverified
-docs/DATA_SOURCES.md       BTC input accessibility and licensing blockers
-docs/PRODUCTION_SETUP.md   production stages A/B/C, allowlist, credentials from an iPad, owner checklist
+docs/DATA_SOURCES.md       BTC input rights (BRTI, Deribit), alternatives, warm-up
+docs/PRODUCTION_SETUP.md   production stages A/B/C, allowlist, owner checklist (run on the server)
 docs/DEMO_SETUP.md         reference only; demo is not a prerequisite
-docs/HOSTING.md            network allowlists, architecture, cost estimate
+docs/HOSTING.md            persistent US VM: recommendation, cost, security, iPad setup
 docs/RESERVATION_IMPACT.md what the fee reservation costs (generated)
 ```
 

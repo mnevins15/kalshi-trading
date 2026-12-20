@@ -1,39 +1,130 @@
-# Strategy A mapping: feed / feature / formula / threshold -> reference -> live adapter -> parity -> readiness
+# Strategy A mapping: input → reference symbol → live adapter → parity → readiness
 
-**Status: NOT STARTED. The handoff archive has not been imported** (the separately
-supplied `EXPECTED_SHA256` was not available), so `STRATEGY.md` and
-`RESEARCH_NOTES.md` have not been read. Nothing below is inferred from prose,
-and no parameter has been guessed. The archive's entry names were listed
-(metadata only) to build the importer's allowlist; no content was opened.
+Source: the private handoff `strategy-a-v1.zip` (outer SHA-256 `43df7dbe…1d60`, registration E-021 reg. 2,
+policy "E-021 policy 1", config digest `90beda90…b4c5`, model digest `c5b11b38…fb29`, fitted through
+2026-11-28). The handoff itself stays under `artifacts/` (git-ignored, read-only). This file describes it
+without reproducing its fitted numbers.
 
-Fill this table in from `STRATEGY.md` after `kt import-model` succeeds. Every row
-needs a reference symbol, a live adapter, a parity test and a status. A row
-without all four keeps BTC modes blocked.
+**Status in one line:** the wrapper reproduces the reference on the handoff's synthetic scenario at every
+second (table 5). The model is **not approved** and nothing is armed. Every live input is untested against
+its real host, and the options input is blocked on access rights (`docs/DATA_SOURCES.md`).
 
-| # | Item | Kind | Reference symbol (file:function) | Live adapter | Parity test | Status |
+## 1. The rule, as registered
+
+At every whole second T of a KXBTC15M market (seconds 0 to 897 of its life), using only what was received by T:
+
+| # | Term | Formula | Threshold | Reference symbol |
+|---|---|---|---|---|
+| 1 | Eligible | 15-minute mid defined **and** index heard within 5000 ms | | `e014/features.py: day_frame` |
+| 2 | Value gap | `d = S3 − clip(mid, 0.005, 0.995)`, mid read in single precision | `abs(d) ≥ 0.01` | `e021/policy.py: state_mask` |
+| 3 | Ladder agrees | hourly-ladder value at the market's strike, as a logit gap to the mid, same sign as `d` | `abs(gap) ≥ 0.05` | `e021/policy.py: state_mask`, `e021/ladder.py: features` |
+| 4 | Flow agrees | mean of the three venues' 30-second signed taker-flow ratios × sign(d) | `≥ 0.20`, at least two fresh venue books | `e014/features.py: world_new` |
+| 5 | Entry | `edge = side value − ask − 0.07·ask·(1 − ask)` on either outcome | `≥ 0.02 − 1e-6` | `e021/policy.py: choose`, `edge_of` |
+| 6 | Order | buy **1 contract**, immediate-or-cancel, limit = highest grid price p with `value − 0.02 ≥ p + 0.07·p·(1 − p)`; YES preferred unless NO's edge is larger by more than 1e-6 | grid: steps of $0.001 below $0.10 and from $0.90, $0.01 between | `e021/policy.py: decide`, `limit_dollars`, `on_grid_at_or_below` |
+| 7 | Exit | none. Held to settlement. No cap, filter, sizing or take-profit | | registration |
+
+The 2-cent margin, the 0.07 fee rate and the one-contract size are the strategy's own registered parameters.
+The engine's pilot caps and safeguards sit on top and can only block (section 6).
+
+## 2. Inputs
+
+| # | Input | What the rule reads | Reference symbol | Live adapter in this repo | Parity test | Readiness |
 |---|---|---|---|---|---|---|
-| 1 | BRTI strike and settlement windows | feed | pending import | none | none | BLOCKED |
-| 2 | Kalshi KXBTC15M order book | feed | pending import | none | none | BLOCKED |
-| 3 | Kalshi hourly BTC book | feed | pending import | none | none | BLOCKED |
-| 4 | Spot trades and trade signing | feed | pending import | none | none | BLOCKED |
-| 5 | Live options feature | feature | pending import | none | none | BLOCKED |
-| 6 | Rolling-window warm-up history | feed | pending import | none | none | BLOCKED |
-| 7 | Value model (fitted artifact) | formula | pending import | none | none | BLOCKED |
-| 8 | Gates, side, quantity, economic limit | thresholds | pending import | none | none | BLOCKED |
-| 9 | One-second arrival and fill simulation | execution sim | pending import | `modes/replay.simulate_fill` is a synthetic stand-in | none | BLOCKED |
-| 10 | Reference fee assumption | formula | pending import | kept apart from `fees.py` ceilings | none | BLOCKED |
+| 1 | Kalshi 15-minute book | best YES bid, best NO bid, book known on this connection | `replay/table.py: KalshiPass` (`on_ws`, `_delta`, `_snapshot`, `_state`) | raw WebSocket text → `strategy_a/live.RawHub` → frozen `KalshiPass` driven by `chain.LiveChain.on_kalshi` / `tick` (R0) | scenario columns `mid`, `yes_bid_px`, `no_bid_px`, `eligible` | wrapper **verified on fixtures**; socket untested against the host |
+| 2 | Kalshi listing | open and close time, listed strike | `KalshiPass.on_rest` | raw REST text → same | `to_close`, `second`, `strike_from_the_frame` | same |
+| 3 | Index (BRTI) on Kalshi's stream | last value and its age; the sixty values stamped in `[close − 60 s, close)` | `KalshiPass._index` | same stream, channel `cfbenchmarks_value` | `need_bp`, `money_bp`, `settlement_values_received`, later-change 3 | wrapper verified; **entitlement and terms to confirm** (`DATA_SOURCES.md`) |
+| 4 | Strike | the index feed's settlement average of the previous market if all sixty arrived, else the listed `floor_strike` | `KalshiPass._state` (`k_feed`, `k_listed`) | same | `strike_from_the_frame` | wrapper verified |
+| 5 | Coinbase, Kraken, Bitstamp trades and books | running traded volume, the part where the taker bought, book freshness | `replay/table.py: VenuePass` (`_coinbase`, `_kraken`, `_bitstamp`, `_state`) | raw WebSocket text → frozen `VenuePass` driven by `LiveChain.on_venue` (R0) | `*_fresh`, `*_flow_30`, `flow_30`, later-change 1 | wrapper verified; sockets untested |
+| 6 | Spot one-minute closes | 7-day, 24-hour and 4-hour trailing means; seasonal factor from up to 56 earlier days | `e018/clock.py: load_minutes`, `build`, `seasonal`, `trailing_means` | `live.MinuteBuilder` from Coinbase trades (**replacement**, R1 + R9) | `trailing_means[2..4]`, `seasonal_factor` | arithmetic verified; **the live record differs from research's by construction** (handoff §12) and needs 7 complete days of warm-up |
+| 7 | Index on a 60-second grid | 15-minute and 1-hour trailing means | `e018/struct.py: index_seconds`, `level_features` | from the index rows of this process (R4) | `trailing_means[0..1]`, `short_windows_from_the_index` | wrapper verified; needs 1 hour of index before it replaces the candle value |
+| 8 | Deribit option trades | implied variance to the two nearest expiries, on a 5-minute grid, trades at least 60 s old, block and RFQ excluded | `e018/options.py: load_trades`, `Book.listed`, `Book.fit`, `implied_u` | `sources.deribit_trade_row` → `LiveChain.add_option_trades` (R2, R3) | `u_iv1`, `u_iv2`, `sigma1`, `option_trades_in_fit`, `f_rviv`, `p_rviv` | arithmetic verified; **BLOCKED on access rights**; no connection code is enabled |
+| 9 | Hourly ladder (KXBTCD) | bid and ask of the ten strikes around the market's strike at the end of the last whole minute | `e021/ladder.py: listing_table`, `by_close`, `window`, `frame_keys`, `features`; `e018/ladder.py: minute_curve`, `prob_at` | `live.HourlyQuotes` reads the hourly books at each minute end (**replacement**, R6 + R10) | `has_ladder`, `ladder_value`, `ladder_gap`, `hourly_close_s`, `minute_read_end_s`, later-change 2, late-hourly tests | arithmetic verified; **equivalence of a live book read to the exchange's candle is unverified** (handoff §12) |
+| 10 | Fitted model | coefficients and empirical shape per horizon | `frozen/reports/e021/model.json` via `strategy_a_reference/value.py: load_model`, `s3` | loaded unchanged in the isolated process; digest recomputed at load | `horizon`, `span`, `f_rv`, `p_rv`, `S3`, `S3_took_the_realized_value` | verified |
 
-## Integration rules
+Not read by the rule and not built: Kraken futures (`kraken_futures` stream), Kalshi's 5 Hz index channel,
+the order-flow families of the wider research frame.
 
-* The extracted reference code stays byte-identical and read-only under
-  `artifacts/` (git-ignored). Integration goes in a wrapper module in this repo
-  that imports it; the reference is never edited.
-* Every replacement of a reference input by a live adapter is one row above
-  with its own parity test. No silent fallback: if an input cannot be
-  reproduced (the options feature is the likely one), the row stays BLOCKED
-  and the model stays unarmed.
-* Parity is judged per event: features within documented tolerances; gates,
-  skips, side, quantity, economic limit and decision time exactly; the
-  one-second arrival/fill logic separately. The earliest divergent event is
-  reported. Aggregate profit is not evidence of parity.
-* The plain-value control is not a substitute for the model.
+## 3. Transformations and timing
+
+* **Three clocks.** Decisions use the receipt timeline: a message counts at second T if its receipt stamp is at
+  or before T. Fills live on the exchange's stamps. The wall clock joins them. `RawHub` gives every message a
+  strictly increasing receipt stamp; a message stamped inside a second already decided is a fault
+  (`chain.CausalityError`) and ends decisions.
+* **Mid.** `q = (yes_bid or 0 + (1 − no_bid) or 1) / 2` when the book is known and at least one side has a bid.
+  Stored in single precision; the rule reads it widened again.
+* **need_bp.** `((60·strike − sum of settlement values received) / (60 − count) / index − 1) × 1e4`.
+* **Flow.** Per venue `ratio = (buys − sells) / (buys + sells)` over the 30 rows ending at T (0 when nothing
+  traded, missing when the row 30 back does not exist), kept only if the venue's book is fresh (received on this
+  connection, heard within 5000 ms). `flow_30` is the plain mean of the ratios that exist, kept only if at least
+  two venues have a fresh two-sided book. Taker side: Coinbase `side == "sell"`, Kraken `side == "buy"`,
+  Bitstamp `type == 0` (frozen handlers).
+* **S3.** Variance clock (seasonal factor × trailing means) and, where an option fit exists, implied variance;
+  horizon from minutes to close; probability from the stored empirical shape. S3 is never clipped. Where no
+  option fit exists the model's own realized-variance value is used. That is the model's behaviour **only when
+  the options input is current**: `RawHub.status` reports the options input as not current after 10 minutes
+  without a successful poll and `live.safeguards` then blocks every signal. There is no silent fallback.
+* **Ladder.** Event closing at the next whole hour at or after the market's close; five strikes at or below and
+  five above the strike among those already open; a strike counts when its ask is above its bid; mids made
+  monotone; value interpolated in probits; clipped to 0.005–0.995.
+* **Limit to wire price.** `money.to_wire`: a YES buy capped at p is a bid at p; a NO buy capped at p is an ask
+  at 1 − p. A conversion that would pay more than the limit raises.
+
+## 4. Replacements (explicit, each checked)
+
+The frozen loaders are date-locked to the nine development days, so they cannot read a live day. Each item below
+restates the lines after the guard, or supplies the same data from memory. Code: `strategy_a/chain.py`.
+
+| ID | Stands in for | What changed | Checked by |
+|---|---|---|---|
+| R0 | `KalshiPass.run`, `VenuePass.run` | messages fed one at a time; a second is priced when the clock passes it | every per-second column |
+| R1 | `e018.clock.load_minutes` | no seal check; candles from memory; an empty row for each minute not yet closed or not received | `trailing_means`, `seasonal_factor` |
+| R2 | `e018.options.load_trades` | no day guard; trades from memory | option columns |
+| R3 | `e018.options.surface` / `build` | one grid time at a time, computed when first needed from trades received by then | option columns |
+| R4 | `e018.struct.index_seconds` | from this process's index rows | `trailing_means[0..1]` |
+| R5 | `e014.features.day_frame` and the lines of `panel` / `world_new` / `market_new` behind the rule's columns | restated per second | `mid`, `eligible`, `need_bp`, `money_bp`, `to_close`, flow columns, `S0` |
+| R6 | the ladder's candle files | written from memory; `frame_keys` and `features` run frozen | ladder columns |
+| R7 | the research universe (markets a daily check saw whole) | not applied; `seen_from_open` is reported and `live.safeguards` blocks a market not observed from its open | unit test |
+| R8 | no rows across a hole longer than one hour | rows already produced inside the hole are withdrawn when the stream resumes | code review only; **not exercised by a fixture** |
+| R9 | spot minutes from the venue's candle history | built from trades; a quiet minute repeats the last close | unit test; **cannot match research exactly** (handoff §12) |
+| R10 | ladder quotes from candles fetched later | read from the hourly books at the minute's end; first copy of a (strike, minute) wins, later copies are counted and ignored | late-hourly tests; **equivalence to candles unverified** |
+
+## 5. Parity result (`kt parity`, run 2026-12-20, network namespace removed)
+
+Synthetic scenario of the handoff: two adjacent made-up markets, 1,796 seconds, fed one second at a time.
+
+| Comparison | Result |
+|---|---|
+| Per-second records | 1,796 of 1,796; 60 columns; **no divergence** |
+| Values that must be identical (gates, reasons, sides, limits, quantities, seconds, counts) | all identical |
+| Floating-point values | 8 of 60 columns not bit-identical (`f_rv`, `f_rviv`, `p_rv`, `p_rviv`, `S3`, `difference`, `edge_yes`, `edge_no`); largest difference 5.6e-16 against a tolerance of 1e-12 absolute / 1e-9 relative. Cause: one-row matrix products instead of the batch's many-row ones |
+| Decisions | 326 of 326 orders; decision second, side, limit and quantity identical |
+| Fills, one second (registered primary) | 326 orders, 287 with fills, 285 contracts; status, fill, cost, fee and arrival identical order by order |
+| Fills, a quarter second / three seconds | identical (291 / 285 orders with fills) |
+| Later change: Coinbase trade, ladder candle, index tick, late book delta | every earlier second identical; rows that differ match the reference's counts |
+| Late hourly: a revised copy received 25 s later | ignored; no second changes |
+| Late hourly: every candle 20 s late | no ladder value before arrival, nothing earlier changes; **203 orders instead of 326** on this synthetic scenario |
+| Engine arithmetic | 67 limits as wire prices and 12 research fee cases identical |
+| Engine loop end to end (`tests/test_strategy_a.py`) | hub → `LiveLoop` → isolated process: side, limit, quantity and reason identical at every second of both markets |
+
+Unexplained discrepancies: **none**. Parity is not claimed from totals; the totals are not compared at all.
+
+What parity does **not** show: that live inputs arrive as research assumed. The 20-second test above shows how
+much the ladder's delivery time can matter. Shadow mode has to measure the real delays.
+
+## 6. Execution assumptions and engine safeguards
+
+| Topic | Research | Engine |
+|---|---|---|
+| Order latency | 1 second, never measured | measured per order; the registered delay is used only for the replay ledger |
+| Fee | 0.07·p·(1 − p), rounded up per order at $0.0001 (direct member) | reference ledger: `client.reference_order_fee`; actual: `fees.py` from the exchange's records. Kept apart |
+| Margin | 2 cents after the modelled fee | preserved; the engine's reservation slack never enters the edge |
+| Size | 1 contract, uncapped count | pilot caps of $5 per market and $5 total; cap effects reported separately |
+| Blocks added by the engine (recorded, never altering a signal) | | unhealthy feed, options input not current, decision more than 300 ms after its second, market not seen from open, plus every existing engine gate |
+
+## 7. Readiness by mode
+
+| Mode | Blockers |
+|---|---|
+| Replay / parity | none (offline) |
+| BTC shadow | release acknowledgment; owner approval of the model then `kt parity`; a persistent host; Kalshi read key; the options input (rights); 7 days of fresh spot minutes; socket adapters proven against the hosts |
+| BTC pilot | all of the above, healthy shadow, Stage A and a reconciled Stage B, verified KXBTC15M fee terms, separate owner arm |

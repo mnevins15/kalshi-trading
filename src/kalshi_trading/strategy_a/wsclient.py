@@ -1,0 +1,117 @@
+"""A minimal WebSocket client (RFC 6455) on the standard library: text frames, ping/pong, close, fragmentation.
+
+Enough for subscribe-and-read market data. No compression, no extensions, no automatic reconnection (the caller owns
+that, so that every new connection is numbered and the strategy sees it). TLS is always used except for a loopback
+address in tests. It never sends anything except the subscribe messages it is given and protocol replies.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import os
+import socket
+import ssl
+import struct
+
+GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+class WsClosed(ConnectionError):
+    pass
+
+
+class WsClient:
+    def __init__(self, host: str, path: str = "/", *, port: int | None = None, headers: dict | None = None, timeout: float = 10.0, tls: bool | None = None, sock=None):
+        if sock is not None:                                   # an already-connected socket (tests)
+            self.sock = sock
+            self._handshake(host, path, headers)
+            return
+        loopback = host in ("127.0.0.1", "localhost")
+        tls = (not loopback) if tls is None else tls
+        if not tls and not loopback:
+            raise ValueError("plain connections are allowed only to a loopback address")
+        raw = socket.create_connection((host, port or (443 if tls else 80)), timeout=timeout)
+        self.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=host) if tls else raw
+        self._handshake(host, path, headers)
+
+    def _handshake(self, host, path, headers) -> None:
+        key = base64.b64encode(os.urandom(16)).decode()
+        lines = [f"GET {path} HTTP/1.1", f"Host: {host}", "Upgrade: websocket", "Connection: Upgrade", f"Sec-WebSocket-Key: {key}", "Sec-WebSocket-Version: 13"]
+        lines += [f"{k}: {v}" for k, v in (headers or {}).items()]
+        self.sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+        self.buf = b""
+        head = self._until(b"\r\n\r\n").decode("latin-1")
+        status = head.split("\r\n")[0]
+        accept = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
+        if " 101 " not in status + " " or accept.lower() not in head.lower():
+            self.sock.close()
+            raise WsClosed(f"handshake refused: {status}")
+        self.open = True
+
+    def _fill(self) -> None:
+        chunk = self.sock.recv(65536)
+        if not chunk:
+            self.open = False
+            raise WsClosed("the connection ended")
+        self.buf += chunk
+
+    def _until(self, mark: bytes) -> bytes:
+        while mark not in self.buf:
+            self._fill()
+        out, self.buf = self.buf.split(mark, 1)
+        return out
+
+    def _take(self, n: int) -> bytes:
+        while len(self.buf) < n:
+            self._fill()
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def _send(self, opcode: int, payload: bytes) -> None:
+        mask = os.urandom(4)
+        n = len(payload)
+        head = bytes([0x80 | opcode]) + (bytes([0x80 | n]) if n < 126 else bytes([0x80 | 126]) + struct.pack(">H", n) if n < 65536 else bytes([0x80 | 127]) + struct.pack(">Q", n))
+        self.sock.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+
+    def send_text(self, text: str) -> None:
+        self._send(0x1, text.encode())
+
+    def recv(self) -> str:
+        """The next complete text message. Answers pings; raises WsClosed on a close frame or a dead socket."""
+        parts, kind = [], None
+        while True:
+            b0, b1 = self._take(2)
+            fin, opcode, n = b0 & 0x80, b0 & 0x0F, b1 & 0x7F
+            if n == 126:
+                n = struct.unpack(">H", self._take(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", self._take(8))[0]
+            mask = self._take(4) if b1 & 0x80 else None
+            data = self._take(n)
+            if mask:
+                data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+            if opcode == 0x9:
+                self._send(0xA, data)
+            elif opcode == 0x8:
+                self.open = False
+                try:
+                    self._send(0x8, data[:2])
+                except OSError:
+                    pass
+                raise WsClosed("closed by the server")
+            elif opcode in (0x1, 0x2, 0x0):
+                kind = opcode if opcode else kind
+                parts.append(data)
+                if fin:
+                    if kind == 0x1:
+                        return b"".join(parts).decode()
+                    parts, kind = [], None          # binary messages are not expected: dropped
+
+    def close(self) -> None:
+        if self.open:
+            try:
+                self._send(0x8, b"")
+            except OSError:
+                pass
+        self.open = False
+        self.sock.close()

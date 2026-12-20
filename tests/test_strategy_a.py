@@ -1,0 +1,351 @@
+"""Strategy A integration. The first half needs nothing private and runs in CI. The second half needs the imported
+handoff and the separate strategy environment; it skips where they are absent (the handoff never enters the repo or CI)."""
+import base64
+import glob
+import hashlib
+import json
+import os
+import shutil
+import socket
+import struct
+import threading
+from decimal import Decimal
+
+import pytest
+
+from kalshi_trading import guards
+from kalshi_trading import importer as im
+from kalshi_trading import ledger as L
+from kalshi_trading.engine import Health
+from kalshi_trading.live_loop import LiveLoop
+from kalshi_trading.strategy import Decision, ModelNotAvailable, load_strategy
+from kalshi_trading.strategy_a import client, live, sources
+from kalshi_trading.strategy_a.wsclient import GUID, WsClient, WsClosed
+
+D = Decimal
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+RECORDS = sorted(glob.glob(os.path.join(ROOT, "artifacts", "IMPORT_RECORD-*.json")))
+HAVE = bool(RECORDS) and os.path.exists(os.path.join(ROOT, ".venv-strategy", "bin", "python"))
+private = pytest.mark.skipif(not HAVE, reason="the private handoff or the strategy environment is not present")
+
+
+# ------------------------------------------------------------------ nothing private needed
+def test_manifest_with_a_file_list_is_the_exact_payload_and_other_digests_are_provenance():
+    man = {"files": [{"path": "a.py", "sha256": "1" * 64, "bytes": 3}], "provenance": {"src/x/policy.py": {"sha256": "2" * 64}}}
+    listed, sizes, prov = im.payload_listing(man)
+    assert listed == {"a.py": "1" * 64} and sizes == {"a.py": 3} and "a.py" not in prov and any("policy.py" in k for k in prov)
+
+
+def test_research_fee_is_cost_plus_fees_rounded_up_to_the_balance_grid():
+    assert client.reference_order_fee([(D("0.5"), D(1))]) == D("0.0175")
+    assert client.reference_order_fee([(D("0.055"), D(1))]) == D("0.0037")              # 0.00363825 -> 0.003639 -> grid
+    assert client.reference_order_fee([(D("0.41"), D("0.4")), (D("0.42"), D("0.6"))]) == D("0.0171")
+    assert client.reference_order_fee([(D("0.5"), D(1))], D("0.01")) == D("0.02")
+
+
+def test_strategy_a_stays_unavailable_without_approval_and_without_verified_parity(tmp_path):
+    art = str(tmp_path)
+    with pytest.raises(ModelNotAvailable, match="not approved"):
+        load_strategy("strategy-a", {"ticker": "X"}, art)
+    with open(os.path.join(art, "APPROVED_MODEL.json"), "w") as fh:
+        json.dump({"version": "strategy-a-v1", "outer_sha256": "a" * 64, "path": art, "reviewed_by": "t"}, fh)
+    with pytest.raises(ModelNotAvailable, match="parity is not verified"):
+        load_strategy("strategy-a", {"ticker": "X"}, art)
+    for rec, why in (({"outer_sha256": "b" * 64, "btc_parity_verified": True}, "parity is not verified"),          # another artifact's record
+                     ({"outer_sha256": "a" * 64, "btc_parity_verified": False}, "parity is not verified"),
+                     ({"outer_sha256": "a" * 64, "btc_parity_verified": True, "wrapper_sha256": "old"}, "wrapper changed")):
+        with open(os.path.join(art, "PARITY_VERIFIED.json"), "w") as fh:
+            json.dump(rec, fh)
+        with pytest.raises(ModelNotAvailable, match=why):
+            load_strategy("strategy-a", {"ticker": "X"}, art)
+
+
+def test_payload_check_catches_a_changed_an_added_and_a_linked_file(tmp_path):
+    root = tmp_path / "a"
+    root.mkdir()
+    (root / "x.py").write_bytes(b"x = 1\n")
+    man = {"files": [{"path": "x.py", "sha256": hashlib.sha256(b"x = 1\n").hexdigest(), "bytes": 6}]}
+    (root / "MANIFEST.json").write_text(json.dumps(man))
+    assert client.verify_payload(str(root))["files"] == 1
+    (root / "y.py").write_bytes(b"")
+    with pytest.raises(ModelNotAvailable, match="no longer matches"):
+        client.verify_payload(str(root))
+    os.remove(root / "y.py")
+    (root / "x.py").write_bytes(b"x = 2\n")
+    with pytest.raises(ModelNotAvailable, match="no longer matches"):
+        client.verify_payload(str(root))
+    (root / "x.py").write_bytes(b"x = 1\n")
+    os.symlink(root / "x.py", root / "z.py")
+    with pytest.raises(ModelNotAvailable, match="link"):
+        client.verify_payload(str(root))
+
+
+def test_strategy_process_gets_no_credentials_in_its_environment(monkeypatch):
+    monkeypatch.setenv("KALSHI_PROD_KEY_ID", "k")
+    monkeypatch.setenv("KALSHI_PROD_PRIVATE_KEY_PEM", "p")
+    env = client.clean_env()
+    assert not any("KALSHI" in k or "KEY" in k or "TOKEN" in k or "PROXY" in k.upper() for k in env)
+
+
+def test_hub_stamps_one_increasing_timeline_and_reports_silence_and_stale_options():
+    hub = live.RawHub()
+    assert not hub.status(1000).ok                                       # nothing received
+    hub.on_raw("kalshi", '{"type":"x","sending_ts_ms":1000}', 1_000_000_000, 1_000_000_000)
+    hub.on_raw("coinbase", "{}", 1_000_000_000)                          # same instant: pushed one nanosecond on
+    ev = hub.drain()
+    assert [e["recv_ns"] for e in ev] == [1_000_000_000, 1_000_000_001] and hub.drain() == []
+    assert "options input not current" in hub.status(1500).reason        # never polled: no silent fallback to the RV value
+    hub.options_polled(1400)
+    assert hub.status(1500).ok
+    assert "kalshi: silent" in hub.status(7000).reason
+    hub.on_raw("kalshi", "{}", 7_000_000_000)
+    assert "options input not current" in hub.status(700_000).reason or "silent" in hub.status(700_000).reason
+    assert hub.connected("kraken") == 1 and hub.connected("kraken") == 2 and hub.reconnects["kraken"] == 1
+    with pytest.raises(ValueError):
+        hub.on_raw("kraken_futures", "{}", 8_000_000_000)                # the rule does not read it
+
+
+def test_minutes_are_built_from_trades_and_a_quiet_minute_repeats_the_close():
+    mb = live.MinuteBuilder()
+    t0 = 1_795_000_020                                                   # a whole minute (synthetic, before the window)
+    assert t0 % 60 == 0 and mb.finished(t0) == []
+    iso = lambda s: f"2026-11-18T{(s % 86400) // 3600:02d}:{(s % 3600) // 60:02d}:{s % 60:02d}Z"   # noqa: E731
+    for s, px in ((t0 + 1, "100.0"), (t0 + 30, "103.5"), (t0 + 59, "101.0"), (t0 + 125, "99.0")):
+        mb.on_raw(json.dumps({"type": "match", "time": iso(s), "price": px, "size": "1", "side": "sell"}), s * 10**9)
+    mb.on_raw('{"type":"heartbeat"}', (t0 + 126) * 10**9)
+    assert mb.finished(t0 + 59) == []                                    # the minute has not ended
+    assert mb.finished(t0 + 181) == [[t0, 100.0, 103.5, 100.0, 101.0], [t0 + 60, 101.0, 101.0, 101.0, 101.0], [t0 + 120, 99.0, 99.0, 99.0, 99.0]]
+    mb.on_raw(json.dumps({"type": "match", "time": iso(t0 + 5), "price": "1", "size": "1", "side": "buy"}), (t0 + 182) * 10**9)
+    assert mb.late_trades == 1 and mb.finished(t0 + 182) == []
+
+
+def test_hourly_quotes_read_the_book_at_the_minute_end_and_forget_it_on_reconnection():
+    hq = live.HourlyQuotes()
+    snap = {"type": "orderbook_snapshot", "msg": {"market_ticker": "SYNH-T1", "yes_dollars_fp": [["0.5200", "10.00"], ["0.5000", "5.00"]], "no_dollars_fp": [["0.4600", "7.00"]]}}
+    hq.on_raw(json.dumps(snap))
+    hq.on_raw(json.dumps({"type": "orderbook_delta", "msg": {"market_ticker": "SYNH-T1", "price_dollars": "0.5200", "delta_fp": "-10.00", "side": "yes"}}))
+    hq.on_raw(json.dumps({"type": "orderbook_delta", "msg": {"market_ticker": "UNKNOWN", "price_dollars": "0.5", "delta_fp": "1.00", "side": "yes"}}))
+    hq.on_raw(json.dumps({"type": "orderbook_snapshot", "msg": {"market_ticker": "SYNH-T2", "yes_dollars_fp": [["0.1000", "1.00"]], "no_dollars_fp": []}}))
+    rows = hq.minute_rows(1_795_000_080)
+    assert rows == [{"ticker": "SYNH-T1", "end_period_ts": 1_795_000_080, "volume_fp": "0.00", "yes_bid": {"close_dollars": "0.5000"}, "yes_ask": {"close_dollars": "0.5400"}}]
+    hq.reconnected()
+    assert hq.minute_rows(1_795_000_140) == []
+
+
+def test_deribit_and_coinbase_rows_take_the_shape_the_frozen_loaders_read():
+    tr = {"instrument_name": "BTC-27NOV26-90000-P", "timestamp": 1_795_000_000_000, "iv": 48.5, "index_price": 91000.0, "amount": 0.5, "direction": "sell"}
+    row = sources.deribit_trade_row(tr)
+    assert row[:7] == [1_795_000_000_000, 48.5, 91000.0, 0.5, 90000.0, False, "sell"] and row[8] is None and row[9] is None
+    assert row[7] == 1_795_766_400_000.0                                 # 2026-11-27 08:00 UTC
+    assert sources.deribit_trade_row({"instrument_name": "BTC-PERPETUAL"}) is None
+    assert sources.deribit_trade_row({"instrument_name": "ETH-27NOV26-3000-C"}) is None
+    assert sources.coinbase_candle_rows([[120, 1, 2, 1.5, 1.7, 9], [60, 1, 2, 1.5, 1.6, 9]]) == [[60, 1.0, 2.0, 1.5, 1.6], [120, 1.0, 2.0, 1.5, 1.7]]
+
+
+def test_no_data_connection_offline_before_release_or_to_deribit(tmp_path, monkeypatch):
+    control = L.Ledger(str(tmp_path / "control.db"), writer=True)
+    opened = []
+    fake = lambda *a, **k: opened.append(a) or pytest.fail("a connection was opened")   # noqa: E731
+    with pytest.raises(live.SourceBlocked, match="KT_OFFLINE"):
+        live.open_source("coinbase", control, connect=fake)
+    monkeypatch.delenv("KT_OFFLINE")
+    with pytest.raises(guards.NotReleased):
+        live.open_source("coinbase", control, connect=fake)             # the window is sealed
+    with pytest.raises(guards.NotReleased):
+        live.open_source("kalshi", control, connect=fake)
+    with pytest.raises(live.SourceBlocked, match="Deribit"):
+        live.open_source("deribit", control, connect=fake)              # refused even after a release
+    assert opened == [] and "www.deribit.com" not in sources.STAGE_C_HOSTS
+    assert not any("research" in h for h in sources.STAGE_C_HOSTS)
+    control.close()
+
+
+def test_safeguards_only_block_and_every_blocked_signal_is_recorded():
+    d = Decision(1_795_000_000_000, "X", {}, None, "yes", D(1), D("0.43"), D("0.47"), {"seen_from_open": True})
+    assert live.safeguards(d, now_ms=d.ts + 100, health=Health(True)) == (d, None)
+    for kw, why in ((dict(now_ms=d.ts + 100, health=Health(False, "kalshi: silent for 6000 ms")), "silent"), (dict(now_ms=d.ts + 900, health=Health(True)), "after its second")):
+        out, blocked = live.safeguards(d, **kw)
+        assert out.side is None and out.limit is None and why in out.skip and blocked["side"] == "yes" and blocked["limit"] == "0.43"
+    late = Decision(d.ts, "X", {}, None, "no", D(1), D("0.20"), D("0.30"), {"seen_from_open": False})
+    assert "not observed from its open" in live.safeguards(late, now_ms=d.ts, health=Health(True))[0].skip
+    skip = Decision(d.ts, "X", {}, "no value")
+    assert live.safeguards(skip, now_ms=d.ts + 10_000, health=Health(False, "x")) == (skip, None)       # a skip stays the rule's own skip
+
+
+def _serve(sock, script):
+    """A scripted WebSocket server on one end of a socket pair."""
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        buf += sock.recv(4096)
+    key = [ln.split(": ", 1)[1] for ln in buf.decode().split("\r\n") if ln.lower().startswith("sec-websocket-key")][0]
+    accept = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
+    sock.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n".encode())
+
+    def frame(op, data, fin=True):
+        n = len(data)
+        head = bytes([(0x80 if fin else 0) | op]) + (bytes([n]) if n < 126 else bytes([126]) + struct.pack(">H", n))
+        sock.sendall(head + data)
+    for step in script:
+        step(frame, sock)
+
+
+def _read_client_frame(sock):
+    b0, b1 = sock.recv(2)
+    n = b1 & 0x7F
+    mask = sock.recv(4)
+    data = b""
+    while len(data) < n:
+        data += sock.recv(n - len(data))
+    return b0 & 0x0F, bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+
+
+def test_websocket_client_subscribes_reads_fragments_answers_pings_and_sees_the_close():
+    a, b = socket.socketpair()
+    seen = {}
+
+    def script_sub(frame, sock):
+        seen["sub"] = _read_client_frame(sock)
+        frame(0x1, b'{"n":1}')
+        frame(0x1, b'{"big":"', fin=False)
+        frame(0x0, b"x" * 300 + b'"}')
+        frame(0x9, b"hi")
+        seen["pong"] = _read_client_frame(sock)
+        frame(0x8, b"")
+    t = threading.Thread(target=_serve, args=(b, [script_sub]), daemon=True)
+    t.start()
+    ws = WsClient("example.invalid", "/feed", sock=a)
+    ws.send_text('{"type":"subscribe"}')
+    assert ws.recv() == '{"n":1}' and json.loads(ws.recv())["big"] == "x" * 300
+    with pytest.raises(WsClosed):
+        ws.recv()
+    t.join(2)
+    assert seen["sub"] == (0x1, b'{"type":"subscribe"}') and seen["pong"] == (0xA, b"hi") and not ws.open
+    ws.close()
+    b.close()
+    with pytest.raises(ValueError, match="loopback"):
+        WsClient("example.invalid", tls=False)
+
+
+def test_subscriptions_name_only_the_channels_the_rule_reads():
+    k = sources.subscriptions("kalshi", tickers=["T"])
+    assert k[0]["params"]["channels"] == ["orderbook_delta", "trade"] and k[1]["params"] == {"channels": ["cfbenchmarks_value"], "index_ids": ["BRTI"]}
+    assert "matches" in sources.subscriptions("coinbase")[0]["channels"]
+    assert all(v["status"] and v["rights"] for v in sources.SOURCES.values())
+
+
+# ------------------------------------------------------------------ with the imported handoff (never in CI)
+@pytest.fixture(scope="module")
+def art(tmp_path_factory):
+    """A scratch artifacts folder pointing at the real, read-only extraction: the real records are never touched."""
+    d = tmp_path_factory.mktemp("artifacts")
+    with open(RECORDS[0]) as fh:
+        rec = json.load(fh)
+    rec["extracted_to"] = os.path.join(ROOT, rec["extracted_to"]) if not os.path.isabs(rec["extracted_to"]) else rec["extracted_to"]
+    with open(d / os.path.basename(RECORDS[0]), "w") as fh:
+        json.dump(rec, fh)
+    return str(d), rec
+
+
+@pytest.fixture(scope="module")
+def scenario(art):
+    fx = os.path.join(art[1]["extracted_to"], "fixtures", "scenario")
+    with open(os.path.join(fx, "input.json")) as fh:
+        inp = json.load(fh)
+    with open(os.path.join(fx, "expected.json")) as fh:
+        exp = json.load(fh)
+    return inp, exp
+
+
+@private
+def test_quick_parity_passes_but_verifies_nothing_before_owner_approval(art):
+    d, rec = art
+    r = client.run_parity(d, rec["outer_sha256"], repo_root=ROOT, quick=True)
+    assert r["result"] == "PASS" and r["per_second"]["earliest_divergence"] is None and r["engine_checks"]["result"] == "PASS"
+    assert r["decisions"]["orders_from_the_chain"] == r["decisions"]["orders_expected"] > 0
+    assert all(f["earliest_divergence"] is None for f in r["fills"].values())
+    assert r["btc_parity_verified"] is False and not os.path.exists(os.path.join(d, "PARITY_VERIFIED.json"))
+    assert "the owner has not approved this artifact" in r["why_not_verified"] and "the run was the quick one" in r["why_not_verified"]
+    with pytest.raises(ModelNotAvailable):
+        load_strategy("strategy-a", {"ticker": "SYN15M-A"}, d)
+    assert "NOT APPROVED" in client.approval_summary(d, rec["outer_sha256"])
+
+
+@private
+def test_engine_loop_over_the_scenario_gives_the_reference_decisions_exactly(art, scenario, tmp_path):
+    """Raw messages -> hub -> LiveLoop -> isolated strategy process -> Decision, against the handoff's expected orders."""
+    d, rec = art
+    inp, exp = scenario
+    t0 = inp["t0_ns"]
+    strat = client.StrategyA({"ticker": "SYN15M-A"}, d, repo_root=ROOT, candidate=rec["outer_sha256"])
+    try:
+        assert strat.IS_REAL and not strat.APPROVED and rec["outer_sha256"][:16] in strat.MODEL_PIN and strat.required_margin == D("0.02")
+        strat.on_event({"source": "minutes", "rows": inp["spot_minutes"]})
+        for rows in inp["option_trades"].values():
+            strat.on_event({"source": "option_trades", "rows": rows})
+        strat.on_event({"source": "ladder_listing", "markets": inp["ladder_listing"]})
+        for event, rows in inp["ladder_candles"].items():
+            strat.on_event({"source": "ladder_candles", "event": event, "rows": rows})
+        hub = live.RawHub()
+        ev = sorted([(t0 + round(at * 1e9), rank, n, stream, conn, raw) for rank, (key, stream) in enumerate(
+            (("kalshi_ws", "kalshi"), ("kalshi_rest", "kalshi_rest"), ("coinbase", "coinbase"), ("kraken", "kraken"), ("bitstamp", "bitstamp")))
+            for n, (at, conn, raw) in enumerate(inp[key])])
+        signals = []
+        loop = LiveLoop(strategy=strat, sync=hub, ticker="SYN15M-A", sink=lambda dec, h: signals.append(dec))
+        i, both = 0, {}
+        first, last = -(-ev[0][0] // 10**9), ev[-1][0] // 10**9
+        for t in range(first, last + 1):
+            while i < len(ev) and ev[i][0] <= t * 10**9:
+                hub.on_raw(ev[i][3], ev[i][5], ev[i][0], conn=ev[i][4])
+                i += 1
+            dec = loop.tick(t * 1000)
+            for ticker, r in strat.rows.items():
+                both[(ticker, r["t_s"])] = (r["side"], r["limit_px"], r["quantity"], r["reason"])
+            if dec.skip is None:
+                assert dec.limit == D(strat.rows["SYN15M-A"]["limit_px"]) / 10000 and dec.count == 1
+        ps = exp["per_second"]
+        want = {(ps["ticker"][k], ps["t_s"][k]): (ps["side"][k], ps["limit_px"][k], ps["quantity"][k], ps["reason"][k]) for k in range(len(ps["ticker"]))}
+        assert both == want                                               # every second of both markets: side, limit, quantity, reason
+        a_orders = [(k[1], v[0], v[1]) for k, v in sorted(want.items()) if k[0] == "SYN15M-A" and v[0] is not None]
+        assert [(s.ts // 1000, s.side, int(s.limit * 10000)) for s in signals] == a_orders and len(a_orders) > 50
+        # the frozen one-second fill code on the recorded stream, through the same process: the uncapped research ledger
+        led = exp["ledgers"]["S3, one second (the registered primary accounting)"]
+        mk = {t: [m["open_ns"], m["close_ns"]] for t, m in exp["markets"].items()}
+        orders = {}
+        for (ticker, t_s), v in sorted(want.items()):
+            if v[0] is not None:
+                orders.setdefault(ticker, []).append([0 if v[0] == "yes" else 1, t_s - mk[ticker][0] // 10**9, v[1]])
+        got = strat.worker.request({"op": "simulate", "ws": [[e[0], e[0], e[4], e[5]] for e in ev if e[3] == "kalshi"], "markets": mk, "orders": orders})["fills"]
+        flat = [f for ticker in sorted(got, key=lambda t: mk[t][1]) for f in got[ticker]]
+        assert [f["got_hundredths"] for f in flat] == led["got_hundredths"] and [f["cost_micro"] for f in flat] == led["cost_micro"]
+        assert [f["fee_direct_micro"] for f in flat] == led["fee_direct_micro"] and [f["arrival_ms"] for f in flat] == led["a_ms"]
+        # research fee arithmetic in the engine agrees with the frozen ledger, order by order
+        for f in flat:
+            if f["got_hundredths"] == 100:
+                assert client.reference_order_fee([(D(f["cost_micro"]) / 1_000_000, D(1))]) * 1_000_000 == f["fee_direct_micro"]
+        # a message stamped inside a second already decided is a fault, and a fault ends decisions for good
+        strat.pending.append(["kalshi", (last - 5) * 10**9, (last - 5) * 10**9, 1, "{}"])
+        bad = strat.decide((last + 1) * 1000)
+        assert bad.skip.startswith("fault:") and "CausalityError" in bad.skip
+        assert strat.decide((last + 2) * 1000).skip.startswith("fault:")
+    finally:
+        strat.close()
+    assert client.verify_payload(rec["extracted_to"])["files"] == rec["files"] - 1          # nothing was written into the handoff
+
+
+@private
+def test_a_tampered_copy_of_the_handoff_is_refused_before_anything_runs(art, tmp_path):
+    d, rec = art
+    copy = tmp_path / "copy"
+    shutil.copytree(rec["extracted_to"], copy)
+    target = copy / "frozen" / "reports" / "e021" / "model.json"
+    os.chmod(target, 0o644)
+    target.write_bytes(target.read_bytes().replace(b"0", b"1", 1))
+    fake = dict(rec, extracted_to=str(copy))
+    other = tmp_path / "art"
+    other.mkdir()
+    with open(other / os.path.basename(RECORDS[0]), "w") as fh:
+        json.dump(fake, fh)
+    with pytest.raises(ModelNotAvailable, match="no longer matches"):
+        client.run_parity(str(other), rec["outer_sha256"], repo_root=ROOT, quick=True)
+    with pytest.raises(ModelNotAvailable, match="no longer matches"):
+        client.StrategyA({"ticker": "SYN15M-A"}, str(other), repo_root=ROOT, candidate=rec["outer_sha256"])

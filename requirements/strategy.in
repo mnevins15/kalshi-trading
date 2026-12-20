@@ -1,0 +1,10 @@
+# Reference environment of the approved Strategy A handoff: the versions pinned by env/requirements-reference.txt
+# in archive 43df7dbed5b592de (registered lock). Deliberately no network-capable library.
+numpy==2.5.5
+orjson==3.13.0
+pandas==3.1.2
+pyarrow==26.0.1
+python-dateutil==4.0.0
+scipy==1.18.1
+sortedcontainers==2.4.0
+tzdata==2026.6

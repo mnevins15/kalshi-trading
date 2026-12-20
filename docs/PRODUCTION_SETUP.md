@@ -6,7 +6,7 @@ scenarios and failure-injection tests are unchanged and still run in CI.
 
 | Stage | Command | Touches money | Gate to start it |
 |---|---|---|---|
-| A. Read-only connectivity | `kt prod read-check --ticker T` | no; the client holds no write permit | `[production] read_enabled = true`, production key configured |
+| A. Read-only connectivity | `kt prod read-check --ticker T` | no; the client holds no write permit | `[production] read_enabled = true`, production key configured on the server |
 | B. One real order, unrelated market, $5 ceiling incl. worst-case fees | `kt prodcheck preview`, then `kt prodcheck execute` | **yes, `execute` only** | `[prodcheck] enabled = true`, Stage A passed within 24 h for the same key and subaccount, verified fee rule for that market's series, membership confirmed, flat in that market, exact approval phrase |
 | C. BTC micro-pilot | not runnable in this build | yes | release acknowledgment, imported and approved model, parity, shadow health, **a reconciled Stage B fill on record**, separate owner arm |
 
@@ -67,88 +67,70 @@ exchange-only read (order, fills, fees, settlement payout). Keep the order id fr
 
 ## Network allowlist
 
-| Purpose | Hosts | When |
-|---|---|---|
-| Stage A and Stage B | `external-api.kalshi.com` (REST) and nothing else | add now, by you, in the `kalshi-trading` environment |
-| Docs lookups (already present) | `docs.kalshi.com`, `kalshi.com` | in place |
-| Installing the signing library | package registries (already on) | in place |
-| Stage C, after the release acknowledgment only | `external-api-ws.kalshi.com`, `user-ws.kalshi.com`, and the BTC data hosts in `docs/HOSTING.md` | **not before release** |
+Owner decision 2026-12-20: production credentials live only on the persistent server
+(`docs/HOSTING.md`). The Claude Code cloud environment gets **no** Kalshi trading host and no key.
 
-No wildcard, no demo host, no BTC data host. `api.elections.kalshi.com` is a documented alias of the
-same API and is not needed.
+| Purpose | Hosts | Where | When |
+|---|---|---|---|
+| Stage A and Stage B | `external-api.kalshi.com` and nothing else | the server | when you run them |
+| Stage C | `external-api.kalshi.com`, `external-api-ws.kalshi.com`, `ws-feed.exchange.coinbase.com`, `api.exchange.coinbase.com`, `ws.kraken.com`, `ws.bitstamp.net` (`strategy_a.sources.STAGE_C_HOSTS`) | the server | **only after the release acknowledgment** |
+| Blocked | `www.deribit.com` (rights unresolved), every kalshi-research resource, the demo host | | |
+| Cloud sessions (code and docs) | package registries, `docs.kalshi.com`, `kalshi.com` | cloud environment | in place; unchanged |
+
+The engine refuses any host outside its per-mode allowlist regardless of the machine's firewall.
 
 ## Is the Claude Code cloud session appropriate?
 
-| Concern | Finding |
-|---|---|
-| Network | Works once `external-api.kalshi.com` is allowed. Traffic goes through the platform's TLS-terminating proxy, which can see requests and responses (not the private key). Kalshi may reject the container's IP region; untested. |
-| Key storage | The platform's "network secrets" only inject fixed headers; Kalshi needs a fresh signature per request, so the private key must be inside the sandbox. The only place for that is an environment variable, which is stored as plain text and readable by any command in a session on that environment, including the assistant. |
-| Durability | Containers are ephemeral. `state/` (ledger, budget, single-use approvals) is lost when one is reclaimed. |
-| Isolation | The `kalshi-trading` environment is personal and separate from `kalshi-research` and `kalshi-and-coinbase-feeds`. |
+No, for anything that needs a key. A request signature needs the private key inside the sandbox; there
+it would be a plain-text environment variable readable by every command, on a container whose disk
+(ledger, budget, single-use approvals) disappears. It remains the right place for code, tests and
+documentation. All three stages run on the server.
 
-Conclusion:
+## Credentials (on the server only, from an iPad)
 
-* **Stage A: appropriate**, with a key that has read scope only and is deleted afterwards.
-* **Stage B: acceptable only with compensating limits**: a trade-capable key sits in plain text for
-  the duration, so the real bound on loss is the cash in the Kalshi account. Fund it with a small
-  amount (for example $10 to $20), delete the key at Kalshi right after the order, and keep the
-  order id. A lost container does not lose money or the position; it loses the local ledger, and
-  the follow-up becomes exchange-only.
-* **Stage C: not appropriate.** The pilot's budget caps and no-resend guarantees depend on a ledger
-  that survives restarts, and it must run continuously. It needs the persistent host in
-  `docs/HOSTING.md`.
+Never paste a key into chat, a commit, an issue, a config file in the repo or a cloud environment.
+The exact steps, including creating the key in Safari and pasting it once into `/etc/kt/kalshi.key`
+(mode 0600) through the Lightsail browser terminal, are steps 8–9 of `docs/HOSTING.md`.
 
-## Credentials from an iPad
-
-Never paste a key into chat, a commit, an issue or a config file in the repo.
-
-1. In Safari, sign in to kalshi.com, open account settings, API keys, and create a key.
-   Let Kalshi generate the pair. If scopes are offered: **read only** for Stage A; for Stage B a
-   second key with read + trade, and nothing else. Give each a name you will recognise.
-2. Kalshi shows the private key once. Save it to the Files app (On My iPad, not a shared folder)
-   or a password manager. Note the Key ID.
-3. In the Claude app, open the environment menu, choose `kalshi-trading`, Edit:
-   * allowed hosts: add `external-api.kalshi.com`;
-   * environment variables: `KALSHI_PROD_KEY_ID` = the Key ID, and
-     `KALSHI_PROD_PRIVATE_KEY_PEM` = the whole private key text including the BEGIN and END lines.
-     If the field flattens line breaks, that is fine; the client rebuilds them. Wrap the value in
-     double quotes if the field uses `NAME=value` lines.
-4. Start a **new** session on the `kalshi-trading` environment with this repository. Variables are
-   only set when a session starts.
-5. When a stage is finished, delete that key at Kalshi and remove both variables. A changed key is
-   a different account binding: Stage A must be repeated, and a ledger with history needs
-   `kt rebind`.
-
-On a host you control (Stage C), use `KALSHI_PROD_PRIVATE_KEY_FILE` pointing at a mode-600 file
-outside the repo instead of the PEM variable.
+* Stage A: a key with **read** scope only.
+* Stage B and the pilot: a second key with read + write, created just before and deleted at Kalshi
+  when the stage ends.
+* A changed key is a different account binding: Stage A must be repeated, and a ledger with history
+  needs `kt rebind`.
+* `KALSHI_PROD_PRIVATE_KEY_PEM` still exists in the client for completeness; do not use it.
 
 ## Owner checklist: first production connection and first real-money test
 
-**Connect (Stage A)**
-1. Confirm the Kalshi account is an individual account opened directly with Kalshi, and fund it
-   with only what you are willing to expose (suggested $10 to $20).
-2. Create a read-only API key; save the private key and Key ID (steps above).
-3. Edit the `kalshi-trading` environment: add host `external-api.kalshi.com` and the two variables.
-4. Pick one open, non-crypto market you would not mind holding (weather, for example) and copy its
-   ticker from the market page URL.
-5. Start a new session on `kalshi-trading` and say: "Run Stage A on ticker <T>." The session
-   installs with `make install-live`, writes `config/local.toml` with
-   `[production] read_enabled = true`, and runs `kt prod read-check`. Check that the balance and
-   market shown are yours and correct.
+All commands are typed by you in the server's terminal as user `kt`, after
+`cd /opt/kalshi-trading && . /etc/kt/env && . .venv/bin/activate`.
+
+**Server (once; costs about $13–27 a month)**
+1. Follow `docs/HOSTING.md` steps 1–9. `make verify` must pass on the server.
+
+**Connect (Stage A; read-only)**
+2. Confirm the Kalshi account is an individual account opened directly with Kalshi, funded only with
+   what you are willing to expose (suggested $10–20).
+3. Pick one open, non-crypto market you would not mind holding and copy its ticker.
+4. `cp config/example.toml /etc/kt/local.toml`, then in it (`nano /etc/kt/local.toml`) set
+   `state_dir = "/var/lib/kt/state"`, `artifacts_dir = "/var/lib/kt/artifacts"` and
+   `[production] read_enabled = true`.
+5. `kt --config /etc/kt/local.toml prod read-check --ticker <T>`
+   Check the balance and market are yours. Paste the output into a session if you want it reviewed;
+   it contains no key.
 
 **Trade once (Stage B)**
-6. Read that market's series on https://kalshi.com/fee-schedule and tell the session the taker
-   rate and multiplier, and that your membership is direct. The session adds a `[[fees]]` row with
-   `verified = true` and `membership_confirmed = true`; Stage A's output shows what the exchange
-   itself reports for comparison.
-7. Replace the key with a read + trade key (new Key ID and PEM in the environment), start a new
-   session, and run Stage A again.
-8. Tell the session your ticker, side, whole-contract quantity and limit price. It runs
-   `prodcheck preview` (read-only) and shows the terms, wire price, maximum cost, fee bound and
-   possible loss, all under $5.
-9. If you agree, reply with the exact approval phrase from the preview. That reply is the
-   approval for that one order; the phrase expires in 5 minutes and works once.
-10. Save the order id from the receipt. Check the fill, fee and position against the Kalshi app.
-11. Delete the trade key at Kalshi and remove the variables.
-12. After the market settles, in any session with a read-only key:
-    `kt prodcheck status --order-id <ORDER_ID>`.
+6. Read that market's series on https://kalshi.com/fee-schedule. Add a `[[fees]]` row for it in
+   `/etc/kt/local.toml` with `verified = true` and `membership_confirmed = true`, and set
+   `[prodcheck] enabled = true`. (A session can write the exact lines for you from the rate and
+   multiplier; Stage A's output shows what the exchange reports.)
+7. Replace the key with a read + write key (`/etc/kt/kalshi.key` and the Key ID in `/etc/kt/env`),
+   then repeat step 5.
+8. `kt --config /etc/kt/local.toml prodcheck preview --ticker <T> --side <yes|no> --count <N> --limit <0.xx>`
+   Read-only. Shows terms, wire price, maximum cost, fee bound and possible loss, all under $5.
+9. **Moves money.** If you agree with the preview, within 5 minutes:
+   `kt --config /etc/kt/local.toml prodcheck execute --run-id <RUN_ID> --approve "<PHRASE FROM PREVIEW>"`
+10. Save the order id. Compare fill, fee and position with the Kalshi app.
+11. Delete the write key at Kalshi; put the read-only key back.
+12. After the market settles: `kt --config /etc/kt/local.toml prodcheck status --order-id <ORDER_ID>`
+
+Stop at any time: `touch /var/lib/kt/state/STOP`.

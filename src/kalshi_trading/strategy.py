@@ -93,11 +93,7 @@ def load_strategy(name: str, market: dict, artifacts_dir: str = "artifacts"):
     if name == "synthetic":
         return SyntheticTestAdapter(market)
     if name == "strategy-a":
-        pin = approved_pin(artifacts_dir)
-        if pin is None:
-            raise ModelNotAvailable("Strategy A is not imported/approved. Run `kt import-model` then review and "
-                                    "`kt approve-model`. No parameters are guessed and no substitute model is used.")
-        raise ModelNotAvailable(
-            f"Strategy A artifact {pin['outer_sha256'][:12]} is approved but the integration wrapper has not been "
-            "written and parity-verified against the reference fixtures. See docs/MAPPING.md.")
+        # Refuses unless the artifact is imported, owner-approved and parity-verified, and every file still matches.
+        from .strategy_a.client import StrategyA
+        return StrategyA(market, artifacts_dir)
     raise ModelNotAvailable(f"unknown strategy {name!r}")
