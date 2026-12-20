@@ -268,7 +268,8 @@ your approval recorded here, and `parity` ending in `PASS`).
    ```
 
 2. Remove the STOP switch (nothing starts while it exists; removing it arms nothing), and see what the observe
-   phase still needs. The last line must read `SHADOW (observe phase): ready`.
+   phase still needs. The last line must begin `SHADOW (observe phase): ready`; if it says `BLOCKED`, the
+   lines above it name every blocker.
 
    ```sh
    kt resume --confirm REMOVE-STOP

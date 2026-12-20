@@ -54,7 +54,10 @@ iPad ── Lightsail browser terminal (user ubuntu, sudo) ──▶  Lightsail 
 
   user kt          runs the engine                                          no login, no sudo
      kt.service                           `kt service`: recovery first, then a heartbeat; restarts itself
-     /var/lib/kt/state        (0700)      ledgers (SQLite, single writer), STOP switch
+     kt-shadow.service                    `kt shadow run`: the READ-ONLY run, after release; installed, never
+                                          enabled or started for you; a refusal is never retried
+     /var/lib/kt/state        (0700)      ledgers (SQLite, single writer), STOP switch, and the shadow run's
+                                          records (its status, per-market reports, the spot-minute record)
      /var/lib/kt/incoming     (0700)      where you put the private handoff zip
      /var/lib/kt/artifacts    (2750)      the verified handoff and its records; readable by kt-strategy
      /etc/kt                  (root:kt)   local.toml; after `sudo kt-set-key`: kalshi.key (0600 kt), env
@@ -81,6 +84,10 @@ set-up and updates:  github.com (deploy key), Ubuntu's package mirrors, PyPI, th
   with the STOP switch set. In this build the service reads no feed and sends no order.
 * **Hang detection.** The service reports to systemd's watchdog every 30 s; two minutes of silence restarts
   it, into the same disarmed state.
+* **The shadow run is a process of its own.** It holds no write permit and reads the exchange through a
+  wrapper that cannot write. It begins only a run you armed, for the key that run is bound to; the STOP
+  switch, a disarm, the end of its window or a signal end it. A restart of it or of the engine service ends
+  the run unless your authorization said it may resume (`RUNBOOK.md` section 4, `SERVER_SETUP.md` step 10).
 * **The strategy process never has a network.** On the server it runs only inside its sandboxed unit; the
   engine checks what the process reports (interfaces, user, folder, digests) before using it and refuses
   otherwise. Commands that run the frozen code directly (`parity`, the import) go through `sudo kt-offline`,
