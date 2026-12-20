@@ -99,7 +99,7 @@ def test_versioned_rules_event_override_and_effective_dates():
     with pytest.raises(FeeScheduleMissing):
         book.for_ticker("KXBAR-1")
     with pytest.raises(FeeScheduleMissing):
-        FeeBook.from_config([dict(series="KXFOO", taker_rate="0.07", source="s", as_of="x", effective_from="2026-07-01")]
+        FeeBook.from_config([dict(series="KXFOO", taker_rate="0.07", source="s", as_of="2026-07-01", effective_from="2026-07-01")]
                             ).for_ticker("KXFOO-1", on_date="2026-01-01")
 
 

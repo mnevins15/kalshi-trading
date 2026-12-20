@@ -1,1 +1,2 @@
 pytest==9.1.1
+setuptools==84.2.1    # build backend for the editable install; pinned so nothing unpinned is fetched at install time

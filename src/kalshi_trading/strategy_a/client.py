@@ -1,8 +1,9 @@
 """Engine side of Strategy A: standard library only.
 
 The engine never imports the handoff or numpy. It re-checks every file of the extracted handoff against its manifest,
-starts the strategy process in the separate hash-locked environment with an empty environment (no credentials, and no
-network where the system allows `unshare -n`), and talks to it over pipes.
+starts the strategy process in the separate hash-locked environment with an empty environment (no credentials) and
+WITHOUT A NETWORK, and talks to it one JSON line at a time. There is no un-isolated fallback: where the network cannot
+be taken away the frozen code is not started (see `isolation` and `Worker`).
 
 Three records, each naming the one before it:
   IMPORT_RECORD-<digest>.json   written by `kt import-model`            (outer digest, manifest check)
@@ -15,17 +16,18 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import select
 import shutil
 import subprocess
 import time
 from decimal import Decimal
 
-from .. import importer
+from .. import CODE_ROOT, importer
 from ..money import ONE, TickTable, ceil_to, to_wire
-from ..strategy import Decision, ModelNotAvailable, approved_pin
+from ..strategy import Decision, ModelNotAvailable, approval_scope, approved_pin, require_scope
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-WRAPPER_FILES = ("chain.py", "parity.py", "worker.py")
+WRAPPER_FILES = ("chain.py", "holes.py", "parity.py", "worker.py")
 STRATEGY_VENV = ".venv-strategy"
 PRICE_UNIT = Decimal("0.0001")
 SIX_DP = Decimal("0.000001")
@@ -40,8 +42,8 @@ def wrapper_sha256() -> str:
     return h.hexdigest()
 
 
-def strategy_python(repo_root: str = ".") -> str:
-    p = os.path.join(repo_root, STRATEGY_VENV, "bin", "python")
+def strategy_python(repo_root: str | None = None) -> str:
+    p = os.path.join(repo_root or CODE_ROOT, STRATEGY_VENV, "bin", "python")
     if not os.path.exists(p):
         raise ModelNotAvailable(f"the strategy environment {STRATEGY_VENV}/ is not installed: run `make install-strategy`")
     return p
@@ -67,16 +69,38 @@ def verify_payload(artifact_dir: str) -> dict:
     return {"files": len(found), "manifest_sha256": importer.sha256_file(man_path)}
 
 
-def isolation() -> list[str]:
-    """`unshare -n`: the strategy process gets no network at all. Empty where the system does not allow it."""
+STRATEGY_SOCKET: str | None = None    # `strategy_socket` in the configuration: the sandboxed systemd unit on the server
+HELLO_TIMEOUT_S = 180                 # loading the model and the numeric libraries
+REQUEST_TIMEOUT_S = 120               # one request; a second that takes this long is a fault, not a late decision
+
+
+def network_interfaces() -> list[str]:
+    """The interfaces THIS process could use: its own network namespace, asked of the kernel."""
+    import socket
+    return sorted(name for _, name in socket.if_nameindex())
+
+
+def off_network(names) -> bool:
+    return isinstance(names, list) and set(names) <= {"lo"}
+
+
+def isolation() -> tuple[list[str], str]:
+    """How frozen research code is kept off the network when the engine starts it itself: (command prefix, how).
+      `unshare -n`      where the system allows it (a development container running as root);
+      nothing extra     where this whole command already has no network (on the server: `sudo kt-offline ...`).
+    Anywhere else it raises. An ordinary server user may not create a network namespace, so without this rule the
+    process would quietly keep the network; it is refused instead."""
     exe = shutil.which("unshare")
     if exe:
         try:
             if subprocess.run([exe, "-n", "true"], capture_output=True, timeout=10).returncode == 0:
-                return [exe, "-n"]
+                return [exe, "-n"], "unshare -n: a new, empty network namespace for the strategy process"
         except (OSError, subprocess.SubprocessError):
             pass
-    return []
+    if off_network(network_interfaces()):
+        return [], "the whole command runs without a network (loopback only)"
+    raise ModelNotAvailable("the strategy code is not started where its network cannot be taken away: this user may not create a network namespace and this "
+                            "command can reach a network. On the server run it as `sudo kt-offline <command>`, or configure the sandboxed `strategy_socket`")
 
 
 def clean_env() -> dict:
@@ -145,7 +169,7 @@ def engine_checks(artifact_dir: str) -> dict:
 
 
 # --------------------------------------------------------------------------- parity
-def run_parity(artifacts_dir: str, outer_sha256: str | None = None, *, repo_root: str = ".", quick: bool = False, timeout: int = 1800) -> dict:
+def run_parity(artifacts_dir: str, outer_sha256: str | None = None, *, repo_root: str | None = None, quick: bool = False, timeout: int = 1800) -> dict:
     """Run `parity.py` in the strategy environment. Writes PARITY_REPORT-<digest>.json always, and PARITY_VERIFIED.json
     only when the run is complete, passes, and the owner has already approved this exact artifact."""
     outer = outer_sha256 or only_import(artifacts_dir)
@@ -153,7 +177,7 @@ def run_parity(artifacts_dir: str, outer_sha256: str | None = None, *, repo_root
     artifact = rec["extracted_to"]
     payload = verify_payload(artifact)
     out_path = os.path.join(artifacts_dir, f"PARITY_REPORT-{outer[:16]}.json")
-    iso = isolation()
+    iso, how = isolation()
     cmd = iso + [strategy_python(repo_root), "-I", "-B", os.path.join(HERE, "parity.py"), "--artifact", artifact, "--out", out_path] + (["--quick"] if quick else [])
     if os.path.exists(out_path):
         os.remove(out_path)
@@ -164,11 +188,12 @@ def run_parity(artifacts_dir: str, outer_sha256: str | None = None, *, repo_root
         report = json.load(fh)
     report["engine_checks"] = engine_checks(artifact)
     report.update(outer_sha256=outer, manifest_sha256=payload["manifest_sha256"], files_verified=payload["files"], wrapper_sha256=wrapper_sha256(),
-                  network_removed_for_the_run=bool(iso), at=int(time.time()))
+                  network_removed_for_the_run=True, network_removed_how=how, at=int(time.time()))
     verify_payload(artifact)                                   # nothing was written into the artifact
     passed = report["result"] == "PASS" and report["engine_checks"]["result"] == "PASS"
     pin = approved_pin(artifacts_dir)
-    approved = pin is not None and pin.get("outer_sha256") == outer
+    approved = pin is not None and pin.get("outer_sha256") == outer and "offline-replay" in approval_scope(artifacts_dir)
+    report["approval_scope"] = list(approval_scope(artifacts_dir)) if approved else []
     report["btc_parity_verified"] = bool(passed and report.get("complete") and approved)
     report["why_not_verified"] = [w for w, bad in (("a comparison failed", not passed), ("the run was the quick one", not report.get("complete")),
                                                    ("the owner has not approved this artifact", not approved)) if bad]
@@ -178,7 +203,7 @@ def run_parity(artifacts_dir: str, outer_sha256: str | None = None, *, repo_root
     if report["btc_parity_verified"]:
         with open(ver, "w") as fh:
             json.dump({k: report[k] for k in ("outer_sha256", "manifest_sha256", "wrapper", "wrapper_sha256", "policy", "config_digest", "model_digest",
-                                              "btc_parity_verified", "at")}, fh, indent=1)
+                                              "btc_parity_verified", "approval_scope", "at")}, fh, indent=1)
     elif os.path.exists(ver):
         os.remove(ver)                                         # a failed or incomplete run withdraws an earlier pass
     return report
@@ -198,53 +223,106 @@ class WorkerFault(RuntimeError):
 
 
 class Worker:
-    def __init__(self, artifact_dir: str, *, repo_root: str = "."):
-        self.isolated = isolation()
-        cmd = self.isolated + [strategy_python(repo_root), "-I", "-B", os.path.join(HERE, "worker.py"), "--artifact", artifact_dir]
-        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=clean_env())
-        self.hello = self._read()["hello"]
+    """The strategy process, reached one of two ways with the same line protocol:
+      started here    `[unshare -n] .venv-strategy/bin/python -I -B worker.py --artifact DIR` with an empty environment;
+      a socket        systemd starts one sandboxed process per connection, as another user, with no network and no
+                      sight of the credentials (deploy/systemd/kt-strategy@.service). Used whenever `strategy_socket`
+                      is configured, which is how a server process that itself needs the network runs the strategy.
+    Either way the process reports the interfaces it can see and the folder it loaded, and is refused on anything but
+    loopback or another folder. That report is a check against a mis-set machine, not against hostile code."""
 
-    def _read(self) -> dict:
-        line = self.proc.stdout.readline()
-        if not line:
-            raise WorkerFault("the strategy process ended")
+    def __init__(self, artifact_dir: str, *, repo_root: str | None = None, socket_path: str | None = None):
+        self.proc = self.sock = None
+        self._buf = b""
+        socket_path = socket_path or STRATEGY_SOCKET
+        if socket_path:
+            import socket
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                self.sock.connect(socket_path)
+            except OSError as e:
+                self.sock.close()
+                raise ModelNotAvailable(f"the strategy socket {socket_path} is not accepting connections ({e.strerror}): is kt-strategy.socket active?") from None
+            self._rfd = self._wfd = self.sock.fileno()
+            self.how = f"sandboxed unit behind {socket_path}"
+        else:
+            prefix, self.how = isolation()
+            cmd = prefix + [strategy_python(repo_root), "-I", "-B", os.path.join(HERE, "worker.py"), "--artifact", artifact_dir]
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=clean_env())
+            self._rfd, self._wfd = self.proc.stdout.fileno(), self.proc.stdin.fileno()
+        try:
+            self.hello = self._read(HELLO_TIMEOUT_S)["hello"]
+            h = self.hello
+            if not off_network(h.get("net")):
+                raise ModelNotAvailable(f"the strategy process can see a network ({h.get('net')}): refused")
+            if not h.get("artifact") or os.path.realpath(h["artifact"]) != os.path.realpath(artifact_dir):
+                raise ModelNotAvailable("the strategy process loaded a different folder from the approved one")
+            if self.sock is not None and h.get("uid") == os.getuid():
+                raise ModelNotAvailable("the strategy socket runs the process as this same user: it must be a separate user with no access to credentials")
+        except BaseException:
+            self._drop()
+            raise
+
+    def _read(self, timeout: float) -> dict:
+        deadline = time.monotonic() + timeout
+        while b"\n" not in self._buf:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([self._rfd], [], [], left)[0]:
+                raise WorkerFault(f"the strategy process did not answer within {timeout:g} s")
+            chunk = os.read(self._rfd, 1 << 16)
+            if not chunk:
+                raise WorkerFault("the strategy process ended")
+            self._buf += chunk
+        line, self._buf = self._buf.split(b"\n", 1)
         msg = json.loads(line)
         if "error" in msg:
             raise WorkerFault(msg["error"])
         return msg
 
-    def request(self, obj: dict) -> dict:
+    def request(self, obj: dict, timeout: float | None = None) -> dict:
+        data = (json.dumps(obj) + "\n").encode()
         try:
-            self.proc.stdin.write(json.dumps(obj) + "\n")
-            self.proc.stdin.flush()
-        except (BrokenPipeError, ValueError) as e:
+            while data:
+                data = data[os.write(self._wfd, data):]
+        except OSError as e:
             raise WorkerFault(f"the strategy process is gone: {e}") from None
-        return self._read()
+        return self._read(REQUEST_TIMEOUT_S if timeout is None else timeout)
+
+    def _drop(self) -> None:
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                self.proc.kill()
+            self.proc.wait()
+            self.proc.stdin.close()
+            self.proc.stdout.close()
+        if self.sock is not None:
+            self.sock.close()
+        self.proc = self.sock = None
 
     def close(self) -> None:
-        if self.proc.poll() is None:
-            try:
-                self.request({"op": "close"})
-            except WorkerFault:
-                pass
+        if self.proc is None and self.sock is None:
+            return
+        try:
+            self.request({"op": "close"}, timeout=5)
+        except (WorkerFault, OSError, ValueError):
+            pass
+        if self.proc is not None:
             try:
                 self.proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                self.proc.kill()
+                pass
+        self._drop()
 
 
-def start_verified(artifacts_dir: str, *, repo_root: str = ".", candidate: str | None = None) -> tuple[Worker, dict]:
-    """Start the process for the APPROVED, parity-verified artifact (or, with `candidate`, for an imported artifact that
-    is not approved yet: offline evaluation of fixtures only, which unlocks nothing)."""
+def start_verified(artifacts_dir: str, *, repo_root: str | None = None, candidate: str | None = None, use: str = "offline-replay") -> tuple[Worker, dict]:
+    """Start the process for the artifact the owner APPROVED FOR `use`, parity-verified (or, with `candidate`, for an
+    imported artifact that is not approved yet: offline evaluation of fixtures only, which unlocks nothing)."""
     if candidate:
         rec = import_record(artifacts_dir, candidate)
         pin = {"outer_sha256": candidate, "path": rec["extracted_to"], "version": "candidate (not approved)"}
         par = None
     else:
-        pin = approved_pin(artifacts_dir)
-        if pin is None:
-            raise ModelNotAvailable("Strategy A is not approved. Run `kt import-model`, review `kt model-summary`, then `kt approve-model`. "
-                                    "No parameters are guessed and no substitute model is used.")
+        pin = require_scope(artifacts_dir, use)
         par = parity_record(artifacts_dir)
         if par is None or par.get("outer_sha256") != pin["outer_sha256"] or not par.get("btc_parity_verified"):
             raise ModelNotAvailable("reference parity is not verified for the approved artifact: run `kt parity`")
@@ -269,9 +347,12 @@ class StrategyA:
     STREAMS = ("kalshi", "kalshi_rest", "coinbase", "kraken", "bitstamp")
     SLOW = ("minutes", "option_trades", "ladder_listing", "ladder_candles")
 
-    def __init__(self, market: dict, artifacts_dir: str = "artifacts", *, repo_root: str = ".", candidate: str | None = None, worker: Worker | None = None, pin: dict | None = None):
+    def __init__(self, market: dict, artifacts_dir: str = "artifacts", *, repo_root: str | None = None, candidate: str | None = None, worker: Worker | None = None,
+                 pin: dict | None = None, use: str = "offline-replay"):
         if worker is None:                                     # every gate comes before anything else
-            worker, pin = start_verified(artifacts_dir, repo_root=repo_root, candidate=candidate)
+            worker, pin = start_verified(artifacts_dir, repo_root=repo_root, candidate=candidate, use=use)
+        self.use = "candidate (offline fixtures only)" if candidate else use
+        self.scope = () if candidate else approval_scope(artifacts_dir)
         self.ticker = market["ticker"]
         self.worker, self.pin = worker, pin
         h = worker.hello
@@ -317,7 +398,8 @@ class StrategyA:
             return Decision(ts, self.ticker, {"row": False}, "no row: the market is not open at this second or was not listed")
         gates = {"eligible": r["eligible"], **{k[5:]: r[k] for k in r if k.startswith("gate_")}}
         feats = {k: r[k] for k in ("second", "mid", "S3", "S0", "ladder_value", "ladder_gap", "flow_30", "need_bp", "edge_yes", "edge_no", "difference",
-                                   "S3_took_the_realized_value", "seen_from_open", "strike_source", "value_blocker") if r.get(k) is not None}
+                                   "S3_took_the_realized_value", "seen_from_open", "kalshi_hole_in_market", "kalshi_reconnections", "strike_source",
+                                   "value_blocker") if r.get(k) is not None}
         if r["side"] is None:
             return Decision(ts, self.ticker, gates, r["reason"], features=feats)
         value = Decimal(repr(r["S3"]))
@@ -376,14 +458,33 @@ def approval_summary(artifacts_dir: str, outer_sha256: str | None = None) -> str
                          f"{f['contracts_hundredths'] / 100:g} contracts; earliest divergence: {f['earliest_divergence']}")
         for x in rep["later_changes"] + rep["late_hourly_updates"]:
             lines.append(f"  later data: {x['result']}  {x['name']}")
+        holes = rep.get("feed_holes")
+        if holes:
+            fc = holes["frozen_clock"]
+            lines.append(f"  feed holes (R8)       {holes['result']}{'' if holes.get('complete') else '  (QUICK RUN: the clock check only)'}; the hole clock against the frozen passes: "
+                         f"{fc['messages']} made-up message times, {fc['holes_longer_than_the_frozen_hour']} holes over the frozen hour, {fc['sequences_that_differ']} sequences differ")
+            for x in holes["records"]:
+                h, v = x["explained_rows_inside_a_hole"], x["explained_a_venue_still_counted_as_fresh"]
+                lines.append(f"    {x['result']}  {x['name']}: {x['values_compared']} values against the frozen batch code, {x['unexplained']['values']} unexplained")
+                lines.append(f"          hindsight only: {h['rows']} rows inside the hole ({h['eligible']} eligible, {h['orders_the_chain_decided_there']} orders decided there); "
+                             f"{len(v['decisions_that_differ'])} decisions differ in the {len(v['seconds_of_the_record'])} s a silent venue still counted as fresh")
+            nc = holes.get("negative_control")
+            if nc:
+                lines.append(f"    negative control: the earlier (wrong) hole rule on one record {nc['did']}S, as it must ({nc['unexplained_values']} values differ)")
         ec = rep["engine_checks"]
         lines.append(f"  engine arithmetic     {ec['result']}: {ec['wire_prices_checked']} limits as wire prices, {ec['fee_cases_checked']} research fee cases")
-        lines.append(f"  verified for BTC use  {rep['btc_parity_verified']}  {rep['why_not_verified'] or ''}")
+        lines.append(f"  parity recorded as verified   {rep['btc_parity_verified']}  {rep['why_not_verified'] or ''}")
+        lines.append("    (one gate of several: every BTC mode also needs the release acknowledgment, ready inputs and its own authorization)")
     lines += ["", "what approval does and does not do",
               "  `kt approve-model` pins this digest so that `kt parity` can record a verified result for it. It does not release the",
               "  protected window, start any feed, or arm anything: BTC shadow and the pilot keep their own gates.",
               "  Parity here is on the handoff's SYNTHETIC scenario. It shows the wrapper computes what the reference computes; it says nothing",
               "  about any market, and it cannot show that live inputs will arrive as the research assumed (docs/MAPPING.md, timing).", "",
-              f"current status         {'APPROVED by ' + pin['reviewed_by'] if pin and pin.get('outer_sha256') == outer else 'NOT APPROVED'}",
-              f"to approve             kt approve-model --digest {outer} --reviewed-by <your name>"]
+              "  Approval covers infrastructure development, offline replay and paper trading only. Real-money trading of the strategy needs",
+              "  a separate record (`kt approve-model --real-money` with its exact statement) and is not implied by it.", ""]
+    if pin and pin.get("outer_sha256") == outer:
+        lines += [f"current status         APPROVED by {pin['reviewed_by']} for: {', '.join(approval_scope(artifacts_dir)) or 'nothing (no scope recorded)'}",
+                  f"not authorized         {'; '.join(pin.get('not_authorized', [])) or '-'}"]
+    else:
+        lines += ["current status         NOT APPROVED", f"to approve             kt approve-model --digest {outer} --reviewed-by <your name>"]
     return "\n".join(lines)

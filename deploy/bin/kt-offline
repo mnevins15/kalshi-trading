@@ -1,0 +1,30 @@
+#!/bin/sh
+# /usr/local/sbin/kt-offline on the server: run one engine command WITH NO NETWORK AT ALL and with the API key
+# hidden. This is how the private handoff is imported, reviewed, approved, compared (`parity`) and rehearsed on the
+# server: the frozen research code never runs where it could reach a network or read a credential.
+#
+#   sudo kt-offline import-model --zip /var/lib/kt/incoming/strategy-a-v1.zip --expected <EXPECTED_SHA256>
+#   sudo kt-offline model-summary
+#   sudo kt-offline parity
+#   sudo kt-offline pilot rehearse
+#
+# It is a one-off systemd unit: user kt, an empty network namespace, a read-only system, no new privileges.
+set -eu
+if [ "$(id -u)" != 0 ]; then
+    echo "kt-offline: run it with sudo" >&2
+    exit 1
+fi
+if [ "$#" -eq 0 ]; then
+    echo "usage: sudo kt-offline <kt command and arguments>   (for example: sudo kt-offline parity)" >&2
+    exit 2
+fi
+exec systemd-run --quiet --wait --collect --pipe \
+    --unit="kt-offline-$$" --description="kt offline command (no network)" \
+    -p User=kt -p Group=kt -p UMask=0027 -p WorkingDirectory=/var/lib/kt \
+    -p PrivateNetwork=yes -p IPAddressDeny=any \
+    -p NoNewPrivileges=yes -p CapabilityBoundingSet= -p AmbientCapabilities= \
+    -p ProtectSystem=strict -p ReadWritePaths=/var/lib/kt -p ProtectHome=yes -p PrivateTmp=yes -p PrivateDevices=yes \
+    -p InaccessiblePaths=-/etc/kt/kalshi.key -p InaccessiblePaths=-/etc/kt/env -p InaccessiblePaths=-/var/lib/kt-deploy \
+    -p RestrictSUIDSGID=yes -p LockPersonality=yes -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectControlGroups=yes \
+    -E KT_OFFLINE=1 -E PYTHONDONTWRITEBYTECODE=1 -E LANG=C.UTF-8 \
+    /opt/kalshi-trading/.venv/bin/kt --config /etc/kt/local.toml "$@"

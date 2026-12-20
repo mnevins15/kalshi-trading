@@ -18,6 +18,7 @@ import json
 import os
 import re
 import stat
+import time
 import zipfile
 
 MAX_ENTRIES = 400
@@ -230,8 +231,20 @@ def import_archive(zip_path: str, expected_sha256: str, artifacts_dir: str) -> d
     return record
 
 
-def approve(artifacts_dir: str, outer_sha256: str, reviewed_by: str, version: str = "strategy-a-v1") -> dict:
-    """Owner approval after reviewing source, dependencies and serialization. Pins version + digest."""
+# What an approval can cover. The first three are granted together by `approve` ("limited"); real-money trading is a
+# separate, later record with its own exact statement, and is never implied by the first.
+LIMITED_SCOPE = ("infrastructure-development", "offline-replay", "paper-trading")
+REAL_MONEY = "real-money-trading"
+NOT_AUTHORIZED_BY_LIMITED = ("release of the protected test window", "real-money trading of Strategy A")
+REAL_MONEY_STATEMENT = ("I approve real-money trading of Strategy A with the pinned model {d16} under the micro-pilot limits, "
+                        "and I confirm the research side has released this model for that use")
+
+
+def approve(artifacts_dir: str, outer_sha256: str, reviewed_by: str, version: str = "strategy-a-v1", *,
+            statement: str = "", recorded_by: str = "", at: int | None = None) -> dict:
+    """Owner approval after reviewing source, dependencies and serialization. Pins version + digest for
+    infrastructure development, offline replay and paper trading ONLY. It does not release the protected window and
+    it does not permit real-money trading of the strategy (see `approve_real_money`)."""
     rec_path = os.path.join(artifacts_dir, f"IMPORT_RECORD-{outer_sha256[:16]}.json")
     if not os.path.exists(rec_path):
         raise ImportRejected("no import record for that digest")
@@ -241,7 +254,47 @@ def approve(artifacts_dir: str, outer_sha256: str, reviewed_by: str, version: st
         raise ImportRejected("import record does not match or is not pending review")
     if not reviewed_by.strip():
         raise ImportRejected("approval needs a reviewer name")
-    pin = dict(version=version, outer_sha256=rec["outer_sha256"], path=rec["extracted_to"], reviewed_by=reviewed_by)
+    pin = dict(version=version, outer_sha256=rec["outer_sha256"], path=rec["extracted_to"], reviewed_by=reviewed_by,
+               scope=list(LIMITED_SCOPE), not_authorized=list(NOT_AUTHORIZED_BY_LIMITED), owner_statement=statement,
+               recorded_by=recorded_by or reviewed_by, approved_at=int(time.time()) if at is None else at)
     with open(os.path.join(artifacts_dir, "APPROVED_MODEL.json"), "x") as fh:
         json.dump(pin, fh, indent=2, sort_keys=True)
+    link_approved(artifacts_dir, pin["path"])
     return pin
+
+
+APPROVED_LINK = "approved"
+
+
+def link_approved(artifacts_dir: str, path: str) -> str:
+    """`<artifacts>/approved` -> the approved folder: the fixed name the server's sandboxed strategy unit loads
+    (deploy/systemd/kt-strategy@.service). A convenience only: the engine still re-hashes every file and compares what
+    the strategy process says it loaded with the approval record."""
+    link = os.path.join(artifacts_dir, APPROVED_LINK)
+    target = os.path.relpath(os.path.realpath(path), os.path.realpath(artifacts_dir))
+    tmp = f"{link}.tmp-{os.getpid()}"
+    os.symlink(target, tmp)
+    os.replace(tmp, link)
+    return link
+
+
+def approve_real_money(artifacts_dir: str, outer_sha256: str, statement: str, by: str, *, at: int | None = None) -> dict:
+    """A SEPARATE owner record that extends an existing limited approval to real-money trading. Needs the exact
+    statement for this digest. It arms nothing: the release acknowledgment, parity, shadow health, a reconciled
+    Stage B and the single-use pilot authorization are all still required."""
+    pin_path = os.path.join(artifacts_dir, "APPROVED_MODEL.json")
+    if not os.path.exists(pin_path):
+        raise ImportRejected("there is no limited approval to extend")
+    with open(pin_path) as fh:
+        pin = json.load(fh)
+    if pin.get("outer_sha256") != outer_sha256.lower():
+        raise ImportRejected("the approved artifact has a different digest")
+    if statement.strip() != REAL_MONEY_STATEMENT.format(d16=outer_sha256[:16]):
+        raise ImportRejected("the statement does not match the required text exactly")
+    if not by.strip():
+        raise ImportRejected("the approval needs the owner's name")
+    rec = dict(outer_sha256=pin["outer_sha256"], scope=[REAL_MONEY], statement=statement.strip(), by=by,
+               approved_at=int(time.time()) if at is None else at)
+    with open(os.path.join(artifacts_dir, "REAL_MONEY_APPROVAL.json"), "x") as fh:
+        json.dump(rec, fh, indent=2, sort_keys=True)
+    return rec

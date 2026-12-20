@@ -1,0 +1,178 @@
+#!/bin/bash
+# /usr/local/sbin/kt-server-check: READ-ONLY check of this server against what deploy/bootstrap.sh sets up.
+# It changes nothing, contacts nobody but GitHub (to prove the deploy key cannot write), and prints no secret.
+#
+#   sudo kt-server-check            every check below
+#   sudo kt-server-check --tests    also run the engine's offline test suite here, with no network
+#
+# Each line is PASS, FAIL, WARN (worth a look) or SKIP (not applicable yet). Exit status 1 if anything FAILED.
+REPO=/opt/kalshi-trading
+KT="$REPO/.venv/bin/kt"
+PY="$REPO/.venv/bin/python"
+CONF=/etc/kt/local.toml
+fails=0
+pass() { printf 'PASS  %s\n' "$*"; }
+fail() { printf 'FAIL  %s\n' "$*"; fails=$((fails + 1)); }
+warn() { printf 'WARN  %s\n' "$*"; }
+skip() { printf 'SKIP  %s\n' "$*"; }
+check() {           # check "what must be true" command...
+    local what=$1; shift
+    if "$@" >/dev/null 2>&1; then pass "$what"; else fail "$what"; fi
+}
+mode_is() {         # mode_is <path> <octal mode> <owner:group>
+    [ "$(stat -c '%a %U:%G' "$1" 2>/dev/null)" = "$2 $3" ]
+}
+cannot() {          # cannot <user> <-r|-w> <path>: true only if the path exists, the test RAN as that user, and it said no
+    [ -e "$3" ] || return 1
+    [ "$(sudo -u "$1" /bin/sh -c 'test "$1" "$2"; echo "ran:$?"' sh "$2" "$3" 2>/dev/null)" = "ran:1" ]
+}
+if [ "$(id -u)" != 0 ]; then
+    echo "kt-server-check: run it with sudo" >&2
+    exit 2
+fi
+
+echo "== machine =="
+. /etc/os-release
+[ "$ID $VERSION_ID" = "ubuntu 24.04" ] && pass "Ubuntu 24.04" || fail "expected Ubuntu 24.04, found $ID $VERSION_ID"
+[ "$(uname -m)" = x86_64 ] && pass "x86-64" || fail "expected x86-64, found $(uname -m)"
+avail=$(df --output=avail -BM /var/lib/kt 2>/dev/null | tail -1 | tr -dc 0-9)
+[ "${avail:-0}" -ge 2000 ] && pass "disk: ${avail} MB free under /var/lib/kt" || fail "disk: only ${avail:-?} MB free under /var/lib/kt"
+[ -e /var/run/reboot-required ] && warn "a reboot is pending for system updates (the service comes back disarmed)" || pass "no reboot pending"
+
+echo "== users and folders =="
+for u in kt kt-deploy kt-strategy; do
+    if id -u "$u" >/dev/null 2>&1; then
+        if id -nG "$u" | tr ' ' '\n' | grep -qxE 'sudo|admin|adm|lxd|docker'; then fail "user $u is in a privileged group: $(id -nG "$u")"; else pass "user $u exists and has no privileged group"; fi
+        [ "$(getent passwd "$u" | cut -d: -f7)" = /usr/sbin/nologin ] && pass "user $u cannot log in" || fail "user $u has a login shell"
+    else
+        fail "user $u is missing"
+    fi
+done
+check "/var/lib/kt/state is private to kt (700)" mode_is /var/lib/kt/state 700 kt:kt
+check "/var/lib/kt/state carries its marker (.kt-state)" test -e /var/lib/kt/state/.kt-state
+check "/var/lib/kt/artifacts is readable by the strategy user only besides kt (2750)" mode_is /var/lib/kt/artifacts 2750 kt:kt-strategy
+check "/etc/kt is root's, readable by kt (750)" mode_is /etc/kt 750 root:kt
+check "/etc/kt/local.toml is root's, readable by kt (640)" mode_is /etc/kt/local.toml 640 root:kt
+check "the code belongs to kt-deploy" test "$(stat -c %U "$REPO")" = kt-deploy
+check "the engine's user cannot change the code" cannot kt -w "$REPO/src/kalshi_trading/engine.py"
+check "the strategy user cannot change the code" cannot kt-strategy -w "$REPO/src/kalshi_trading/strategy_a/worker.py"
+check "the engine's user cannot read the deploy key" cannot kt -r /var/lib/kt-deploy/.ssh/id_ed25519
+check "the strategy user cannot read the ledgers" cannot kt-strategy -r /var/lib/kt/state
+check "the strategy user cannot change the model folder" cannot kt-strategy -w /var/lib/kt/artifacts
+check "the deploy user cannot read the ledgers" cannot kt-deploy -r /var/lib/kt/state
+if [ -e /etc/kt/kalshi.key ]; then
+    check "API key file is the engine user's alone (600)" mode_is /etc/kt/kalshi.key 600 kt:kt
+    check "/etc/kt/env is root's, readable by kt (640)" mode_is /etc/kt/env 640 root:kt
+    check "the strategy user cannot read the API key" cannot kt-strategy -r /etc/kt/kalshi.key
+    check "the deploy user cannot read the API key" cannot kt-deploy -r /etc/kt/kalshi.key
+else
+    skip "no API key installed yet (sudo kt-set-key, when you run Stage A)"
+fi
+keys=$(/usr/local/sbin/kt-scan-keys "$REPO" 2>&1); rc=$?
+case "$rc" in
+    0) pass "no private key inside the code folder" ;;
+    1) fail "a private key is inside the code folder: $(printf '%s' "$keys" | head -3 | tr '\n' ' ')" ;;
+    *) fail "the code folder could not be scanned for private keys (${keys:0:120})" ;;
+esac
+
+echo "== code =="
+commit=$(sudo -u kt-deploy -H git -C "$REPO" rev-parse HEAD 2>/dev/null)
+[ -n "$commit" ] && pass "checkout at $commit ($(sudo -u kt-deploy -H git -C "$REPO" log -1 --format=%cd 2>/dev/null))" || fail "no git checkout at $REPO"
+[ -z "$(sudo -u kt-deploy -H git -C "$REPO" status --porcelain --untracked-files=no 2>/dev/null)" ] && pass "no file of the checkout was changed on this server" || fail "files of the checkout were changed on this server"
+check "engine environment runs (kt --help)" sudo -u kt -H "$KT" --help
+pyv=$(sudo -u kt -H "$PY" -I -c 'import sys; print(".".join(map(str, sys.version_info[:3])))' 2>/dev/null)
+case "$pyv" in 3.13.*) pass "engine Python $pyv" ;; *) fail "engine Python is ${pyv:-missing}, expected 3.13.x" ;; esac
+spy=$(sudo -u kt-strategy "$REPO/.venv-strategy/bin/python" -I -c 'import sys, numpy, pandas, scipy; print(".".join(map(str, sys.version_info[:3])), numpy.__version__, pandas.__version__, scipy.__version__)' 2>/dev/null)
+[ -n "$spy" ] && pass "strategy environment (python numpy pandas scipy): $spy" || fail "the strategy environment does not import its libraries"
+
+echo "== repository access =="
+auth=$(sudo -u kt-deploy -H ssh -o BatchMode=yes -o ConnectTimeout=15 -T git@github.com 2>&1)
+case "$auth" in
+    *"successfully authenticated"*) pass "deploy key accepted by GitHub: ${auth%%!*}" ;;
+    *) fail "deploy key not accepted by GitHub (${auth:0:120})" ;;
+esac
+push=$(sudo -u kt-deploy -H git -C "$REPO" push --dry-run origin HEAD:refs/heads/kt-server-write-probe 2>&1); rc=$?
+if [ $rc -ne 0 ] && printf '%s' "$push" | grep -qi "read only"; then
+    pass "the deploy key is READ-ONLY (GitHub refused a dry-run push; nothing was sent)"
+elif [ $rc -eq 0 ]; then
+    fail "the deploy key CAN WRITE to the repository: delete it on GitHub and add it again with 'Allow write access' unticked"
+else
+    warn "could not tell whether the deploy key can write (${push:0:120})"
+fi
+
+echo "== network and time =="
+ufw=$(ufw status verbose 2>/dev/null)
+printf '%s' "$ufw" | grep -q "^Status: active" && pass "firewall (ufw) is active" || fail "firewall (ufw) is not active"
+printf '%s' "$ufw" | grep -q "deny (incoming)" && pass "incoming connections are denied by default" || fail "incoming connections are not denied by default"
+sshd=$(sshd -T 2>/dev/null)
+printf '%s' "$sshd" | grep -qx "passwordauthentication no" && pass "SSH: no password logins" || fail "SSH: password logins are possible"
+printf '%s' "$sshd" | grep -qx "permitrootlogin no" && pass "SSH: no root login" || fail "SSH: root login is possible"
+off=$(chronyc tracking 2>/dev/null | awk '/^System time/ {print $4}')
+if [ -n "$off" ] && awk -v o="$off" 'BEGIN { exit !(o < 0.1) }'; then pass "clock within ${off} s of the time servers"; else fail "clock not synchronised (chronyc tracking: ${off:-no answer})"; fi
+
+echo "== services =="
+check "engine service is enabled at boot" systemctl is-enabled kt.service
+check "engine service is running" systemctl is-active kt.service
+check "strategy socket is listening" systemctl is-active kt-strategy.socket
+check "journal is kept across reboots" test -d /var/log/journal
+beat=$(journalctl -u kt.service -o cat -n 40 --no-pager 2>/dev/null | grep '"heartbeat"' | tail -1)
+[ -n "$beat" ] && pass "last heartbeat: ${beat:0:200}" || warn "no heartbeat in the journal yet (the first comes within 30 s of a start)"
+status=$(sudo -u kt -H "$KT" --config "$CONF" status 2>/dev/null)
+if [ -n "$status" ]; then
+    printf '%s' "$status" | sudo -u kt -H "$PY" -I -c '
+import json, sys
+st = json.load(sys.stdin)
+armed = sum(len(v["armed_authorizations"]) + bool(v["pilot_armed"] and not v["pilot_stopped"]) for v in st["ledgers"].values())
+unresolved = sum(v["unresolved"] for v in st["ledgers"].values())
+halted = sorted(k for k, v in st["ledgers"].items() if v["halted"])
+rows = [("PASS" if armed == 0 else "WARN", f"armed authorizations or pilots: {armed}"),
+        ("PASS" if unresolved == 0 else "FAIL", f"unresolved orders: {unresolved}"),
+        ("PASS" if not halted else "WARN", f"halted ledgers: {halted or None}"),
+        ("PASS" if st["stop_switch"] else "WARN", "STOP switch is " + ("set: no order can be sent" if st["stop_switch"] else "NOT set")),
+        ("PASS" if not st["stage_b_order_enabled_in_config"] else "WARN", "Stage B (real order) enabled in the configuration: " + str(st["stage_b_order_enabled_in_config"])),
+        ("PASS", "Stage A (read-only) enabled in the configuration: " + str(st["stage_a_read_enabled_in_config"])),
+        ("PASS", "release acknowledged: " + str(st["release_acknowledged"])),
+        ("PASS", "model approval scope on this server: " + (", ".join(st["model_approval_scope"]) or "none (no model imported here)"))]
+for tag, text in rows:
+    print(f"{tag}  {text}")
+sys.exit(1 if any(t == "FAIL" for t, _ in rows) else 0)' || fails=$((fails + 1))
+else
+    fail "kt status did not run"
+fi
+
+echo "== strategy sandbox =="
+if [ -e /var/lib/kt/artifacts/APPROVED_MODEL.json ]; then
+    link=$(readlink /var/lib/kt/artifacts/approved 2>/dev/null)
+    case "$link" in
+        strategy-a-*) pass "the strategy unit's folder (artifacts/approved) is $link" ;;
+        *) fail "artifacts/approved is ${link:-missing}: record the approval again (sudo kt-offline approve-model ...)" ;;
+    esac
+    out=$(sudo -u kt -H "$PY" -I -c '
+from kalshi_trading.strategy import approved_pin
+from kalshi_trading.strategy_a import client
+pin = approved_pin("/var/lib/kt/artifacts")
+try:
+    w = client.Worker(pin["path"], socket_path="/run/kt/strategy.sock")
+except Exception as e:
+    raise SystemExit(f"{type(e).__name__}: {e}")
+print("interfaces", w.hello["net"], "user id", w.hello["uid"], "model", w.hello["model_digest"][:16])
+w.close()' 2>&1)
+    case "$out" in
+        interfaces*) pass "strategy process started in its sandbox and was accepted: $out" ;;
+        *) fail "strategy process was not accepted: ${out:0:300}" ;;
+    esac
+else
+    skip "no approved model on this server yet, so the strategy process was not started"
+fi
+
+if [ "${1:-}" = "--tests" ]; then
+    echo "== offline test suite (no network) =="
+    if systemd-run --quiet --wait --collect --pipe -p User=kt -p PrivateNetwork=yes -p PrivateTmp=yes -p ProtectSystem=strict -p ProtectHome=yes \
+        -p NoNewPrivileges=yes -p InaccessiblePaths=-/etc/kt -p WorkingDirectory="$REPO" -E KT_OFFLINE=1 -E PYTHONDONTWRITEBYTECODE=1 \
+        "$PY" -m pytest -q -p no:cacheprovider; then pass "offline test suite"; else fail "offline test suite"; fi
+fi
+
+echo
+if [ "$fails" -eq 0 ]; then echo "ALL CHECKS PASSED (WARN and SKIP lines are for you to read)"; exit 0; fi
+echo "$fails CHECK(S) FAILED"
+exit 1

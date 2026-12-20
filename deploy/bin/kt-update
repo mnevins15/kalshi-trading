@@ -1,0 +1,58 @@
+#!/bin/bash
+# /usr/local/sbin/kt-update: move the server to another commit of the repository, then re-run the idempotent
+# set-up from that commit. The engine service is stopped first and comes back DISARMED.
+#
+#   sudo kt-update main                     a branch, a tag or a full commit id
+#   sudo kt-update <ref> --even-if-armed    stopping the service ends an armed pilot for good; this insists
+#
+# The repository is read with the server's READ-ONLY deploy key. Nothing is ever pushed from here.
+set -Eeuo pipefail
+REPO=/opt/kalshi-trading
+KT="$REPO/.venv/bin/kt"
+if [ "$(id -u)" != 0 ]; then
+    echo "kt-update: run it with sudo" >&2
+    exit 1
+fi
+ref=${1:-}
+force=${2:-}
+case "$ref" in
+    "" | -*) echo "usage: sudo kt-update <branch | tag | commit> [--even-if-armed]" >&2; exit 2 ;;
+esac
+git_() { sudo -u kt-deploy -H git -C "$REPO" "$@"; }
+
+# Never under something armed unless the owner insists.
+armed=unknown
+if [ -x "$KT" ]; then
+    armed=$(sudo -u kt -H "$KT" --config /etc/kt/local.toml status 2>/dev/null | sudo -u kt -H "$REPO/.venv/bin/python" -I -c '
+import json, sys
+st = json.load(sys.stdin)
+n = 0
+for v in st["ledgers"].values():
+    n += len(v["armed_authorizations"]) + bool(v["pilot_armed"] and not v["pilot_stopped"]) + bool(v["shadow_run"])
+print(n)' 2>/dev/null || echo unknown)
+fi
+if [ "$armed" != 0 ] && [ "$force" != "--even-if-armed" ]; then
+    echo "REFUSED: something is armed or the state could not be read (armed: $armed)." >&2
+    echo "Updating stops the service, which ends an armed pilot for good. Disarm first (kt disarm), or add --even-if-armed." >&2
+    exit 3
+fi
+if [ -n "$(git_ status --porcelain --untracked-files=no)" ]; then
+    echo "REFUSED: files in $REPO were changed on this server. Look at: sudo -u kt-deploy git -C $REPO status" >&2
+    exit 3
+fi
+
+old=$(git_ rev-parse HEAD)
+git_ fetch --quiet --prune --tags origin
+if git_ rev-parse --verify --quiet "refs/remotes/origin/$ref^{commit}" >/dev/null; then
+    new=$(git_ rev-parse --verify "refs/remotes/origin/$ref^{commit}")
+else
+    new=$(git_ rev-parse --verify "$ref^{commit}")
+fi
+echo "now:  $(git_ log -1 --format='%H  %cd  %s' "$old")"
+echo "next: $(git_ log -1 --format='%H  %cd  %s' "$new")"
+if [ "$old" = "$new" ]; then
+    echo "already there; re-running the set-up anyway (it changes only what differs)"
+fi
+systemctl stop kt.service 2>/dev/null || true
+git_ checkout --quiet --detach "$new"
+exec bash "$REPO/deploy/bootstrap.sh"

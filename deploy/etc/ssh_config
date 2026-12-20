@@ -1,0 +1,10 @@
+# /var/lib/kt-deploy/.ssh/config: the deploy user talks to GitHub only, with GitHub's pinned host key and its own
+# single read-only key. Installed by deploy/bootstrap.sh.
+Host github.com
+    User git
+    IdentityFile ~/.ssh/id_ed25519
+    IdentitiesOnly yes
+    StrictHostKeyChecking yes
+    HostKeyAlgorithms ssh-ed25519
+    UserKnownHostsFile ~/.ssh/known_hosts
+    BatchMode yes

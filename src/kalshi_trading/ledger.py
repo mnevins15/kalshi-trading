@@ -311,6 +311,12 @@ class Ledger:
             db.execute("INSERT OR REPLACE INTO opportunities VALUES(?,?,?,?,?,?,?)",
                        (kind, run_id, ticker, decision_ts, side, intent_id, json.dumps(body, sort_keys=True, default=str)))
 
+    def put_opportunities(self, kind, run_id, rows):
+        """Many opportunities in one transaction. rows: (ticker, decision_ts, side, intent_id, body)."""
+        with self.tx() as db:
+            db.executemany("INSERT OR REPLACE INTO opportunities VALUES(?,?,?,?,?,?,?)",
+                           [(kind, run_id, t, ts, side, intent, json.dumps(body, sort_keys=True, default=str)) for t, ts, side, intent, body in rows])
+
     def opportunities(self, kind=None):
         q = "SELECT * FROM opportunities" + (" WHERE ledger_kind=?" if kind else "") + " ORDER BY ticker, decision_ts, side"
         return self.db.execute(q, (kind,) if kind else ()).fetchall()

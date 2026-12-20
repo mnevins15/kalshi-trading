@@ -1,0 +1,267 @@
+# Server set-up from an iPad (owner steps)
+
+This is the exact sequence for the machine described in `HOSTING.md`: one AWS Lightsail instance that **you**
+create and pay for. Everything after the instance exists is copy-and-paste into the browser terminal. Nothing
+here was done for you: no account, no instance, no key, no contact with Kalshi.
+
+What the finished server is:
+
+* three users that cannot log in and have no `sudo`: `kt` runs the engine, `kt-deploy` owns the code and the
+  read-only GitHub key, `kt-strategy` runs the frozen strategy code with no network and no sight of the key;
+* a service that **starts disarmed every time** (boot, crash, hang, update), with the STOP switch set on a new
+  server and production switched off in the configuration;
+* no credentials until you install them yourself, on the server, with one command.
+
+What it costs: the instance, about $13–27 a month (`HOSTING.md`). Steps 1–2 are the only ones that cost money.
+
+**How far this was tested.** The set-up script was run for real in the build session's own container (same
+Ubuntu release), with the system services replaced by recorders: users, folders, permissions, the hash-locked
+installs, the import, the complete parity run and the pilot rehearsal as the server's users all worked there.
+It has **not** run on an AWS instance, under a running systemd, behind `ufw`, or against GitHub with a real
+deploy key. The last command of step 5 (`kt-server-check`) is what verifies those on your machine. See the
+table at the end.
+
+Tips for the browser terminal on an iPad: paste each grey block whole (touch and hold in the terminal, then
+Paste) and wait for the prompt to come back before the next one. No step needs a Control key or a text editor.
+
+---
+
+## 1. Create the machine (costs money)
+
+1. Safari → `aws.amazon.com` → create an account used for nothing else. Turn on MFA for the root user. In
+   Billing, set an alert at $30.
+2. Safari → `lightsail.aws.amazon.com` → **Create instance**. Region **Ohio (us-east-2)**; platform **Linux**;
+   blueprint **OS only → Ubuntu 24.04 LTS**; the **2 GB memory / 2 vCPU / 60 GB** plan (note the price shown);
+   name it `kt-prod`; enable **automatic snapshots**. Create.
+3. On the instance's **Networking** tab: create a **static IP** and attach it. Under **IPv4 firewall** delete
+   the HTTP (80) rule and keep SSH (22) with "Allow Lightsail browser SSH" ticked. If the IPv6 firewall lists
+   rules, make them the same.
+
+## 2. Open the terminal
+
+On the instance's **Connect** tab choose **Connect using SSH**. A terminal opens in Safari, logged in as
+`ubuntu`. Everything below is pasted there.
+
+## 3. Make the server's read-only key
+
+```sh
+sudo apt-get update -q && sudo apt-get install -y -q git openssh-client
+sudo useradd --system --user-group --home-dir /var/lib/kt-deploy --no-create-home --shell /usr/sbin/nologin kt-deploy
+sudo install -d -o kt-deploy -g kt-deploy -m 700 /var/lib/kt-deploy /var/lib/kt-deploy/.ssh
+sudo test -e /var/lib/kt-deploy/.ssh/id_ed25519 || sudo -u kt-deploy -H ssh-keygen -q -t ed25519 -N "" -C "kalshi-trading server, read-only" -f /var/lib/kt-deploy/.ssh/id_ed25519
+echo; echo "===== copy the next line (it starts with ssh-ed25519) ====="; sudo cat /var/lib/kt-deploy/.ssh/id_ed25519.pub
+```
+
+The private half of this key never leaves the server. The line it prints is the public half; it is not a
+secret. Copy it.
+
+## 4. Give that key read access to the repository
+
+Safari → `github.com/mnevins15/kalshi-trading` → **Settings** → **Deploy keys** → **Add deploy key**.
+Title: `kt-prod server`. Key: paste the line. **Leave "Allow write access" unticked.** Add key.
+
+(If Settings is missing, switch Safari to the desktop site. The menu names are from memory; GitHub's own
+help page is "Managing deploy keys".)
+
+## 5. Fetch the code and run the set-up
+
+```sh
+KT_REF=claude/loving-mccarthy-f251ue
+echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" | sudo -u kt-deploy -H tee /var/lib/kt-deploy/.ssh/known_hosts > /dev/null
+sudo -u kt-deploy -H ssh-keygen -lf /var/lib/kt-deploy/.ssh/known_hosts
+sudo install -d -o kt-deploy -g kt-deploy -m 755 /opt/kalshi-trading
+sudo -u kt-deploy -H git clone --branch "$KT_REF" git@github.com:mnevins15/kalshi-trading.git /opt/kalshi-trading
+sudo bash /opt/kalshi-trading/deploy/bootstrap.sh
+```
+
+`KT_REF` is the branch to install. Use `main` once this work is merged there.
+
+**Check one thing by eye.** The second line prints the fingerprint of GitHub's server key that this server will
+insist on:
+
+```
+256 SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU github.com (ED25519)
+```
+
+Compare it with the Ed25519 line on GitHub's help page "GitHub's SSH key fingerprints". The value above was
+written from memory: the build session could not open GitHub's help pages. If it were wrong the clone would
+simply fail (the server refuses any other key); it cannot make the server trust a wrong host.
+
+The script takes a few minutes (it downloads Python 3.13 and the locked libraries). It ends with a list of
+checks. On a new server, expect:
+
+* `SKIP no API key installed yet` and `SKIP no approved model on this server yet`;
+* possibly `WARN no heartbeat in the journal yet` (run `sudo kt-server-check` again after a minute);
+* `PASS the deploy key is READ-ONLY`. If this line says the key **can write**, delete the deploy key on GitHub
+  and add it again with "Allow write access" unticked;
+* every other line `PASS`, and `STOP switch is set`.
+
+If the clone fails with "Permission denied (publickey)", the key of step 4 was not saved; repeat steps 3–4
+(step 3 prints the same key again). Running any block twice is harmless.
+
+The server now runs the engine service, disarmed, doing nothing: this build's service reads no feed and sends
+no order.
+
+## 6. Everyday commands
+
+```sh
+kt status                         # switches, halts, gates, what is armed (nothing)
+sudo kt-server-check              # the read-only check of the whole server
+journalctl -u kt -n 20 --no-pager # the service's last lines (a heartbeat every 30 s)
+sudo kt-emergency-stop            # STOP switch, stop the service, revoke every authorization
+sudo kt-update main               # move to another branch, tag or commit; the service comes back disarmed
+```
+
+`kt` runs the engine's command line as the engine's user with the server's configuration. Commands that run
+the frozen strategy code are refused there and go through `sudo kt-offline` (step 9), which has no network.
+
+**Emergency stop.** `sudo kt-emergency-stop` sets the STOP switch first (every engine checks it before every
+order), then stops the processes, then revokes every authorization in the ledgers. It sells nothing and
+cancels nothing: every order the engine sends is immediate-or-cancel, so nothing rests on the exchange, and
+positions already held stay until settlement. If the terminal itself is unreachable, **Stop** the instance in
+the Lightsail console; after any start it is disarmed. Coming back is deliberate:
+`sudo systemctl start kt-strategy.socket kt.service`, then `kt resume --confirm REMOVE-STOP`, and a new
+authorization for whatever you want to run.
+
+**Restarts.** A crash, a hang (no heartbeat for two minutes), a reboot or an update all end the same way:
+the service starts again and its first act is recovery: every outstanding authorization revoked, an armed
+pilot stopped for good, nothing resent, STOP switch left as it was. Budgets never reset.
+
+**Snapshots.** Restoring an old snapshot gives the engine an old ledger: orders sent after the snapshot are
+not in it, and money it shows as unspent may be spent. Never arm anything on a restored machine until the
+ledger's own report (`kt reconcile --db /var/lib/kt/state/prodcheck.db`, and the same for any other ledger
+that `kt status` lists) matches the orders, fills and positions the Kalshi app shows. The engine halts on
+activity it has no record of, but do not rely on that alone.
+
+---
+
+## 7. Stage A on the server: read-only connection (later; moves no money)
+
+1. Safari → `kalshi.com` → account settings → **API Keys** → create a key with **read** access only. Kalshi
+   shows the private key once. Copy the Key ID and the private key (one at a time).
+2. Install it on the server. The private key is pasted into this command and nowhere else:
+
+   ```sh
+   sudo kt-set-key
+   ```
+
+   It asks for the Key ID, then for the private key block. Nothing you paste is shown. It prints only the
+   key's public fingerprint. Afterwards copy any other word to clear the clipboard.
+3. Switch the read-only stage on and run it on one open, non-crypto market you would not mind holding:
+
+   ```sh
+   sudo sed -i 's/^read_enabled = false/read_enabled = true /' /etc/kt/local.toml
+   kt prod read-check --ticker PUT-THE-TICKER-HERE
+   ```
+
+   Check that the balance and the market are yours. The output contains no key; you can paste it into a
+   session for review. This is the first contact with Kalshi from anything in this repository.
+
+## 8. Stage B on the server: one real order (later; `execute` moves money)
+
+1. Read that market's series on `kalshi.com/fee-schedule`. Edit the four values below in Notes first, then
+   paste the block. Nothing is assumed for any series.
+
+   ```sh
+   sudo tee -a /etc/kt/local.toml > /dev/null <<'EOF'
+
+   [[fees]]
+   series = "PUT-THE-SERIES-HERE"
+   taker_rate = "0.07"
+   multiplier = "1"
+   source = "kalshi.com/fee-schedule"
+   as_of = "YYYY-MM-DD"
+   verified = true
+   EOF
+   sudo sed -i 's/^membership_confirmed = false/membership_confirmed = true /; s/^version = "unset"/version = "owner-checked"/' /etc/kt/local.toml
+   sudo sed -i '/^\[prodcheck\]/,/^enabled/ s/^enabled = false/enabled = true /' /etc/kt/local.toml
+   ```
+
+2. Create a second Kalshi key with read **and** trade access, install it with `sudo kt-set-key`, and run
+   the read check of step 7 again with the same ticker (a changed key is a new account binding).
+3. Preview, read-only. It shows the terms, the wire price, the maximum cost, the fee bound and the possible
+   loss, all under $5:
+
+   ```sh
+   kt prodcheck preview --ticker PUT-THE-TICKER-HERE --side yes --count 1 --limit 0.50
+   ```
+
+4. Remove the STOP switch deliberately, then, within five minutes of the preview and only if you agree with
+   it, send the one order. **This is the only command in this document that moves money.**
+
+   ```sh
+   kt resume --confirm REMOVE-STOP
+   kt prodcheck execute --run-id PUT-THE-RUN-ID-HERE --approve "PUT THE PHRASE FROM THE PREVIEW HERE"
+   ```
+
+5. Save the order id. Compare fill, fee and position with the Kalshi app. Then put everything back:
+
+   ```sh
+   kt stop
+   sudo sed -i '/^\[prodcheck\]/,/^enabled/ s/^enabled = true /enabled = false/' /etc/kt/local.toml
+   ```
+
+   Delete the trade key at Kalshi and install the read-only key again (`sudo kt-set-key`).
+6. After the market settles: `kt prodcheck status --order-id PUT-THE-ORDER-ID-HERE`.
+
+`PRODUCTION_SETUP.md` explains what each stage checks and refuses.
+
+## 9. The private handoff on the server (optional now; needed before shadow)
+
+The strategy is not needed for stages A and B. When you want it on the server:
+
+1. Copy `strategy-a-v1.zip` from the iPad to the server's `ubuntu` user with an SFTP-capable app. This needs
+   the app's own SSH key added to the server and port 22 opened to your iPad's address in the Lightsail
+   firewall for that moment; no app was tested from the build session. Then:
+
+   ```sh
+   sudo install -o kt -g kt -m 600 /home/ubuntu/strategy-a-v1.zip /var/lib/kt/incoming/strategy-a-v1.zip && rm /home/ubuntu/strategy-a-v1.zip
+   ```
+
+2. Import, read, approve, compare and rehearse, each with **no network** and with the API key hidden. The
+   digest is the research session's `EXPECTED_SHA256` line; the archive is not opened unless it matches.
+
+   ```sh
+   sudo kt-offline import-model --zip /var/lib/kt/incoming/strategy-a-v1.zip --expected PUT-THE-64-CHARACTER-DIGEST-HERE
+   sudo kt-offline model-summary
+   ```
+
+   Read the summary. If it is the artifact you approved (same digests), record that approval on this machine,
+   in your own words, then run the complete comparison (about five minutes) and the rehearsal:
+
+   ```sh
+   sudo kt-offline approve-model --digest PUT-THE-64-CHARACTER-DIGEST-HERE --reviewed-by "YOUR NAME" --statement "YOUR OWN WORDS"
+   sudo kt-offline parity
+   kt pilot rehearse
+   sudo kt-server-check
+   ```
+
+   `parity` must end `RESULT: PASS   BTC PARITY VERIFIED: True`. The rehearsal uses synthetic input and the
+   in-process mock exchange only. The server check's "strategy sandbox" line then shows the strategy process
+   running as another user with only the loopback interface.
+
+The approval covers infrastructure development, offline replay and paper trading. It does not release the
+protected window and does not permit real-money trading of the strategy; those are separate, later records.
+
+## 10. Stop paying
+
+Lightsail console: delete the instance, then the static IP (an unattached static IP is billed) and the
+snapshots. Delete the deploy key on GitHub and any API key at Kalshi.
+
+---
+
+## What was verified, and where
+
+| Piece | In the build container | On a real server |
+|---|---|---|
+| `bootstrap.sh`: users, folders, permissions, hash-locked Python and libraries, configuration, commands | **run for real** (Ubuntu 24.04, as root) | not run |
+| `bootstrap.sh` twice; `kt-update` to a new commit | **run for real**: second run writes nothing | not run |
+| `apt-get`, `ufw`, `sshd`, `systemctl` steps | recorded only (replaced by recorders) | not run |
+| Service units under a running systemd (sandboxing, watchdog, restart, socket activation) | units accepted by `systemd-analyze verify`; **never started** | not run |
+| Engine service command: recovery first, heartbeat, clean stop, second instance refused | **run for real** as user `kt` | not run |
+| Strategy process as another user, no network, behind a socket; pilot rehearsal through it | **run for real**, with `systemd-socket-activate` and `unshare -n` standing in for the units | not run |
+| Import, approval record, complete parity as user `kt` with no network on the server's Python 3.13.14 | **run for real** (a rehearsal approval record in the container, not yours) | not run |
+| `kt-set-key` with a throwaway key; `kt-emergency-stop` | **run for real** (`systemctl` recorded only) | not run |
+| Deploy key against GitHub: accepted, and refused for writing | not possible there | not run: `kt-server-check` checks both |
+| Lightsail console steps, browser terminal, firewall, snapshots, the Amazon time source | from AWS's public pages | not run |
+| `--restrict-outbound` (filter outgoing traffic by port) | command list only | not run: leave it off until the server has run for a while |

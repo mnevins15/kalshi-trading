@@ -89,11 +89,40 @@ def approved_pin(artifacts_dir: str) -> dict | None:
         return json.load(fh)
 
 
-def load_strategy(name: str, market: dict, artifacts_dir: str = "artifacts"):
+def approval_scope(artifacts_dir: str) -> tuple:
+    """What the owner's approval of the pinned artifact covers. A pin that names no scope covers nothing. Real-money
+    trading is only ever in scope through the separate REAL_MONEY_APPROVAL.json for the same digest."""
+    from .importer import REAL_MONEY
+    pin = approved_pin(artifacts_dir)
+    if pin is None:
+        return ()
+    scope = [s for s in (pin.get("scope") or []) if s != REAL_MONEY]
+    p = os.path.join(artifacts_dir, "REAL_MONEY_APPROVAL.json")
+    if os.path.exists(p):
+        with open(p) as fh:
+            rm = json.load(fh)
+        if rm.get("outer_sha256") == pin.get("outer_sha256") and REAL_MONEY in (rm.get("scope") or []):
+            scope.append(REAL_MONEY)
+    return tuple(scope)
+
+
+def require_scope(artifacts_dir: str, use: str) -> dict:
+    """The pin, or ModelNotAvailable when the artifact is not approved for `use`."""
+    pin = approved_pin(artifacts_dir)
+    if pin is None:
+        raise ModelNotAvailable("Strategy A is not approved. Run `kt import-model`, review `kt model-summary`, then `kt approve-model`. "
+                                "No parameters are guessed and no substitute model is used.")
+    scope = approval_scope(artifacts_dir)
+    if use not in scope:
+        raise ModelNotAvailable(f"the owner's approval of this artifact does not cover {use!r} (it covers: {', '.join(scope) or 'nothing'})")
+    return pin
+
+
+def load_strategy(name: str, market: dict, artifacts_dir: str = "artifacts", *, use: str = "offline-replay"):
     if name == "synthetic":
         return SyntheticTestAdapter(market)
     if name == "strategy-a":
-        # Refuses unless the artifact is imported, owner-approved and parity-verified, and every file still matches.
+        # Refuses unless the artifact is imported, owner-approved FOR THIS USE and parity-verified, and every file still matches.
         from .strategy_a.client import StrategyA
-        return StrategyA(market, artifacts_dir)
+        return StrategyA(market, artifacts_dir, use=use)
     raise ModelNotAvailable(f"unknown strategy {name!r}")

@@ -1,0 +1,458 @@
+"""R8, the feed-hole fixture: the live chain across a hole in the record, against the frozen batch code.
+
+RUNS ONLY IN THE ISOLATED STRATEGY ENVIRONMENT (`parity.py` calls `run`). Everything here is SYNTHETIC: the handoff's
+made-up scenario played twice, two hours apart, with made-up minutes, option trades and index values in between. It
+says nothing about any market and holds no observation of any exchange. Every stream keeps the handoff's day label
+(2026-11-29); the frozen loaders refuse anything else.
+
+What is checked
+
+  1. `chain.FrozenClock` against the frozen passes themselves. For random message times (bursts inside one second,
+     gaps on either side of the frozen one hour, to the nanosecond) the frozen `KalshiPass.run` and `VenuePass.run`
+     must write rows for exactly the seconds the clock says they do.
+
+  2. Four records with a hole. Each goes through the frozen batch code (`suites.scenario_core` and `scenario_rest`:
+     tables, frame, value, ladder, decision, ledger) and through the live chain one second at a time. Every row the
+     batch code writes must come out of the chain with all its columns equal by the handoff's rule (floats within
+     1e-12 absolute or 1e-9 relative, everything else identical), EXCEPT what research could only drop in hindsight,
+     which is counted and listed, never waved through:
+
+       a. rows the chain produced inside a Kalshi hole that the batch code never wrote (the process cannot know that
+          a silence will last an hour). They must all lie inside a hole the chain itself reported, and none may be
+          eligible later than 5 s after the last second research kept (the frozen freshness rule);
+       b. for at most 5 s after a venue's last message before such a hole the chain still counts that venue as fresh,
+          where research has no row for it. Only that venue's columns, the mean flow and the decision that follows
+          from it may differ, and only in those seconds;
+       c. at the very end of a record the batch pass leaves its last second pending (the next day's pass finishes
+          it): at most two seconds.
+
+     Anything else is an unexplained discrepancy and fails the run. Orders are then put through the frozen arrival
+     and fill code for every market in which the chain and research decided the same orders, and compared order by
+     order.
+
+  3. A negative control: one of the records again, with the hole measured the way this wrapper first measured it
+     (from the second after the stream's last message, for Kalshi's rows too). That run MUST fail; if it passes, the
+     records above have stopped testing anything and the whole check fails.
+"""
+from __future__ import annotations
+
+import json
+import math
+import random
+import re
+from datetime import datetime, timedelta, timezone
+
+SECOND = 1_000_000_000
+SHIFT_S = 7200                              # the second epoch: a whole number of hours later, so that quarter hours and the hourly ladder line up
+RENAME = {"SYN15M-A": "SYN15M-C", "SYN15M-B": "SYN15M-D", "SYNBTCD-H11": "SYNBTCD-H13"}
+FILLER = "SYN15M-F6"                        # a made-up market with no book, open for the 15 minutes before the second epoch
+FILLER_LIFE = (6300, 7200)
+LISTED_AT = 1290.0                          # the filler is listed here, before any hole begins
+FRESH_S = 5                                 # research.panel.FRESH_MS, in seconds
+_STAMP = re.compile(r"(?<![0-9.])(1795[0-9]{9})(?![0-9.])")       # the millisecond stamps of the synthetic Kalshi messages
+_STAMPS_IN = {"cfbenchmarks_value": 3, "orderbook_snapshot": 1, "orderbook_delta": 2, "trade": 2}
+VENUE_KEYS = ("coinbase", "kraken", "bitstamp", "kraken_futures")
+VENUE_COLUMNS = {"coinbase": ("coinbase_fresh", "coinbase_flow_30"), "kraken": ("kraken_fresh", "kraken_flow_30"), "bitstamp": ("bitstamp_fresh", "bitstamp_flow_30")}
+FOLLOWS_FROM_FLOW = ("flow_30", "gate_flow", "gate_state", "gate_asked", "reason", "side", "limit_px", "quantity")
+
+
+def j(obj) -> str:
+    return json.dumps(obj, separators=(",", ":"))
+
+
+# ------------------------------------------------------------------------------------------------- 1. the clock
+class _Seconds:
+    """Stands where a frozen pass keeps its rows: remembers which seconds were written."""
+
+    def __init__(self):
+        self.seen, self.n = set(), 0
+
+    def add(self, row):
+        self.seen.add(row["t_ns"] // SECOND)
+        self.n += 1
+
+
+def _times(rng: random.Random, start: int, long_gap: int, n: int) -> list[int]:
+    """Made-up message times: mostly close together, now and then a gap near or beyond the frozen hour."""
+    t, out = start + rng.randrange(SECOND), []
+    edges = (0, 1, 50_000_000, 300_000_000, 300_000_001, 999_999_999)
+    for _ in range(n):
+        out.append(t)
+        kind = rng.random()
+        if kind < 0.50:
+            step = rng.randrange(1, 400_000_000)                                   # inside the same second, or just into the next
+        elif kind < 0.72:
+            step = rng.randrange(1, 4 * SECOND)
+        elif kind < 0.80:
+            step = (t // SECOND + rng.randrange(1, 4)) * SECOND + rng.choice(edges) - t        # exactly on a moment, or a nanosecond past it
+        elif kind < 0.93:
+            step = long_gap + rng.randrange(-2 * SECOND, 2 * SECOND)               # either side of the hour
+        elif kind < 0.97:
+            step = (t // SECOND + 1) * SECOND + long_gap + rng.choice((-1, 0, 1, 300_000_000, 300_000_001)) - t   # the hour to the nanosecond, from a second boundary
+        else:
+            step = long_gap + rng.randrange(SECOND, 900 * SECOND)
+        t += max(1, step)
+    return out
+
+
+def _predicted(clock_cls, offsets, long_gap: int, times: list[int]) -> tuple[set, int]:
+    """The seconds the batch pass writes, by the clock alone: every second from its first up to the one it is pricing
+    at the end, less what each hole dropped."""
+    c = clock_cls(offsets, long_gap)
+    spans, first, holes = [], None, 0
+    for t in times:
+        dropped = c.seen(t)
+        if first is None:
+            first = c.T
+        if dropped is not None:
+            spans.append((first, dropped))
+            first, holes = c.T, holes + 1
+    c.seen(times[-1] + 1)                                          # frozen `run` ends with advance(t_last + 1)
+    spans.append((first, c.T))
+    return {s for a, b in spans for s in range(a // SECOND, b // SECOND)}, holes
+
+
+def clock_check(ctx, *, sequences: int = 60, messages: int = 40, seed: int = 20261220) -> dict:
+    from chain import FrozenClock
+    tb = ctx.tb
+    rng = random.Random(seed)
+    day0 = 1_795_910_400                                           # 2026-11-29T00:00:00Z, the handoff's day label
+    listing = j({"markets": [{"ticker": "SYNHOLE", "event_ticker": "SYNHOLE", "open_time": "2026-11-01T00:00:00Z", "close_time": "2026-12-07T00:00:00Z"}]})
+    out = {"sequences": sequences, "messages": 0, "holes_longer_than_the_frozen_hour": 0, "gaps_within_two_seconds_of_the_hour": 0,
+           "kalshi_seconds_written": 0, "venue_seconds_written": 0, "sequences_that_differ": 0, "first_difference": None}
+    for n in range(sequences):
+        times = _times(rng, (day0 + rng.randrange(0, 3600)) * SECOND, tb.LONG_GAP_NS, messages)
+        out["messages"] += len(times)
+        out["gaps_within_two_seconds_of_the_hour"] += sum(abs(b - a - tb.LONG_GAP_NS) <= 2 * SECOND for a, b in zip(times, times[1:]))
+        # the frozen Kalshi pass, run by its own `run`, on listing polls that keep one made-up market open throughout
+        k = tb.KalshiPass("2026-11-29")
+        k.rows, k.tape = _Seconds(), _Seconds()
+        k.run(iter([(1, t, t, 1, 1, listing) for t in times]))
+        want, holes = _predicted(FrozenClock, tb.OFFSETS_NS, tb.LONG_GAP_NS, times)
+        out["kalshi_seconds_written"] += len(k.rows.seen)
+        out["holes_longer_than_the_frozen_hour"] += holes
+        # a frozen venue pass, by its own `run`, on messages it counts and ignores
+        v = tb.VenuePass("coinbase", "2026-11-29")
+        v.rows = _Seconds()
+        v.run(iter([(t, t, 1, 1, '{"type":"heartbeat"}') for t in times]))
+        want_v, _ = _predicted(FrozenClock, (0,), tb.LONG_GAP_NS, times)
+        out["venue_seconds_written"] += len(v.rows.seen)
+        if k.rows.seen != want or v.rows.seen != want_v:
+            out["sequences_that_differ"] += 1
+            if out["first_difference"] is None:
+                out["first_difference"] = {"sequence": n, "kalshi_only_in_the_frozen_pass": sorted(k.rows.seen - want)[:5], "kalshi_only_by_the_clock": sorted(want - k.rows.seen)[:5],
+                                           "venue_only_in_the_frozen_pass": sorted(v.rows.seen - want_v)[:5], "venue_only_by_the_clock": sorted(want_v - v.rows.seen)[:5]}
+    out["result"] = "PASS" if out["sequences_that_differ"] == 0 and out["holes_longer_than_the_frozen_hour"] > 0 else "FAIL"
+    return out
+
+
+# ------------------------------------------------------------------------------------------------- 2. records with a hole
+def _iso_later(stamp: str) -> str:
+    t = datetime.fromisoformat(stamp.replace("Z", "+00:00")) + timedelta(seconds=SHIFT_S)
+    return t.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _later_ws(raw: str) -> str:
+    """One synthetic Kalshi stream message two hours later: its stamps moved, its market renamed, nothing else touched."""
+    kind = json.loads(raw)["type"]
+    for old, new in RENAME.items():
+        raw = raw.replace(old, new)
+    raw, n = _STAMP.subn(lambda m: str(int(m.group(1)) + SHIFT_S * 1000), raw)
+    if n != _STAMPS_IN[kind]:
+        raise RuntimeError(f"a {kind} message carried {n} stamps, not {_STAMPS_IN[kind]}")
+    return raw
+
+
+def _later_listing(raw: str, extra: list | None = None) -> str:
+    d = json.loads(raw)
+    for m in d["markets"]:
+        m["ticker"], m["event_ticker"] = RENAME[m["ticker"]], RENAME[m["event_ticker"]]
+        m["open_time"], m["close_time"] = _iso_later(m["open_time"]), _iso_later(m["close_time"])
+    d["markets"] = list(extra or []) + d["markets"]
+    return j(d)
+
+
+def _more_minutes(rows: list, until_s: int) -> list:
+    """Made-up one-minute candles continuing the handoff's made-up ones (the same kind of walk, another seed)."""
+    rng = random.Random(20261220_2)
+    out, t, close = [], int(rows[-1][0]) + 60, float(rows[-1][4])
+    while t < until_s:
+        sd = 4.0e-4 * (1.0 + 0.5 * math.sin(2 * math.pi * ((t % 86400) // 900) / 96.0))
+        new = round(close * math.exp(rng.gauss(0.0, sd)), 2)
+        out.append([t, round(min(close, new) - 0.5, 2), round(max(close, new) + 0.5, 2), close, new])
+        t, close = t + 60, new
+    return out
+
+
+def _more_option_trades(rows: list, until_ms: int) -> list:
+    """Made-up screen trades of the same two expiries, one every four minutes, continuing the handoff's."""
+    screen = [r for r in rows if r[8] is None and r[9] is None]
+    e1 = min(int(r[7]) for r in screen)
+    e2 = max(int(r[7]) for r in screen)
+    strikes = [49000.0, 49500.0, 50000.0, 50500.0, 51000.0]
+    out, i, ms = [], 1000, max(int(r[0]) for r in rows) + 240_000
+    while ms < until_ms:
+        k = strikes[i % 5]
+        x = (k - 50000.0) / 1000.0
+        out.append([ms, round(44.5 + 3.0 * x * x - 1.0 * x + 0.3 * math.sin(i), 2), round(50000.0 + 8.0 * math.sin(i / 7.0), 2), round(0.5 + (i % 4) * 0.5, 1), k, k >= 50000.0,
+                    "buy" if i % 2 == 0 else "sell", e1, None, None])
+        if i % 3 == 1:
+            k2 = strikes[(i + 2) % 5]
+            out.append([ms + 45_000, round(46.5 + 2.5 * x * x - 0.8 * x, 2), round(50000.0 + 8.0 * math.sin(i / 7.0), 2), 1.0, k2, k2 >= 50000.0, "sell" if i % 2 == 0 else "buy", e2, None, None])
+        i, ms = i + 1, ms + 240_000
+    return out
+
+
+def _index_of(raw: str) -> float:
+    return float(json.loads(json.loads(raw)["msg"]["data"])["value"])
+
+
+def two_epochs(inp: dict, *, cut: float | None = None, cut_streams: tuple = (), filler_ticks_to: int | None = None, until: float | None = None) -> dict:
+    """The handoff's scenario, then the same messages two hours later on new connections and under new names.
+
+    `cut`, `cut_streams`: these streams lose every first-epoch message received after `cut` (seconds after t0).
+    `filler_ticks_to`: the Kalshi stream goes on after the first epoch with one made-up index value a second, up to
+    the one stamped at this second (received 0.3 s later), so that the hole before the second epoch has a chosen length.
+    `until`: nothing received after this is kept (the second epoch cut short to save time)."""
+    t0_s = int(inp["t0_ns"]) // SECOND
+    t0_ms = t0_s * 1000
+    day = next(iter(inp["option_trades"]))
+    keep = lambda key, rows: [r for r in rows if not (key in cut_streams and cut is not None and r[0] > cut)]      # noqa: E731
+    late = lambda rows: [r for r in rows if until is None or r[0] <= until]                                        # noqa: E731
+    out = {"note": inp["note"], "what": "the handoff's made-up scenario twice, two hours apart, with a hole between: for the feed-hole check only",
+           "t0_ns": inp["t0_ns"], "t0": inp["t0"]}
+    # the venues
+    for key in VENUE_KEYS:
+        first = keep(key, inp[key])
+        out[key] = first + late([[at + SHIFT_S, conn + 2, raw] for at, conn, raw in inp[key]])
+    # Kalshi's stream
+    ws = keep("kalshi_ws", inp["kalshi_ws"])
+    if filler_ticks_to is not None:
+        ticks = [(at, raw) for at, _, raw in inp["kalshi_ws"] if '"cfbenchmarks_value"' in raw]
+        seq = max(json.loads(raw)["seq"] for _, raw in ticks)
+        last_n = max(round(at - 0.3) for at, _ in ticks if abs(at - 0.3 - round(at - 0.3)) < 1e-9)
+        v0, v1 = _index_of(max(ticks)[1]), _index_of(min(ticks)[1])
+        for n in range(last_n + 1, filler_ticks_to + 1):
+            seq += 1
+            ms = t0_ms + n * 1000
+            value = round(v0 + (v1 - v0) * (n - last_n) / (filler_ticks_to - last_n) + 3.0 * math.sin(2 * math.pi * n / 97.0), 2)
+            ws.append([n + 0.30, 1, j({"type": "cfbenchmarks_value", "sid": 1, "seq": seq, "msg": {"index_id": "SYNIDX", "received_at": ms,
+                                                                                                    "data": j({"type": "value", "id": "SYNIDX", "time": ms, "value": value})}, "sending_ts_ms": ms})])
+    out["kalshi_ws"] = ws + late([[at + SHIFT_S, 2, _later_ws(raw)] for at, _, raw in inp["kalshi_ws"]])
+    # the listing: the filler market is listed before any hole; a result that the hole swallowed is shown by the first poll afterwards
+    iso = lambda s: datetime.fromtimestamp(t0_s + s, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")              # noqa: E731
+    filler = {"ticker": FILLER, "event_ticker": FILLER, "open_time": iso(FILLER_LIFE[0]), "close_time": iso(FILLER_LIFE[1]), "status": "active",
+              "floor_strike": None, "result": "", "expiration_value": ""}
+    rest = keep("kalshi_rest", inp["kalshi_rest"])
+    lost = [m for row in inp["kalshi_rest"] if row not in rest for m in json.loads(row[2])["markets"] if m.get("result")]
+    later = [[at + SHIFT_S, 2, _later_listing(raw, extra=lost if n == 0 else None)] for n, (at, _, raw) in enumerate(inp["kalshi_rest"])]
+    out["kalshi_rest"] = sorted(rest + [[LISTED_AT, 1, j({"markets": [filler]})]] + late(later), key=lambda r: r[0])
+    out["daily_check"] = {"markets": inp["daily_check"]["markets"] + [{"ticker": RENAME[m["ticker"]], "why_not": []} for m in inp["daily_check"]["markets"]]
+                          + [{"ticker": FILLER, "why_not": []}]}
+    # slow inputs, to the end of the second epoch
+    out["spot_minutes"] = inp["spot_minutes"] + _more_minutes(inp["spot_minutes"], t0_s + SHIFT_S + 2100)
+    out["option_trades"] = {day: sorted(inp["option_trades"][day] + _more_option_trades(inp["option_trades"][day], (t0_s + SHIFT_S + 2100) * 1000), key=lambda r: r[0])}
+    # the hourly ladder of the second epoch
+    listing2 = []
+    for m in inp["ladder_listing"]:
+        m2 = dict(m)
+        for old, new in RENAME.items():
+            m2["event_ticker"], m2["ticker"] = m2["event_ticker"].replace(old, new), m2["ticker"].replace(old, new)
+        m2["open_time"], m2["close_time"] = _iso_later(m["open_time"]), _iso_later(m["close_time"])
+        listing2.append(m2)
+    out["ladder_listing"] = inp["ladder_listing"] + listing2
+    out["ladder_candles"] = dict(inp["ladder_candles"])
+    for event, rows in inp["ladder_candles"].items():
+        moved = []
+        for r in rows:
+            r2 = json.loads(json.dumps(r))
+            r2["ticker"], r2["end_period_ts"] = r2["ticker"].replace(event, RENAME[event]), int(r2["end_period_ts"]) + SHIFT_S
+            if until is None or r2["end_period_ts"] - t0_s <= until:
+                moved.append(r2)
+        out["ladder_candles"][RENAME[event]] = moved
+    return out
+
+
+VARIANTS = (
+    {"key": "all_streams", "name": "every stream lost in the middle of a market for 95 minutes",
+     "what": "at 10:52:21.5 the whole record stops, while the second market is deciding an order every second; it resumes at 12:27:35. The frozen passes write nothing in between.",
+     "build": {"cut": 1341.5, "cut_streams": ("kalshi_ws", "kalshi_rest", "coinbase", "kraken", "bitstamp", "kraken_futures")}, "kalshi_holes": 1},
+    {"key": "two_venues", "name": "Kraken and Bitstamp lost in the middle of a market; the rest goes on to the end of the hour",
+     "what": "at 10:52:21.5 Kraken and Bitstamp stop, while the second market is deciding an order every second; Kalshi and Coinbase go on to 11:00:18; everything resumes at 12:27:35.",
+     "build": {"cut": 1341.5, "cut_streams": ("kraken", "bitstamp"), "until": SHIFT_S + 482.0}, "kalshi_holes": 1},
+    {"key": "just_over_the_hour", "name": "a Kalshi hole 0.3 s longer than the frozen hour",
+     "what": "the index goes on alone to the value stamped 11:27:40; the stream resumes 3600.3 s after the second the frozen pass was pricing: it begins again and drops what lies between.",
+     "build": {"filler_ticks_to": 3460, "until": SHIFT_S + 482.0}, "kalshi_holes": 1},
+    {"key": "just_under_the_hour", "name": "a Kalshi hole 0.7 s shorter than the frozen hour",
+     "what": "the same with one more index value: 3599.3 s. The frozen pass does NOT begin again: it writes a row for every second of the silence, and so must the chain.",
+     "build": {"filler_ticks_to": 3461, "until": SHIFT_S + 482.0}, "kalshi_holes": 0},
+)
+
+
+def _batch(ctx, inp: dict, tag: str) -> tuple[dict, dict]:
+    """The frozen batch code on a record: {(ticker, second): row}, and the reference ledgers."""
+    from strategy_a_reference import suites
+    core = suites.scenario_core(ctx, inp, f"hole_{tag}")
+    rest = suites.scenario_rest(ctx, inp, core)
+    cols = suites.clean(suites._columns(core["frame"], core, rest))
+    rows = {}
+    for i in range(len(cols["ticker"])):
+        row = {name: ([c[i] for c in v] if name == "trailing_means" else v[i]) for name, v in cols.items()}
+        rows[(row["ticker"], row["t_s"])] = row
+    return rows, rest["ledgers"]
+
+
+def _differences(batch: dict, live: dict, same) -> list:
+    """(second, ticker, column, research, chain) for every value outside the handoff's tolerance."""
+    out = []
+    for key, row in batch.items():
+        rec = live.get(key)
+        if rec is None:
+            continue
+        for name, exp in row.items():
+            parts = [(f"{name}[{k}]", exp[k], rec[name][k]) for k in range(5)] if name == "trailing_means" else [(name, exp, rec.get(name))]
+            for label, e, g in parts:
+                if not same(e, g)[0]:
+                    out.append((key[1], key[0], label, e, g))
+    return sorted(out, key=lambda d: (d[0], d[1], d[2]))
+
+
+def run_variant(ctx, inp: dict, spec: dict, parity, cache: dict | None = None) -> dict:
+    """`parity` is the module that calls this (its `run_chain`, `fills`, `compare_ledger`, `same` and `VARIANTS`).
+    `cache` keeps a record and what the frozen batch code made of it, for the negative control."""
+    from strategy_a_reference import suites
+    t0_s = int(inp["t0_ns"]) // SECOND
+    cache = {} if cache is None else cache
+    if spec["key"] not in cache:
+        rec2 = two_epochs(inp, **spec["build"])
+        cache[spec["key"]] = (rec2,) + _batch(ctx, rec2, spec["key"])
+    rec2, batch, ledgers = cache[spec["key"]]
+    recs, ch, ev = parity.run_chain(ctx, rec2)
+    live = {(r["ticker"], r["t_s"]): r for r in recs}
+    res = {"name": spec["name"], "what": spec["what"], "rows_from_the_frozen_batch_code": len(batch), "rows_from_the_chain": len(live),
+           "columns_compared": sum(5 if c == "trailing_means" else 1 for c in next(iter(batch.values()))) if batch else 0}
+    problems = []
+    # ---- the holes the chain reported, against what the frozen batch code actually wrote
+    k_holes = [list(h) for h in ch.kalshi_holes]
+    v_holes = {name: [list(h) for h in hs] for name, hs in ch.venue_holes.items() if hs}
+    res["holes_reported_by_the_chain"] = {"kalshi": [[b - t0_s, e - t0_s] for b, e in k_holes], **{name: [[b - t0_s, e - t0_s] for b, e in hs] for name, hs in v_holes.items()}}
+    res["hole_lengths_s"] = {"kalshi": [e - b for b, e in k_holes], **{name: [e - b for b, e in hs] for name, hs in v_holes.items()}}
+    if len(k_holes) != spec["kalshi_holes"]:
+        problems.append(f"the chain reported {len(k_holes)} Kalshi hole(s); this record has {spec['kalshi_holes']} longer than the frozen hour")
+    in_hole = lambda s: any(b <= s < e for b, e in k_holes)                                    # noqa: E731
+    inside = sorted(k for k in batch if in_hole(k[1]))
+    if inside:
+        problems.append(f"research has {len(inside)} row(s) inside a hole the chain reported, the first at second {inside[0][1] - t0_s} of the record")
+    missing = sorted(k for k in batch if k not in live)
+    res["rows_research_has_and_the_chain_does_not"] = len(missing)
+    if missing:
+        problems.append(f"the chain gave no row for {len(missing)} row(s) of research, the first {missing[0][0]} at second {missing[0][1] - t0_s} of the record")
+    # ---- column by column
+    diffs = _differences(batch, live, parity.same)
+    window = {name: {s for b, _ in hs for s in range(b, b + FRESH_S)} for name, hs in v_holes.items()}            # the seconds a silent venue still counted as fresh
+    explained, unexplained = [], []
+    for d in diffs:
+        venues = [name for name, secs in window.items() if d[0] in secs]
+        allowed = set(FOLLOWS_FROM_FLOW) | {c for name in venues for c in VENUE_COLUMNS.get(name, ())}
+        (explained if venues and d[2] in allowed else unexplained).append(d)
+    res["values_compared"] = (len(batch) - len(missing)) * res["columns_compared"]
+    res["values_outside_tolerance"] = len(diffs)
+    res["unexplained"] = {"values": len(unexplained), "earliest": None if not unexplained else
+                          {"second_of_the_record": unexplained[0][0] - t0_s, "ticker": unexplained[0][1], "column": unexplained[0][2], "research": unexplained[0][3], "chain": unexplained[0][4]}}
+    if unexplained:
+        problems.append(f"{len(unexplained)} value(s) differ outside what a hole explains")
+    secs = sorted({d[0] for d in explained})
+    orders = sorted({(d[0], d[1]) for d in explained if d[2] == "side"})
+    res["explained_a_venue_still_counted_as_fresh"] = {
+        "values": len(explained), "seconds_of_the_record": [s - t0_s for s in secs], "columns": sorted({d[2] for d in explained}),
+        "longest_run_after_a_venues_last_row_s": max((s - b + 1 for name, hs in v_holes.items() for b, _ in hs for s in secs if b <= s < b + FRESH_S), default=0),
+        "decisions_that_differ": [{"second_of_the_record": s - t0_s, "ticker": t, "second": live[(t, s)]["second"], "research": [batch[(t, s)]["reason"], batch[(t, s)]["side"], batch[(t, s)]["limit_px"]],
+                                   "chain": [live[(t, s)]["reason"], live[(t, s)]["side"], live[(t, s)]["limit_px"]]} for s, t in orders]}
+    # ---- rows only the chain has
+    last = max(k[1] for k in batch)
+    only = sorted((k for k in live if k not in batch), key=lambda k: (k[1], k[0]))
+    after_end = [k for k in only if k[1] > last]
+    held = [k for k in only if k[1] <= last and in_hole(k[1])]
+    stray = [k for k in only if k[1] <= last and not in_hole(k[1])]
+    if stray:
+        problems.append(f"the chain wrote {len(stray)} row(s) research does not have, outside any hole, the first {stray[0][0]} at second {stray[0][1] - t0_s} of the record")
+    if len({k[1] for k in after_end}) > 2:
+        problems.append(f"the chain wrote rows for {len({k[1] for k in after_end})} seconds after the batch record's last")
+    begin_of = lambda s: next(b for b, e in k_holes if b <= s < e)                             # noqa: E731
+    eligible = [k for k in held if live[k]["eligible"]]
+    decided = [k for k in held if live[k]["side"] is not None]
+    reach = max((k[1] - begin_of(k[1]) for k in eligible), default=None)
+    if reach is not None and reach > FRESH_S:
+        problems.append(f"a row inside a hole was still eligible {reach} s after the last second research kept")
+    res["explained_rows_inside_a_hole"] = {
+        "rows": len(held), "by_market": {t: sum(1 for k in held if k[0] == t) for t in sorted({k[0] for k in held})}, "eligible": len(eligible),
+        "eligible_at_most_this_many_s_after_the_first_dropped_second": reach, "orders_the_chain_decided_there": len(decided),
+        "those_orders": [{"second_of_the_record": k[1] - t0_s, "ticker": k[0], "second": live[k]["second"], "side": live[k]["side"], "limit_px": live[k]["limit_px"]} for k in decided][:50]}
+    res["explained_rows_after_the_record_ends"] = {"rows": len(after_end), "seconds": len({k[1] for k in after_end})}
+    # ---- what stands after the first hole (the point of the check)
+    first_resume = min((e for _, e in k_holes), default=None)
+    if first_resume is not None:
+        after = [k for k in batch if k[1] >= first_resume]
+        res["after_the_hole"] = {"rows_compared": len(after), "markets": sorted({k[0] for k in after}), "orders_decided_by_research": sum(batch[k]["side"] is not None for k in after),
+                                 "orders_decided_by_the_chain": sum(live[k]["side"] is not None for k in after if k in live),
+                                 "rows_by_trailing_windows_taken_from_the_index": {str(n): sum(batch[k]["short_windows_from_the_index"] == n for k in after) for n in (0, 1, 2)},
+                                 "rows_with_the_control_value_S0": sum(batch[k]["S0"] is not None for k in after)}
+    res["chain_counts"] = dict(ch.counts)
+    # ---- orders through the frozen arrival and fill code, market by market, where the same orders were decided
+    want = {}
+    for k, row in batch.items():
+        if row["side"] is not None:
+            want.setdefault(k[0], []).append((row["second"], row["side"], row["limit_px"]))
+    got = {}
+    for r in recs:
+        if r["side"] is not None:
+            got.setdefault(r["ticker"], []).append((r["second"], r["side"], r["limit_px"]))
+    same_orders = sorted(t for t in set(want) | set(got) if sorted(want.get(t, [])) == sorted(got.get(t, [])))
+    res["fills"] = {"markets_with_the_same_orders": same_orders,
+                    "markets_left_out": {t: f"research decided {len(want.get(t, []))} order(s), the chain {len(got.get(t, []))}: the ledgers are not comparable" for t in sorted((set(want) | set(got)) - set(same_orders))}}
+    if same_orders:
+        mine = parity.fills(ctx, ch, ev, recs, f"hole_{spec['key']}")
+        for name, variant in parity.VARIANTS:
+            df = ledgers[name]
+            exp = suites.clean(suites._ledger(df[df["ticker"].isin(same_orders)].reset_index(drop=True)))
+            c = parity.compare_ledger(exp, [r for r in mine[variant] if r["ticker"] in same_orders], recs)
+            res["fills"][name] = c
+            if c["earliest_divergence"] is not None:
+                problems.append(f"the ledger '{name}' differs")
+    res["problems"] = problems
+    res["result"] = "PASS" if not problems else "FAIL"
+    return res
+
+
+def negative_control(ctx, inp: dict, parity, cache: dict, key: str = "just_over_the_hour") -> dict:
+    """The record `key` once more with the hole measured from the second after the stream's last message for Kalshi's
+    rows too (this wrapper's first rule, one second out at the frozen hour). It must FAIL."""
+    import chain
+    good = chain.FrozenClock
+
+    class EarlierRule(good):
+        def __init__(self, offsets, long_gap):
+            super().__init__((0,), long_gap)
+
+    chain.FrozenClock = EarlierRule
+    try:
+        r = run_variant(ctx, inp, next(s for s in VARIANTS if s["key"] == key), parity, cache)
+    finally:
+        chain.FrozenClock = good
+    return {"record": r["name"], "changed": "the hole measured from the second after the stream's last message, for Kalshi's rows too", "must": "FAIL", "did": r["result"],
+            "problems_it_raised": r["problems"], "unexplained_values": r["unexplained"]["values"], "earliest": r["unexplained"]["earliest"],
+            "result": "PASS" if r["result"] == "FAIL" else "FAIL"}
+
+
+def run(ctx, inp: dict, parity, *, quick: bool = False) -> dict:
+    out = {"what": "the live chain across holes in the record, against the frozen batch code, on SYNTHETIC records; says nothing about any market",
+           "frozen_clock": clock_check(ctx, sequences=40 if quick else 300), "records": [], "negative_control": None}
+    if not quick:
+        cache = {}
+        for spec in VARIANTS:
+            out["records"].append(run_variant(ctx, inp, spec, parity, cache))
+        out["negative_control"] = negative_control(ctx, inp, parity, cache)
+    out["complete"] = not quick
+    out["result"] = "PASS" if (out["frozen_clock"]["result"] == "PASS" and all(r["result"] == "PASS" for r in out["records"])
+                               and (quick or out["negative_control"]["result"] == "PASS")) else "FAIL"
+    return out

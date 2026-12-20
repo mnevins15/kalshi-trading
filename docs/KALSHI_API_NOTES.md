@@ -34,3 +34,19 @@ not yet exercised against any Kalshi host. **Re-read before launch** (RUNBOOK se
 * Whether `fee_cost` on a fill is the net fee after rounding fee and rebate is not stated.
 * How `fee_multiplier` maps onto the published rate is not stated.
 * Nothing here has round-tripped against the demo host.
+
+## Developer Agreement (v1.1), as it bears on this engine
+
+Read in full on 2026-12-20 from Kalshi's public documents (the copy is undated; the current one at
+kalshi.com/developer-agreement could not be opened from the build session, so compare before relying on this).
+
+| Clause | What it says | How the engine stands |
+|---|---|---|
+| 3 | API use is "expressly limited to facilitating a members own trading on the Exchange" | one member, own account, own orders; nothing is offered to anyone else |
+| 3.1 | no collecting, caching, aggregating or storing of API data "except for purposes of facilitating your own trading on Kalshi"; no sharing with third parties without written authorization | ledgers and received inputs stay on the server; nothing is published or shared. Whether the CF Benchmarks index values on the API are covered for automated use is the open question in `KALSHI_SUPPORT_QUESTION.md` |
+| 3.3 | no spoofing, wash sales or other rule violations | immediate-or-cancel buys only: nothing rests, so the engine cannot trade with itself, and nothing is cancelled. Opposing fills net on the exchange and are accounted for, never used to recycle budget |
+| 3.5 | no use of the API to monitor the "availability, performance, or functionality" of Kalshi's services "or for any other benchmarking or competitive purposes" | Stage A times five of its own requests, and each order's own send and acknowledgment are recorded, to operate the engine's own limits. Read as own trading, not benchmarking; question 7 of the draft asks Kalshi to confirm |
+| 4.1.3, 4.4 | contact details must be current; Kalshi may ask about and audit your API use | owner's account settings |
+| 4.3 | retries on errors must back off and be bounded | writes are never retried; reads are one attempt each; a 429 halts |
+| 5, 8 | Kalshi may limit, suspend or end API access at any time | a refused or rate-limited request halts the engine; it does not work around a limit |
+| 6.4 | public statements about Kalshi or its API need Kalshi's prior written approval | relevant if you ever publish results |

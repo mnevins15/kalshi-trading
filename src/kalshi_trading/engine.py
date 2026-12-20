@@ -107,6 +107,8 @@ class Engine:
             raise L.SingleWriterError("engine requires the single-writer ledger handle")
         if mode not in MODE_ENVS or api.env not in MODE_ENVS[mode]:
             raise PermitError(f"mode {mode!r} may not use exchange environment {api.env!r}")
+        if type(permit) is not WritePermit:
+            raise PermitError("the order engine runs only under a WritePermit; no other permit (shadow included) can send orders")
         if permit.mode != mode or permit.env != api.env:
             raise PermitError("permit was issued for a different mode/environment")
         self.ledger, self.api, self.mode, self.account, self.fees = ledger, api, mode, account, fees

@@ -2,9 +2,11 @@
 
     .venv-strategy/bin/python -I -B src/kalshi_trading/strategy_a/worker.py --artifact artifacts/strategy-a-<digest>
 
-It holds the frozen code, the registered model file and the live chain. It has no credentials, opens no socket and
-writes only inside its own scratch folder. The engine starts it with an empty environment (and without a network
-namespace where the system allows), feeds it the messages it received and asks it to price each second.
+It holds the frozen code, the registered model file and the live chain. It has no credentials, makes no network
+connection and writes only inside its own scratch folder. The engine starts it with an empty environment and without
+a network (or reaches one that systemd started that way), feeds it the messages it received and asks it to price each
+second. Before any handoff code runs it asks the kernel which network interfaces exist; the engine refuses a process
+that reports anything but loopback, or another folder than the approved one.
 
 Requests
   {"op": "step", "t": <epoch second>, "events": [[kind, t_ns, wall_ns, connection, raw], ...]}   -> {"rows": [...]}
@@ -22,6 +24,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import socket
 import sys
 from pathlib import Path
 
@@ -33,6 +37,7 @@ def main() -> int:
     ap.add_argument("--artifact", required=True)
     a = ap.parse_args()
     root = Path(a.artifact).resolve()
+    seen = {"net": sorted(name for _, name in socket.if_nameindex()), "uid": os.getuid(), "artifact": str(root)}
     sys.path.insert(0, str(HERE))
     sys.path.insert(0, str(root / "reference"))
     out = sys.stdout
@@ -47,7 +52,7 @@ def main() -> int:
     ctx = suites.Context()
     import numpy, pandas, scipy
     chain = LiveChain(ctx)
-    send({"hello": {"wrapper": WRAPPER_VERSION, "policy": ctx.pol.VERSION, "config_digest": ctx.pol.CONFIG.digest(), "model_digest": ctx.model["digest"],
+    send({"hello": {**seen, "wrapper": WRAPPER_VERSION, "policy": ctx.pol.VERSION, "config_digest": ctx.pol.CONFIG.digest(), "model_digest": ctx.model["digest"],
                     "model_fitted_through": ctx.model["fitted_through"], "registration": ctx.registration.get("registration"),
                     "python": sys.version.split()[0], "numpy": numpy.__version__, "pandas": pandas.__version__, "scipy": scipy.__version__,
                     "quantity": ctx.pol.CONFIG.quantity, "margin": ctx.pol.CONFIG.margin, "fee_rate": ctx.pol.CONFIG.fee_rate, "last_second": ctx.pol.CONFIG.last_second}})

@@ -9,7 +9,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04   # the server's release (docs/SERVER_SETUP.md): the unit files are checked by this systemd
     timeout-minutes: 10
     env:
       KT_OFFLINE: "1"       # the HTTPS transport refuses to run; tests also block sockets
@@ -23,13 +23,15 @@ jobs:
       - name: Install (hash-locked, no live extras)
         run: |
           python -m pip install --require-hashes -r requirements/dev.lock
-          python -m pip install --no-deps -e .
+          python -m pip install --no-build-isolation --no-deps -e .
       - name: No credentials may be present
         run: |
           if env | grep -E '^KALSHI_(PROD|DEMO)_' ; then echo "credentials in CI are forbidden"; exit 1; fi
+          sh deploy/bin/kt-scan-keys .      # and no private key in any file of the repository
       - name: Tests
         run: python -m pytest
       - name: Offline end-to-end
         run: |
           kt replay --simulate-actual
           kt demo scenarios
+          kt pilot rehearse --stand-in

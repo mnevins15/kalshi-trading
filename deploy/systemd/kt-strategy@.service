@@ -1,0 +1,59 @@
+# One Strategy A process for one engine connection. The frozen research code runs HERE and nowhere else on the server:
+#   - as user kt-strategy, which owns nothing and can read neither the API key nor the ledgers;
+#   - with no network at all (its own empty network namespace);
+#   - with a read-only file system and a private scratch folder.
+# The engine checks what the process reports (interfaces it can see, its user, the folder it loaded) and refuses it
+# on anything but loopback, its own user, or another folder than the approved one.
+#
+# `/var/lib/kt/artifacts/approved` is a link written by `kt approve-model` to the one approved, verified folder.
+[Unit]
+Description=Strategy A process (no network, no credentials, read-only)
+Documentation=file:/opt/kalshi-trading/docs/SERVER_SETUP.md
+CollectMode=inactive-or-failed
+
+[Service]
+User=kt-strategy
+Group=kt-strategy
+UMask=0077
+WorkingDirectory=/
+Environment=LANG=C.UTF-8 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+ExecStart=/opt/kalshi-trading/.venv-strategy/bin/python -I -B /opt/kalshi-trading/src/kalshi_trading/strategy_a/worker.py --artifact /var/lib/kt/artifacts/approved
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+SyslogIdentifier=kt-strategy
+TimeoutStopSec=10
+MemoryMax=1G
+TasksMax=64
+
+# No network.
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+
+# No credentials, no ledgers, nothing writable outside its private /tmp.
+InaccessiblePaths=-/etc/kt -/var/lib/kt/state -/var/lib/kt/incoming -/var/lib/kt-deploy
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+# No privileges, now or later.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

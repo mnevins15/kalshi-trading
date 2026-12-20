@@ -1,0 +1,19 @@
+# The door to the strategy process. Each connection from the engine starts ONE sandboxed process
+# (kt-strategy@.service): another user, no network, no sight of the credentials or the ledgers.
+# Only members of group `kt` (the engine's user) may connect.
+[Unit]
+Description=Strategy A process socket (one sandboxed process per engine connection)
+Documentation=file:/opt/kalshi-trading/docs/SERVER_SETUP.md
+
+[Socket]
+ListenStream=/run/kt/strategy.sock
+SocketUser=root
+SocketGroup=kt
+SocketMode=0660
+DirectoryMode=0755
+Accept=yes
+MaxConnections=4
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

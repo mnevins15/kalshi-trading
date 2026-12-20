@@ -1,0 +1,30 @@
+#!/bin/sh
+# kt-scan-keys <folder>: is there a private key in a text file under this folder? Reads only; changes nothing.
+#
+#   exit 0   none found
+#   exit 1   found: the files are listed (their contents are never printed)
+#   exit 2   wrong use, or some file could not be read and nothing was found in the rest
+#
+# Used by kt-server-check on the code folder and by CI on the repository: a key never belongs in either.
+# Matched: a line that BEGINS a PEM private key block, and a private key assigned to a ...PRIVATE_KEY... name
+# (in any letter case).
+# Not matched: text that only mentions such a block inside a longer line (documentation, tests, this file).
+# The two Python environments and git's own folder are left out: their contents are installed from hash-locked files.
+if [ "$#" -ne 1 ] || [ ! -d "$1" ]; then
+    echo "usage: kt-scan-keys <folder>" >&2
+    exit 2
+fi
+found=$(grep -rIlEi --exclude-dir=.git --exclude-dir=.venv --exclude-dir=.venv-strategy \
+    -e '^-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----' \
+    -e 'PRIVATE_KEY[A-Z_]*[[:space:]]*[=:][[:space:]]*["'"'"']?-----BEGIN' \
+    -- "$1" 2>/dev/null)
+rc=$?
+if [ -n "$found" ]; then
+    printf '%s\n' "$found"
+    exit 1
+fi
+if [ "$rc" -gt 1 ]; then
+    echo "kt-scan-keys: some files under $1 could not be read" >&2
+    exit 2
+fi
+exit 0

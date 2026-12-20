@@ -22,6 +22,7 @@ about any series, KXBTC15M included.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from datetime import date
 from decimal import ROUND_CEILING, Decimal
 
 from .money import CENT, ZERO, ceil_to, dec, floor_to
@@ -128,6 +129,10 @@ class FeeBook:
             key = r.get("event") or r.get("series")
             if not key or not (ZERO <= rate < 1) or mult < ZERO or not r.get("source") or not r.get("as_of"):
                 raise ValueError(f"invalid fee rule: {r!r}")
+            try:                                 # the day the owner read the source: a template's placeholder is not one
+                date.fromisoformat(str(r["as_of"]))
+            except ValueError:
+                raise ValueError(f"invalid fee rule: as_of must be the date the source was read, YYYY-MM-DD: {r!r}") from None
             out.append(FeeSchedule(key, rate, r["source"], str(r["as_of"]), dec(r.get("rounding_slack", "0.01")), mult,
                                    scope, r.get("fee_type", "quadratic"), str(r.get("effective_from", "0000-00-00")),
                                    str(r.get("effective_to", "9999-99-99")), bool(r.get("verified", False)),

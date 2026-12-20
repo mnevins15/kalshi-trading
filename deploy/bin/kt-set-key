@@ -1,0 +1,86 @@
+#!/bin/bash
+# /usr/local/sbin/kt-set-key: install or replace the Kalshi PRODUCTION API key on this server.
+#
+# The private key is pasted HERE, into this terminal, and nowhere else: never into a chat, an email or the
+# repository. Nothing you paste is shown or logged. Only the key's public fingerprint is printed.
+#
+#   sudo kt-set-key            asks for the Key ID, then for the private key block
+#   sudo kt-set-key --remove   delete the key and its settings from this server
+#
+# Afterwards the engine still does nothing with it until you run a stage yourself (docs/SERVER_SETUP.md).
+set -Eeuo pipefail
+DIR=/etc/kt
+PY=/opt/kalshi-trading/.venv/bin/python
+if [ "$(id -u)" != 0 ]; then
+    echo "kt-set-key: run it with sudo" >&2
+    exit 1
+fi
+umask 077
+if [ "${1:-}" = "--remove" ]; then
+    rm -f "$DIR/kalshi.key" "$DIR/kalshi.key.new" "$DIR/env"
+    echo "The key and its settings are removed from this server. Also delete the key in your Kalshi account settings."
+    systemctl try-restart kt.service 2>/dev/null || true
+    exit 0
+fi
+[ -d "$DIR" ] || { echo "kt-set-key: $DIR is missing: run deploy/bootstrap.sh first" >&2; exit 1; }
+
+read -r -p "Kalshi API Key ID (the id shown next to the key; not secret): " kid
+if ! [[ "$kid" =~ ^[0-9A-Za-z-]{8,80}$ ]]; then
+    echo "That does not look like a Key ID. Nothing was changed." >&2
+    exit 1
+fi
+new="$DIR/kalshi.key.new"
+restore() { stty echo 2>/dev/null || true; rm -f "$new"; }
+trap restore EXIT
+: > "$new"
+echo "Now paste the PRIVATE KEY: the whole block from -----BEGIN to -----END. Nothing appears while you paste."
+stty -echo 2>/dev/null || true
+got_end=no
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> "$new"
+    case "$line" in *"-----END "*) got_end=yes; break ;; esac
+done
+stty echo 2>/dev/null || true
+echo
+if [ "$got_end" != yes ]; then
+    echo "No -----END line arrived. Nothing was changed." >&2
+    exit 1
+fi
+chown kt:kt "$new"
+chmod 600 "$new"
+# The engine's own loader, as the engine's user: rebuild the block if the paste lost its line breaks, check that it
+# is a private key, and print only what is public.
+if ! sudo -u kt -H "$PY" -I - "$new" <<'PY'
+import hashlib, sys
+from cryptography.hazmat.primitives import serialization
+from kalshi_trading.kalshi_client import Credentials
+path = sys.argv[1]
+with open(path) as fh:
+    pem = Credentials.normalize_pem(fh.read())
+key = serialization.load_pem_private_key(pem, password=None)
+with open(path, "wb") as fh:
+    fh.write(pem)
+pub = key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+print(f"private key accepted: {type(key).__name__.lstrip('_')}, public fingerprint sha256:{hashlib.sha256(pub).hexdigest()[:32]}")
+PY
+then
+    echo "That was not a usable private key block. Nothing was changed." >&2
+    exit 1
+fi
+mv -f "$new" "$DIR/kalshi.key"
+printf 'KALSHI_PROD_KEY_ID=%s\nKALSHI_PROD_PRIVATE_KEY_FILE=%s\n' "$kid" "$DIR/kalshi.key" > "$DIR/env.new"
+chown root:kt "$DIR/env.new"
+chmod 640 "$DIR/env.new"
+mv -f "$DIR/env.new" "$DIR/env"
+trap - EXIT
+systemctl try-restart kt.service 2>/dev/null || true
+cat <<'TXT'
+Installed: /etc/kt/kalshi.key (readable by the engine's user only) and /etc/kt/env.
+The engine service was restarted and is disarmed, as after every start.
+
+Next:
+  - Clear your clipboard (copy any other word).
+  - A ledger is bound to the key it was created with. After REPLACING a key, an existing ledger refuses the new one
+    until you run, deliberately:   kt rebind --env prod --db <ledger file> --by <your name> --confirm REBIND
+  - Stage A (read-only) is described in docs/SERVER_SETUP.md. Nothing has contacted Kalshi yet.
+TXT

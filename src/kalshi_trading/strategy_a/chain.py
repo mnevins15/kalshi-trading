@@ -26,8 +26,17 @@ REPLACEMENTS (docs/MAPPING.md repeats this list with the parity result of each)
       `e021.ladder.frame_keys` and `features` then run frozen.
   R7  no universe filter: research dropped markets after the fact with a daily check. Here every market is priced
       and the facts the check looked at are reported with each row for the engine to gate on.
-  R8  a hole in a stream longer than the frozen LONG_GAP_NS: the frozen pass writes no rows across it; here the rows
-      already produced inside the hole are withdrawn when the stream resumes, which gives the same later rows.
+  R8  a hole in a stream longer than the frozen LONG_GAP_NS (one hour): the frozen pass writes no rows across it.
+      A process driven by the clock has already produced those rows, so when the stream resumes they are withdrawn
+      (the rows of the Kalshi pass, the index seconds and the venue's rows), by the frozen rule on the frozen pass's
+      own clock: `FrozenClock` keeps, beside each live pass, the second the BATCH pass would be pricing after every
+      message, and the hole is measured from that second exactly as `advance` measures it. Every row AFTER the hole
+      is then what the frozen pass gives (fixture: `holes.py`, run by `parity.py`). What cannot be the same, because
+      research dropped it in hindsight: (a) rows this process produced inside a Kalshi hole (from the second the
+      batch pass was still pricing when the stream stopped) exist here and not in research; (b) for up to 5 s after
+      a venue's last message before such a hole, this process still counts that venue as fresh, where research has
+      no row for it. Both are reported by the fixture, second by second. A market first seen inside a hole is
+      reported as not seen from its open.
 
 TIMING THE RESEARCH DID NOT MEASURE (stated, not hidden): research had no receipt time for spot candles, option
 trades or ladder candles and took each as known at its own stamp (a candle at its minute's end, an option trade 60 s
@@ -42,7 +51,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-WRAPPER_VERSION = "strategy-a-wrapper-1"
+WRAPPER_VERSION = "strategy-a-wrapper-2"
 SECOND = 1_000_000_000
 SPOT = (("coinbase", "cb"), ("kraken", "kr"), ("bitstamp", "bs"))
 FLOW_ROWS = 30                      # e014.features.NEW_WINDOWS: the 30-second window the rule reads
@@ -55,6 +64,31 @@ NAN = float("nan")
 
 class CausalityError(RuntimeError):
     """A message stamped at or before a second that has already been decided."""
+
+
+class FrozenClock:
+    """The second the frozen BATCH pass would be pricing after each message (its `T`), kept beside a live pass whose
+    own clock the ticks have moved on. The arithmetic of `replay.table.KalshiPass.run` / `advance` / `_moment` and of
+    `VenuePass.run` / `advance`, and nothing else: `offsets` are the pass's moments within a second (the six of
+    Kalshi's rows; a venue's single one, at the second itself). `holes.py` checks it against the frozen passes."""
+
+    def __init__(self, offsets, long_gap: int):
+        self.offsets, self.long_gap = tuple(offsets), int(long_gap)
+        self.T = self.due = None
+
+    def seen(self, t: int) -> int | None:
+        """A message stamped `t` (ns). Returns the second (ns) from which the batch pass wrote no rows, when this
+        message made it begin again after a hole longer than LONG_GAP_NS; otherwise None."""
+        dropped = None
+        if self.due is None or t > self.due:
+            if self.T is None or t - self.T > self.long_gap:                  # frozen `advance`: the start, or a hole
+                dropped, self.T = self.T, -(-t // SECOND) * SECOND
+                self.due = self.T
+            if self.due < t:                                                  # frozen `while self.due < t`: on to the first moment at or after t
+                second = t // SECOND * SECOND
+                at = next((second + o for o in self.offsets if second + o >= t), None)
+                self.T, self.due = (second, at) if at is not None else (second + SECOND, second + SECOND + self.offsets[0])
+        return dropped
 
 
 class _Latest:
@@ -98,6 +132,7 @@ class LiveChain:
         self.long_gap = tb.LONG_GAP_NS
         self.kalshi = tb.KalshiPass(label)
         self.kalshi.rows, self.kalshi.tape = _Drop(), _Drop()
+        self.clocks = {"kalshi": FrozenClock(tb.OFFSETS_NS, tb.LONG_GAP_NS), **{name: FrozenClock((0,), tb.LONG_GAP_NS) for name, _ in SPOT}}
         self.venues = {}
         for name, _ in SPOT:
             p = tb.VenuePass(name, label)
@@ -109,6 +144,9 @@ class LiveChain:
         self.idx_sec: dict[int, float] = {}
         self.last_tick: int | None = None
         self.first_row_sec: dict[str, int] = {}
+        self.first_row_at: dict[str, int] = {}
+        self.kalshi_holes: list[tuple[int, int]] = []    # [first second withdrawn, first second after the stream resumed)
+        self.venue_holes: dict[str, list[tuple[int, int]]] = {name: [] for name, _ in SPOT}
         # slow inputs
         self.minutes: dict[int, tuple] = {}             # minute start (s) -> (low, high, open, close, received_s)
         self._minutes_version = 0
@@ -121,29 +159,43 @@ class LiveChain:
         self.candles: dict[str, dict[tuple, tuple]] = {}   # event -> {(ticker, end): (received_s, row)}
         self._candle_written: dict[str, int] = {}
         self._candle_dir = ctx.scratch(f"ladder_{id(self)}")
-        self.counts = {"late_candle_updates_ignored": 0, "rows_withdrawn_after_a_long_hole": 0, "ticks": 0}
+        self.counts = {"late_candle_updates_ignored": 0, "kalshi_rows_withdrawn_after_a_long_hole": 0, "venue_rows_withdrawn_after_a_long_hole": 0,
+                       "long_holes": 0, "ticks": 0}
 
     # ------------------------------------------------------------------ messages (R0)
     def _check(self, t: int) -> None:
         if self.last_tick is not None and t <= self.last_tick * SECOND:
             raise CausalityError(f"a message stamped {t} arrived after second {self.last_tick} was decided")
 
-    def _hole(self, p, t: int, store: list[dict]) -> None:
-        """R8. The frozen pass begins again at the next second after a hole longer than LONG_GAP_NS and writes no row
-        inside it. A clock-driven process has already produced those rows: withdraw them."""
-        if p.t_last is None:
+    def _hole(self, name: str, t: int, stores: list, counter: str) -> int | None:
+        """R8. The frozen pass begins again at the next second when a message arrives more than LONG_GAP_NS after the
+        second it was still pricing, and writes no row in between. Here the clock has kept the live pass moving, so
+        its own test can no longer fire: `FrozenClock` applies the same test to the second the batch pass would have
+        been pricing, and what this process produced from that second on is withdrawn. Returns the first withdrawn
+        second, or None when the message did not follow such a hole."""
+        dropped = self.clocks[name].seen(t)
+        if dropped is None:
+            return None
+        begin = dropped // SECOND
+        self.counts["long_holes"] += 1
+        for d, gone in stores:
+            for s in [s for s in d if s >= begin]:
+                d[s] = gone
+                self.counts[counter] += 1
+        return begin
+
+    def _kalshi_hole(self, t: int) -> None:
+        begin = self._hole("kalshi", t, [(self.world, None), (self.idx_sec, NAN)], "kalshi_rows_withdrawn_after_a_long_hole")
+        if begin is None:
             return
-        begin = -(-p.t_last // SECOND)
-        if t - begin * SECOND > self.long_gap:
-            for d in store:
-                for s in [s for s in d if s >= begin]:
-                    d[s] = None
-                    self.counts["rows_withdrawn_after_a_long_hole"] += 1
+        self.kalshi_holes.append((begin, -(-t // SECOND)))
+        for ticker in [k for k, at in self.first_row_at.items() if at >= begin]:      # first seen inside the hole: research never saw its open
+            del self.first_row_at[ticker], self.first_row_sec[ticker]
 
     def on_kalshi(self, t: int, wall: int, conn: int, raw: str, *, rest: bool = False, run: int = 1) -> None:
         self._check(t)
         p = self.kalshi
-        self._hole(p, t, [self.world])
+        self._kalshi_hole(t)
         if p.due is None or t > p.due:
             if p.t_first is None:
                 p.t_first = t
@@ -157,7 +209,9 @@ class LiveChain:
     def on_venue(self, name: str, t: int, wall: int, conn: int, raw: str, *, run: int = 1) -> None:
         self._check(t)
         p = self.venues[name]
-        self._hole(p, t, [self.vrows[name]])
+        begin = self._hole(name, t, [(self.vrows[name], None)], "venue_rows_withdrawn_after_a_long_hole")
+        if begin is not None:
+            self.venue_holes[name].append((begin, -(-t // SECOND)))
         if p.T is None or t > p.T:
             if p.t_first is None:
                 p.t_first = t
@@ -362,7 +416,8 @@ class LiveChain:
         flow = self._flow(t)
         out = []
         for ticker, row in rows:
-            self.first_row_sec.setdefault(ticker, int(row["sec"]))
+            if ticker not in self.first_row_sec:
+                self.first_row_sec[ticker], self.first_row_at[ticker] = int(row["sec"]), t
             if 0 <= row["sec"] <= self.last_sec:
                 out.append(self._market(t, ticker, row, flow))
         if out:
@@ -436,6 +491,7 @@ class LiveChain:
                "S0": _f32(s0),
                # facts the research's daily check looked at, for the engine to gate on (R7)
                "seen_from_open": self.first_row_sec.get(ticker) == 0, "kalshi_reconnections": int(row["c_reconnect"]),
+               "kalshi_hole_in_market": any(b <= t and e > t - int(row["sec"]) for b, e in self.kalshi_holes),
                "strike_source": "feed" if row.get("k_feed") is not None else ("listed" if row.get("k_listed") is not None else None)}
         self._value(t, rec)
         return rec

@@ -8,7 +8,7 @@ scenarios and failure-injection tests are unchanged and still run in CI.
 |---|---|---|---|
 | A. Read-only connectivity | `kt prod read-check --ticker T` | no; the client holds no write permit | `[production] read_enabled = true`, production key configured on the server |
 | B. One real order, unrelated market, $5 ceiling incl. worst-case fees | `kt prodcheck preview`, then `kt prodcheck execute` | **yes, `execute` only** | `[prodcheck] enabled = true`, Stage A passed within 24 h for the same key and subaccount, verified fee rule for that market's series, membership confirmed, flat in that market, exact approval phrase |
-| C. BTC micro-pilot | not runnable in this build | yes | release acknowledgment, imported and approved model, parity, shadow health, **a reconciled Stage B fill on record**, separate owner arm |
+| C. BTC micro-pilot | the real pilot is not runnable in this build; its rehearsal on the mock exchange is (`kt pilot rehearse`) | yes | release acknowledgment, imported model **approved for real money** (the approval on file covers development, replay and paper trading only), parity, shadow health, **a reconciled Stage B fill on record**, separate owner arm |
 
 Nothing has been run against a Kalshi host. Stage A will be the first contact; Stage B will be the
 first time the order request body meets the exchange.
@@ -43,7 +43,12 @@ Before Stage B, re-read the order page once more
 * whether your configured fee rule for that series agrees with the exchange (informational here,
   mandatory in Stage B);
 * position, resting orders and fills in that market;
-* latency: five spaced GETs of that market, min / median / max.
+* latency: five spaced GETs of that market, min / median / max. This times the engine's own requests so
+  that its own safety limits can be set. Kalshi's Developer Agreement (v1.1, section 3.5) forbids using the
+  API "for purposes of monitoring the availability, performance, or functionality of any of Kalshi's
+  services or for any other benchmarking or competitive purposes"; I read five requests about your own
+  market as operating your own trading, not as that. `KALSHI_SUPPORT_QUESTION.md` (question 7) asks Kalshi
+  to confirm, if you want it in writing.
 
 Crypto-looking tickers are refused before any request is made. The result is stored in
 `state/prodcheck.db` and excluded from strategy metrics.
@@ -89,8 +94,10 @@ documentation. All three stages run on the server.
 ## Credentials (on the server only, from an iPad)
 
 Never paste a key into chat, a commit, an issue, a config file in the repo or a cloud environment.
-The exact steps, including creating the key in Safari and pasting it once into `/etc/kt/kalshi.key`
-(mode 0600) through the Lightsail browser terminal, are steps 8–9 of `docs/HOSTING.md`.
+On the server the key is installed with one command, `sudo kt-set-key`: it asks for the Key ID and the
+private key, shows nothing you paste, checks that it is a private key, stores it as
+`/etc/kt/kalshi.key` (mode 0600, owner `kt`) and prints only its public fingerprint.
+`sudo kt-set-key --remove` takes it away again. The steps are in `docs/SERVER_SETUP.md` (step 7).
 
 * Stage A: a key with **read** scope only.
 * Stage B and the pilot: a second key with read + write, created just before and deleted at Kalshi
@@ -101,36 +108,37 @@ The exact steps, including creating the key in Safari and pasting it once into `
 
 ## Owner checklist: first production connection and first real-money test
 
-All commands are typed by you in the server's terminal as user `kt`, after
-`cd /opt/kalshi-trading && . /etc/kt/env && . .venv/bin/activate`.
+The exact commands, ready to paste into the server's browser terminal from an iPad, are in
+`docs/SERVER_SETUP.md`. In order:
 
-**Server (once; costs about $13–27 a month)**
-1. Follow `docs/HOSTING.md` steps 1–9. `make verify` must pass on the server.
+**Server (once; costs about $13–27 a month): steps 1–5 there**
+1. Create the AWS account and the Lightsail instance; open its browser terminal.
+2. Make the server's deploy key, add it on GitHub **without** write access, fetch the code and run
+   `deploy/bootstrap.sh`. It ends with `kt-server-check`; every line must be PASS (or the SKIP and
+   WARN lines the guide lists), and the STOP switch is set.
 
-**Connect (Stage A; read-only)**
-2. Confirm the Kalshi account is an individual account opened directly with Kalshi, funded only with
+**Connect (Stage A; read-only): step 7 there**
+3. Confirm the Kalshi account is an individual account opened directly with Kalshi, funded only with
    what you are willing to expose (suggested $10–20).
-3. Pick one open, non-crypto market you would not mind holding and copy its ticker.
-4. `cp config/example.toml /etc/kt/local.toml`, then in it (`nano /etc/kt/local.toml`) set
-   `state_dir = "/var/lib/kt/state"`, `artifacts_dir = "/var/lib/kt/artifacts"` and
-   `[production] read_enabled = true`.
-5. `kt --config /etc/kt/local.toml prod read-check --ticker <T>`
+4. Pick one open, non-crypto market you would not mind holding and copy its ticker.
+5. Create a **read-only** API key at Kalshi and install it with `sudo kt-set-key`.
+6. Switch `read_enabled` on (one pasted line) and run `kt prod read-check --ticker <T>`.
    Check the balance and market are yours. Paste the output into a session if you want it reviewed;
    it contains no key.
 
-**Trade once (Stage B)**
-6. Read that market's series on https://kalshi.com/fee-schedule. Add a `[[fees]]` row for it in
-   `/etc/kt/local.toml` with `verified = true` and `membership_confirmed = true`, and set
-   `[prodcheck] enabled = true`. (A session can write the exact lines for you from the rate and
-   multiplier; Stage A's output shows what the exchange reports.)
-7. Replace the key with a read + write key (`/etc/kt/kalshi.key` and the Key ID in `/etc/kt/env`),
-   then repeat step 5.
-8. `kt --config /etc/kt/local.toml prodcheck preview --ticker <T> --side <yes|no> --count <N> --limit <0.xx>`
+**Trade once (Stage B): step 8 there**
+7. Read that market's series on https://kalshi.com/fee-schedule. Paste the `[[fees]]` block with the
+   series, rate, multiplier and today's date filled in; it also confirms your membership type and
+   switches the order stage on. A row whose date was left as the placeholder is refused.
+8. Install a read + trade key (`sudo kt-set-key`) and run the read check again.
+9. `kt prodcheck preview --ticker <T> --side <yes|no> --count <N> --limit <0.xx>`
    Read-only. Shows terms, wire price, maximum cost, fee bound and possible loss, all under $5.
-9. **Moves money.** If you agree with the preview, within 5 minutes:
-   `kt --config /etc/kt/local.toml prodcheck execute --run-id <RUN_ID> --approve "<PHRASE FROM PREVIEW>"`
-10. Save the order id. Compare fill, fee and position with the Kalshi app.
-11. Delete the write key at Kalshi; put the read-only key back.
-12. After the market settles: `kt --config /etc/kt/local.toml prodcheck status --order-id <ORDER_ID>`
+10. Remove the STOP switch (`kt resume --confirm REMOVE-STOP`), then, **which moves money**, if you agree
+    with the preview and within 5 minutes:
+    `kt prodcheck execute --run-id <RUN_ID> --approve "<PHRASE FROM PREVIEW>"`
+11. Save the order id. Compare fill, fee and position with the Kalshi app.
+12. `kt stop`, switch the order stage off again, delete the trade key at Kalshi and put the read-only
+    key back.
+13. After the market settles: `kt prodcheck status --order-id <ORDER_ID>`
 
-Stop at any time: `touch /var/lib/kt/state/STOP`.
+Stop at any time: `sudo kt-emergency-stop` (or `kt stop` for the switch alone).

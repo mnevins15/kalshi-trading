@@ -30,6 +30,7 @@ import urllib.parse
 from datetime import datetime
 from decimal import Decimal
 
+from . import CODE_ROOT
 from .engine import PermitError, WritePermit
 from .exchange import (AmbiguousSubmit, ExchangeError, Fill, MarketInfo, OrderAck, OrderRequest, OrderState,
                        RateLimited, Rejected)
@@ -90,14 +91,14 @@ class Credentials:
         return f"-----BEGIN {m.group(1)}-----\n{lines}\n-----END {m.group(1)}-----\n".encode()
 
     @classmethod
-    def from_environment(cls, env: str, repo_root: str = ".", subaccount: int = 0) -> "Credentials":
+    def from_environment(cls, env: str, repo_root: str | None = None, subaccount: int = 0) -> "Credentials":
         kid_var, file_var = cls.ENV_VARS[env]
         kid, path, pem = os.environ.get(kid_var), os.environ.get(file_var), os.environ.get(cls.PEM_VARS[env])
         if kid and pem and not path:
             return cls(env, kid, None, subaccount, cls.normalize_pem(pem))      # held in memory only, never written
         if not kid or not path:
             raise PermitError(f"{env} credentials not configured ({kid_var} plus {file_var} or {cls.PEM_VARS[env]})")
-        real, root = os.path.realpath(path), os.path.realpath(repo_root)
+        real, root = os.path.realpath(path), os.path.realpath(repo_root or CODE_ROOT)
         if real == root or real.startswith(root + os.sep):
             raise PermitError("private key file must live outside the repository")
         if os.stat(real).st_mode & 0o077:
@@ -203,6 +204,8 @@ class KalshiClient:
         self._write_gate = dict(stage_a)
 
     def bind_permit(self, permit: WritePermit):
+        if type(permit) is not WritePermit:
+            raise PermitError("only a WritePermit can be bound to a client; a shadow permit never can")
         permit.check(self.env, self.account, next(iter(permit.tickers)), count_use=False)
         self._permit = permit
 
@@ -366,6 +369,6 @@ class KalshiClient:
         return None
 
 
-def connect(env: str, repo_root: str = ".", subaccount: int = 0) -> KalshiClient:
+def connect(env: str, repo_root: str | None = None, subaccount: int = 0) -> KalshiClient:
     creds = Credentials.from_environment(env, repo_root, subaccount)
     return KalshiClient(env, creds.account, creds.key_id, creds.signer(), subaccount=creds.subaccount)

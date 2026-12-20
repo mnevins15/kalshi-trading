@@ -1,0 +1,488 @@
+"""The server set-up material in deploy/: the bootstrap script is idempotent and never touches what belongs to the
+owner; the service units start the engine disarmed and keep the strategy process off the network and away from the
+credentials; nothing in there can arm, trade or contact an exchange.
+
+What these tests are: the bootstrap script run for real against an empty folder (its documented dry root), where it
+writes every file and only LISTS the commands that would change a system. What they are not: a run on a server.
+"""
+import hashlib
+import os
+import re
+import shutil
+import stat
+import subprocess
+import tomllib
+from decimal import Decimal
+
+import pytest
+
+from kalshi_trading import cli
+
+REPO = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
+DEPLOY = os.path.join(REPO, "deploy")
+SCRIPTS = ["bootstrap.sh", "bin/kt", "bin/kt-offline", "bin/kt-emergency-stop", "bin/kt-update", "bin/kt-set-key", "bin/kt-server-check", "bin/kt-scan-keys"]
+UNITS = ["kt.service", "kt-strategy.socket", "kt-strategy@.service"]
+
+
+def unit(name: str) -> dict:
+    """{section: {key: [values in order]}} of a unit file."""
+    out, section = {}, None
+    with open(os.path.join(DEPLOY, "systemd", name)) as fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("["):
+                section = line.strip("[]")
+                out[section] = {}
+                continue
+            k, v = line.split("=", 1)
+            out[section].setdefault(k, []).append(v)
+    return out
+
+
+def tree(root: str) -> dict:
+    out = {}
+    for d, dirs, files in os.walk(root):
+        for name in dirs + files:
+            if name == ".would-run":                                         # the listing itself is compared separately
+                continue
+            p = os.path.join(d, name)
+            st = os.lstat(p)
+            digest = hashlib.sha256(open(p, "rb").read()).hexdigest() if stat.S_ISREG(st.st_mode) else "dir"
+            out[os.path.relpath(p, root)] = (oct(stat.S_IMODE(st.st_mode)), digest)
+    return out
+
+
+def bootstrap(root, *args) -> list[str]:
+    env = {k: v for k, v in os.environ.items() if k != "SUDO_USER"}
+    env["KT_BOOTSTRAP_DRYROOT"] = str(root)
+    run = subprocess.run(["bash", os.path.join(DEPLOY, "bootstrap.sh"), *args], capture_output=True, text=True, env=env)
+    assert run.returncode == 0, run.stderr + run.stdout
+    with open(os.path.join(root, ".would-run")) as fh:
+        return fh.read().splitlines()
+
+
+@pytest.mark.parametrize("name", SCRIPTS)
+def test_every_script_parses_and_is_executable(name):
+    path = os.path.join(DEPLOY, name)
+    shell = open(path).readline().strip()
+    assert shell in ("#!/bin/sh", "#!/bin/bash", "#!/usr/bin/env bash")
+    assert os.access(path, os.X_OK) or name == "bootstrap.sh"               # bootstrap is started with `bash <path>`
+    assert subprocess.run(["sh" if shell == "#!/bin/sh" else "bash", "-n", path], capture_output=True).returncode == 0
+
+
+def test_bootstrap_is_idempotent_and_never_touches_what_is_the_owners(tmp_path):
+    root = tmp_path / "root"
+    first = bootstrap(root)
+    after_first = tree(root)
+    second = bootstrap(root)
+    assert tree(root) == after_first                                        # a second run writes nothing
+    # ... and does less: what only follows a change (reloads, the first-install STOP switch) is not repeated
+    assert set(second) < set(first) and sorted(set(first) - set(second)) == [
+        "chown kt:kt /var/lib/kt/state/STOP", "systemctl daemon-reload", "systemctl reload ssh", "systemctl restart chrony", "systemctl restart systemd-journald"]
+    assert bootstrap(root) == second and tree(root) == after_first          # and a third is the second again
+
+    # what a server is given
+    assert after_first["var/lib/kt/state"][0] == "0o700"
+    assert after_first["var/lib/kt/artifacts"][0] == "0o2750"               # set-group-id: the strategy user may read the model
+    assert after_first["var/lib/kt/incoming"][0] == "0o700"
+    assert after_first["etc/kt"][0] == "0o750"                              # and it stays so after files are put inside it
+    assert after_first["etc/kt/local.toml"][0] == "0o640"
+    assert after_first["var/lib/kt-deploy/.ssh"][0] == "0o700" and after_first["var/lib/kt-deploy/.ssh/known_hosts"][0] == "0o600"
+    assert "var/lib/kt-deploy/.ssh/id_ed25519" not in after_first          # the key is made on the server, by the owner's first block
+    assert after_first["etc/systemd/system/kt.service"][0] == "0o644"
+    for name in ("usr/local/bin/kt", "usr/local/sbin/kt-emergency-stop", "usr/local/sbin/kt-offline", "usr/local/sbin/kt-update",
+                 "usr/local/sbin/kt-set-key", "usr/local/sbin/kt-server-check", "usr/local/sbin/kt-scan-keys"):
+        assert after_first[name][0] == "0o755"
+    for name in UNITS:
+        assert after_first[f"etc/systemd/system/{name}"][1] == hashlib.sha256(open(os.path.join(DEPLOY, "systemd", name), "rb").read()).hexdigest()
+    assert "var/lib/kt/state/.kt-state" in after_first and "var/lib/kt/state/STOP" in after_first      # a new server starts stopped
+    assert "etc/kt/kalshi.key" not in after_first and "etc/kt/env" not in after_first                   # credentials are never its business
+    ssh = (root / "etc/ssh/sshd_config.d/01-kt-hardening.conf").read_text()
+    assert "PasswordAuthentication no" in ssh and "PermitRootLogin no" in ssh and "AllowUsers" not in ssh   # no login name known here
+
+    # the owner's own changes survive every later run
+    (root / "etc/kt/local.toml").write_text("# the owner's edit\n")
+    (root / "etc/kt/kalshi.key").write_text("not a real key\n")
+    (root / "etc/kt/env").write_text("KALSHI_PROD_KEY_ID=x\n")
+    os.remove(root / "var/lib/kt/state/STOP")                               # the owner removed the STOP switch deliberately
+    (root / "var/lib/kt/state/pilot.db").write_text("a ledger")
+    again = bootstrap(root)
+    assert (root / "etc/kt/local.toml").read_text() == "# the owner's edit\n"
+    assert (root / "etc/kt/kalshi.key").read_text() == "not a real key\n" and (root / "etc/kt/env").read_text() == "KALSHI_PROD_KEY_ID=x\n"
+    assert not (root / "var/lib/kt/state/STOP").exists()                    # set on a first install only
+    assert (root / "var/lib/kt/state/pilot.db").read_text() == "a ledger"
+    assert again == second
+
+
+def test_what_bootstrap_would_run_on_a_server_arms_nothing_and_contacts_no_exchange(tmp_path):
+    cmds = bootstrap(tmp_path / "root")
+    text = "\n".join(cmds)
+    for needed in ("apt-get install -y -q --no-install-recommends git make", "useradd --system --user-group --home-dir /var/lib/kt --no-create-home --shell /usr/sbin/nologin kt",
+                   "useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin kt-strategy",
+                   "ufw default deny incoming", "ufw allow 22/tcp", "ufw default allow outgoing", "ufw --force enable", "sshd -t",
+                   "chown kt:kt /var/lib/kt/state", "chown kt:kt-strategy /var/lib/kt/artifacts", "chown root:kt /etc/kt/local.toml",
+                   "systemctl daemon-reload", "systemctl enable --now kt-strategy.socket", "systemctl enable kt.service", "systemctl restart kt.service"):
+        assert needed in text, needed
+    # every package is installed against a hash-locked file, as the unprivileged deploy user
+    installs = [c for c in cmds if "pip install" in c or "make -C" in c or "uv python install" in c or "-m venv" in c]
+    assert len(installs) == 5 and all(c.startswith("as kt-deploy: ") for c in installs)
+    assert "--require-hashes --only-binary :all: -r /opt/kalshi-trading/requirements/tools.lock" in text
+    assert "uv python install --no-bin 3.13.14" in text
+    assert "make -C /opt/kalshi-trading install install-live PY=/opt/kt-python/cpython-3.13.14-linux-x86_64-gnu/bin/python3.13" in text
+    assert "make -C /opt/kalshi-trading install-strategy" in text
+    # nothing that arms, trades, releases, or talks to an exchange or a data source
+    for forbidden in ("kalshi.com", "ack-release", "prodcheck", "prod read-check", "approve-model", "pilot", "shadow arm", "resume", "clear-halt",
+                      "coinbase", "kraken", "bitstamp", "deribit", "cfbenchmarks", "curl ", "wget ", "ufw default deny outgoing", "KALSHI_"):
+        assert forbidden not in text, forbidden
+    # outgoing filtering is opt-in, and then DHCP, DNS and time stay open
+    strict = "\n".join(bootstrap(tmp_path / "strict", "--restrict-outbound"))
+    for needed in ("ufw default deny outgoing", "ufw allow out 53", "ufw allow out 67:68/udp", "ufw allow out 123/udp", "ufw allow out 443/tcp", "ufw allow out 22/tcp"):
+        assert needed in strict
+    assert "ufw default allow outgoing" not in strict
+    quiet = "\n".join(bootstrap(tmp_path / "quiet", "--no-firewall", "--no-ssh-hardening"))
+    assert not re.search(r"^(ufw|sshd) ", quiet, re.M) and "reload ssh" not in quiet and not (tmp_path / "quiet/etc/ssh").exists()
+    bad = subprocess.run(["bash", os.path.join(DEPLOY, "bootstrap.sh"), "--arm"], capture_output=True, text=True, env=dict(os.environ, KT_BOOTSTRAP_DRYROOT=str(tmp_path / "bad")))
+    assert bad.returncode == 1 and "unknown option" in bad.stderr
+
+
+def test_the_engine_service_starts_disarmed_restarts_itself_and_may_write_only_its_ledgers(capsys):
+    u = unit("kt.service")
+    svc = u["Service"]
+    words = svc["ExecStart"][0].split()
+    assert words[:3] == ["/opt/kalshi-trading/.venv/bin/kt", "--config", "/etc/kt/local.toml"] and words[3] == "service"
+    with pytest.raises(SystemExit) as e:                                    # the command line exists exactly as written
+        cli.main(words[3:] + ["--help"])
+    assert e.value.code == 0 and "heartbeat" in capsys.readouterr().out
+    interval = int(words[words.index("--interval") + 1])
+    assert svc["Type"] == ["notify"] and int(svc["WatchdogSec"][0]) >= 3 * interval          # a hang is noticed, a slow beat is not one
+    assert svc["Restart"] == ["always"] and svc["User"] == ["kt"] and svc["Group"] == ["kt"]
+    assert svc["EnvironmentFile"] == ["-/etc/kt/env"]                       # optional: a fresh server has no credentials
+    assert not any("KALSHI" in v for v in svc.get("Environment", []))       # and none are written into the unit
+    assert svc["ReadWritePaths"] == ["/var/lib/kt/state"] and svc["ProtectSystem"] == ["strict"] and svc["NoNewPrivileges"] == ["yes"]
+    assert svc["CapabilityBoundingSet"] == [""] and svc["StandardOutput"] == ["journal"]
+    assert u["Unit"]["AssertPathExists"] == ["/var/lib/kt/state/.kt-state"]  # missing storage stops the start; it is never re-created
+    assert u["Install"]["WantedBy"] == ["multi-user.target"]
+    # what "starts disarmed" rests on: the service command runs recovery before anything else
+    import inspect
+    body = inspect.getsource(cli.cmd_service)
+    assert body.index("cmd_recover(a, cfg)") < body.index('_sd_notify("READY=1")')
+
+
+def test_the_strategy_unit_has_no_network_no_credentials_and_runs_the_approved_folder_only():
+    svc = unit("kt-strategy@.service")["Service"]
+    sock = unit("kt-strategy.socket")["Socket"]
+    words = svc["ExecStart"][0].split()
+    assert words[0] == "/opt/kalshi-trading/.venv-strategy/bin/python" and words[1:3] == ["-I", "-B"]
+    assert words[3] == "/opt/kalshi-trading/src/kalshi_trading/strategy_a/worker.py" and os.path.exists(os.path.join(REPO, "src/kalshi_trading/strategy_a/worker.py"))
+    assert words[4:] == ["--artifact", "/var/lib/kt/artifacts/approved"]
+    assert svc["User"] == ["kt-strategy"] and svc["PrivateNetwork"] == ["yes"] and svc["IPAddressDeny"] == ["any"]
+    assert svc["StandardInput"] == ["socket"] and svc["StandardOutput"] == ["socket"]
+    hidden = svc["InaccessiblePaths"][0].split()
+    assert "-/etc/kt" in hidden and "-/var/lib/kt/state" in hidden
+    assert svc["ProtectSystem"] == ["strict"] and svc["NoNewPrivileges"] == ["yes"] and svc["CapabilityBoundingSet"] == [""]
+    assert "AF_INET" not in svc["RestrictAddressFamilies"][0]
+    assert not any("KALSHI" in v or "KEY" in v for v in svc.get("Environment", [])) and "EnvironmentFile" not in svc
+    assert sock["Accept"] == ["yes"] and sock["SocketGroup"] == ["kt"] and sock["SocketMode"] == ["0660"]
+    with open(os.path.join(DEPLOY, "etc", "local.toml"), "rb") as fh:
+        conf = tomllib.load(fh, parse_float=Decimal)
+    assert sock["ListenStream"] == [conf["strategy_socket"]]                # the engine connects where the unit listens
+    from kalshi_trading import importer
+    assert words[5].endswith("/" + importer.APPROVED_LINK)                  # the name `kt approve-model` links
+
+
+def test_the_server_configuration_template_has_everything_off_and_no_secret():
+    path = os.path.join(DEPLOY, "etc", "local.toml")
+    with open(path, "rb") as fh:
+        conf = tomllib.load(fh, parse_float=Decimal)
+    assert conf["production"] == {"read_enabled": False} and conf["prodcheck"] == {"enabled": False}
+    assert conf["fee_schedule"]["membership_confirmed"] is False and "fees" not in conf
+    assert conf["sizing"] == {"method": "fixed_contracts", "contracts": "1"}
+    assert conf["state_dir"] == "/var/lib/kt/state" and conf["state_must_exist"] is True and conf["artifacts_dir"] == "/var/lib/kt/artifacts"
+    text = open(path).read()
+    assert "BEGIN" not in text and "KEY_ID" not in text and not re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-", text)
+
+
+def test_a_missing_state_folder_on_a_server_is_an_error_and_is_never_created(tmp_path, capsys):
+    conf = tmp_path / "server.toml"
+    missing = tmp_path / "gone" / "state"
+    conf.write_text(f'state_dir = "{missing}"\nstate_must_exist = true\n')
+    assert cli.main(["--config", str(conf), "status"]) == 2
+    assert "nothing is created in its place" in capsys.readouterr().err and not missing.exists()
+    assert cli.main(["--config", str(conf), "service", "--interval", "1"]) == 2 and not missing.exists()
+    missing.mkdir(parents=True)                                             # present: the same command works
+    assert cli.main(["--config", str(conf), "status"]) == 0
+    # without the setting (a development checkout) the folder is created as before
+    plain = tmp_path / "dev.toml"
+    plain.write_text(f'state_dir = "{tmp_path / "dev-state"}"\n')
+    assert cli.main(["--config", str(plain), "status"]) == 0 and (tmp_path / "dev-state").is_dir()
+
+
+def test_the_pinned_github_host_key_has_the_fingerprint_the_setup_guide_tells_the_owner_to_compare():
+    import base64
+    host, kind, key = open(os.path.join(DEPLOY, "etc", "github_known_hosts")).read().split()
+    assert (host, kind) == ("github.com", "ssh-ed25519")
+    fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(base64.b64decode(key)).digest()).decode().rstrip("=")
+    guide = open(os.path.join(REPO, "docs", "SERVER_SETUP.md")).read()
+    assert fingerprint in guide and key in guide
+
+
+def test_the_emergency_stop_sets_the_switch_before_anything_else_and_sells_nothing():
+    text = open(os.path.join(DEPLOY, "bin", "kt-emergency-stop")).read()
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    order = [code.index("/STOP'"), code.index("systemctl stop kt.service"), code.index(" disarm")]
+    assert order == sorted(order)                                           # the switch, then the processes, then the durable revoke
+    assert "set -e" not in code                                             # a failing step never prevents the next one
+    for forbidden in ("prodcheck", "execute", "cancel", "sell", "resume", "clear-halt", "rm -"):
+        assert forbidden not in code.replace("sells nothing", "").replace("Nothing was sold or cancelled", "").replace("kt resume --confirm REMOVE-STOP", ""), forbidden
+
+
+def test_the_key_scan_finds_a_private_key_and_does_not_cry_wolf(tmp_path):
+    """The server check and CI both rest on this scan, so it is shown both to find a key and to pass a folder that only
+    talks about keys. (Its first version could not fail at all: the options came after `--` and were read as file names.)"""
+    scan = os.path.join(DEPLOY, "bin", "kt-scan-keys")
+    begin = "-" * 5 + "BEGIN PRIVATE KEY" + "-" * 5                          # built here so that this file is not itself a finding
+    body = "\n".join(["MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7" + "A" * 12] * 3)
+
+    def run(folder):
+        r = subprocess.run(["sh", scan, str(folder)], capture_output=True, text=True)
+        return r.returncode, r.stdout
+
+    clean = tmp_path / "clean"
+    (clean / "docs").mkdir(parents=True)
+    (clean / "docs" / "guide.md").write_text(f"Paste the whole block from {begin} to the END line.\n")
+    (clean / "test_x.py").write_text(f'    pem = "{begin}\\n" + "A" * 64\n')
+    (clean / ".venv" / "lib").mkdir(parents=True)
+    (clean / ".venv" / "lib" / "vendored.pem").write_text(f"{begin}\n{body}\n")      # an installed package's own test key
+    assert run(clean) == (0, "")
+
+    pem = tmp_path / "pem"
+    (pem / "deep" / "er").mkdir(parents=True)
+    (pem / "deep" / "er" / "kalshi.txt").write_text(f"some notes\n{begin}\n{body}\n" + begin.replace("BEGIN", "END") + "\n")
+    code, out = run(pem)
+    assert code == 1 and out.strip().endswith("deep/er/kalshi.txt") and "MIIE" not in out      # the file is named, the key is not shown
+
+    for name, text in (("rsa", "-" * 5 + "BEGIN RSA PRIVATE KEY" + "-" * 5 + "\n" + body),
+                       ("ssh", "-" * 5 + "BEGIN OPENSSH PRIVATE KEY" + "-" * 5 + "\n" + body),
+                       ("env", f'KALSHI_PROD_PRIVATE_KEY_PEM="{begin}\\n{body[:40]}"\n'),
+                       ("toml", f"private_key = '{begin}'\n")):
+        d = tmp_path / name
+        d.mkdir()
+        (d / "file").write_text(text)
+        assert run(d)[0] == 1, name
+
+    assert run(tmp_path / "missing")[0] == 2
+    assert run(REPO)[0] == 0                                                 # and this repository, as it is, holds none
+    check = open(os.path.join(DEPLOY, "bin", "kt-server-check")).read()
+    assert '/usr/local/sbin/kt-scan-keys "$REPO"' in check and "grep -rIlE" not in check
+
+
+def test_a_cannot_check_of_the_server_check_passes_only_when_the_test_really_ran_and_said_no(tmp_path):
+    """`cannot <user> -r <path>` must not pass because sudo failed, the user is missing or the path is not there: a check
+    that cannot fail verifies nothing. The function is taken from the script and run with a stand-in for sudo."""
+    text = open(os.path.join(DEPLOY, "bin", "kt-server-check")).read()
+    fn = re.search(r"^cannot\(\) \{.*?^\}$", text, re.S | re.M).group(0)
+    assert "sh -c \"! sudo" not in text                                      # the earlier form: true whenever sudo itself failed
+    readable, private = tmp_path / "readable", tmp_path / "private"
+    readable.write_text("x")
+    private.write_text("x")
+
+    def run(sudo_body, path):
+        stub = tmp_path / "bin"
+        stub.mkdir(exist_ok=True)
+        (stub / "sudo").write_text("#!/bin/sh\n" + sudo_body + "\n")
+        os.chmod(stub / "sudo", 0o755)
+        script = fn + f'\nif cannot someone -r "{path}"; then echo PASS; else echo FAIL; fi\n'
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, env={"PATH": f"{stub}:/usr/bin:/bin"}).stdout.strip()
+
+    as_user = 'shift 2; exec "$@"'                                           # runs the test (as this user: enough to see both answers)
+    assert run(as_user, readable) == "FAIL"                                  # the other user CAN read it
+    assert run('shift 2; shift; echo "ran:1"', private) == "PASS"            # the test ran and said no
+    assert run("exit 1", private) == "FAIL"                                  # sudo refused: no answer is not a pass
+    assert run("exit 127", private) == "FAIL"
+    assert run('echo "ran:1"', tmp_path / "missing") == "FAIL"               # nothing there to protect: not a pass either
+
+
+@pytest.mark.skipif(not shutil.which("systemd-analyze"), reason="systemd-analyze is not installed here")
+def test_systemd_accepts_the_unit_files(tmp_path):
+    """systemd's own verifier on the three units. It only reads them: nothing is started here."""
+    for name in UNITS:
+        shutil.copy(os.path.join(DEPLOY, "systemd", name), tmp_path / name)
+    run = subprocess.run(["systemd-analyze", "verify", str(tmp_path / "kt.service"), str(tmp_path / "kt-strategy.socket"), str(tmp_path / "kt-strategy@x.service")],
+                         capture_output=True, text=True, env=dict(os.environ, SYSTEMD_UNIT_PATH=f"{tmp_path}:"))
+    complaints = [line for line in (run.stderr + run.stdout).splitlines() if line.strip()
+                  and "is not executable: No such file or directory" not in line]       # the server's own paths do not exist here
+    assert complaints == [], complaints
+
+
+# ---- the owner's guide (docs/SERVER_SETUP.md): what it tells the owner to paste is checked against the real thing ----
+
+GUIDE = os.path.join(REPO, "docs", "SERVER_SETUP.md")
+
+
+def guide_blocks() -> list[str]:
+    """Every ```sh block of the guide as the owner pastes it (a rendered page drops a list item's indentation)."""
+    blocks, cur, indent = [], None, 0
+    for line in open(GUIDE).read().splitlines():
+        if cur is None and line.strip() == "```sh":
+            cur, indent = [], len(line) - len(line.lstrip())
+        elif cur is not None and line.strip() == "```":
+            blocks.append("\n".join(cur) + "\n")
+            cur = None
+        elif cur is not None:
+            assert line[:indent].strip() == "", line                        # nothing sticks out of its block
+            cur.append(line[indent:])
+    assert cur is None and len(blocks) >= 10
+    return blocks
+
+
+def guide_commands() -> list[list[str]]:
+    """Every shell command of the guide, in blocks and in running text, as words (comments and here-documents left out)."""
+    import shlex
+    text = open(GUIDE).read()
+    lines = []
+    for block in guide_blocks():
+        inside = None
+        for line in block.splitlines():
+            if inside:
+                inside = None if line == inside else inside
+                continue
+            m = re.search(r"<<'(\w+)'", line)
+            inside = m.group(1) if m else None
+            lines.append(line)
+    lines += re.findall(r"`((?:sudo |kt |journalctl |systemctl )[^`]*)`", re.sub(r"```.*?```", "", text, flags=re.S))
+    out = []
+    for line in lines:
+        for part in re.split(r"\s+(?:&&|\|\||;|\|)\s+", line):
+            words = shlex.split(part, comments=True)
+            if words:
+                out.append(words)
+    return out
+
+
+def test_every_block_of_the_setup_guide_is_valid_shell_that_pastes_cleanly():
+    for block in guide_blocks():
+        run = subprocess.run(["bash", "-n"], input=block, capture_output=True, text=True)
+        assert run.returncode == 0, block + run.stderr
+        assert "\t" not in block and "\\\n" not in block                    # no tab and no continuation line to lose in a paste
+        assert not re.search(r"\b(nano|vim?|emacs)\b", block)               # and no editor: an iPad browser terminal has no Control key
+        for line in block.splitlines():
+            assert not line.startswith(("$ ", "# ")), line                  # no prompt to strip, no line that is only a comment
+
+
+def test_every_engine_command_in_the_setup_guide_exists_with_those_options(capsys):
+    ours = {"kt": 0, "kt-offline": 0}
+    for words in guide_commands():
+        if words[0] == "sudo":
+            words = words[1:]
+        if words[0] not in ours or len(words) == 1:                         # one word: the command is being named, not given
+            continue
+        ours[words[0]] += 1
+        try:
+            a = cli.parser().parse_args(words[1:])                          # parsed only: nothing is run
+        except SystemExit:
+            pytest.fail("the guide has a command the engine does not accept: " + " ".join(words) + "\n" + capsys.readouterr().err)
+        assert a.config is None                                             # the server's commands add the configuration themselves
+        if words[0] == "kt-offline":                                        # only what needs no network and no credential goes there
+            assert a.cmd in ("import-model", "model-summary", "approve-model", "parity", "pilot"), words
+    assert ours["kt"] >= 8 and ours["kt-offline"] >= 4
+    said = {" ".join(w[1:] if w[0] == "sudo" else w) for w in guide_commands()}
+    for needed in ("kt status", "kt stop", "kt resume --confirm REMOVE-STOP", "kt-offline parity", "kt pilot rehearse", "kt-emergency-stop", "kt-set-key"):
+        assert needed in said, needed
+
+
+def test_every_server_command_and_unit_the_setup_guide_names_is_installed_by_the_bootstrap(tmp_path):
+    bootstrap(tmp_path / "root")
+    installed = set(os.listdir(tmp_path / "root/usr/local/sbin")) | set(os.listdir(tmp_path / "root/usr/local/bin"))
+    units = set(os.listdir(tmp_path / "root/etc/systemd/system"))
+    named = set()
+    for words in guide_commands():
+        if words[0] == "sudo":
+            words = words[1:]
+        if words[0].startswith("kt"):
+            named.add(words[0])
+            assert words[0] in installed, words
+        if words[0] == "systemctl":
+            for w in words[2:]:
+                assert w in units, words
+        if words[0] == "journalctl":
+            assert words[words.index("-u") + 1] + ".service" in units, words
+    assert named == {"kt", "kt-offline", "kt-emergency-stop", "kt-update", "kt-set-key", "kt-server-check"}       # each one is explained
+
+
+def test_the_setup_guide_makes_the_deploy_user_exactly_as_the_bootstrap_would(tmp_path):
+    """The owner's first block creates kt-deploy before the code is there; the script must agree with it on every point."""
+    would = bootstrap(tmp_path / "root")
+    first = [" ".join(w[1:]) for w in guide_commands() if w[:2] == ["sudo", "useradd"]]
+    assert len(first) == 1 and first[0] in would
+    made = [w for w in guide_commands() if w[:3] == ["sudo", "install", "-d"]]
+    modes = {w[-1]: w[w.index("-m") + 1] for w in made} | {w[-2]: w[w.index("-m") + 1] for w in made if w[-2].startswith("/")}
+    after = tree(tmp_path / "root")
+    assert modes["/var/lib/kt-deploy/.ssh"] == "700" and after["var/lib/kt-deploy/.ssh"][0] == "0o700"
+    assert modes["/opt/kalshi-trading"] == "755"
+    pinned = open(os.path.join(DEPLOY, "etc", "github_known_hosts")).read().strip()
+    assert f'echo "{pinned}"' in open(GUIDE).read()                         # the same host key, before the first contact with GitHub
+    clone = [w for w in guide_commands() if "clone" in w]
+    assert len(clone) == 1 and clone[0][-2:] == ["git@github.com:mnevins15/kalshi-trading.git", "/opt/kalshi-trading"]
+    assert clone[0][:4] == ["sudo", "-u", "kt-deploy", "-H"]                 # never as root, never over https with a token
+
+
+def _paste(block: str, conf, **values) -> None:
+    """Run a block's configuration lines against a copy of the server's configuration (no sudo, no engine command)."""
+    script = "\n".join(line for line in block.splitlines() if not line.startswith("kt ")).replace("sudo ", "").replace("/etc/kt/local.toml", str(conf))
+    for k, v in values.items():
+        assert k in script
+        script = script.replace(k, v)
+    run = subprocess.run(["bash", "-euo", "pipefail", "-c", script], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+
+
+def test_the_setup_guides_configuration_edits_do_what_the_guide_says(tmp_path):
+    conf = tmp_path / "local.toml"
+    shutil.copy(os.path.join(DEPLOY, "etc", "local.toml"), conf)
+    (tmp_path / "state").mkdir()
+
+    def at(path):                                                           # the template's folders do not exist here
+        text = path.read_text().replace('"/var/lib/kt/state"', f'"{tmp_path / "state"}"')
+        scratch = tmp_path / "read.toml"
+        scratch.write_text(text)
+        return cli._cfg(str(scratch))
+
+    stage_a, fees, stage_b_off = [b for b in guide_blocks() if "/etc/kt/local.toml" in b]
+    assert "read_enabled" in stage_a and "tee -a" in fees and "membership_confirmed" in fees and "prodcheck" in fees
+    assert "enabled = true /enabled = false" in stage_b_off
+
+    before = at(conf)
+    assert before["production"] == {"read_enabled": False} and before["prodcheck"] == {"enabled": False} and before["fees"] == []
+
+    _paste(stage_a, conf)                                                    # step 7: the read-only stage, and nothing else
+    cfg = at(conf)
+    assert cfg["production"] == {"read_enabled": True} and cfg["prodcheck"] == {"enabled": False}
+    assert cfg["fee_schedule"]["membership_confirmed"] is False and cfg["fees"] == []
+
+    untouched = conf.read_text()
+    _paste(fees, conf)                                                       # step 8 pasted WITHOUT editing its values first:
+    with pytest.raises(ValueError, match="as_of must be the date"):         # the fee row is refused, so no order can be previewed
+        cli._fees(at(conf))
+    conf.write_text(untouched)
+
+    _paste(fees, conf, **{"PUT-THE-SERIES-HERE": "KXHIGHNY", "YYYY-MM-DD": "2026-12-20"})
+    cfg = at(conf)
+    assert cfg["prodcheck"] == {"enabled": True} and cfg["production"] == {"read_enabled": True}
+    assert cfg["fee_schedule"] == {"version": "owner-checked", "membership": "direct", "membership_confirmed": True}
+    book = cli._fees(cfg)
+    rule = book.for_ticker("KXHIGHNY-26DEC21-B40")
+    assert (rule.series, rule.taker_rate, rule.multiplier, rule.verified, rule.as_of) == ("KXHIGHNY", Decimal("0.07"), Decimal("1"), True, "2026-12-20")
+    assert book.membership_confirmed and book.version == "owner-checked"
+    from kalshi_trading.fees import FeeScheduleMissing
+    with pytest.raises(FeeScheduleMissing):                                 # one row covers one series and nothing else
+        book.for_ticker("KXBTC15M-26DEC211200-T1")
+    assert cfg["sizing"] == {"method": "fixed_contracts", "contracts": "1"} and cfg["state_must_exist"] is True   # the rest is as it was
+
+    _paste(stage_b_off, conf)                                                # step 8.5: the order stage off again
+    cfg = at(conf)
+    assert cfg["prodcheck"] == {"enabled": False} and cfg["production"] == {"read_enabled": True} and len(cfg["fees"]) == 1
+    _paste(stage_b_off, conf)                                                # pasting any of them twice changes nothing more
+    _paste(stage_a, conf)
+    assert at(conf) == cfg

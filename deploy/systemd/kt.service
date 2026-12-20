@@ -1,0 +1,75 @@
+# The engine service. Installed by deploy/bootstrap.sh as /etc/systemd/system/kt.service; paths are fixed on purpose.
+#
+# IT STARTS DISARMED, EVERY TIME. `kt service` first runs start-up recovery (every outstanding authorization is
+# revoked, an armed pilot is stopped for good, nothing is ever resent, the STOP switch is left as it is), then holds a
+# single-instance lock and writes a heartbeat. In this build it reads no feed and sends no order.
+#
+# Stop everything:  sudo kt-emergency-stop        Logs:  journalctl -u kt -f
+[Unit]
+Description=Kalshi trading engine (starts disarmed)
+Documentation=file:/opt/kalshi-trading/docs/SERVER_SETUP.md
+After=network-online.target time-sync.target
+Wants=network-online.target
+# Persistent storage must already be there. A missing folder is never re-created here: an empty ledger would look
+# like an unspent budget. (The marker file is written once by deploy/bootstrap.sh.)
+AssertPathIsDirectory=/var/lib/kt/state
+AssertPathIsReadWrite=/var/lib/kt/state
+AssertPathExists=/var/lib/kt/state/.kt-state
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=kt
+Group=kt
+UMask=0077
+WorkingDirectory=/var/lib/kt
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+# Credentials, when the owner has installed them with `sudo kt-set-key`. Absent on a fresh server.
+EnvironmentFile=-/etc/kt/env
+ExecStart=/opt/kalshi-trading/.venv/bin/kt --config /etc/kt/local.toml service --interval 30
+
+# Automatic recovery: a crash, a hang (no heartbeat for 120 s) or a reboot all end in a fresh start, and every fresh
+# start is disarmed. Restarting never resumes trading; only a new owner authorization does.
+WatchdogSec=120
+Restart=always
+RestartSec=10
+TimeoutStartSec=120
+TimeoutStopSec=30
+KillSignal=SIGTERM
+KillMode=control-group
+
+# Logging: the journal (persistent; see journald-kt.conf). Nothing secret is ever printed.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=kt
+
+# Storage: the service may write its ledgers and nothing else. Code, configuration and the model are read-only to it.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/kt/state
+ProtectHome=yes
+PrivateTmp=yes
+
+# No privileges, now or later.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

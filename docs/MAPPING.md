@@ -6,8 +6,10 @@ policy "E-021 policy 1", config digest `90beda90…b4c5`, model digest `c5b11b38
 without reproducing its fitted numbers.
 
 **Status in one line:** the wrapper reproduces the reference on the handoff's synthetic scenario at every
-second (table 5). The model is **not approved** and nothing is armed. Every live input is untested against
-its real host, and the options input is blocked on access rights (`docs/DATA_SOURCES.md`).
+second, and across holes in the record (section 5). The owner approved this digest on 2026-12-20 for
+**infrastructure development, offline replay and paper trading only**; it is not approved for real money
+and nothing is armed. Every live input is untested against its real host, and the options input is blocked
+on access rights (`docs/DATA_SOURCES.md`).
 
 ## 1. The rule, as registered
 
@@ -84,11 +86,16 @@ restates the lines after the guard, or supplies the same data from memory. Code:
 | R5 | `e014.features.day_frame` and the lines of `panel` / `world_new` / `market_new` behind the rule's columns | restated per second | `mid`, `eligible`, `need_bp`, `money_bp`, `to_close`, flow columns, `S0` |
 | R6 | the ladder's candle files | written from memory; `frame_keys` and `features` run frozen | ladder columns |
 | R7 | the research universe (markets a daily check saw whole) | not applied; `seen_from_open` is reported and `live.safeguards` blocks a market not observed from its open | unit test |
-| R8 | no rows across a hole longer than one hour | rows already produced inside the hole are withdrawn when the stream resumes | code review only; **not exercised by a fixture** |
+| R8 | no rows across a hole longer than one hour | rows already produced inside the hole are withdrawn when the stream resumes; the hole is measured as the frozen passes measure it (Kalshi: from the second being priced; venues: from the second after the stream's last message) | the feed-hole records and the hole clock of section 5 (`strategy_a/holes.py`), with a negative control |
 | R9 | spot minutes from the venue's candle history | built from trades; a quiet minute repeats the last close | unit test; **cannot match research exactly** (handoff §12) |
 | R10 | ladder quotes from candles fetched later | read from the hourly books at the minute's end; first copy of a (strike, minute) wins, later copies are counted and ignored | late-hourly tests; **equivalence to candles unverified** |
 
-## 5. Parity result (`kt parity`, run 2026-12-20, network namespace removed)
+## 5. Parity result (`kt parity`, run 2026-12-20, no network)
+
+Wrapper `strategy-a-wrapper-2` (SHA-256 of the four wrapper files `6e27ac2c…2132`), complete run, about
+4.5 minutes. Run twice with the same result: in the development container (Python 3.13.18, the strategy
+process in an empty network namespace) and as the server's engine user in the container rehearsal of the
+server (Python 3.13.14, the whole command without a network). Libraries from the handoff's own lock in both.
 
 Synthetic scenario of the handoff: two adjacent made-up markets, 1,796 seconds, fed one second at a time.
 
@@ -108,6 +115,42 @@ Synthetic scenario of the handoff: two adjacent made-up markets, 1,796 seconds, 
 
 Unexplained discrepancies: **none**. Parity is not claimed from totals; the totals are not compared at all.
 
+### Feed holes (R8)
+
+The frozen passes begin again after a silence longer than one hour and write nothing for the seconds in
+between. The handoff's scenario has no such silence, so synthetic records with holes were built from it and
+run through the frozen batch code and through the live chain. These records are made-up numbers: they say
+nothing about any market.
+
+| Check | Result |
+|---|---|
+| Hole clock alone: 300 random message sequences (12,000 messages, 1,304 holes longer than the frozen hour, 1,973 gaps within two seconds of it) through the frozen passes and the chain | the same seconds written in every sequence; 0 differ |
+| Every stream lost in the middle of a market for 95 minutes | 196,320 values compared, 0 unexplained; after the hole 329 of 329 orders identical |
+| Kraken and Bitstamp lost in the middle of a market, the rest going on to the end of the hour | 144,900 values, 0 unexplained; after the hole 133 of 133 orders identical |
+| A Kalshi hole 0.3 s longer than the frozen hour | 144,900 values, 0 unexplained: the chain begins again exactly where the frozen pass does |
+| A Kalshi hole 0.7 s shorter than the frozen hour | 190,560 values, 0 unexplained: neither begins again; both write every second of the silence |
+| Simulated fills on the markets with the same orders, at one second, a quarter second and three seconds | identical order by order in all four records |
+| Negative control: the earlier, wrong hole rule (Kalshi's hole measured like a venue's) on the 0.3 s record | **fails as it must**: 161 values differ and 761 rows appear that research does not have |
+
+**Differences that are explained, not hidden.** Two kinds of rows differ between the batch code and a live
+process, and both come from the same fact: the batch code decides with hindsight which seconds a hole
+swallows, and a live process cannot know a stream has gone quiet until it has been quiet.
+
+* *Rows inside a hole.* The chain had already produced 1,218 rows that the batch code never writes (it
+  withdraws them when the stream resumes). Six of them were eligible, all within 5 seconds of the first
+  dropped second, and the rule decided an order at each: research has 64 orders for that market, the chain
+  70. No other row inside a hole was eligible.
+* *A venue still counted as fresh.* When Kraken and Bitstamp stop, the batch code drops their last five
+  seconds at once; the chain still counts them as fresh for those seconds, as the rule's own 5,000 ms test
+  says. 53 values over five seconds differ, and four decisions: research skips (no flow), the chain orders;
+  65 against 69 orders for that market.
+
+What this means live: in the first seconds of an outage the rule can decide up to about six one-contract
+orders that the research ledger, with hindsight, does not contain. Nothing can remove that without
+changing the rule or knowing the future. The pilot's own safeguard (any stream silent for 5 s is a fault,
+section 6) ends the run at that point, and the orders are inside the caps like any other. The simulated
+fill ledgers of those two markets are reported as not comparable rather than compared loosely.
+
 What parity does **not** show: that live inputs arrive as research assumed. The 20-second test above shows how
 much the ladder's delivery time can matter. Shadow mode has to measure the real delays.
 
@@ -120,11 +163,21 @@ much the ladder's delivery time can matter. Shadow mode has to measure the real 
 | Margin | 2 cents after the modelled fee | preserved; the engine's reservation slack never enters the edge |
 | Size | 1 contract, uncapped count | pilot caps of $5 per market and $5 total; cap effects reported separately |
 | Blocks added by the engine (recorded, never altering a signal) | | unhealthy feed, options input not current, decision more than 300 ms after its second, market not seen from open, plus every existing engine gate |
+| Silence | a venue silent for 5,000 ms leaves the flow; the rule goes on with two fresh venues | pilot: **any** stream silent for 5 s is a fault and ends the run (`live.PILOT_SILENCE_MS`). Stricter than the rule; an execution safeguard the owner can change, not part of the strategy |
+| Lost messages | a break in Kalshi's numbering is only counted | feed unhealthy from the break until a book snapshot arrives on a later connection |
+| Restart | not a concept in research | a fault: the pilot ends for good, budgets never reset, the frozen ledger of an interrupted market is reported as unavailable |
+| Where the frozen code runs | the research machine | a separate process with no network and no credentials; on the server a sandboxed unit under another user. The engine checks what the process reports before using it |
+
+The whole path (raw messages, strategy process, safeguards, order engine, mock exchange, settlement,
+three-ledger report) is exercised by `kt pilot rehearse` and `tests/test_pipeline.py` on the handoff's
+synthetic scenario: the rule decides 192 orders in the first market, the capped pilot sends 8 before the
+$5 cap ends it, the paper pilot and the mock agree on every one, and the account reconciles.
 
 ## 7. Readiness by mode
 
 | Mode | Blockers |
 |---|---|
 | Replay / parity | none (offline) |
-| BTC shadow | release acknowledgment; owner approval of the model then `kt parity`; a persistent host; Kalshi read key; the options input (rights); 7 days of fresh spot minutes; socket adapters proven against the hosts |
-| BTC pilot | all of the above, healthy shadow, Stage A and a reconciled Stage B, verified KXBTC15M fee terms, separate owner arm |
+| Pilot rehearsal (mock exchange) | none (offline) |
+| BTC shadow | release acknowledgment; a persistent host; Kalshi read key; permission to use the index channel (`KALSHI_SUPPORT_QUESTION.md`); the options input (rights); 7 days of fresh spot minutes; socket adapters proven against the hosts; then the single-use shadow authorization. (Done: limited owner approval, verified parity) |
+| BTC pilot | all of the above, a separate real-money approval of the model, healthy shadow, Stage A and a reconciled Stage B, verified KXBTC15M fee terms, separate owner arm |

@@ -1,10 +1,12 @@
 """Engine-side live plumbing for Strategy A: standard library only, exercised with recorded and synthetic messages.
 
-  RawHub          receives raw messages from any transport, stamps them, numbers connections, tracks silence and clock
-                  drift, and hands them to the existing `live_loop.LiveLoop` (which keeps its release and parity gates).
+  RawHub          receives raw messages from any transport, stamps them, numbers connections, tracks silence, breaks
+                  in Kalshi's numbering and clock drift, and hands them to the existing `live_loop.LiveLoop` (which
+                  keeps its release and parity gates).
   MinuteBuilder   one-minute spot closes from Coinbase trades (the handoff: "a live system builds minutes from trades").
   HourlyQuotes    the hourly ladder's bid and ask at each minute end, read from its books (the handoff: "a live system
                   must read the hourly books itself at each minute end").
+  BookMirror      the resting book of a market, rebuilt from the exchange's own messages, for the PAPER exchange only.
   safeguards      execution checks added on top of the frozen rule. They can only BLOCK a signal, never create or
                   change one, and every blocked signal is returned for the record.
   open_source     the only place a BTC data connection could be opened. Refuses until the owner has acknowledged the
@@ -21,10 +23,15 @@ from decimal import Decimal
 from .. import guards
 from ..engine import Health
 from ..feeds import ClockDriftMonitor
+from ..money import ONE
 from . import sources
 
 NS = 1_000_000_000
 STREAMS = ("kalshi", "kalshi_rest", "coinbase", "kraken", "bitstamp")
+# How long each stream may be silent before the feed counts as stale for EXECUTION. The frozen rule has its own
+# freshness tests (5,000 ms: a venue leaves the flow, the index makes a second ineligible) and would go on with two
+# fresh venues; the pilot is stricter and treats any silent stream as a fault. An execution safeguard, not the rule.
+PILOT_SILENCE_MS = {"kalshi": 5_000, "coinbase": 5_000, "kraken": 5_000, "bitstamp": 5_000}
 
 
 class SourceBlocked(guards.IsolationError):
@@ -52,6 +59,11 @@ def open_source(name: str, control_ledger, *, tickers=None, headers=None, connec
 class RawHub:
     """Stands where `feeds.Synchronizer` stands for `LiveLoop`: `drain()` and `status(now_ms)`."""
 
+    # The clock offset is judged from order-book messages only: their `sending_ts_ms` is when the exchange sent them.
+    # An index message is stamped with the index's own second and arrives later by design (300 ms in the handoff's
+    # synthetic scenario). UNVERIFIED against the real host: shadow must measure what each stamp means.
+    DRIFT_TYPES = ("orderbook_delta", "orderbook_snapshot")
+
     def __init__(self, *, max_silence_ms: dict | None = None, options_max_age_ms: int = 600_000, drift: ClockDriftMonitor | None = None):
         self.max_silence_ms = {"kalshi": 5_000, **(max_silence_ms or {})}
         self.options_max_age_ms = options_max_age_ms
@@ -62,6 +74,9 @@ class RawHub:
         self.reconnects: dict[str, int] = {}
         self.last_recv_ns = 0
         self.options_ok_ms: int | None = None
+        self.kalshi_seq: dict[tuple[int, int], int] = {}        # (connection, subscription) -> last number seen
+        self.gaps: list[dict] = []                               # every break in Kalshi's numbering; never cleared
+        self.gap_conn: int | None = None                         # the connection whose numbering broke, until recovery
 
     def connected(self, stream: str) -> int:
         """A transport calls this for every new connection; the number travels with each message so that the frozen
@@ -78,15 +93,41 @@ class RawHub:
         self.last_recv_ns = recv_ns
         wall_ns = recv_ns if wall_ns is None else wall_ns
         self.last[stream] = recv_ns // 1_000_000
-        self.queue.append({"source": stream, "raw": raw, "recv_ns": recv_ns, "wall_ns": wall_ns, "conn": conn if conn is not None else self.conn.get(stream, 1),
+        conn = conn if conn is not None else self.conn.get(stream, 1)
+        self.queue.append({"source": stream, "raw": raw, "recv_ns": recv_ns, "wall_ns": wall_ns, "conn": conn,
                            "recv_ts": recv_ns // 1_000_000, "seq": None})
-        if stream == "kalshi" and '"sending_ts_ms"' in raw:
+        if stream == "kalshi":
+            self._kalshi(raw, recv_ns, wall_ns, conn)
+
+    def _kalshi(self, raw: str, recv_ns: int, wall_ns: int, conn: int) -> None:
+        """Continuity of Kalshi's numbering and the clock offset. The frozen passes read the raw text themselves and
+        only COUNT a break in the numbering; for execution a break means messages were lost and the book is in
+        doubt, so the feed is unhealthy from the break until a book snapshot arrives on a LATER connection (the
+        transport must reconnect). Every break stays in `gaps`."""
+        try:
+            d = json.loads(raw)
+        except ValueError:
+            return
+        if not isinstance(d, dict):
+            return
+        kind, sid, seq, sent = d.get("type"), d.get("sid"), d.get("seq"), d.get("sending_ts_ms")
+        if isinstance(sid, int) and isinstance(seq, int):
+            last = self.kalshi_seq.get((conn, sid))
+            if last is not None and seq != last + 1:
+                self.gaps.append({"recv_ms": recv_ns // 1_000_000, "conn": conn, "sid": sid, "expected": last + 1, "got": seq})
+                self.gap_conn = conn
+            self.kalshi_seq[(conn, sid)] = seq
+        if self.gap_conn is not None and kind == "orderbook_snapshot" and conn != self.gap_conn:
+            self.gap_conn = None
+        if sent and kind in self.DRIFT_TYPES:
             try:
-                sent = json.loads(raw).get("sending_ts_ms")
-                if sent:
-                    self.drift.observe(wall_ns // 1_000_000, int(sent))
-            except ValueError:
+                self.drift.observe(wall_ns // 1_000_000, int(sent))
+            except (TypeError, ValueError):
                 pass
+
+    @staticmethod
+    def gap_text(g: dict) -> str:
+        return f"kalshi: numbering broke on subscription {g['sid']} (expected {g['expected']}, got {g['got']})"
 
     def on_slow(self, kind: str, recv_ms: int, **payload) -> None:
         """minutes | option_trades | ladder_listing | ladder_candles, with the second it was received."""
@@ -109,6 +150,8 @@ class RawHub:
                 return Health(False, f"{stream}: nothing received yet")
             if now - last > limit:
                 return Health(False, f"{stream}: silent for {now - last} ms")
+        if self.gap_conn is not None:
+            return Health(False, self.gap_text(self.gaps[-1]) + "; reconnect and wait for a snapshot")
         if self.options_ok_ms is None or now - self.options_ok_ms > self.options_max_age_ms:
             return Health(False, "options input not current: the model is not allowed to fall back silently to its realized-variance value")
         return self.drift.status()
@@ -169,22 +212,44 @@ class MinuteBuilder:
         return out
 
 
-class HourlyQuotes:
-    """Best YES bid and ask (one dollar less the best NO bid) of each hourly strike at a minute's end, in the shape of
-    the exchange's candle rows that `e021.ladder` reads. A strike whose book is not known on the present connection
-    gives no row. REPLACEMENT of the research input (public candles fetched later); equivalence is not verified."""
+class BookMirror:
+    """The resting bids of each market it follows, rebuilt from the exchange's snapshot and delta messages on the
+    present connection. The frozen rule never reads this (it parses the raw messages itself). It exists so that a
+    paper exchange, or the mock standing in for the real one in a rehearsal, can be shown the book an order would
+    have met. Messages are held with their receipt stamps and applied only up to the instant asked for."""
 
-    def __init__(self):
+    def __init__(self, tickers=None):
+        self.tickers = None if tickers is None else set(tickers)
         self.books: dict[str, dict] = {}
+        self.held: list[tuple[int, int, str]] = []
+        self.conn: int | None = None
 
     def reconnected(self) -> None:
         self.books.clear()
+
+    def hold(self, recv_ns: int, conn: int, raw: str) -> None:
+        self.held.append((recv_ns, conn, raw))
+
+    def advance(self, until_ns: int) -> None:
+        """Apply every held message stamped at or before `until_ns`, in order."""
+        n = 0
+        for recv_ns, conn, raw in self.held:
+            if recv_ns > until_ns:
+                break
+            if self.conn is not None and conn != self.conn:
+                self.reconnected()                               # a new connection knows no book until its snapshot
+            self.conn = conn
+            self.on_raw(raw)
+            n += 1
+        del self.held[:n]
 
     def on_raw(self, raw: str) -> None:
         try:
             d = json.loads(raw, parse_float=str)
             m = d.get("msg") or {}
             ticker = m.get("market_ticker")
+            if self.tickers is not None and ticker not in self.tickers:
+                return
             if d.get("type") == "orderbook_snapshot":
                 self.books[ticker] = {side: {Decimal(str(p)): Decimal(str(q)) for p, q in (m.get(f"{side}_dollars_fp") or []) if Decimal(str(q)) > 0} for side in ("yes", "no")}
             elif d.get("type") == "orderbook_delta" and ticker in self.books:
@@ -197,6 +262,29 @@ class HourlyQuotes:
                     level.pop(p, None)
         except (ValueError, KeyError, TypeError, ArithmeticError):
             return
+
+    def asks(self, ticker: str, taken: dict | None = None):
+        """([(price to buy YES, size)], [(price to buy NO, size)]) or None when the book is not known on this
+        connection. A YES buyer meets the NO bids at one dollar less their price, and the reverse. `taken` maps
+        (side bought, price paid) to contracts our own earlier paper orders already took from that level."""
+        b = self.books.get(ticker)
+        if b is None:
+            return None
+        out = []
+        for side, other in (("yes", "no"), ("no", "yes")):
+            levels = []
+            for p, q in sorted(b[other].items(), reverse=True):
+                q = q - (taken or {}).get((side, ONE - p), Decimal(0))
+                if q > 0:
+                    levels.append((ONE - p, q))
+            out.append(levels)
+        return out[0], out[1]
+
+
+class HourlyQuotes(BookMirror):
+    """Best YES bid and ask (one dollar less the best NO bid) of each hourly strike at a minute's end, in the shape of
+    the exchange's candle rows that `e021.ladder` reads. A strike whose book is not known on the present connection
+    gives no row. REPLACEMENT of the research input (public candles fetched later); equivalence is not verified."""
 
     def minute_rows(self, end_s: int) -> list[dict]:
         rows = []
@@ -225,6 +313,8 @@ def safeguards(d, *, now_ms: int, health: Health, max_decision_lag_ms: int = 300
         why = f"decided {now_ms - d.ts} ms after its second"
     elif f.get("seen_from_open") is False:
         why = "the market was not observed from its open (research took only markets seen whole)"
+    elif f.get("kalshi_hole_in_market"):
+        why = "Kalshi's stream was silent for more than an hour inside this market's life (research wrote no rows across such a hole)"
     if why is None:
         return d, None
     blocked = {"ts": d.ts, "ticker": d.ticker, "side": d.side, "limit": str(d.limit), "count": str(d.count), "why": why}

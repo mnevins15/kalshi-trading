@@ -29,6 +29,9 @@ def _cfg(path):
     if path:
         with open(path, "rb") as fh:
             cfg.update(tomllib.load(fh, parse_float=Decimal))
+    if cfg.get("state_must_exist") and not os.path.isdir(cfg["state_dir"]):
+        # a server: persistent storage that is not there is an error, never a fresh, empty ledger
+        raise RuntimeError(f"the state folder {cfg['state_dir']} is missing; nothing is created in its place (state_must_exist)")
     os.makedirs(cfg["state_dir"], exist_ok=True)
     return cfg
 
@@ -86,7 +89,14 @@ def cmd_import(a, cfg):
 
 
 def cmd_approve(a, cfg):
-    _p(importer.approve(cfg["artifacts_dir"], a.digest, a.reviewed_by))
+    if a.real_money:
+        _p(importer.approve_real_money(cfg["artifacts_dir"], a.digest, a.statement, a.reviewed_by))
+        print("\nRecorded. This arms nothing: the release acknowledgment, parity, healthy shadow operation, a reconciled\n"
+              "Stage B and the single-use pilot authorization are all still required.")
+        return 0
+    _p(importer.approve(cfg["artifacts_dir"], a.digest, a.reviewed_by, statement=a.statement, recorded_by=a.recorded_by))
+    print("\nApproved for infrastructure development, offline replay and paper trading ONLY. This does not release the\n"
+          "protected window and does not permit real-money trading of the strategy. Next: `kt parity` (the complete run).")
     return 0
 
 
@@ -104,30 +114,43 @@ def cmd_parity(a, cfg):
     r = client.run_parity(cfg["artifacts_dir"], a.digest, quick=a.quick)
     ps = r["per_second"]
     print(f"MODE: parity (offline, SYNTHETIC scenario of the handoff)   artifact {r['outer_sha256'][:16]}   {r['wrapper']}")
-    print(f"network removed for the run: {r['network_removed_for_the_run']}   files re-verified: {r['files_verified']}")
+    print(f"network removed for the run: {r['network_removed_for_the_run']} ({r.get('network_removed_how', 'unshare -n')})   files re-verified: {r['files_verified']}")
     print(f"per-second records {ps['rows_from_the_chain']}/{ps['rows_expected']}, {len(ps['columns'])} columns; earliest divergence: {ps['earliest_divergence']}")
     print(f"decisions {r['decisions']['orders_from_the_chain']}/{r['decisions']['orders_expected']}")
     for name, f in r["fills"].items():
         print(f"fills [{name}] {f['orders_from_the_chain']}/{f['orders_expected']} orders; earliest divergence: {f['earliest_divergence']}")
     for x in r["later_changes"] + r["late_hourly_updates"]:
         print(f"later data: {x['result']}  {x['name']}")
+    holes = r.get("feed_holes")
+    if holes:
+        fc = holes["frozen_clock"]
+        print(f"feed holes: {holes['result']}{'' if holes.get('complete') else ' (quick: the clock check only)'}; hole clock against the frozen passes: "
+              f"{fc['sequences']} sequences, {fc['holes_longer_than_the_frozen_hour']} holes over the frozen hour, {fc['sequences_that_differ']} differ")
+        for x in holes.get("records", []):
+            print(f"  {x['result']}  {x['name']}: {x['values_compared']} values, {x['unexplained']['values']} unexplained")
+        if holes.get("negative_control"):
+            print(f"  negative control (the earlier, wrong rule): {holes['negative_control']['did']}S as it must")
     print(f"engine arithmetic: {r['engine_checks']['result']} {r['engine_checks']['wire_price_problems'] + r['engine_checks']['fee_problems']}")
     print(f"RESULT: {r['result']}   BTC PARITY VERIFIED: {r['btc_parity_verified']} {r['why_not_verified'] or ''}")
     return 0 if r["result"] == "PASS" and r["engine_checks"]["result"] == "PASS" else 1
 
 
-def cmd_status(a, cfg):
+def _status(cfg) -> dict:
     from .modes import pilot, shadow
     from . import kalshi_client
+    from .strategy import approval_scope
     out = {"stop_switch": os.path.exists(_stop_file(cfg)), "ledgers": {}}
     for path in sorted(glob.glob(os.path.join(cfg["state_dir"], "*.db"))):
         led = Ledger(path, readonly=True)
+        run = shadow.active(led)
         out["ledgers"][os.path.basename(path)] = dict(
             binding=led.get_meta("binding"), halted=led.halted(), unresolved=len(led.unresolved()),
-            armed_authorizations=[dict(r) for r in led.armed()])
+            armed_authorizations=[dict(r) for r in led.armed()], pilot_armed=led.get_meta("pilot_armed"),
+            pilot_stopped=led.get_meta("pilot_stopped"), shadow_run=run and dict(run_id=run.run_id, end_ts=run.end_ts))
         led.close()
     control = _db(cfg, "control.db")
     out["release_acknowledged"] = bool(control.get_meta("release_ack"))
+    out["model_approval_scope"] = list(approval_scope(cfg["artifacts_dir"]))
     out["shadow"] = shadow.readiness(control, cfg["artifacts_dir"])["blockers"]
     out["pilot_blockers"] = pilot.gates(control, cfg["artifacts_dir"], stage_b_passed=_stage_b(cfg))
     out["stage_a_read_enabled_in_config"] = bool(cfg["production"].get("read_enabled"))
@@ -139,7 +162,12 @@ def cmd_status(a, cfg):
                                membership=cfg["fee_schedule"].get("membership", "direct"),
                                membership_confirmed=bool(cfg["fee_schedule"].get("membership_confirmed", False)),
                                rules=[f.get("event") or f.get("series") for f in cfg["fees"]])
-    _p(out)
+    control.close()
+    return out
+
+
+def cmd_status(a, cfg):
+    _p(_status(cfg))
     return 0
 
 
@@ -152,10 +180,97 @@ def cmd_stop(a, cfg):
 
 def cmd_disarm(a, cfg):
     cmd_stop(a, cfg)
+    for line in _disarm_all(cfg, "disarm"):
+        print(line)
+    return 0
+
+
+def _disarm_all(cfg, why: str) -> list[str]:
+    """Revoke every unused authorization, stop every armed pilot for good and end shadow runs. Needs no writer lock
+    and no network. `why` is 'disarm' (the owner's command) or 'restart' (recovery at start)."""
+    from .modes import shadow
+    out = []
     for path in sorted(glob.glob(os.path.join(cfg["state_dir"], "*.db"))):
         led = Ledger(path)
-        print(f"{os.path.basename(path)}: revoked {led.revoke_authorizations()} outstanding authorization(s)")
+        notes = [f"revoked {led.revoke_authorizations()} outstanding authorization(s)"]
+        if led.get_meta("pilot_armed") and not led.get_meta("pilot_stopped"):
+            led.set_meta("pilot_stopped", why)
+            notes.append(f"armed pilot stopped for good ({why})")
+        run = shadow.active(led)
+        if run is not None and not (why == "restart" and run.resume_after_restart):
+            shadow.end(led, why)
+            notes.append(f"shadow run {run.run_id} ended ({why})")
+        if led.unresolved():
+            notes.append(f"{len(led.unresolved())} UNRESOLVED intent(s): reconcile read-only before anything else")
+        if led.halted():
+            notes.append(f"halted: {led.halted()}")
+        out.append(f"{os.path.basename(path)}: " + "; ".join(notes))
         led.close()
+    return out
+
+
+def cmd_recover(a, cfg):
+    """Run at every start (the systemd unit does it before the service): leaves nothing armed. No network."""
+    lines = _disarm_all(cfg, "restart")
+    print("RECOVERY: nothing is armed. Halts and the STOP switch are left as they were; nothing was sent or read from any exchange.")
+    for line in lines:
+        print("  " + line)
+    print(f"  stop switch: {'SET' if os.path.exists(_stop_file(cfg)) else 'not set'}")
+    return 0
+
+
+def _sd_notify(msg: str) -> None:
+    """Tell systemd (Type=notify, WatchdogSec) that the service is alive. Does nothing outside systemd."""
+    addr = os.environ.get("NOTIFY_SOCKET")
+    if not addr:
+        return
+    import socket
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+        s.sendto(msg.encode(), "\0" + addr[1:] if addr.startswith("@") else addr)
+
+
+def cmd_service(a, cfg, *, sleep=None, beats: int | None = None):
+    """The long-running service of this build: recovery into a disarmed state, a single-instance lock, a heartbeat
+    for the journal and the systemd watchdog. It reads no feed and sends no order; shadow and the pilot attach here
+    only after their own gates and authorizations."""
+    import fcntl
+    import signal
+    import time
+    lock = open(os.path.join(cfg["state_dir"], "service.lock"), "a+")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("REFUSED: another service instance holds the lock")
+        return 2
+    cmd_recover(a, cfg)
+    stop = {"now": False}
+
+    def on_signal(*_):
+        stop["now"] = True
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, on_signal)
+        except ValueError:                      # not the main thread (tests)
+            pass
+    _sd_notify("READY=1")
+    n = 0
+    while not stop["now"] and (beats is None or n < beats):
+        st = _status(cfg)
+        beat = dict(heartbeat=n, stop_switch=st["stop_switch"], release_acknowledged=st["release_acknowledged"],
+                    halted=sorted(k for k, v in st["ledgers"].items() if v["halted"]),
+                    unresolved=sum(v["unresolved"] for v in st["ledgers"].values()),
+                    armed=sum(len(v["armed_authorizations"]) for v in st["ledgers"].values()),
+                    shadow_runs=sorted(v["shadow_run"]["run_id"] for v in st["ledgers"].values() if v["shadow_run"]),
+                    trading="none: this build's service reads no feed and sends no order")
+        print(json.dumps(beat, sort_keys=True), flush=True)
+        _sd_notify("WATCHDOG=1")
+        n += 1
+        for _ in range(max(1, int(a.interval))):
+            if stop["now"]:
+                break
+            (sleep or time.sleep)(1)
+    _sd_notify("STOPPING=1")
+    print("service stopped cleanly; nothing was armed", flush=True)
     return 0
 
 
@@ -331,15 +446,60 @@ def cmd_prodcheck(a, cfg):
 
 
 def cmd_shadow(a, cfg):
+    """Shadow is read-only paper trading. `preview` and `arm` are refused until every gate is met; neither they nor
+    anything they lead to can send an order."""
+    from datetime import datetime, timezone
     from .modes import shadow
-    r = shadow.readiness(_db(cfg, "control.db"), cfg["artifacts_dir"])
-    _p(r)
-    print("SHADOW: " + ("ready" if r["ready"] else "BLOCKED, model unarmed"))
-    return 0 if r["ready"] else 1
+    control = _db(cfg, "control.db")
+    if a.sh_cmd == "check":
+        r = shadow.readiness(control, cfg["artifacts_dir"])
+        _p(r)
+        print("SHADOW: " + ("ready" if r["ready"] else "BLOCKED, model unarmed") + "   (shadow can never send an order)")
+        return 0 if r["ready"] else 1
+    if a.sh_cmd == "status":
+        path = os.path.join(cfg["state_dir"], "shadow.db")
+        run = shadow.active(Ledger(path, readonly=True)) if os.path.exists(path) else None
+        _p(dict(shadow_run=run and dict(run_id=run.run_id, end_ts=run.end_ts, resume_after_restart=run.resume_after_restart),
+                can_send_orders=False))
+        return 0
+    # Every gate is checked BEFORE anything connects: while the window is sealed nothing here touches a network.
+    # No check of the real inputs exists in this build, so every input reports its blocker and both commands refuse.
+    shadow.require_ready(control, cfg["artifacts_dir"])
+    api = _connect(cfg, "prod")                                  # read-only: no write permit is ever bound for shadow
+    led = _db(cfg, "shadow.db")
+    if a.sh_cmd == "preview":
+        end_ts = int(datetime.fromisoformat(a.until).replace(tzinfo=timezone.utc).timestamp() * 1000)
+        p = shadow.preview(control, led, cfg["artifacts_dir"], env=api.env, account=api.account, end_ts=end_ts,
+                           resume_after_restart=a.resume_after_restart)
+        _p(p)
+        print("\nThis authorizes OBSERVATION AND PAPER TRADING ONLY. To arm it, run within five minutes:\n"
+              f"  kt --config <cfg> shadow arm --run-id {p['run_id']} --approve \"{p['approval_phrase']}\"")
+    else:
+        permit = shadow.arm(control, led, cfg["artifacts_dir"], run_id=a.run_id, approval=a.approve, env=api.env, account=api.account)
+        _p(dict(armed=permit.run_id, until_ts=permit.end_ts, can_send_orders=False))
+    return 0
 
 
 def cmd_pilot(a, cfg):
     from .modes import pilot
+    if a.pl_cmd == "rehearse":
+        from . import measure
+        from .modes import pilot_run
+        state = os.path.join(cfg["state_dir"], "rehearsal")
+        r = pilot_run.rehearse_standin(state) if a.stand_in else pilot_run.rehearse(cfg["artifacts_dir"], state, ticker=a.ticker)
+        print(f"MODE: {r['label']}\nMODEL PIN: {r['model_pin']}\nrun {r['run_id']}   market {r['ticker']}   ledger {r['ledger_path']}")
+        print(f"seconds decided {r['seconds_decided']}; orders decided by the rule {r['orders_decided_by_the_rule']}; "
+              f"sent to the MOCK exchange {r['orders_sent_to_the_mock_exchange']}; blocked by execution safeguards {len(r['safeguard_blocks'])}")
+        print(f"pilot stopped: {r['actual_stopped']}   paper pilot stopped: {r['paper_stopped']}   unresolved: {r['unresolved']}")
+        print(f"frozen ledger: {r['frozen_ledger']}   paper against frozen on the same orders: {r['paper_vs_frozen_on_the_same_orders']}")
+        print(reconcile.render(r["reconciliation"]))
+        print(measure.render(r["measurement"]))
+        problems = ([] if r["reconciliation"]["reconciled"] else ["the account did not reconcile"]) + (["unresolved orders"] if r["unresolved"] else [])
+        if str(r["frozen_ledger"]).startswith("unavailable"):      # a live run goes on without it; a rehearsal exists to compare all three
+            problems.append("the frozen ledger is unavailable, so two of the three ledgers were not compared with it")
+        for line in problems:
+            print("REHEARSAL FAILED: " + line)
+        return 1 if problems else 0
     blockers = pilot.gates(_db(cfg, "control.db"), cfg["artifacts_dir"], stage_b_passed=_stage_b(cfg))
     print("PILOT: BLOCKED, disarmed" if blockers else "PILOT: gates met; live loop still requires the verified wrapper and a separate owner arm")
     for b in blockers:
@@ -352,7 +512,8 @@ def cmd_exposure(a, cfg):
     return 0
 
 
-def main(argv=None):
+def parser() -> argparse.ArgumentParser:
+    """Every command and option. Kept apart from main() so that the documents' commands can be checked against it."""
     ap = argparse.ArgumentParser(prog="kt", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", help="TOML config (see config/example.toml)")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -365,9 +526,13 @@ def main(argv=None):
     s.add_argument("--expected-file", default="incoming/EXPECTED_SHA256")
     s.add_argument("--expected", help="the EXPECTED_SHA256 line from the research session")
     s.set_defaults(fn=cmd_import)
-    s = sub.add_parser("approve-model", help="pin an imported artifact after human review")
+    s = sub.add_parser("approve-model", help="owner: pin an imported artifact for development, offline replay and paper trading")
     s.add_argument("--digest", required=True)
-    s.add_argument("--reviewed-by", required=True)
+    s.add_argument("--reviewed-by", required=True, help="the owner (who reviewed `kt model-summary`)")
+    s.add_argument("--statement", default="", help="the owner's own words, recorded verbatim")
+    s.add_argument("--recorded-by", default="", help="who typed the command, if not the owner")
+    s.add_argument("--real-money", action="store_true",
+                   help="a SEPARATE later record extending the approval to real-money trading; needs its exact statement")
     s.set_defaults(fn=cmd_approve)
     s = sub.add_parser("model-summary", help="what the owner is asked to approve: digests, review findings, parity")
     s.add_argument("--digest", default=None)
@@ -434,16 +599,40 @@ def main(argv=None):
     o = d.add_parser("status", help="READ-ONLY follow-up by order id")
     o.add_argument("--order-id", required=True)
     s.set_defaults(fn=cmd_prodcheck)
-    s = sub.add_parser("shadow", help="BTC shadow readiness (read-only)")
-    s.add_subparsers(dest="sh_cmd", required=True).add_parser("check")
+    s = sub.add_parser("shadow", help="BTC shadow: READ-ONLY paper trading; its authorization cannot send orders")
+    d = s.add_subparsers(dest="sh_cmd", required=True)
+    d.add_parser("check", help="every blocker (read-only, no network)")
+    d.add_parser("status", help="the shadow run on record, if any")
+    o = d.add_parser("preview", help="what the shadow authorization would cover (refused until every gate is met)")
+    o.add_argument("--until", required=True, help="end of the window, UTC, e.g. 2027-01-15T00:00 (at most 31 days)")
+    o.add_argument("--resume-after-restart", action="store_true", help="let THIS authorization survive a restart within its window")
+    o = d.add_parser("arm", help="single-use: consume a fresh shadow preview with its exact phrase")
+    o.add_argument("--run-id", required=True)
+    o.add_argument("--approve", required=True)
     s.set_defaults(fn=cmd_shadow)
-    s = sub.add_parser("pilot", help="BTC micro-pilot gates")
-    s.add_subparsers(dest="pl_cmd", required=True).add_parser("gates")
+    s = sub.add_parser("pilot", help="BTC micro-pilot: gates, and an offline rehearsal on the mock exchange")
+    d = s.add_subparsers(dest="pl_cmd", required=True)
+    d.add_parser("gates", help="every unmet precondition of the real pilot")
+    o = d.add_parser("rehearse", help="OFFLINE: the whole pilot path on the in-process MOCK exchange with synthetic input")
+    o.add_argument("--ticker", default="SYN15M-A", help="a market of the handoff's synthetic scenario")
+    o.add_argument("--stand-in", action="store_true", help="use the scripted stand-in (no private handoff needed); NOT Strategy A")
     s.set_defaults(fn=cmd_pilot)
+    sub.add_parser("recover", help="start-up recovery: leave nothing armed (no network)").set_defaults(fn=cmd_recover)
+    s = sub.add_parser("service", help="long-running service: recovery, single instance, heartbeat (no feed, no order)")
+    s.add_argument("--interval", type=int, default=30, help="seconds between heartbeats")
+    s.set_defaults(fn=cmd_service)
     sub.add_parser("exposure", help="list intervals recorded as exposed").set_defaults(fn=cmd_exposure)
-    a = ap.parse_args(argv)
+    return ap
+
+
+def main(argv=None):
+    a = parser().parse_args(argv)
     try:
-        return a.fn(a, _cfg(a.config))
+        cfg = _cfg(a.config)
+        if cfg.get("strategy_socket"):                 # the server: the strategy runs in its own sandboxed unit
+            from .strategy_a import client
+            client.STRATEGY_SOCKET = str(cfg["strategy_socket"])
+        return a.fn(a, cfg)
     except Exception as e:  # noqa: BLE001 - operator-facing: message only, never a secret-bearing traceback
         print(f"REFUSED/ERROR: {type(e).__name__}: {e}", file=sys.stderr)
         return 2

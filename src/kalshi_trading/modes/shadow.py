@@ -1,55 +1,218 @@
-"""BTC shadow mode: read-only, after release only.
+"""BTC shadow mode: READ-ONLY paper trading of Strategy A, after release only.
 
-This build ships the readiness gate, not the feed adapters: the reference
-inputs are defined in the private handoff, which has not been imported.
-Every dependency is therefore reported as a blocker and the model stays
-unarmed. There is no fallback input and no substitute model.
+Shadow has its own authorization kind and its own permit type, and neither can send an order:
+  * `ShadowPermit` is not an `engine.WritePermit`. The order engine and the Kalshi client accept a WritePermit and
+    nothing else, and "shadow" is not a mode the engine knows (`engine.MODE_ENVS`).
+  * A shadow run holds an exchange client only through `ReadOnlyApi`, which passes reads on and refuses the rest.
+  * What a shadow run records is paper: the rule's decisions, the frozen one-second simulation and a capped paper
+    pilot on an in-process mock exchange (`modes/pilot_run.MarketRun` with no actual engine).
+
+Arming shadow needs, all at once: the owner's release acknowledgment, an artifact the owner approved for paper
+trading, verified parity for the wrapper as it is on disk now, every input the rule reads reported ready, and the
+exact phrase of a fresh preview. A calendar date enables nothing. There is no fallback input and no substitute model.
 """
 from __future__ import annotations
 
+import hashlib
 import json
-import os
+import uuid
+from dataclasses import asdict, dataclass
 
-from .. import feeds as feedlib
 from .. import guards
-from ..strategy import approved_pin
+from .. import ledger as L
+from ..engine import PermitError
+from ..strategy import approval_scope, approved_pin
+from ..strategy_a import sources
 
-# Every input the owner named. Exact symbols and timestamp conventions come from STRATEGY.md after import.
-REQUIRED_FEEDS = tuple((name, v["source"]) for name, v in feedlib.VENUES.items())
+KIND = "shadow"
+SERIES = "KXBTC15M"
+USE = "paper-trading"
+ARM_WITHIN_MS = 300_000
+MAX_WINDOW_MS = 31 * 24 * 3_600_000
+READS = frozenset({"get_market", "get_order", "find_order_by_client_id", "resting_orders", "get_fills", "get_position",
+                   "get_balance", "get_settlement", "account_identity", "ping_market", "get_limits"})
+
+# Every input the rule reads (strategy_a/sources.py) and the history it needs before its first eligible second.
+INPUTS = {
+    **{name: (spec["carries"], spec["status"]) for name, spec in sources.SOURCES.items() if name != "deribit"},
+    "options": (sources.SOURCES["deribit"]["carries"],
+                sources.SOURCES["deribit"]["rights"] + ". The rule is not allowed to fall back silently to its realized-variance value"),
+    "warmup": ("one-minute spot history before the first eligible second",
+               "BLOCKED: seven complete days of one-minute history collected after release are required (56 for the full "
+               "seasonal term); a new start is never assumed to be warm and 8-28 December 2026 can never be read"),
+}
 
 
-def parity_record(artifacts_dir: str) -> dict | None:
-    p = os.path.join(artifacts_dir, "PARITY_VERIFIED.json")
-    if not os.path.exists(p):
-        return None
-    with open(p) as fh:
-        return json.load(fh)
+class ShadowBlocked(guards.IsolationError):
+    pass
+
+
+@dataclass(frozen=True)
+class ShadowPermit:
+    """Permission to observe and to paper-trade. It carries nothing an order needs and nothing accepts it for one."""
+    run_id: str
+    env: str
+    account: str
+    series: str
+    start_ts: int
+    end_ts: int
+    model_pin: str
+    resume_after_restart: bool = False
+
+    CAN_SEND_ORDERS = False
+
+    def require_live(self, now_ms: int, ticker: str | None = None) -> None:
+        if not self.start_ts <= now_ms < self.end_ts:
+            raise ShadowBlocked("the shadow authorization's window is over")
+        if ticker is not None and not ticker.startswith(self.series + "-"):
+            raise ShadowBlocked(f"the shadow authorization covers {self.series} markets only")
+        if ticker is not None:
+            guards.assert_ticker_allowed(ticker)
+
+
+class ReadOnlyApi:
+    """All a shadow run may hold of an exchange client: its reads. Nothing here writes, binds a permit or opens the
+    write gate; asking for anything else is refused."""
+
+    def __init__(self, api):
+        self.env, self.account = api.env, getattr(api, "account", None)
+        for name in READS:
+            fn = getattr(api, name, None)
+            if fn is not None:
+                object.__setattr__(self, name, fn)
+
+    def __getattr__(self, name):
+        raise PermitError(f"shadow is read-only: {name!r} is not available")
+
+
+def parity_blocker(artifacts_dir: str, pin: dict | None) -> str | None:
+    """Why parity does not count for the pinned artifact and the wrapper as it is on disk now; None when it does."""
+    from ..strategy_a import client
+    par = client.parity_record(artifacts_dir)
+    if par is None or pin is None or par.get("outer_sha256") != pin.get("outer_sha256") or not par.get("btc_parity_verified"):
+        return "parity: replay equivalence with the reference is not verified for the pinned model"
+    if par.get("wrapper_sha256") != client.wrapper_sha256():
+        return "parity: the wrapper changed since parity was verified; run `kt parity` again"
+    return None
 
 
 def readiness(control_ledger, artifacts_dir: str, feed_status: dict | None = None) -> dict:
-    """List every blocker. `feed_status` maps feed name -> (ok, detail) from implemented adapters."""
+    """List every blocker. `feed_status` maps an input's name to (ok, detail) from a check of the real source."""
     blockers = []
     try:
         guards.require_release(control_ledger)
     except guards.NotReleased as e:
         blockers.append(f"release: {e}")
     pin = approved_pin(artifacts_dir)
+    scope = approval_scope(artifacts_dir)
     if pin is None:
         blockers.append("model: Strategy A artifact not imported and approved")
-    par = parity_record(artifacts_dir)
-    if par is None or pin is None or par.get("outer_sha256") != pin.get("outer_sha256") or not par.get("btc_parity_verified"):
-        blockers.append("parity: replay equivalence with the reference is not verified for the pinned model")
-    feeds = []
-    for name, desc in REQUIRED_FEEDS:
-        ok, detail = (feed_status or {}).get(name, (False, feedlib.VENUES[name]["status"]))
-        feeds.append(dict(feed=name, description=desc, ready=bool(ok), detail=detail))
+    elif USE not in scope:
+        blockers.append(f"model: the owner's approval does not cover paper trading (it covers: {', '.join(scope) or 'nothing'})")
+    why = parity_blocker(artifacts_dir, pin)
+    if why:
+        blockers.append(why)
+    inputs = []
+    for name, (carries, default) in INPUTS.items():
+        ok, detail = (feed_status or {}).get(name, (False, default))
+        inputs.append(dict(input=name, carries=carries, ready=bool(ok), detail=detail))
         if not ok:
-            blockers.append(f"feed {name}: {detail}")
-    return dict(ready=not blockers, blockers=blockers, feeds=feeds, model_pin=pin)
+            blockers.append(f"input {name}: {detail}")
+    return dict(ready=not blockers, blockers=blockers, inputs=inputs, model_pin=pin, approval_scope=list(scope), can_send_orders=False)
 
 
 def require_ready(control_ledger, artifacts_dir: str, feed_status: dict | None = None) -> dict:
     r = readiness(control_ledger, artifacts_dir, feed_status)
     if not r["ready"]:
-        raise guards.IsolationError("shadow mode blocked:\n  - " + "\n  - ".join(r["blockers"]))
+        raise ShadowBlocked("shadow mode blocked:\n  - " + "\n  - ".join(r["blockers"]))
     return r
+
+
+def _hash(p: dict) -> str:
+    return hashlib.sha256(json.dumps(p, sort_keys=True).encode()).hexdigest()
+
+
+def phrase(run_id: str, preview_hash: str) -> str:
+    return f"SHADOW {run_id} {preview_hash[:16]}"
+
+
+def preview(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, env: str, account: str, end_ts: int,
+            feed_status: dict | None = None, resume_after_restart: bool = False) -> dict:
+    """What the owner is asked to authorize. Read-only; creates an unused authorization that expires in five minutes."""
+    r = require_ready(control_ledger, artifacts_dir, feed_status)
+    now = shadow_ledger.now()
+    if not now < end_ts <= now + MAX_WINDOW_MS:
+        raise ShadowBlocked("the shadow window must end in the future and within 31 days")
+    for ts in (now, end_ts):
+        guards.assert_ts_allowed(ts, "shadow window")
+    if active(shadow_ledger) is not None:
+        raise ShadowBlocked("a shadow run is already authorized on this ledger; end it with `kt disarm` first")
+    run_id = "shadow-" + uuid.uuid4().hex[:16]
+    pin = r["model_pin"]
+    p = dict(run_id=run_id, kind=KIND, env=env, account=account, series=SERIES, can_send_orders=False,
+             what_it_does="reads the listed inputs, runs the pinned rule every second and records paper results: the frozen "
+                          "one-second simulation and a capped paper pilot on an in-process mock exchange",
+             what_it_cannot_do="send, amend or cancel any order; it holds no write permit and the order engine refuses a shadow permit",
+             inputs=sorted(INPUTS), model_pin=f"{pin['version']} outer={pin['outer_sha256'][:16]}", approval_scope=r["approval_scope"],
+             window_end_ts=int(end_ts), resume_after_restart=bool(resume_after_restart),
+             exposure="the observed interval is recorded as exposed for future research; shadow results never feed a registered test",
+             expires_ts=now + ARM_WITHIN_MS)
+    h = _hash(p)
+    shadow_ledger.create_authorization(run_id=run_id, kind=KIND, preview_hash=h, account=account, env=env,
+                                       expires_ts=p["expires_ts"], preview=p)
+    return dict(p, preview_hash=h, approval_phrase=phrase(run_id, h))
+
+
+def arm(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, run_id: str, approval: str, env: str, account: str,
+        feed_status: dict | None = None) -> ShadowPermit:
+    """Consume the single-use shadow authorization. Every gate is checked again; nothing here can lead to an order."""
+    row = shadow_ledger.db.execute("SELECT * FROM authorizations WHERE run_id=?", (run_id,)).fetchone()
+    if row is None or row["kind"] != KIND:
+        raise ShadowBlocked("unknown shadow run id")
+    stored = json.loads(row["preview"])
+    if approval.strip() != phrase(run_id, row["preview_hash"]) or _hash(stored) != row["preview_hash"]:
+        raise ShadowBlocked("approval does not match this exact preview")
+    require_ready(control_ledger, artifacts_dir, feed_status)
+    try:
+        shadow_ledger.consume_authorization(run_id=run_id, kind=KIND, preview_hash=row["preview_hash"], account=account, env=env)
+    except L.AuthorizationError as e:
+        raise ShadowBlocked(str(e)) from e
+    now = shadow_ledger.now()
+    permit = ShadowPermit(run_id, env, account, stored["series"], now, stored["window_end_ts"], stored["model_pin"],
+                          stored["resume_after_restart"])
+    shadow_ledger.set_meta("shadow_run", json.dumps(asdict(permit), sort_keys=True))
+    shadow_ledger.journal("shadow_armed", {"run_id": run_id, "end_ts": permit.end_ts})
+    control_ledger.record_exposure(now, permit.end_ts, SERIES,
+                                   "shadow interval: observed read-only; exposed; exclude from any future untouched test window")
+    return permit
+
+
+def active(shadow_ledger: L.Ledger) -> ShadowPermit | None:
+    """The shadow run this ledger holds, if it was armed, not ended and its window is still open."""
+    raw = shadow_ledger.get_meta("shadow_run")
+    if not raw or shadow_ledger.get_meta("shadow_ended"):
+        return None
+    permit = ShadowPermit(**json.loads(raw))
+    return permit if shadow_ledger.now() < permit.end_ts else None
+
+
+def end(shadow_ledger: L.Ledger, why: str) -> bool:
+    """End a shadow run for good (disarm, or a restart it was not allowed to survive). True when one was ended."""
+    if not shadow_ledger.get_meta("shadow_run") or shadow_ledger.get_meta("shadow_ended"):
+        return False
+    shadow_ledger.set_meta("shadow_ended", why)
+    shadow_ledger.journal("shadow_ended", {"why": why})
+    return True
+
+
+def resume(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, feed_status: dict | None = None) -> ShadowPermit:
+    """After a restart: the same run, only if the owner's authorization said it may resume, and only with every gate
+    still met. Otherwise the run is over and shadow needs a new preview and phrase."""
+    permit = active(shadow_ledger)
+    if permit is None:
+        raise ShadowBlocked("no shadow run is authorized on this ledger")
+    if not permit.resume_after_restart:
+        end(shadow_ledger, "restart (the authorization did not allow resuming)")
+        raise ShadowBlocked("the shadow authorization did not allow resuming after a restart; it is ended")
+    require_ready(control_ledger, artifacts_dir, feed_status)
+    return permit

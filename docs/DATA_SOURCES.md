@@ -29,17 +29,25 @@ one person.
 `cfbenchmarks_value` WebSocket channel, and Kalshi settles these markets on BRTI. What I could establish:
 
 * The channel is part of Kalshi's member API, so receiving it needs only your API key.
-* Kalshi's Developer Agreement is reported to limit use of API data to facilitating your own trading on
-  Kalshi and to forbid redistribution. Using the index value inside your own process to decide your own
-  Kalshi orders fits that description; storing it for the engine's own records does too.
-* I found **no explicit statement** from Kalshi or CF Benchmarks that receiving BRTI through Kalshi carries a
-  CF Benchmarks licence for automated (non-display) use. I also could not read the full agreement text.
+* Kalshi's Developer Agreement (v1.1, read in full on 2026-12-20 from Kalshi's public documents; undated, and
+  the current copy on kalshi.com could not be opened from the build session) limits use of the API to
+  "facilitating a members own trading on the Exchange" (section 3), forbids storing API data "except for
+  purposes of facilitating your own trading on Kalshi" and forbids sharing it with third parties without
+  Kalshi's written authorization (3.1). Using the index value inside your own process to decide your own
+  Kalshi orders fits that wording; storing it for the engine's own records does too.
+* The agreement says nothing about CF Benchmarks or any other licensor's data. I found **no explicit
+  statement** from Kalshi or CF Benchmarks that receiving BRTI through Kalshi carries a CF Benchmarks licence
+  for automated (non-display) use.
+* Two other clauses matter to this engine. Section 3.5 forbids using the API to monitor the "availability,
+  performance, or functionality" of Kalshi's services "or for any other benchmarking or competitive
+  purposes": the engine times only its own requests, for its own limits (`PRODUCTION_SETUP.md`). Section 4.3
+  requires bounded retries with backoff: the engine never retries a write at all and does not retry reads
+  automatically. Sections 4.1.3 and 4.4 let Kalshi contact you about your API use and audit it.
 
 Conclusion: it is **plausible but unconfirmed** that the Kalshi channel is sufficient without a separate
 subscription. It is not something engineering can settle. One written question to Kalshi support would close
-it: "May I use the CF Benchmarks values delivered on the cfbenchmarks_value API channel as an input to my
-own automated trading on Kalshi, without a separate CF Benchmarks licence?" (That is contacting a third
-party, so it waits for your go-ahead.) Do not publish or share the values in any case.
+it. The draft, with where to send it, is `KALSHI_SUPPORT_QUESTION.md`; **it has not been sent** (that is
+contacting a third party, so it is yours to send). Do not publish or share the values in any case.
 
 Technical caveats independent of rights: whether the channel delivers BRTI once per second without gaps is
 unmeasured (the model needs every second of the strike and settlement windows); the adapter treats a missing

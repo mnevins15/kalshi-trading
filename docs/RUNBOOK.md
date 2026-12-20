@@ -3,6 +3,10 @@
 Conventions: `CFG=config/local.toml` (git-ignored copy of `config/example.toml`).
 Sections are ordered from harmless to dangerous. **Only section 6 can move real money.**
 
+On the server the same commands are typed as `kt ...`: the server's `kt` adds the configuration and runs as
+the engine's user. Setting the server up, and its own commands (`sudo kt-emergency-stop`, `sudo kt-offline`,
+`sudo kt-set-key`, `sudo kt-update`, `sudo kt-server-check`), are in `docs/SERVER_SETUP.md`.
+
 ## 0. Always available: stop, disarm, look
 
 ```
@@ -13,8 +17,24 @@ kt --config $CFG resume --confirm REMOVE-STOP   # removes STOP only; arms nothin
 ```
 
 `stop`/`disarm` do not need the writer lock, so they work while another process is running.
+`disarm` also stops an armed pilot for good and ends a shadow run.
 A halt is durable: it survives restarts and is cleared only by
 `kt clear-halt --db <ledger> --by <name>`, which refuses while any intent is unresolved.
+
+### Restarts and the service
+
+```
+kt --config $CFG recover     # what every start does first: leaves nothing armed (no network)
+kt --config $CFG service     # recovery, a single-instance lock, then a heartbeat every 30 s
+```
+
+**A restart is a fault, by design.** Recovery revokes every unused authorization, stops an armed pilot for
+good (`pilot_stopped = restart`; it is never re-armed and its budget never resets), ends a shadow run unless
+its own authorization said it may resume, resends nothing, and leaves halts and the STOP switch exactly as
+they were. An order that was in flight when the process died is found by reading the exchange
+(`ACKED`/`FILLED`) or stays `UNKNOWN` with its money reserved; it is never sent again. On the server the
+service is restarted by systemd after a crash, a hang (no heartbeat for two minutes) or a reboot, and always
+through this recovery. The service of this build reads no feed and sends no order.
 
 ### UNKNOWN orders (never resent)
 
@@ -81,16 +101,28 @@ is the reproducible install. The manifest parser accepts the common shapes and f
 closed on anything else; if it rejects the real manifest, fix the parser, do not bypass it.
 
 3. `make install-strategy` builds `.venv-strategy` (hash-locked numpy/pandas/pyarrow from the
-   handoff's own lock). The frozen code only ever runs there, as a child process with an empty
-   environment and, where the kernel allows, no network.
+   handoff's own lock). The frozen code only ever runs there, in a separate process with an empty
+   environment and **no network**. That is a rule, not a preference: the engine starts it under
+   `unshare -n` where it may, or runs it directly when the engine's own process has no network
+   (loopback only), or reaches it through the server's sandboxed socket unit. Where none of these
+   is possible the command refuses; on the server, use `sudo kt-offline <command>`.
 4. `kt --config $CFG model-summary` prints what to review: digests, registration, the handoff's
    stated scope, static-review findings, wrapper replacements. Read `STRATEGY.md` and
    `RESEARCH_NOTES.md` in the extracted directory as well.
-5. `kt --config $CFG parity` (about 2.5 minutes) reruns the reference comparison and writes
-   `artifacts/PARITY_REPORT-<digest16>.json`. `--quick` is a smoke run and verifies nothing.
-6. Owner only: `kt --config $CFG approve-model --digest <outer_sha256> --reviewed-by <name>`,
-   then `kt parity` again; only then is `PARITY_VERIFIED.json` written. A changed wrapper file or
-   artifact invalidates it. BTC stays blocked without it.
+5. `kt --config $CFG parity` (about 5 minutes) reruns the reference comparison, including the
+   behaviour across holes in the record, and writes `artifacts/PARITY_REPORT-<digest16>.json`.
+   `--quick` is a smoke run and verifies nothing.
+6. Owner only: `kt --config $CFG approve-model --digest <outer_sha256> --reviewed-by <name>
+   --statement "<your own words>"`, then `kt parity` again; only then is `PARITY_VERIFIED.json`
+   written. A changed wrapper file or artifact invalidates it. BTC stays blocked without it.
+
+**What the approval covers.** `approve-model` records a limited approval: infrastructure
+development, offline replay and paper trading. It does not release the protected window and it
+does not permit real-money trading of the strategy. Real money needs a second, separate record
+(`approve-model --real-money` with one exact statement, refused in any other wording), and that
+record arms nothing either: the release acknowledgment, parity, healthy shadow operation, a
+reconciled Stage B and the single-use pilot authorization are all still required. The record on
+file was made on 2026-12-20 from the owner's written instruction, for the limited scope only.
 
 ## 3. Simulated exchange scenarios (no network)
 
@@ -112,6 +144,24 @@ kt --config $CFG shadow check
 lists the remaining blockers (import, parity, each feed adapter). Warm-up starts from fresh
 post-release data; a full rolling window on day one is not assumed. December 8-28 data never
 enters this repo, before or after release.
+
+Shadow has its own authorization, and it cannot send an order:
+
+```
+kt --config $CFG shadow preview --until 2027-01-15T00:00 [--resume-after-restart]   # refused until every gate is met
+kt --config $CFG shadow arm --run-id <RUN_ID> --approve "<PHRASE FROM PREVIEW>"      # single use, within 5 minutes
+kt --config $CFG shadow status
+```
+
+The preview needs, all at once: the release acknowledgment, a model approved for paper trading,
+verified parity for the wrapper as it is on disk, and every input reported ready. The window is at
+most 31 days, in the future and outside the protected days. What it grants is a `ShadowPermit`:
+the order engine and the Kalshi client accept only a `WritePermit`, "shadow" is not a mode the
+engine knows, and a shadow run reaches the exchange only through a read-only facade. Its ledgers
+are paper: the rule's decisions, the frozen one-second simulation and a capped paper pilot on an
+in-process exchange. A restart ends a shadow run unless that authorization was previewed with
+`--resume-after-restart`; `disarm` always ends it. In this build both commands refuse: no input has
+been proven against its host and the options input is blocked.
 
 ## 5. Stage A: read-only production check, then the Stage B preview (both read-only)
 
@@ -170,15 +220,50 @@ has never talked to a Kalshi host. Before Stage B, re-read and compare field by 
 
 Record the date in `SCHEMA_CHECKED_ON`.
 
-## 9. BTC micro-pilot (not runnable in this build)
+## 9. BTC micro-pilot (the real one is not runnable in this build; its rehearsal is)
 
-`kt pilot gates` lists what is missing. Requirements: release acknowledgment, imported and
-approved model, parity verified for the pinned digest, every feed adapter ready, a record
+`kt pilot gates` lists what is missing. Requirements: release acknowledgment, imported model
+approved for real money, parity verified for the pinned digest, every feed adapter ready, a record
 of healthy shadow operation, a passing safety-test run, a reconciled account, a reconciled Stage B fill on record, and a
 separate owner arm bound to one future KXBTC15M market. Fixed limits: one contract per
 qualifying second, $5 cumulative gross purchases including fees across both sides for the
 market and $5 for the whole pilot, stop at the first cap, expiry, fault or close, no
 auto-roll, no budget reset on restart. Multi-market runs are refused.
+
+### Rehearsal (offline, mock exchange, synthetic input)
+
+```
+kt --config $CFG pilot rehearse               # Strategy A itself (needs the imported, approved handoff)
+kt --config $CFG pilot rehearse --stand-in    # a scripted stand-in: no handoff needed; NOT Strategy A
+```
+
+The rehearsal runs the whole path on one market of the handoff's synthetic scenario: raw messages,
+the strategy in its isolated process, the execution safeguards, the order engine with the pilot's
+caps, the in-process MOCK exchange, settlement, reconciliation and the three-ledger report. It
+cannot be pointed at a real exchange or at a crypto ticker, and its results say nothing about any
+market. Expected with the real strategy: 192 orders decided by the rule, 8 sent before the $5 cap
+ends the pilot, `STATUS: RECONCILED`, and the paper pilot identical to the mock on the same orders.
+
+### What stops a pilot (each one recorded; none of them alters a signal)
+
+| Event | What happens |
+|---|---|
+| a cap would be exceeded, expiry, market close | the pilot ends; expected |
+| restart of the process | the pilot ends for good; budgets do not reset; the frozen ledger of that market is reported as unavailable, not rebuilt from part of a stream |
+| a lost Kalshi message (a break in its numbering) | feed unhealthy from the break until a book snapshot arrives on a **later** connection; the pilot ends |
+| any stream silent for 5 s (Kalshi, Coinbase, Kraken, Bitstamp) | a fault even when no signal is due; the pilot ends. This is **stricter than the frozen rule**, which would go on with two fresh venues: an execution safeguard, owner-adjustable (`live.PILOT_SILENCE_MS`) |
+| options input older than 10 minutes | every signal blocked; the pilot ends. There is no fallback to the realized-variance value |
+| clock drift beyond the monitor's limit | the pilot ends |
+| a decision made more than 300 ms after its second | that signal is blocked and recorded; **not** a fault |
+| rate limit, exchange pause, outage, unreadable account, foreign activity in the market, lost storage | the engine halts durably and the pilot ends |
+| ambiguous send | the order stays `UNKNOWN` with its money reserved; never resent; owner resolution only |
+| partial fill | booked at its actual cost; the rest is never chased |
+| the strategy process dies, hangs or answers nonsense | a fault; no decision follows |
+
+**The first seconds of an outage.** The frozen rule drops seconds inside a long hole in the record only
+with hindsight, when the stream resumes. Live, the rule can still decide in the first seconds after a
+stream goes quiet, until the 5-second silence fault ends the pilot: on the synthetic hole records that was
+up to six one-contract orders (`MAPPING.md`, section 5). They are inside the caps like any other order.
 
 ## Fault reference
 
@@ -191,3 +276,7 @@ auto-roll, no budget reset on restart. Multi-market runs are refused.
 | `fee_schedule_missing` | no `[[fees]]` row for that series | add one after re-checking the schedule |
 | `StorageLost` | ledger unavailable | process refuses all orders; restore storage, restart, reconcile |
 | `SingleWriterError` | another process holds the ledger | only one writer per ledger |
+| `ModelNotAvailable: ... network` | the frozen code would have started with a network | on the server use `sudo kt-offline <command>`; elsewhere run where `unshare -n` works |
+| `WorkerFault` / `fault: ...` on a decision | the strategy process died, hung or was refused | no decision is made; restart is recovery; check `sudo kt-server-check` (strategy sandbox) |
+| `the state folder ... is missing` | the server's storage is not there | nothing is created in its place; restore the disk or snapshot, then reconcile before arming |
+| service restarts every 10 s | it fails at start (journal: `journalctl -u kt -n 50`) | each start is a recovery; fix the cause shown, usually the configuration file |

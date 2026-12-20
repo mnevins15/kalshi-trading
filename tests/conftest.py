@@ -19,10 +19,18 @@ T = "SYNTH-TEST-1"
 
 @pytest.fixture(autouse=True)
 def no_network(monkeypatch):
-    """Tests can never open a socket, whatever the code under test does."""
+    """Tests can never reach a network, whatever the code under test does. A socket file on the local disk (how the
+    engine reaches the sandboxed strategy process on the server) is not a network and stays usable."""
+    real = socket.socket.connect
+
     def deny(*a, **k):
         raise AssertionError("network access attempted in offline tests")
-    monkeypatch.setattr(socket.socket, "connect", deny)
+
+    def local_only(self, address, *a, **k):
+        if self.family == socket.AF_UNIX:
+            return real(self, address, *a, **k)
+        deny()
+    monkeypatch.setattr(socket.socket, "connect", local_only)
     monkeypatch.setattr(socket, "create_connection", deny)
 
 

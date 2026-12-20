@@ -6,10 +6,12 @@ imported and verified. Standard-library Python, one process, one SQLite ledger.
 
 **Current state: everything real is off.** The Strategy A handoff is imported,
 verified and reproduced offline (`kt parity`: every per-second value, decision and
-simulated fill of the handoff's synthetic scenario), but it is **not approved**
-(owner action), BTC modes are sealed until the release acknowledgment, the options
-input is blocked on data rights, and no order can reach a real host. Nothing has
-contacted Kalshi or any BTC feed.
+simulated fill of the handoff's synthetic scenario, and its behaviour across holes
+in the record). The owner approved that digest on 2026-12-20 for **infrastructure
+development, offline replay and paper trading only**: not for real money, and not
+as a release of the protected window. BTC modes are sealed until the release
+acknowledgment, the options input is blocked on data rights, and no order can reach
+a real host. Nothing has contacted Kalshi or any BTC feed.
 
 ## Quick start (offline)
 
@@ -24,8 +26,13 @@ With the private handoff present (never in git):
 kt import-model --zip incoming/strategy-a-v1.zip --expected "<EXPECTED_SHA256 line>"
 make install-strategy     # separate hash-locked venv for the frozen research code
 kt model-summary          # what the owner reviews before `kt approve-model`
-kt parity                 # reference parity; writes artifacts/PARITY_REPORT-*.json
+kt parity                 # reference parity (about 5 minutes); writes artifacts/PARITY_REPORT-*.json
+kt pilot rehearse         # the whole pilot path, Strategy A to the order engine, on the MOCK exchange
 ```
+
+`kt pilot rehearse --stand-in` runs the same path with a scripted stand-in when the handoff is not
+there (CI does); it is not Strategy A. The frozen research code is only ever started without a
+network: where that cannot be arranged the command refuses.
 
 Without make: `pip install --require-hashes -r requirements/dev.lock && pip install --no-deps -e . && KT_OFFLINE=1 python -m pytest && kt replay`.
 
@@ -37,8 +44,8 @@ Without make: `pip install --require-hashes -r requirements/dev.lock && pip inst
 | `demo` | Kalshi demo host | demo host (mock funds) | simulated scenarios only; the real demo host is not used (owner decision 2026-12-20) |
 | `prod read-check` (Stage A) | Kalshi production, read-only | nothing (no write permit exists) | implemented, tested on a fake transport only, **disabled** |
 | `prodcheck` (Stage B) | Kalshi production, one unrelated market | one IOC, $5 hard ceiling, owner-approved, needs a passing Stage A | implemented, tested on the mock only, **disabled** |
-| `shadow` | BTC feeds, read-only | nothing | adapters and loop built, tested on synthetic input only; sealed until release; options input blocked |
-| `pilot` | production KXBTC15M | one market, $5 total | caps, session logic and gates implemented and tested on the mock; live loop blocked |
+| `shadow` | BTC feeds, read-only | nothing: its own authorization (`kt shadow preview` / `arm`) cannot send an order | adapters, loop and authorization built, tested on synthetic input only; sealed until release; options input blocked |
+| `pilot` | production KXBTC15M | one market, $5 total | whole path rehearsed on the mock (`kt pilot rehearse`), with restarts, feed faults, partial fills, stale signals and exchange errors injected; the real pilot is blocked |
 
 Mode permissions are enforced in code (`engine.MODE_ENVS`, `WritePermit`), not by flags.
 An environment variable can only switch things *off* (`KT_OFFLINE=1`).
@@ -64,16 +71,21 @@ src/kalshi_trading/
   resolution.py     owner resolution of UNKNOWN orders (evidence + reconciliation)
   sizing.py         sizing interface; only one fixed contract is allowed live
   strategy_a/       Strategy A: isolated worker running the frozen code, live chain wrapper,
-                    parity, source adapters, socket client (see docs/MAPPING.md)
-  modes/            replay, demo, prodcheck, shadow, pilot, pilot_core
+                    hole handling, parity, source adapters, socket client (see docs/MAPPING.md)
+  modes/            replay, demo, prodread (Stage A), prodcheck (Stage B), shadow, pilot gates,
+                    pilot_core, pilot_run (the pilot path and its rehearsal), standin
+deploy/             server set-up: bootstrap.sh (idempotent), systemd units, operator commands,
+                    configuration template with everything off
 fixtures/synthetic/ generated numbers only; no market data
 docs/RUNBOOK.md            operator procedures and copy-ready commands
 docs/MAPPING.md            every input, formula, threshold, replacement and parity result
 docs/KALSHI_API_NOTES.md   API facts relied on, and what is unverified
 docs/DATA_SOURCES.md       BTC input rights (BRTI, Deribit), alternatives, warm-up
-docs/PRODUCTION_SETUP.md   production stages A/B/C, allowlist, owner checklist (run on the server)
+docs/KALSHI_SUPPORT_QUESTION.md   draft question to Kalshi about the index channel (not sent)
+docs/PRODUCTION_SETUP.md   production stages A/B/C, allowlist, what each stage checks
+docs/HOSTING.md            persistent US VM: recommendation, cost, architecture, security
+docs/SERVER_SETUP.md       the server, step by step from an iPad (owner steps, copy and paste)
 docs/DEMO_SETUP.md         reference only; demo is not a prerequisite
-docs/HOSTING.md            persistent US VM: recommendation, cost, security, iPad setup
 docs/RESERVATION_IMPACT.md what the fee reservation costs (generated)
 ```
 

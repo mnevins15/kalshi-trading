@@ -47,8 +47,15 @@ def test_strategy_a_stays_unavailable_without_approval_and_without_verified_pari
     art = str(tmp_path)
     with pytest.raises(ModelNotAvailable, match="not approved"):
         load_strategy("strategy-a", {"ticker": "X"}, art)
+    pin = {"version": "strategy-a-v1", "outer_sha256": "a" * 64, "path": art, "reviewed_by": "t"}
     with open(os.path.join(art, "APPROVED_MODEL.json"), "w") as fh:
-        json.dump({"version": "strategy-a-v1", "outer_sha256": "a" * 64, "path": art, "reviewed_by": "t"}, fh)
+        json.dump(pin, fh)
+    with pytest.raises(ModelNotAvailable, match="does not cover 'offline-replay'"):     # a pin that names no scope covers nothing
+        load_strategy("strategy-a", {"ticker": "X"}, art)
+    with open(os.path.join(art, "APPROVED_MODEL.json"), "w") as fh:
+        json.dump(dict(pin, scope=list(im.LIMITED_SCOPE)), fh)
+    with pytest.raises(ModelNotAvailable, match="does not cover 'real-money-trading'"):  # the limited approval is not a trading approval
+        load_strategy("strategy-a", {"ticker": "X"}, art, use=im.REAL_MONEY)
     with pytest.raises(ModelNotAvailable, match="parity is not verified"):
         load_strategy("strategy-a", {"ticker": "X"}, art)
     for rec, why in (({"outer_sha256": "b" * 64, "btc_parity_verified": True}, "parity is not verified"),          # another artifact's record
@@ -90,7 +97,7 @@ def test_strategy_process_gets_no_credentials_in_its_environment(monkeypatch):
 def test_hub_stamps_one_increasing_timeline_and_reports_silence_and_stale_options():
     hub = live.RawHub()
     assert not hub.status(1000).ok                                       # nothing received
-    hub.on_raw("kalshi", '{"type":"x","sending_ts_ms":1000}', 1_000_000_000, 1_000_000_000)
+    hub.on_raw("kalshi", '{"type":"orderbook_delta","sending_ts_ms":1000}', 1_000_000_000, 1_000_000_000)
     hub.on_raw("coinbase", "{}", 1_000_000_000)                          # same instant: pushed one nanosecond on
     ev = hub.drain()
     assert [e["recv_ns"] for e in ev] == [1_000_000_000, 1_000_000_001] and hub.drain() == []
@@ -349,3 +356,32 @@ def test_a_tampered_copy_of_the_handoff_is_refused_before_anything_runs(art, tmp
         client.run_parity(str(other), rec["outer_sha256"], repo_root=ROOT, quick=True)
     with pytest.raises(ModelNotAvailable, match="no longer matches"):
         client.StrategyA({"ticker": "SYN15M-A"}, str(other), repo_root=ROOT, candidate=rec["outer_sha256"])
+
+
+@private
+def test_private_the_recorded_complete_parity_run_covers_feed_holes_for_the_wrapper_as_it_is_now():
+    """The complete run takes minutes, so it is not repeated here: this reads its record and fails loudly if the
+    wrapper changed since (BTC modes are blocked then anyway; `kt parity` must be run again)."""
+    art = os.path.join(ROOT, "artifacts")
+    if not os.path.exists(os.path.join(art, "PARITY_VERIFIED.json")):
+        pytest.skip("no complete parity run on record")
+    with open(os.path.join(art, "PARITY_VERIFIED.json")) as fh:
+        ver = json.load(fh)
+    assert ver["wrapper_sha256"] == client.wrapper_sha256(), "the wrapper changed since the complete parity run: run `kt parity` again"
+    with open(os.path.join(art, f"PARITY_REPORT-{ver['outer_sha256'][:16]}.json")) as fh:
+        rep = json.load(fh)
+    assert rep["complete"] and rep["result"] == "PASS" and rep["btc_parity_verified"] and rep["wrapper_sha256"] == ver["wrapper_sha256"]
+    assert rep["network_removed_for_the_run"] is True and rep["per_second"]["earliest_divergence"] is None
+    assert all(f["earliest_divergence"] is None and f["orders_expected"] == f["orders_from_the_chain"] for f in rep["fills"].values())
+    h = rep["feed_holes"]
+    assert h["complete"] and h["result"] == "PASS" and "SYNTHETIC" in h["what"]
+    fc = h["frozen_clock"]
+    assert fc["result"] == "PASS" and fc["sequences"] == 300 and fc["sequences_that_differ"] == 0 and fc["holes_longer_than_the_frozen_hour"] > 1000
+    assert len(h["records"]) == 4
+    for x in h["records"]:
+        assert x["result"] == "PASS" and x["problems"] == [] and x["unexplained"] == {"values": 0, "earliest": None}, x["name"]
+        assert x["rows_research_has_and_the_chain_does_not"] == 0 and x["columns_compared"] == 60 and x["values_compared"] > 100_000
+    longer, shorter = h["records"][2], h["records"][3]                 # the frozen hour, from both sides
+    assert longer["hole_lengths_s"]["kalshi"] == [3601] and shorter["hole_lengths_s"]["kalshi"] == []
+    assert shorter["rows_from_the_chain"] == shorter["rows_from_the_frozen_batch_code"]
+    assert h["negative_control"]["must"] == "FAIL" == h["negative_control"]["did"] and h["negative_control"]["unexplained_values"] > 0

@@ -1,0 +1,66 @@
+#!/bin/bash
+# /usr/local/sbin/kt-emergency-stop: stop everything, now, and leave it stopped.
+#
+#   sudo kt-emergency-stop                  STOP switch, stop the service and every strategy process, revoke every
+#                                           authorization, show what is left
+#   sudo kt-emergency-stop --keep-service   STOP switch and revocation only; the (disarmed) service keeps running
+#
+# What it does NOT do, by design: it sells nothing and cancels nothing. Every order the engine sends is
+# immediate-or-cancel, so nothing rests on the exchange; positions already held stay until the market settles.
+# Check the account in the Kalshi app. Each step below is independent: a step that fails never stops the next one.
+STATE=/var/lib/kt/state
+KT=/opt/kalshi-trading/.venv/bin/kt
+CONF=/etc/kt/local.toml
+keep=no
+[ "${1:-}" = "--keep-service" ] && keep=yes
+if [ "$(id -u)" != 0 ]; then
+    echo "kt-emergency-stop: run it with sudo" >&2
+    exit 1
+fi
+failed=0
+say() { printf '%s\n' "$*"; }
+step() {            # step "what it is" command...
+    local what=$1; shift
+    if "$@"; then say "  done    $what"; else say "  FAILED  $what"; failed=1; fi
+}
+
+say "EMERGENCY STOP $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+# 1. The independent stop switch: a file every engine checks before every order. One system call.
+step "STOP switch set ($STATE/STOP)" sh -c ": >> '$STATE/STOP' && chown kt:kt '$STATE/STOP'"
+# 2. Stop the processes. systemd ends everything in the units, by force if they do not stop within their limits.
+if [ "$keep" = no ]; then
+    step "engine service stopped" systemctl stop kt.service
+    step "strategy socket closed" systemctl stop kt-strategy.socket
+    step "strategy processes stopped" systemctl stop 'kt-strategy@*.service'
+fi
+# 3. Durable disarm: every outstanding authorization is revoked in the ledgers; an armed pilot is stopped for good.
+step "every authorization revoked (kt disarm)" sudo -u kt -H "$KT" --config "$CONF" disarm
+sync
+
+say
+say "State now:"
+[ -e "$STATE/STOP" ] && say "  STOP switch        present" || say "  STOP switch        MISSING"
+say "  engine service     $(systemctl is-active kt.service 2>/dev/null)"
+say "  strategy socket    $(systemctl is-active kt-strategy.socket 2>/dev/null)"
+sudo -u kt -H "$KT" --config "$CONF" status 2>/dev/null | sudo -u kt -H /opt/kalshi-trading/.venv/bin/python -I -c '
+import json, sys
+try:
+    st = json.load(sys.stdin)
+except Exception:
+    print("  ledgers            could not be read: run `kt status`")
+    raise SystemExit(0)
+armed = sum(len(v["armed_authorizations"]) for v in st["ledgers"].values())
+unresolved = sum(v["unresolved"] for v in st["ledgers"].values())
+print(f"  armed authorizations  {armed}")
+print(f"  unresolved orders     {unresolved}" + ("   <- reconcile read-only before anything else (docs/RUNBOOK.md)" if unresolved else ""))
+' || failed=1
+say
+say "Nothing was sold or cancelled. Positions already held stay until settlement: check the Kalshi app."
+say "To come back later, deliberately: sudo systemctl start kt-strategy.socket kt.service   then   kt resume --confirm REMOVE-STOP"
+say "(starting the service arms nothing; a new authorization is always needed)."
+if [ "$failed" != 0 ]; then
+    say
+    say "AT LEAST ONE STEP FAILED. If in doubt, power the server off from the Lightsail console (Stop), then check the Kalshi app."
+    exit 1
+fi
+exit 0

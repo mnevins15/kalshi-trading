@@ -1,0 +1,38 @@
+# /etc/kt/local.toml on the server. Installed ONCE by deploy/bootstrap.sh and never overwritten afterwards: edit it
+# here on the server. NO CREDENTIALS IN THIS FILE: the API key lives in /etc/kt/kalshi.key (sudo kt-set-key).
+#
+# Everything that could move money is off. Turning a stage on is something you do yourself, here, for that stage.
+
+state_dir = "/var/lib/kt/state"
+state_must_exist = true                     # a missing folder is an error, never a fresh, empty ledger
+artifacts_dir = "/var/lib/kt/artifacts"
+strategy_socket = "/run/kt/strategy.sock"   # the strategy runs in its own sandboxed unit: no network, no key
+
+[account]
+subaccount = 0                              # every ledger and authorization is bound to environment + API key + subaccount
+
+# expected_user_id = "..."                  # optional: Stage A fails if the exchange reports a different user id
+
+[production]
+read_enabled = false                        # Stage A: authenticated READ-ONLY production check
+
+[prodcheck]
+enabled = false                             # Stage B: one real order on an unrelated market; also needs a passing Stage A
+
+# ---- Exchange fee schedule. Nothing is assumed for any series: add a row only after reading the official schedule. ----
+[fee_schedule]
+version = "unset"
+membership = "direct"
+membership_confirmed = false                # production refuses to trade until you confirm this
+
+# [[fees]]
+# series = "..."
+# taker_rate = "0.07"
+# multiplier = "1"
+# source = "kalshi.com/fee-schedule"
+# as_of = "YYYY-MM-DD"
+# verified = false
+
+[sizing]
+method = "fixed_contracts"
+contracts = "1"
