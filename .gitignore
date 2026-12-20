@@ -1,0 +1,32 @@
+# --- private handoff: never commit ---
+incoming/
+artifacts/
+*.zip
+EXPECTED_SHA256*
+# --- secrets ---
+.env
+.env.*
+*.pem
+*.key
+secrets/
+config/local*.toml
+# --- trading ledgers, state, live data ---
+state/
+*.db
+*.db-wal
+*.db-shm
+*.db.lock
+STOP
+live_data/
+data/
+reports/
+logs/
+*.log
+# --- python ---
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+*.egg-info/
+build/
+dist/
