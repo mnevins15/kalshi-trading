@@ -119,10 +119,15 @@ not:
 * how the minutes built from the trade stream compare with the venue's candle history;
 * how long the strategy process takes at each minute boundary on the server.
 
-Two things about it are yours to decide, and the preview states both before anything is armed. The run reads
-the index channel of item 3 while the permission question is still open: the preview names the channel and
-says the question has not been sent. And the candle history begins at the release acknowledgment unless you
-give `--history-from` an earlier time; it can never begin, or be filled in, inside the protected window.
+Three things about it are yours to decide, and the preview states each before anything is armed.
+
+* The run reads the index channel of item 3 while the permission question is still open: the preview names
+  the channel and says the question has not been sent.
+* The run reads Kalshi's API for a period in which no order is placed. Kalshi's Developer Agreement limits API
+  use to "facilitating a members own trading on the Exchange" (section 3). Checking your own program's inputs
+  before it trades reads as that; question 8 of the drafted message asks Kalshi to confirm it.
+* The candle history begins at the release acknowledgment unless you give `--history-from` an earlier time; it
+  can never begin, or be filled in, inside the protected window.
 
 ## What blocks arming, in order
 

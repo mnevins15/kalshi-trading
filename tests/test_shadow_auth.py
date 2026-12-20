@@ -98,6 +98,20 @@ def test_shadow_needs_release_scope_parity_and_every_input_all_at_once(tmp_path)
     assert w.led.armed() == []
 
 
+def test_the_observe_preview_states_what_is_still_open_before_anything_is_armed(tmp_path):
+    """What the owner approves is the preview. The two points nobody has asked Kalshi about are in it, with the
+    channels read, and the paper phase's preview carries neither (it cannot be armed without ready inputs anyway)."""
+    p = World(tmp_path / "o").preview(phase="observe", feed_status={})
+    assert "cfbenchmarks_value" in p["kalshi_channels"] and "orderbook_delta" in p["kalshi_channels"]
+    for said in ("the index channel (BRTI", "has not been asked of Kalshi", "a period in which no order is placed", "questions 1 and 8", "has not been sent"):
+        assert said in p["open_question"], said
+    assert p["sources_it_never_opens"] == ["deribit (options): rights unresolved"]
+    assert "open_question" not in World(tmp_path / "p").preview()
+    with open(os.path.join(os.path.dirname(__file__), "..", "docs", "KALSHI_SUPPORT_QUESTION.md")) as fh:
+        draft = fh.read()
+    assert "> 1. Is that use permitted" in draft and "> 8. Before it places any order" in draft and "Nothing was sent" in draft
+
+
 def test_the_observe_phase_is_authorized_without_ready_inputs_and_for_nothing_but_observation(tmp_path):
     """Before every input is ready there is nothing to paper-trade, but the inputs can only be checked by receiving
     them. The observe authorization allows exactly that, after release, and is refused for anything else."""

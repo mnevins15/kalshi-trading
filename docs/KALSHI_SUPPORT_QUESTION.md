@@ -87,13 +87,19 @@ channel is public: fine for question 4, not the place for the rest.
 > 7. My program records how long its own requests take, to keep its own safety limits. I understand section
 >    3.5 of the agreement to be about benchmarking Kalshi's services, not about a member timing their own
 >    orders; please tell me if that reading is wrong.
+> 8. Before it places any order, my program would run read-only for some weeks, receiving the market data of
+>    KXBTC15M and of the hourly Bitcoin markets and the index channel, so that I can check its inputs first.
+>    Is that preparation within the permitted use of the API?
 >
 > A written reply that I can keep would be very helpful. Thank you.
 
 Questions 1 to 3 are the permission. Questions 4 and 5 are technical and decide whether the channel can feed
 the model at all (it needs every second of the strike and settlement windows). Question 6 is the fee term that
 nobody has verified yet (`DATA_SOURCES.md`, `PRODUCTION_SETUP.md`); drop it if you would rather read the fee
-schedule yourself. Question 7 is optional.
+schedule yourself. Question 7 is optional. Question 8 is about the observe phase of the read-only shadow run
+(`RUNBOOK.md` section 4): it reads for a period before any order exists. I read that as preparing your own
+trading, which section 3 allows, but section 3 is also the clause that disallows every other use, so it is
+worth the one sentence.
 
 ## What to do with the answer
 

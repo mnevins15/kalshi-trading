@@ -181,8 +181,10 @@ def preview(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, env:
                  sources_it_connects_to=list(OBSERVE_SOURCES), ladder_series=LADDER_SERIES,
                  kalshi_channels=[*sources.KALSHI_MARKET_CHANNELS, *sources.KALSHI_INDEX_COMMAND["channels"]],
                  open_question="the index channel (BRTI, through Kalshi's own API) is among the channels read: whether an automated reader may "
-                               "use it has not been asked of Kalshi (the drafted question is docs/KALSHI_SUPPORT_QUESTION.md). Arming this "
-                               "authorization is the owner's decision to read it for observation",
+                               "use it has not been asked of Kalshi. And this run reads Kalshi's API for a period in which no order is placed, "
+                               "under an agreement that limits API use to a member's own trading. Both are in the drafted message "
+                               "(docs/KALSHI_SUPPORT_QUESTION.md, questions 1 and 8), which has not been sent. Arming this authorization is "
+                               "the owner's decision to read for observation all the same",
                  sources_it_never_opens=["deribit (options): rights unresolved"],
                  inputs_not_ready={i["input"]: i["detail"] for i in r["inputs"] if not i["ready"]},
                  candle_history_from_s=first,
