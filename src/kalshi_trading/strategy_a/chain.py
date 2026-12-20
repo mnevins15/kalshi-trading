@@ -23,7 +23,9 @@ REPLACEMENTS (docs/MAPPING.md repeats this list with the parity result of each)
       the columns the rule reads: q, eligible, strike, need_bp, money_bp, to_close, set_n, the three venues' 30-second
       flow ratios and their mean, and the plain value S0 (`panel.fair_value` itself is frozen).
   R6  the candle files of the hourly ladder are written from candles held in memory (received by the second);
-      `e021.ladder.frame_keys` and `features` then run frozen.
+      `e021.ladder.frame_keys` and `features` then run frozen. `features` reads ONE minute of an event's file: the
+      minute that ended last. Research kept whole files; here a candle leaves memory and the file CANDLE_KEEP_S after
+      the minute that could last read it, and an event's file goes when it holds nothing. No value read differs.
   R7  no universe filter: research dropped markets after the fact with a daily check. Here every market is priced
       and the facts the check looked at are reported with each row for the engine to gate on.
   R8  a hole in a stream longer than the frozen LONG_GAP_NS (one hour): the frozen pass writes no rows across it.
@@ -37,6 +39,14 @@ REPLACEMENTS (docs/MAPPING.md repeats this list with the parity result of each)
       a venue's last message before such a hole, this process still counts that venue as fresh, where research has
       no row for it. Both are reported by the fixture, second by second. A market first seen inside a hole is
       reported as not seen from its open.
+  R9  the day boundary. Research ran one pass for each day and carried the passes' state to the next with the frozen
+      `KalshiPass.save` / `resume` (`VenuePass` likewise): markets, their books and the settlement averages older
+      than two days are left behind there, and the delay samples begin again. A process that runs through midnight
+      applies those same lines to the state in memory at the first second of each UTC day (`_new_day`), so that what
+      it holds stays what research held. No row depends on what is left behind. `holes.day_check` runs the frozen
+      two-day carry beside the chain across a midnight and compares every row and the state left. At the same moment
+      this file drops its own notes about markets no longer held and spot minutes older than MINUTES_KEEP_DAYS (the
+      variance clock reads 7 days of minutes, and each of those days' profiles the 56 days before it: 63 days).
 
 TIMING THE RESEARCH DID NOT MEASURE (stated, not hidden): research had no receipt time for spot candles, option
 trades or ladder candles and took each as known at its own stamp (a candle at its minute's end, an option trade 60 s
@@ -51,7 +61,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-WRAPPER_VERSION = "strategy-a-wrapper-2"
+WRAPPER_VERSION = "strategy-a-wrapper-3"
 SECOND = 1_000_000_000
 SPOT = (("coinbase", "cb"), ("kraken", "kr"), ("bitstamp", "bs"))
 FLOW_ROWS = 30                      # e014.features.NEW_WINDOWS: the 30-second window the rule reads
@@ -59,6 +69,9 @@ VAR_ROWS = 300                      # research.panel: idx_var_300, for the contr
 INDEX_KEEP_S = 3700                 # e018.struct.level_features looks back 3600 s
 VENUE_KEEP_S = 120
 OPTION_KEEP_MS = 25 * 3_600_000     # the widest fit window is 24 h
+CANDLE_KEEP_S = 300                 # R6: e021.ladder.features reads the minute that ended last, and no earlier one
+MINUTES_KEEP_DAYS = 70              # R9: the variance clock reaches back 63 days; a week is kept beyond that
+DAY_S = 86_400
 NAN = float("nan")
 
 
@@ -157,10 +170,13 @@ class LiveChain:
         self.ladder_listing: list[dict] = []
         self._events: dict[int, dict] = {}
         self.candles: dict[str, dict[tuple, tuple]] = {}   # event -> {(ticker, end): (received_s, row)}
-        self._candle_written: dict[str, int] = {}
+        self._candle_version: dict[str, int] = {}          # event -> how often its held candles changed
+        self._candle_written: dict[str, tuple] = {}        # event -> (version, rows received by then) of the file as written
+        self._candle_minute: int | None = None
         self._candle_dir = ctx.scratch(f"ladder_{id(self)}")
+        self._day: int | None = None
         self.counts = {"late_candle_updates_ignored": 0, "kalshi_rows_withdrawn_after_a_long_hole": 0, "venue_rows_withdrawn_after_a_long_hole": 0,
-                       "long_holes": 0, "ticks": 0}
+                       "long_holes": 0, "ticks": 0, "candles_dropped_after_their_minute": 0, "candles_too_old_to_be_read": 0, "day_boundaries": 0}
 
     # ------------------------------------------------------------------ messages (R0)
     def _check(self, t: int) -> None:
@@ -248,21 +264,34 @@ class LiveChain:
         self._iv_key = None
 
     def set_ladder_listing(self, markets: list[dict]) -> None:
-        self.ladder_listing = list(markets)
+        """The hourly ladder's listing, whole. The frozen table refuses a listing in which two events close at one
+        instant and opened at one instant; the listing held before then stays in force and the refusal reaches the
+        caller."""
+        markets = list(markets)
         l21 = self.ctx.ladder21
-        self._events = l21.by_close(l21.listing_table(self.ladder_listing)) if self.ladder_listing else {}
+        events = l21.by_close(l21.listing_table(markets)) if markets else {}
+        self.ladder_listing, self._events = markets, events
 
     def add_ladder_candles(self, event: str, rows: list[dict], received_s: int | None = None) -> None:
         """Exchange-shaped one-minute candles of one hourly event. The first copy received of a (strike, minute) is the
-        one used; a later different copy is counted and ignored."""
-        held = self.candles.setdefault(event, {})
+        one used; a later different copy is counted and ignored. A candle of a minute that no later second can read
+        (R6) is counted and not kept."""
+        floor = None if self.last_tick is None else self.last_tick // 60 * 60 - CANDLE_KEEP_S
+        held, kept = self.candles.get(event, {}), 0
         for row in rows:
             key = (row.get("ticker"), int(row["end_period_ts"]))
+            if floor is not None and key[1] < floor:
+                self.counts["candles_too_old_to_be_read"] += 1
+                continue
             if key in held:
                 if held[key][1] != row:
                     self.counts["late_candle_updates_ignored"] += 1
                 continue
             held[key] = (key[1] if received_s is None else int(received_s), dict(row))
+            kept += 1
+        if kept:
+            self.candles[event] = held
+            self._candle_version[event] = self._candle_version.get(event, 0) + 1
 
     # ------------------------------------------------------------------ the variance clock (R1)
     def _clock_at(self, t: int):
@@ -372,11 +401,68 @@ class LiveChain:
 
     # ------------------------------------------------------------------ the ladder's files (R6)
     def _write_candles(self, t: int) -> None:
+        """An event's file holds the candles received by second `t`. It is written again when the candles held changed
+        (`_candle_version`) or more of them have been received by now; between two changes that number only grows."""
         for event, held in self.candles.items():
             rows = [row for (rec, row) in held.values() if rec <= t]
-            if len(rows) != self._candle_written.get(event):
+            state = (self._candle_version.get(event, 0), len(rows))
+            if state != self._candle_written.get(event):
                 self.ctx.pull_quarter.normal([dict(r) for r in rows]).to_parquet(Path(self._candle_dir) / f"{event}.parquet", index=False)
-                self._candle_written[event] = len(rows)
+                self._candle_written[event] = state
+
+    def _drop_candles(self, t: int) -> None:
+        """R6, once a minute. The frozen `features` reads the candles ending at the last whole minute, `t // 60 * 60`,
+        and seconds only move on: a candle that ended CANDLE_KEEP_S before it can never be read again."""
+        cut = t // 60 * 60 - CANDLE_KEEP_S
+        for event in list(self.candles):
+            held = self.candles[event]
+            old = [key for key in held if key[1] < cut]
+            if not old:
+                continue
+            for key in old:
+                del held[key]
+            self.counts["candles_dropped_after_their_minute"] += len(old)
+            self._candle_version[event] = self._candle_version.get(event, 0) + 1
+            if not held:
+                del self.candles[event], self._candle_version[event]
+                self._candle_written.pop(event, None)
+                (Path(self._candle_dir) / f"{event}.parquet").unlink(missing_ok=True)
+
+    # ------------------------------------------------------------------ the day boundary (R9)
+    def _new_day(self, t: int) -> None:
+        k = self.kalshi
+        # --- the lines of replay.table.KalshiPass.save
+        horizon = (k.t_last or 0) // SECOND - 2 * 86_400
+        k.markets = {ticker: m for ticker, m in k.markets.items() if m.close_ns // SECOND >= horizon}
+        k.books = {ticker: b for ticker, b in k.books.items() if ticker in k.markets}
+        k.fin60 = {s: v for s, v in k.fin60.items() if s >= horizon}
+        k.settle = {s: v for s, v in k.settle.items() if s >= horizon}
+        # --- `resume` begins a new pass: new delay samples (a venue's pass the same; it leaves nothing else behind)
+        k.lag = {name: type(v)() for name, v in k.lag.items()}
+        for p in self.venues.values():
+            p.lag = type(p.lag)()
+        # --- this file's own notes
+        for ticker in [x for x in self.first_row_sec if x not in k.markets]:
+            del self.first_row_sec[ticker], self.first_row_at[ticker]
+        self.kalshi_holes = [h for h in self.kalshi_holes if h[1] >= t - 2 * DAY_S]
+        for name, holes in self.venue_holes.items():
+            self.venue_holes[name] = [h for h in holes if h[1] >= t - 2 * DAY_S]
+        first = (t // DAY_S - MINUTES_KEEP_DAYS) * DAY_S
+        old = [c for c in self.minutes if c < first]
+        for c in old:
+            del self.minutes[c]
+        if old:
+            self._minutes_version += 1
+        self.counts["day_boundaries"] += 1
+
+    def sizes(self) -> dict:
+        """How much is held, for the engine to watch over a long run."""
+        k = self.kalshi
+        return {"kalshi_markets": len(k.markets), "kalshi_books": len(k.books), "settlement_averages": len(k.settle), "spot_minutes": len(self.minutes),
+                "option_trades": len(self.option_rows), "ladder_strikes_listed": len(self.ladder_listing), "ladder_events_with_candles": len(self.candles),
+                "ladder_candles": sum(len(held) for held in self.candles.values()), "index_seconds": len(self.idx_sec),
+                "holes_remembered": len(self.kalshi_holes) + sum(len(h) for h in self.venue_holes.values()),
+                "delay_samples": sum(len(v.values) for v in k.lag.values()) + sum(len(p.lag.values) for p in self.venues.values())}
 
     # ------------------------------------------------------------------ one second
     def tick(self, t: int) -> list[dict]:
@@ -386,6 +472,12 @@ class LiveChain:
             raise CausalityError(f"second {t} after second {self.last_tick}")
         T = t * SECOND
         self.counts["ticks"] += 1
+        if self._day is not None and t // DAY_S != self._day:
+            self._new_day(t)
+        self._day = t // DAY_S
+        if t // 60 != self._candle_minute:
+            self._candle_minute = t // 60
+            self._drop_candles(t)
         k = self.kalshi
         rows = []
         if k.t_first is not None:

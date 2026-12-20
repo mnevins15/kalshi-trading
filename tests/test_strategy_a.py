@@ -112,20 +112,6 @@ def test_hub_stamps_one_increasing_timeline_and_reports_silence_and_stale_option
         hub.on_raw("kraken_futures", "{}", 8_000_000_000)                # the rule does not read it
 
 
-def test_minutes_are_built_from_trades_and_a_quiet_minute_repeats_the_close():
-    mb = live.MinuteBuilder()
-    t0 = 1_795_000_020                                                   # a whole minute (synthetic, before the window)
-    assert t0 % 60 == 0 and mb.finished(t0) == []
-    iso = lambda s: f"2026-11-18T{(s % 86400) // 3600:02d}:{(s % 3600) // 60:02d}:{s % 60:02d}Z"   # noqa: E731
-    for s, px in ((t0 + 1, "100.0"), (t0 + 30, "103.5"), (t0 + 59, "101.0"), (t0 + 125, "99.0")):
-        mb.on_raw(json.dumps({"type": "match", "time": iso(s), "price": px, "size": "1", "side": "sell"}), s * 10**9)
-    mb.on_raw('{"type":"heartbeat"}', (t0 + 126) * 10**9)
-    assert mb.finished(t0 + 59) == []                                    # the minute has not ended
-    assert mb.finished(t0 + 181) == [[t0, 100.0, 103.5, 100.0, 101.0], [t0 + 60, 101.0, 101.0, 101.0, 101.0], [t0 + 120, 99.0, 99.0, 99.0, 99.0]]
-    mb.on_raw(json.dumps({"type": "match", "time": iso(t0 + 5), "price": "1", "size": "1", "side": "buy"}), (t0 + 182) * 10**9)
-    assert mb.late_trades == 1 and mb.finished(t0 + 182) == []
-
-
 def test_hourly_quotes_read_the_book_at_the_minute_end_and_forget_it_on_reconnection():
     hq = live.HourlyQuotes()
     snap = {"type": "orderbook_snapshot", "msg": {"market_ticker": "SYNH-T1", "yes_dollars_fp": [["0.5200", "10.00"], ["0.5000", "5.00"]], "no_dollars_fp": [["0.4600", "7.00"]]}}
@@ -235,17 +221,26 @@ def test_websocket_client_subscribes_reads_fragments_answers_pings_and_sees_the_
 
 def test_subscriptions_name_only_the_channels_the_rule_reads():
     k = sources.subscriptions("kalshi", tickers=["T"])
-    # as Kalshi's documentation gives them: one command per channel, the old NO-price format asked for by name
-    assert k == [{"id": 1, "cmd": "subscribe", "params": {"channels": ["orderbook_delta"], "market_tickers": ["T"], "use_yes_price": False}},
-                 {"id": 2, "cmd": "subscribe", "params": {"channels": ["trade"], "market_tickers": ["T"]}},
-                 {"id": 3, "cmd": "subscribe", "params": {"channels": ["cfbenchmarks_value"], "index_ids": ["BRTI"]}}]
-    assert json.dumps(k[0]).count('"use_yes_price": false') == 1
+    # as Kalshi's documentation gives them: the index first, one command per channel, the old NO-price format asked for by name
+    assert k == [{"id": 1, "cmd": "subscribe", "params": {"channels": ["cfbenchmarks_value"], "index_ids": ["BRTI"]}},
+                 {"id": 2, "cmd": "subscribe", "params": {"channels": ["orderbook_delta"], "market_tickers": ["T"], "use_yes_price": False}},
+                 {"id": 3, "cmd": "subscribe", "params": {"channels": ["trade"], "market_tickers": ["T"]}}]
+    assert json.dumps(k[1]).count('"use_yes_price": false') == 1
+    k_book = k[1]["params"]
     h = sources.subscriptions("kalshi_hourly", tickers=["H-1", "H-2"])
     assert h == [{"id": 1, "cmd": "subscribe", "params": {"channels": ["orderbook_delta"], "market_tickers": ["H-1", "H-2"], "use_yes_price": False}}]
-    for name in ("kalshi", "kalshi_hourly"):
-        for none in (None, []):
-            with pytest.raises(ValueError, match="at least one market ticker"):
-                sources.subscriptions(name, tickers=none)
+    # before any market is listed: the index alone, and nothing at all for the ladder. No market command without a market.
+    for none in (None, []):
+        assert sources.subscriptions("kalshi", tickers=none) == k[:1] and sources.subscriptions("kalshi_hourly", tickers=none) == []
+        with pytest.raises(ValueError, match="at least one market ticker"):
+            sources.market_subscribe("orderbook_delta", none or [], 7)
+    # a market listed later is added by the same command, repeated with the new tickers: what the research collector sent
+    # every time a market was listed, and so the one way of adding a market whose answer the research record shows
+    again = sources.market_subscribe("orderbook_delta", ["NEW-1", "NEW-2"], 124)
+    assert again == {"id": 124, "cmd": "subscribe", "params": {"channels": ["orderbook_delta"], "market_tickers": ["NEW-1", "NEW-2"], "use_yes_price": False}}
+    assert {k: v for k, v in again["params"].items() if k != "market_tickers"} == {k: v for k, v in k_book.items() if k != "market_tickers"}
+    assert "market_ticker" not in again["params"]                                           # one of the two only
+    assert not hasattr(sources, "add_markets_command")                                      # the documentation's other way is not used
     # the venues: the research collector's own texts, without the one channel the frozen pass ignores
     assert sources.subscriptions("coinbase") == [{"type": "subscribe", "product_ids": ["BTC-USD"], "channels": ["level2_batch", "matches", "heartbeat"]}]
     assert sources.subscriptions("kraken") == [{"method": "subscribe", "params": {"channel": "book", "symbol": ["BTC/USD"], "depth": 100, "snapshot": True}},
@@ -294,12 +289,15 @@ def test_quick_parity_passes_but_verifies_nothing_before_owner_approval(art):
 
 @private
 def test_engine_loop_over_the_scenario_gives_the_reference_decisions_exactly(art, scenario, tmp_path):
-    """Raw messages -> hub -> LiveLoop -> isolated strategy process -> Decision, against the handoff's expected orders."""
+    """Raw messages -> hub -> LiveLoop -> isolated strategy process -> Decision, against the handoff's expected orders.
+    ONE strategy process prices both markets of the scenario; each market's loop reads its own view of it."""
     d, rec = art
     inp, exp = scenario
     t0 = inp["t0_ns"]
-    strat = client.StrategyA({"ticker": "SYN15M-A"}, d, repo_root=ROOT, candidate=rec["outer_sha256"])
+    core = client.Core(d, repo_root=ROOT, candidate=rec["outer_sha256"])
+    strat, strat_b = (client.StrategyA({"ticker": t}, core=core) for t in ("SYN15M-A", "SYN15M-B"))
     try:
+        assert strat.worker is strat_b.worker is core.worker
         assert strat.IS_REAL and not strat.APPROVED and rec["outer_sha256"][:16] in strat.MODEL_PIN and strat.required_margin == D("0.02")
         strat.on_event({"source": "minutes", "rows": inp["spot_minutes"]})
         for rows in inp["option_trades"].values():
@@ -311,8 +309,9 @@ def test_engine_loop_over_the_scenario_gives_the_reference_decisions_exactly(art
         ev = sorted([(t0 + round(at * 1e9), rank, n, stream, conn, raw) for rank, (key, stream) in enumerate(
             (("kalshi_ws", "kalshi"), ("kalshi_rest", "kalshi_rest"), ("coinbase", "coinbase"), ("kraken", "kraken"), ("bitstamp", "bitstamp")))
             for n, (at, conn, raw) in enumerate(inp[key])])
-        signals = []
+        signals, signals_b = [], []
         loop = LiveLoop(strategy=strat, sync=hub, ticker="SYN15M-A", sink=lambda dec, h: signals.append(dec))
+        loop_b = LiveLoop(strategy=strat_b, sync=hub, ticker="SYN15M-B", sink=lambda dec, h: signals_b.append(dec))
         i, both = 0, {}
         first, last = -(-ev[0][0] // 10**9), ev[-1][0] // 10**9
         for t in range(first, last + 1):
@@ -320,15 +319,20 @@ def test_engine_loop_over_the_scenario_gives_the_reference_decisions_exactly(art
                 hub.on_raw(ev[i][3], ev[i][5], ev[i][0], conn=ev[i][4])
                 i += 1
             dec = loop.tick(t * 1000)
+            dec_b = loop_b.tick(t * 1000)                                 # the same second, priced once
             for ticker, r in strat.rows.items():
                 both[(ticker, r["t_s"])] = (r["side"], r["limit_px"], r["quantity"], r["reason"])
             if dec.skip is None:
                 assert dec.limit == D(strat.rows["SYN15M-A"]["limit_px"]) / 10000 and dec.count == 1
+            assert dec_b.ticker == "SYN15M-B" and (dec_b.skip is None) == (strat.rows.get("SYN15M-B", {}).get("side") is not None)
         ps = exp["per_second"]
         want = {(ps["ticker"][k], ps["t_s"][k]): (ps["side"][k], ps["limit_px"][k], ps["quantity"][k], ps["reason"][k]) for k in range(len(ps["ticker"]))}
         assert both == want                                               # every second of both markets: side, limit, quantity, reason
         a_orders = [(k[1], v[0], v[1]) for k, v in sorted(want.items()) if k[0] == "SYN15M-A" and v[0] is not None]
         assert [(s.ts // 1000, s.side, int(s.limit * 10000)) for s in signals] == a_orders and len(a_orders) > 50
+        b_orders = [(k[1], v[0], v[1]) for k, v in sorted(want.items()) if k[0] == "SYN15M-B" and v[0] is not None]
+        assert [(s.ts // 1000, s.side, int(s.limit * 10000)) for s in signals_b] == b_orders and len(b_orders) > 50
+        assert core.stepped == last and core.refusals == [] and core.fault is None
         # the frozen one-second fill code on the recorded stream, through the same process: the uncapped research ledger
         led = exp["ledgers"]["S3, one second (the registered primary accounting)"]
         mk = {t: [m["open_ns"], m["close_ns"]] for t, m in exp["markets"].items()}
@@ -344,13 +348,32 @@ def test_engine_loop_over_the_scenario_gives_the_reference_decisions_exactly(art
         for f in flat:
             if f["got_hundredths"] == 100:
                 assert client.reference_order_fee([(D(f["cost_micro"]) / 1_000_000, D(1))]) * 1_000_000 == f["fee_direct_micro"]
-        # a message stamped inside a second already decided is a fault, and a fault ends decisions for good
+        # the frozen contract check on what was received: both markets' strikes and settlements against the index averages
+        con = core.ask({"op": "contract", "last": 1})
+        chk, shown = con["contract"], con["markets"]
+        assert chk["markets"] == 2 and chk["strike_listed_and_computed"] == chk["strike_equal"] >= 1 and chk["examples"] == []
+        assert chk["result_checked"] == chk["result_as_rule"] >= 1
+        assert [m["ticker"] for m in shown] == ["SYN15M-B"] and shown[0]["result"] in ("yes", "no") and core.ask({"op": "contract", "last": 0})["markets"] == []
+        # what the process holds, for the operator: sizes of every table and the memory high-water mark
+        sizes = core.ask({"op": "counts"})
+        assert sizes["counts"]["ticks"] == last - first + 1 and sizes["counts"]["candles_dropped_after_their_minute"] > 0
+        assert sizes["sizes"]["kalshi_markets"] == 2 and sizes["sizes"]["spot_minutes"] == len(inp["spot_minutes"]) and sizes["max_rss_kb"] > 10_000
+        # a ladder listing the frozen table cannot read is declined: the listing before stays, and nothing faults
+        events = {m["event_ticker"] for m in inp["ladder_listing"]}
+        twin = [dict(m, event_ticker=m["event_ticker"] + "-TWIN", ticker=m["ticker"] + "-TWIN") for m in inp["ladder_listing"]]
+        got = strat.on_event({"source": "ladder_listing", "markets": inp["ladder_listing"] + twin})
+        assert "refused" in got and got["hourly_events"] == len(events) and core.refusals[-1]["what"] == "ladder_listing" and core.fault is None
+        assert strat.on_event({"source": "ladder_listing", "markets": inp["ladder_listing"]}) == {"ok": True, "hourly_events": len(events)}
+        # a message stamped inside a second already decided is a fault, and a fault ends decisions for good, for both markets
         strat.pending.append(["kalshi", (last - 5) * 10**9, (last - 5) * 10**9, 1, "{}"])
         bad = strat.decide((last + 1) * 1000)
         assert bad.skip.startswith("fault:") and "CausalityError" in bad.skip
-        assert strat.decide((last + 2) * 1000).skip.startswith("fault:")
-    finally:
+        assert strat.decide((last + 2) * 1000).skip.startswith("fault:") and strat_b.decide((last + 2) * 1000).skip.startswith("fault:")
         strat.close()
+        strat_b.close()
+        assert core.worker.proc is not None                               # a view does not end the process it shares
+    finally:
+        core.close()
     assert client.verify_payload(rec["extracted_to"])["files"] == rec["files"] - 1          # nothing was written into the handoff
 
 
@@ -372,11 +395,14 @@ def test_private_venue_subscriptions_are_the_research_collectors_own_texts(art):
     assert sources.subscriptions("bitstamp") == theirs["bitstamp"]
     # and Kalshi's commands use only parameters and channels the collector was allowed to send, plus the one stated on purpose
     allow = open(os.path.join(os.path.dirname(os.path.dirname(path)), "kalshi", "allowlist.py")).read()
-    for cmd in sources.subscriptions("kalshi", tickers=["T"]) + sources.subscriptions("kalshi_hourly", tickers=["H"]):
-        assert cmd["cmd"] == "subscribe"
+    for cmd in sources.subscriptions("kalshi", tickers=["T"]) + sources.subscriptions("kalshi_hourly", tickers=["H"]) + [sources.market_subscribe("trade", ["T2"], 9)]:
+        assert cmd["cmd"] == "subscribe" and f'"{cmd["cmd"]}"' in allow
         for key in cmd["params"]:
             assert key == "use_yes_price" or f'"{key}"' in allow
-        assert all(f'"{c}"' in allow for c in cmd["params"]["channels"])
+        assert all(f'"{c}"' in allow for c in cmd["params"].get("channels", []))
+    # a market listed later: the collector repeats `subscribe` with the new tickers, and so does this engine
+    src = open(path).read()
+    assert 'await self.command(ws, "subscribe", {"channels": [channel], "market_tickers": new})' in src
 
 
 @private
@@ -399,7 +425,7 @@ def test_a_tampered_copy_of_the_handoff_is_refused_before_anything_runs(art, tmp
 
 
 @private
-def test_private_the_recorded_complete_parity_run_covers_feed_holes_for_the_wrapper_as_it_is_now():
+def test_private_the_recorded_complete_parity_run_covers_feed_holes_and_the_day_boundary_for_the_wrapper_as_it_is_now():
     """The complete run takes minutes, so it is not repeated here: this reads its record and fails loudly if the
     wrapper changed since (BTC modes are blocked then anyway; `kt parity` must be run again)."""
     art = os.path.join(ROOT, "artifacts")
@@ -425,3 +451,16 @@ def test_private_the_recorded_complete_parity_run_covers_feed_holes_for_the_wrap
     assert longer["hole_lengths_s"]["kalshi"] == [3601] and shorter["hole_lengths_s"]["kalshi"] == []
     assert shorter["rows_from_the_chain"] == shorter["rows_from_the_frozen_batch_code"]
     assert h["negative_control"]["must"] == "FAIL" == h["negative_control"]["did"] and h["negative_control"]["unexplained_values"] > 0
+    d = rep["day_boundary"]                                             # R9: carried over a midnight the way the frozen passes are
+    assert d["result"] == "PASS" and d["problems"] == [] and "SYNTHETIC" in d["what"] and d["messages_after_midnight"] > 0
+    k = d["kalshi"]
+    assert k["values_that_differ"] == 0 and k["earliest"] is None and k["rows_only_in_the_chain"] == 0
+    assert k["rows_from_the_chain"] == k["rows_from_the_frozen_two_day_carry"] > k["rows_after_midnight"] > 500 and k["columns_in_a_row"] > 100
+    assert set(d["venues"]) == {"coinbase", "kraken", "bitstamp"}
+    assert all(v["seconds_that_differ"] == 0 and v["seconds_after_midnight"] > 500 for v in d["venues"].values())
+    st = d["state"]
+    assert all(st["identical"].values()) and len(st["identical"]) == 7 and st["day_boundaries_the_chain_applied"] == 1
+    assert st["left_behind"] == ["SYN15M-OLD-LEFT"] and "SYN15M-OLD-KEPT" in st["markets_held_by_the_chain_afterwards"]
+    assert st["markets_held_by_the_chain_afterwards"] == st["markets_held_by_research_afterwards"]
+    nc = d["negative_control"]
+    assert nc["must"] == "FAIL" == nc["did"] and nc["state_that_differs"] and nc["markets_still_held"] == ["SYN15M-OLD-LEFT"]

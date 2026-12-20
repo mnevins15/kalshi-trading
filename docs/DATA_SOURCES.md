@@ -9,10 +9,10 @@ and several could not be read in full; each is marked. The adapters exist in
 | # | Input (handoff name) | Source and host | Access for a US individual | Status |
 |---|---|---|---|---|
 | 1 | KXBTC15M book and trades | Kalshi WebSocket, `external-api-ws.kalshi.com`, authenticated | your Kalshi API key, read scope | adapter built; no rights issue found |
-| 2 | Hourly BTC ladder quotes | Kalshi books for the hourly event, same socket | same | built. The handoff says a live system must read the hourly books itself at each minute end (research used candles); this is replacement R10 in `MAPPING.md` |
+| 2 | Hourly BTC ladder quotes | Kalshi books for the hourly event, same socket | same | built. The handoff says a live system must read the hourly books itself at each minute end (research used candles); this is replacement L2 in `MAPPING.md` |
 | 3 | BRTI index seconds (strike, settlement average) | Kalshi's authenticated `cfbenchmarks_value` channel | same key | built; **permission question below** |
 | 4 | Signed spot trades | Coinbase `ws-feed.exchange.coinbase.com` (`matches`), Kraken `ws.kraken.com`, Bitstamp `ws.bitstamp.net` | public market data, no account | built; the subscription texts are the research collector's own (shipped in the handoff as reference), but this engine has never met the hosts. Each venue's market-data terms should be read once before continuous use |
-| 5 | One-minute spot candles (realized volatility, 7-day and seasonal means) | Coinbase REST candles `api.exchange.coinbase.com`, and minutes built from the trade feed | public | built (R9: the handoff notes minutes built from trades will differ slightly from exchange candles) |
+| 5 | One-minute spot candles (realized volatility, 7-day and seasonal means) | Coinbase REST candles `api.exchange.coinbase.com`, and minutes built from the trade feed | public | built, never sent to the host (L1 in `MAPPING.md` 4a: the record is the venue's candle history; only the minute just ended is built from trades, and only when the trade numbers show nothing was missed). The request is unverified against research's fetcher, which the handoff does not ship |
 | 6 | Option trades with IV, index price and block flag | Deribit public trades | **blocked: rights unresolved** | adapter refuses to open; model cannot arm |
 
 ## BRTI (items 3 and owner questions 3 and 5)
@@ -98,7 +98,12 @@ no fallback to the two-source or plain-value variants.
   eligible decision is about 7 days after collection starts if only post-window data is used, and the full
   seasonal window fills after 56 days. Whether public candles for dates **after** the window may be
   backfilled rather than waited for is an owner decision; nothing is fetched either way before release.
-* Research used exchange candles; live minutes are built from trades (R9). The two will differ slightly.
+* Research used exchange candles. The engine uses the same history for every finished minute and builds only
+  the minute just ended from trades (L1, `MAPPING.md` 4a); each such minute is later compared with the
+  history's copy and the differences are counted.
+* The frozen clock reaches back 63 whole days (7 days of means, each day's profile from the 56 before it).
+  The protected window can never be filled in, so a 63-day history with no hole exists from 3 March 2027
+  at the earliest. Before that the seasonal profile rests on fewer days than research's.
 
 ## What blocks arming, in order
 

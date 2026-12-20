@@ -12,8 +12,9 @@ agree within 1e-12 absolute or 1e-9 relative.
 
 Separately: the orders the chain decided are run through the frozen one-second arrival and fill code and compared
 with the registered ledger, order by order; each "later change" of the fixture is replayed and every earlier second
-must be unchanged; a late or revised hourly candle is injected to test the look-ahead correction; and records with
-a hole in them are compared with the frozen batch code (`holes.py`, replacement R8).
+must be unchanged; a late or revised hourly candle is injected to test the look-ahead correction; records with
+a hole in them are compared with the frozen batch code (`holes.py`, replacement R8); and the chain is run across a
+midnight beside the frozen passes carried from one day to the next (`holes.day_check`, replacement R9).
 Aggregate profit is never the test.
 """
 from __future__ import annotations
@@ -259,7 +260,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--artifact", required=True, help="the extracted, manifest-verified handoff")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--quick", action="store_true", help="columns, decisions, fills and the clock check only (no later changes, no records with holes)")
+    ap.add_argument("--quick", action="store_true", help="columns, decisions, fills and the clock check only (no later changes, no records with holes, no day boundary)")
     a = ap.parse_args()
     root = Path(a.artifact).resolve()
     sys.path.insert(0, str(HERE))
@@ -286,15 +287,18 @@ def main() -> int:
     report["late_hourly_updates"] = [] if a.quick else late_hourly(ctx, inp, recs)
     import holes
     report["feed_holes"] = holes.run(ctx, inp, sys.modules[__name__], quick=a.quick)
+    report["day_boundary"] = None if a.quick else holes.day_check(ctx, inp, sys.modules[__name__])
     report["chain_counts"] = ch.counts
     ok = (cols["earliest_divergence"] is None and decided == exp["orders_decided"] and all(v["earliest_divergence"] is None for v in report["fills"].values())
-          and all(x["result"] == "PASS" for x in report["later_changes"] + report["late_hourly_updates"]) and report["feed_holes"]["result"] == "PASS")
+          and all(x["result"] == "PASS" for x in report["later_changes"] + report["late_hourly_updates"]) and report["feed_holes"]["result"] == "PASS"
+          and (a.quick or report["day_boundary"]["result"] == "PASS"))
     report["complete"] = not a.quick
     report["result"] = "PASS" if ok else "FAIL"
     report["seconds"] = round(time.time() - started, 1)
     Path(a.out).write_text(json.dumps(report, indent=1, allow_nan=False) + "\n")
     print(f"parity {report['result']}  rows {cols['rows_from_the_chain']}/{cols['rows_expected']}  orders {decided}/{exp['orders_decided']}  "
-          f"earliest divergence {cols['earliest_divergence']}  feed holes {report['feed_holes']['result']}  {report['seconds']} s")
+          f"earliest divergence {cols['earliest_divergence']}  feed holes {report['feed_holes']['result']}  "
+          f"day boundary {'not run' if a.quick else report['day_boundary']['result']}  {report['seconds']} s")
     return 0 if ok else 1
 
 

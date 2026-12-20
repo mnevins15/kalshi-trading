@@ -130,6 +130,13 @@ def cmd_parity(a, cfg):
             print(f"  {x['result']}  {x['name']}: {x['values_compared']} values, {x['unexplained']['values']} unexplained")
         if holes.get("negative_control"):
             print(f"  negative control (the earlier, wrong rule): {holes['negative_control']['did']}S as it must")
+    day = r.get("day_boundary")
+    if day:
+        k = day["kalshi"]
+        print(f"day boundary: {day['result']}; through a UTC midnight against the frozen two-day carry: {k['rows_from_the_chain']}/{k['rows_from_the_frozen_two_day_carry']} rows "
+              f"({k['rows_after_midnight']} after midnight), {k['values_that_differ']} values differ; without the rule: {day['negative_control']['did']}S as it must")
+    elif not r.get("complete"):
+        print("day boundary: not run (quick)")
     print(f"engine arithmetic: {r['engine_checks']['result']} {r['engine_checks']['wire_price_problems'] + r['engine_checks']['fee_problems']}")
     print(f"RESULT: {r['result']}   BTC PARITY VERIFIED: {r['btc_parity_verified']} {r['why_not_verified'] or ''}")
     return 0 if r["result"] == "PASS" and r["engine_checks"]["result"] == "PASS" else 1

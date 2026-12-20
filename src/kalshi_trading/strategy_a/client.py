@@ -338,22 +338,20 @@ def start_verified(artifacts_dir: str, *, repo_root: str | None = None, candidat
     return w, pin
 
 
-class StrategyA:
-    """The engine's strategy interface over the isolated process. One instance serves one 15-minute market; the raw
-    messages of every stream are forwarded untouched, with the receipt stamps the engine took."""
+class Core:
+    """One strategy process for a whole run, however many markets it prices. The raw messages of every stream are
+    handed in once, untouched, with the receipt stamps the engine took; each second is priced once (`step`), and
+    each market's `StrategyA` reads its own row from that answer."""
 
-    NAME = "strategy-a"
-    IS_REAL = True
     STREAMS = ("kalshi", "kalshi_rest", "coinbase", "kraken", "bitstamp")
     SLOW = ("minutes", "option_trades", "ladder_listing", "ladder_candles")
 
-    def __init__(self, market: dict, artifacts_dir: str = "artifacts", *, repo_root: str | None = None, candidate: str | None = None, worker: Worker | None = None,
+    def __init__(self, artifacts_dir: str = "artifacts", *, repo_root: str | None = None, candidate: str | None = None, worker: Worker | None = None,
                  pin: dict | None = None, use: str = "offline-replay"):
         if worker is None:                                     # every gate comes before anything else
             worker, pin = start_verified(artifacts_dir, repo_root=repo_root, candidate=candidate, use=use)
         self.use = "candidate (offline fixtures only)" if candidate else use
         self.scope = () if candidate else approval_scope(artifacts_dir)
-        self.ticker = market["ticker"]
         self.worker, self.pin = worker, pin
         h = worker.hello
         self.MODEL_PIN = (f"{pin['version']} outer={pin['outer_sha256'][:16]} config={h['config_digest'][:16]} model={h['model_digest'][:16]} "
@@ -363,37 +361,82 @@ class StrategyA:
         self.pending: list = []
         self.rows: dict[str, dict] = {}
         self.fault: str | None = None
+        self.refusals: list = []                               # requests the process declined, changing nothing
+        self.stepped: int | None = None                        # the last second priced
 
-    def on_event(self, ev: dict):
+    def on_event(self, ev: dict) -> dict | None:
         """{"source": one of STREAMS, "recv_ns", "wall_ns", "conn", "raw"} or a slow input
         {"source": "minutes" | "option_trades" | "ladder_listing" | "ladder_candles", ..., "received_s"}."""
         src = ev["source"]
         if src in self.STREAMS:
             self.pending.append([src, int(ev["recv_ns"]), int(ev.get("wall_ns", ev["recv_ns"])), int(ev.get("conn", 1)), ev["raw"]])
-        elif src in self.SLOW:
-            self._ask({"op": src, **{k: v for k, v in ev.items() if k != "source"}})
-        else:
+            return None
+        if src not in self.SLOW:
             raise ValueError(f"Strategy A does not read {src!r}")
+        got = self.ask({"op": src, **{k: v for k, v in ev.items() if k != "source"}})
+        if got is not None and "refused" in got:               # e.g. a ladder listing the frozen table cannot read: the one before stays
+            self.refusals.append({"what": src, "why": got["refused"]})
+        return got
 
-    def _ask(self, req: dict) -> dict | None:
+    def ask(self, req: dict, timeout: float | None = None) -> dict | None:
         if self.fault:
             return None
         try:
-            return self.worker.request(req)
+            return self.worker.request(req, timeout)
         except WorkerFault as e:
-            self.fault = str(e)                # durable for this instance: no decision after a fault
+            self.fault = str(e)                # durable for this process: no decision after a fault
             return None
 
-    def decide(self, ts: int) -> Decision:
-        """`ts` in milliseconds, a whole second. Messages stamped after it stay queued for the next second."""
+    def step(self, ts: int) -> dict | None:
+        """Price the whole second `ts` (milliseconds) once: {ticker: row} for every market with a row at it, or None
+        after a fault. Messages stamped after the second stay queued for the next one. Asked again for the same
+        second it gives the same answer; an earlier second is a fault."""
         t = ts // 1000
+        if self.stepped is not None and t <= self.stepped:
+            if t < self.stepped and not self.fault:
+                self.fault = f"second {t} asked for after second {self.stepped}"
+            return None if self.fault else self.rows
         now = [e for e in self.pending if e[1] <= t * 1_000_000_000]
         self.pending = [e for e in self.pending if e[1] > t * 1_000_000_000]
-        got = self._ask({"op": "step", "t": t, "events": sorted(now, key=lambda e: e[1])})
-        if got is None:
-            return Decision(ts, self.ticker, {"strategy_process": False}, f"fault: {self.fault}")
-        self.rows = {r["ticker"]: r for r in got["rows"]}
-        r = self.rows.get(self.ticker)
+        got = self.ask({"op": "step", "t": t, "events": sorted(now, key=lambda e: e[1])})
+        self.stepped = t
+        self.rows = {} if got is None else {r["ticker"]: r for r in got["rows"]}
+        return None if got is None else self.rows
+
+    def close(self) -> None:
+        self.worker.close()
+
+
+class StrategyA:
+    """The engine's strategy interface for ONE 15-minute market. On its own it owns the strategy process; in a run
+    over several markets every instance is a view of one shared `Core`."""
+
+    NAME = "strategy-a"
+    IS_REAL = True
+    STREAMS, SLOW = Core.STREAMS, Core.SLOW
+
+    def __init__(self, market: dict, artifacts_dir: str = "artifacts", *, repo_root: str | None = None, candidate: str | None = None, worker: Worker | None = None,
+                 pin: dict | None = None, use: str = "offline-replay", core: Core | None = None):
+        self._own = core is None
+        self.core = core if core is not None else Core(artifacts_dir, repo_root=repo_root, candidate=candidate, worker=worker, pin=pin, use=use)
+        self.ticker = market["ticker"]
+        c = self.core
+        self.use, self.scope, self.worker, self.pin = c.use, c.scope, c.worker, c.pin
+        self.MODEL_PIN, self.APPROVED, self.required_margin = c.MODEL_PIN, c.APPROVED, c.required_margin
+
+    pending = property(lambda self: self.core.pending)
+    rows = property(lambda self: self.core.rows)
+    fault = property(lambda self: self.core.fault)
+
+    def on_event(self, ev: dict):
+        return self.core.on_event(ev)
+
+    def decide(self, ts: int) -> Decision:
+        """`ts` in milliseconds, a whole second."""
+        rows = self.core.step(ts)
+        if rows is None:
+            return Decision(ts, self.ticker, {"strategy_process": False}, f"fault: {self.core.fault}")
+        r = rows.get(self.ticker)
         if r is None:
             return Decision(ts, self.ticker, {"row": False}, "no row: the market is not open at this second or was not listed")
         gates = {"eligible": r["eligible"], **{k[5:]: r[k] for k in r if k.startswith("gate_")}}
@@ -411,7 +454,8 @@ class StrategyA:
         return reference_order_fee([(price, count)])
 
     def close(self):
-        self.worker.close()
+        if self._own:
+            self.core.close()
 
 
 # --------------------------------------------------------------------------- what the owner is asked to approve
@@ -438,9 +482,11 @@ def approval_summary(artifacts_dir: str, outer_sha256: str | None = None) -> str
              f"what the archive grants   {man.get('not_granted', '(the manifest states no grant)')}", "",
              "static review", f"  python files {review.get('python_files')}; imported modules (standard library included): {', '.join(review.get('third_party_imports', []))}"]
     lines += [f"  - {f}" for f in review.get("findings", [])]
-    lines += ["  reading of the findings: `pickle` is used only by the per-second passes to save and resume their own state (never called by the",
-              "  wrapper; the model is JSON); `open()` and `subprocess` appear only in recorder code and research-side tools that are not run;",
-              "  the network client is replaced by a stand-in that raises if used.", "",
+    lines += ["  reading of the findings: `pickle` is used only by the per-second passes to save their own state at the end of a day and resume it",
+              "  on the next. The process that prices seconds never calls it (the wrapper applies the same carry rule in memory, R9). The parity",
+              "  run calls it once, in its network-less process, to carry the frozen passes over a made-up midnight: it reads back only the file",
+              "  it wrote a moment before into its own scratch folder. The model is JSON. `open()` and `subprocess` appear only in recorder code",
+              "  and research-side tools that are not run; the network client is replaced by a stand-in that raises if used.", "",
               "environment", "  requirements/strategy.lock: eight packages, every wheel hash also present in the handoff's own frozen/uv.lock;",
               "  installed with --require-hashes --no-deps into .venv-strategy; the engine process never imports it.", ""]
     if rep is None:
@@ -471,6 +517,17 @@ def approval_summary(artifacts_dir: str, outer_sha256: str | None = None) -> str
             nc = holes.get("negative_control")
             if nc:
                 lines.append(f"    negative control: the earlier (wrong) hole rule on one record {nc['did']}S, as it must ({nc['unexplained_values']} values differ)")
+        day = rep.get("day_boundary")
+        if day:
+            k, st = day["kalshi"], day["state"]
+            lines.append(f"  day boundary (R9)     {day['result']}; a record carried through a UTC midnight against the frozen passes saved and resumed between the days:")
+            venues = ", ".join("{} {} of {} s differ".format(n, v["seconds_that_differ"], v["seconds_from_the_frozen_two_day_carry"]) for n, v in day["venues"].items())
+            lines.append(f"    {k['rows_from_the_chain']} of {k['rows_from_the_frozen_two_day_carry']} per-second rows ({k['rows_after_midnight']} after midnight), {k['columns_in_a_row']} columns, "
+                         f"{k['values_that_differ']} values differ; venues: {venues}")
+            lines.append(f"    what is carried is the same ({', '.join(n for n, same in st['identical'].items() if same)}); left behind as the frozen rule leaves it: {', '.join(st['left_behind']) or '-'}")
+            lines.append(f"    negative control: the same record without the rule {day['negative_control']['did']}S, as it must")
+        elif not rep.get("complete"):
+            lines.append("  day boundary (R9)     NOT RUN (quick run)")
         ec = rep["engine_checks"]
         lines.append(f"  engine arithmetic     {ec['result']}: {ec['wire_prices_checked']} limits as wire prices, {ec['fee_cases_checked']} research fee cases")
         lines.append(f"  parity recorded as verified   {rep['btc_parity_verified']}  {rep['why_not_verified'] or ''}")

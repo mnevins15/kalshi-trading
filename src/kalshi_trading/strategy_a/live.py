@@ -3,7 +3,8 @@
   RawHub          receives raw messages from any transport, stamps them, numbers connections, tracks silence, breaks
                   in Kalshi's numbering and clock drift, and hands them to the existing `live_loop.LiveLoop` (which
                   keeps its release and parity gates).
-  MinuteBuilder   one-minute spot closes from Coinbase trades (the handoff: "a live system builds minutes from trades").
+  MinuteBuilder   one-minute spot candles from Coinbase trades (the handoff: "a live system builds minutes from
+                  trades"), only for minutes of which every trade was provably received.
   HourlyQuotes    the hourly ladder's bid and ask at each minute end, read from its books (the handoff: "a live system
                   must read the hourly books itself at each minute end").
   BookMirror      the resting book of a market, rebuilt from the exchange's own messages, for the PAPER exchange only.
@@ -17,8 +18,9 @@ from __future__ import annotations
 
 import json
 import os
+from collections import deque
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 
 from .. import guards
@@ -29,6 +31,7 @@ from ..money import ONE
 from . import sources
 
 NS = 1_000_000_000
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 STREAMS = ("kalshi", "kalshi_rest", "coinbase", "kraken", "bitstamp")
 # How long each stream may be silent before the feed counts as stale for EXECUTION. The frozen rule has its own
 # freshness tests (5,000 ms: a venue leaves the flow, the index makes a second ineligible) and would go on with two
@@ -59,6 +62,7 @@ def open_source(name: str, control_ledger, *, tickers=None, headers=None, connec
     ws = connect(spec["host"], spec["path"], headers=headers or {})
     for text in messages:
         ws.send_text(text)
+    ws.subscribed = tuple(str(t) for t in (tickers or ()))       # the markets its opening subscription named
     return ws
 
 
@@ -202,35 +206,117 @@ class RawHub:
         return self.drift.status()
 
 
+def venue_ns(text) -> int:
+    """A venue's own time stamp (ISO 8601 with its zone) as whole nanoseconds, without passing through a float."""
+    at = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    if at.tzinfo is None:
+        raise ValueError("a time without a zone")
+    since = at - EPOCH
+    return (since.days * 86_400 + since.seconds) * NS + since.microseconds * 1000
+
+
 class MinuteBuilder:
-    """[t, low, high, open, close] for each finished minute, from Coinbase `match` messages. A trade is placed by the
-    venue's own time when it parses, else by its receipt. A minute without a trade repeats the last close (a return
-    of zero); a trade that arrives after its minute was closed is counted and left out. REPLACEMENT of the research
-    input (the venue's candle history), which the handoff says a live system cannot reproduce exactly."""
+    """[t, low, high, open, close] of each finished minute, from Coinbase `match` messages, and ONLY of minutes this
+    process can vouch for. The venue's own candle of a minute is made of every trade in it, so a minute is handed
+    out only if
 
-    def __init__(self):
-        self.open: dict[int, list] = {}
-        self.last_close: float | None = None
-        self.emitted_to: int | None = None
-        self.late_trades = 0
+      * at least one trade fell in it (the venue's history has no candle for a minute without one, and nothing is
+        carried forward into such a minute: the rule must see an empty row there, handoff STRATEGY.md 4.5);
+      * every trade of it was received: an unbroken run of the venue's trade numbers that began before the minute
+        did. A connection's first `last_match` is the trade before its subscription: it anchors the run and adds no
+        price. After a reconnection the run goes on only if the numbers do;
+      * the stream was still being heard when the minute was judged.
 
-    def on_raw(self, raw: str, recv_ns: int) -> None:
+    A minute that fails any of these is not handed out and is left to the venue's candle history (`store.Backfill`),
+    which is the input research used. Minutes are handed out at the second they end, from the trades received by
+    then, as research took a candle to be known at its minute's end; a trade of a minute already judged is counted
+    and the minute listed as in doubt, and so is the minute before a break found later.
+
+    A trade is placed by the venue's own time. Messages without trade numbers (made-up records: the venue always
+    sends them) can prove nothing, so there a new connection or a silence longer than `alive_s` is a break.
+
+    REPLACEMENT of the research input (the venue's candle history). The handoff: "A live system builds minutes from
+    trades and will differ in the same way" a later fetch of that history differs."""
+
+    def __init__(self, *, alive_s: float = 5.0, max_skew_s: float = 120.0):
+        self.alive_ns, self.skew_ns = int(alive_s * NS), int(max_skew_s * NS)
+        self.open: dict[int, list] = {}                          # minute -> [low, high, open, close], not yet judged
+        self.sent: deque = deque(maxlen=2880)                    # minutes handed out
+        self.doubt: deque = deque(maxlen=500)                    # handed out, then put in doubt
+        self.clean_from_ns: int | None = None                    # every trade since this instant is known
+        self.last_id: int | None = None                          # the venue's number of the last trade seen
+        self.last_trade_ns: int | None = None                    # and its time
+        self.conn: int | None = None
+        self.unproven = False                                    # a new connection has not yet shown that nothing was missed
+        self.first_recv_ns: int | None = None
+        self.last_recv_ns: int | None = None
+        self.emitted_to: int | None = None                       # the next minute to judge
+        self.counts = {"minutes_handed_out": 0, "minutes_not_vouched_for": 0, "minutes_without_a_trade": 0, "breaks": 0,
+                       "late_trades": 0, "repeats": 0, "unreadable": 0, "minutes_put_in_doubt": 0}
+
+    def _doubt(self, at_ns: int | None) -> None:
+        minute = None if at_ns is None else at_ns // NS // 60 * 60
+        if minute is not None and minute in self.sent and minute not in self.doubt:
+            self.doubt.append(minute)
+            self.counts["minutes_put_in_doubt"] += 1
+
+    def _break(self, last_known_ns: int | None, now_ns: int) -> None:
+        """Trades may be missing between the two instants. Minutes not yet judged that began at or before `now_ns`
+        can no longer be vouched for; the minute of the last trade known, if already handed out, is in doubt."""
+        self.counts["breaks"] += 1
+        self.clean_from_ns = now_ns
+        self._doubt(last_known_ns)
+
+    def on_raw(self, raw: str, recv_ns: int, conn: int = 1) -> None:
+        if self.first_recv_ns is None:
+            self.first_recv_ns = recv_ns
+        changed = self.conn is not None and conn != self.conn
+        before, self.conn, self.last_recv_ns = self.last_recv_ns, conn, recv_ns
+        if self.last_id is not None:
+            self.unproven = self.unproven or changed             # the numbers will tell
+        elif self.clean_from_ns is None:
+            self.clean_from_ns = recv_ns                         # no numbers seen (yet): from the first message heard
+        elif changed or recv_ns - before > self.alive_ns:
+            self._break(before, recv_ns)
         if '"match"' not in raw and '"last_match"' not in raw:
             return
         try:
             d = json.loads(raw)
-            if d.get("type") not in ("match", "last_match"):
+            if not isinstance(d, dict) or d.get("type") not in ("match", "last_match"):
                 return
-            px = float(d["price"])
-            try:
-                t = int(datetime.fromisoformat(str(d["time"]).replace("Z", "+00:00")).timestamp())
-            except (KeyError, ValueError):
-                t = recv_ns // NS
-        except (ValueError, KeyError, TypeError):
+            kind, px = d["type"], float(d["price"])
+            at = recv_ns if "time" not in d else venue_ns(d["time"])
+            if not 0 < px < float("inf") or abs(at - recv_ns) > self.skew_ns:
+                raise ValueError("a price or a time no trade can have")
+            number = d.get("trade_id")
+            if number is not None and (isinstance(number, bool) or not isinstance(number, int)):
+                raise ValueError("a trade number that is not a number")
+        except (ValueError, KeyError, TypeError, OverflowError):
+            self.counts["unreadable"] += 1
+            self._break(self.last_trade_ns, recv_ns)             # a trade was sent and could not be read
             return
-        minute = t // 60 * 60
+        if number is None:
+            if self.last_id is not None:                         # a numbered stream sent an unnumbered trade: nothing vouches for it
+                self._break(self.last_trade_ns, max(at, recv_ns))
+        elif self.last_id is None:
+            self.clean_from_ns, self.last_id = at, number        # the anchor: every trade after this one will be seen
+        elif number == self.last_id and kind == "last_match":
+            self.unproven = False                                # the trade already known: nothing happened in between
+            return
+        elif number <= self.last_id:
+            self.counts["repeats"] += 1
+            return
+        else:
+            if number != self.last_id + 1:
+                self._break(self.last_trade_ns, at)
+            self.last_id, self.unproven = number, False
+        self.last_trade_ns = at if self.last_trade_ns is None else max(self.last_trade_ns, at)
+        if kind != "match":
+            return
+        minute = at // NS // 60 * 60
         if self.emitted_to is not None and minute < self.emitted_to:
-            self.late_trades += 1
+            self.counts["late_trades"] += 1
+            self._doubt(at)
             return
         c = self.open.get(minute)
         if c is None:
@@ -239,22 +325,30 @@ class MinuteBuilder:
             c[0], c[1], c[3] = min(c[0], px), max(c[1], px), px
 
     def finished(self, now_s: int) -> list[list]:
-        """Candles of every minute that ended at or before `now_s` and was not handed out yet."""
+        """Candles of the minutes that ended at or before `now_s`, were not judged yet, and can be vouched for."""
         end = now_s // 60 * 60
         if self.emitted_to is None:
-            if not self.open:
+            if self.first_recv_ns is None:
                 return []
-            self.emitted_to = min(self.open)
+            self.emitted_to = self.first_recv_ns // NS // 60 * 60    # the minute the stream began in: never whole
+        heard = self.last_recv_ns is not None and now_s * NS - self.last_recv_ns <= self.alive_ns
         out = []
         while self.emitted_to < end:
-            c = self.open.pop(self.emitted_to, None)
-            if c is None and self.last_close is not None:
-                c = [self.last_close] * 4
-            if c is not None:
-                out.append([self.emitted_to, c[0], c[1], c[2], c[3]])
-                self.last_close = c[3]
+            minute = self.emitted_to
+            c = self.open.pop(minute, None)
+            whole = heard and not self.unproven and self.clean_from_ns is not None and self.clean_from_ns < minute * NS
+            if whole and c is not None:
+                out.append([minute, c[0], c[1], c[2], c[3]])
+                self.sent.append(minute)
+                self.counts["minutes_handed_out"] += 1
+            else:
+                self.counts["minutes_without_a_trade" if whole else "minutes_not_vouched_for"] += 1
             self.emitted_to += 60
         return out
+
+    def report(self) -> dict:
+        return dict(self.counts, trade_numbers_seen=self.last_id is not None, waiting_for_proof_after_a_reconnection=self.unproven,
+                    minutes_in_doubt=list(self.doubt)[-20:])
 
 
 class BookMirror:

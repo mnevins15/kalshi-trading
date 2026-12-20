@@ -36,7 +36,7 @@ SOURCES = {
     },
     "coinbase": {
         "stream": "coinbase", "transport": "websocket", "host": "ws-feed.exchange.coinbase.com", "path": "/", "auth": "none for these channels",
-        "carries": "BTC-USD `matches` (taker bought when side == 'sell') and `level2_batch` book; live.MinuteBuilder also makes the one-minute closes from the matches",
+        "carries": "BTC-USD `matches` (taker bought when side == 'sell') and `level2_batch` book; live.MinuteBuilder also makes the close of the minute just ended from the matches, when their numbering shows none was missed",
         "rights": "public market data; Coinbase market-data terms not read in full", "status": "adapter built, untested against the host",
     },
     "kraken": {
@@ -58,8 +58,11 @@ SOURCES = {
     },
     "coinbase_candles": {
         "stream": None, "transport": "rest", "host": "api.exchange.coinbase.com", "path": "/products/BTC-USD/candles", "auth": "none",
-        "carries": "one-minute candles for the warm-up history only (seven complete days for the 7-day mean; up to 56 days for the seasonal profile)",
-        "rights": "public market data", "status": "normalizer built; warm-up must start after release and must not read 8-28 December 2026",
+        "carries": "one-minute candles: the record of every finished minute (the frozen clock reaches back 63 days: seven days of means, "
+                   "each day's seasonal profile from the 56 before it)",
+        "rights": "public market data",
+        "status": "normalizer, store and request planner built; never sent to the host; starts only after release and never asks for a minute "
+                  "of the protected window (guards.py)",
     },
 }
 
@@ -68,29 +71,48 @@ STAGE_C_HOSTS = sorted({v["host"] for k, v in SOURCES.items() if k != "deribit"}
 BLOCKED_HOSTS = {"www.deribit.com": SOURCES["deribit"]["rights"]}
 
 
-def _markets(source: str, tickers) -> list[str]:
-    tickers = [str(t) for t in (tickers or [])]
-    if not tickers:                                    # the exchange answers a first subscribe without a market with an error
-        raise ValueError(f"{source}: a subscription needs at least one market ticker")
-    return tickers
+KALSHI_MARKET_CHANNELS = ("orderbook_delta", "trade")     # what the rule reads of a 15-minute market
+KALSHI_INDEX_COMMAND = {"channels": ["cfbenchmarks_value"], "index_ids": ["BRTI"]}
+
+
+def market_subscribe(channel: str, tickers, cmd_id: int) -> dict:
+    """The `subscribe` for one market channel. The first one on a connection CREATES its one subscription to that
+    channel; the same command sent again with other tickers ADDS those markets to it ("A `subscribe` naming a channel
+    you are already subscribed to ... is applied to the existing `sid`: on channels with a market filter it adds the
+    listed markets and returns `ok`"; for the book channel it "does not resend snapshots for markets already
+    subscribed"). That repeated `subscribe` is what the research collector sent every time a market was listed, so the
+    record the frozen code was written on shows how the exchange answers it. The documentation's other way
+    (`update_subscription` with `add_markets`) has not met the host in either code base and is not used.
+
+    Kalshi refuses a first market subscription that names no market (error 2), so none is ever built without one.
+
+    `use_yes_price` is sent as false on purpose, in the first command and in every repeat alike. It is today's default
+    (the NO side is reported at NO prices, which is what the frozen parser and the handoff's fixtures read), and the
+    documentation says the default "will be flipped to `true` in a future release": stating it keeps the wire format
+    the parser was written for, and if the exchange ever refuses the old format the refusal arrives as an error
+    message, which makes the feed unhealthy, rather than as silently different prices."""
+    tickers = [str(t) for t in tickers]
+    if not tickers:
+        raise ValueError(f"{channel}: a market subscription needs at least one market ticker")
+    params = {"channels": [channel], "market_tickers": tickers}
+    if channel == "orderbook_delta":
+        params["use_yes_price"] = False
+    return {"id": int(cmd_id), "cmd": "subscribe", "params": params}
 
 
 def subscriptions(source: str, *, tickers: list[str] | None = None) -> list[dict]:
-    """The subscribe messages of one WebSocket source. Kalshi's are as its documentation gives them (read 2026-12-20);
-    none has been sent to a host.
+    """What is sent when a connection of one WebSocket source opens. Kalshi's commands are as its documentation gives
+    them (read 2026-12-20); none has been sent to a host by this engine.
 
-    `use_yes_price` is sent as false on purpose. It is today's default (the NO side is reported at NO prices, which is
-    what the frozen parser and the handoff's fixtures read), and the documentation says the default "will be flipped to
-    `true` in a future release": stating it keeps the wire format the parser was written for, and if the exchange ever
-    refuses the old format the refusal arrives as an error message, which makes the feed unhealthy, rather than as
-    silently different prices. One command per channel: "a connection holds at most one subscription to each channel"."""
+    Kalshi: the index first, which needs no market, then one command per market channel ("a connection holds at most
+    one subscription to each channel") if any market is known yet. Markets that are listed later are added on the open
+    connection by the same command (`strategy_a/roll.py`). The hourly ladder's connection carries books only and may open with nothing."""
+    tickers = [str(t) for t in (tickers or [])]
     if source == "kalshi":
-        markets = _markets(source, tickers)
-        return [{"id": 1, "cmd": "subscribe", "params": {"channels": ["orderbook_delta"], "market_tickers": markets, "use_yes_price": False}},
-                {"id": 2, "cmd": "subscribe", "params": {"channels": ["trade"], "market_tickers": markets}},
-                {"id": 3, "cmd": "subscribe", "params": {"channels": ["cfbenchmarks_value"], "index_ids": ["BRTI"]}}]
+        return ([{"id": 1, "cmd": "subscribe", "params": dict(KALSHI_INDEX_COMMAND)}]
+                + ([market_subscribe(c, tickers, n) for n, c in enumerate(KALSHI_MARKET_CHANNELS, start=2)] if tickers else []))
     if source == "kalshi_hourly":
-        return [{"id": 1, "cmd": "subscribe", "params": {"channels": ["orderbook_delta"], "market_tickers": _markets(source, tickers), "use_yes_price": False}}]
+        return [market_subscribe("orderbook_delta", tickers, 1)] if tickers else []
     # The three venues: the research collector's own texts (handoff, frozen/src/kalshi_research/live/feeds.py, VENUES),
     # which have met the hosts, less Coinbase's `ticker` channel, which the frozen per-second pass ignores.
     if source == "coinbase":

@@ -6,7 +6,7 @@ policy "E-021 policy 1", config digest `90beda90…b4c5`, model digest `c5b11b38
 without reproducing its fitted numbers.
 
 **Status in one line:** the wrapper reproduces the reference on the handoff's synthetic scenario at every
-second, and across holes in the record (section 5). The owner approved this digest on 2026-12-20 for
+second, across holes in the record and across a UTC midnight (section 5). The owner approved this digest on 2026-12-20 for
 **infrastructure development, offline replay and paper trading only**; it is not approved for real money
 and nothing is armed. Every live input is untested against its real host, and the options input is blocked
 on access rights (`docs/DATA_SOURCES.md`).
@@ -37,10 +37,10 @@ The engine's pilot caps and safeguards sit on top and can only block (section 6)
 | 3 | Index (BRTI) on Kalshi's stream | last value and its age; the sixty values stamped in `[close − 60 s, close)` | `KalshiPass._index` | same stream, channel `cfbenchmarks_value` | `need_bp`, `money_bp`, `settlement_values_received`, later-change 3 | wrapper verified; **entitlement and terms to confirm** (`DATA_SOURCES.md`) |
 | 4 | Strike | the index feed's settlement average of the previous market if all sixty arrived, else the listed `floor_strike` | `KalshiPass._state` (`k_feed`, `k_listed`) | same | `strike_from_the_frame` | wrapper verified |
 | 5 | Coinbase, Kraken, Bitstamp trades and books | running traded volume, the part where the taker bought, book freshness | `replay/table.py: VenuePass` (`_coinbase`, `_kraken`, `_bitstamp`, `_state`) | raw WebSocket text → frozen `VenuePass` driven by `LiveChain.on_venue` (R0) | `*_fresh`, `*_flow_30`, `flow_30`, later-change 1 | wrapper verified; sockets untested |
-| 6 | Spot one-minute closes | 7-day, 24-hour and 4-hour trailing means; seasonal factor from up to 56 earlier days | `e018/clock.py: load_minutes`, `build`, `seasonal`, `trailing_means` | `live.MinuteBuilder` from Coinbase trades (**replacement**, R1 + R9) | `trailing_means[2..4]`, `seasonal_factor` | arithmetic verified; **the live record differs from research's by construction** (handoff §12) and needs 7 complete days of warm-up |
+| 6 | Spot one-minute closes | 7-day, 24-hour and 4-hour trailing means; seasonal factor from up to 56 earlier days | `e018/clock.py: load_minutes`, `build`, `seasonal`, `trailing_means` | the venue's own candle history for every finished minute (`store.Backfill`, kept in `store.MinuteStore`), and `live.MinuteBuilder` from Coinbase trades for the minute just ended (**replacement**, R1 + L1) | `trailing_means[2..4]`, `seasonal_factor` | arithmetic verified; **the newest minutes differ from research's by construction** (handoff §12); 7 unbroken days before S3 exists, 63 whole days before the history is what research had (section 4a); the candle request is unverified against research's fetcher and has never been sent |
 | 7 | Index on a 60-second grid | 15-minute and 1-hour trailing means | `e018/struct.py: index_seconds`, `level_features` | from the index rows of this process (R4) | `trailing_means[0..1]`, `short_windows_from_the_index` | wrapper verified; needs 1 hour of index before it replaces the candle value |
 | 8 | Deribit option trades | implied variance to the two nearest expiries, on a 5-minute grid, trades at least 60 s old, block and RFQ excluded | `e018/options.py: load_trades`, `Book.listed`, `Book.fit`, `implied_u` | `sources.deribit_trade_row` → `LiveChain.add_option_trades` (R2, R3) | `u_iv1`, `u_iv2`, `sigma1`, `option_trades_in_fit`, `f_rviv`, `p_rviv` | arithmetic verified; **BLOCKED on access rights**; no connection code is enabled |
-| 9 | Hourly ladder (KXBTCD) | bid and ask of the ten strikes around the market's strike at the end of the last whole minute | `e021/ladder.py: listing_table`, `by_close`, `window`, `frame_keys`, `features`; `e018/ladder.py: minute_curve`, `prob_at` | `live.HourlyQuotes` reads the hourly books at each minute end (**replacement**, R6 + R10) | `has_ladder`, `ladder_value`, `ladder_gap`, `hourly_close_s`, `minute_read_end_s`, later-change 2, late-hourly tests | arithmetic verified; **equivalence of a live book read to the exchange's candle is unverified** (handoff §12) |
+| 9 | Hourly ladder (KXBTCD) | bid and ask of the ten strikes around the market's strike at the end of the last whole minute | `e021/ladder.py: listing_table`, `by_close`, `window`, `frame_keys`, `features`; `e018/ladder.py: minute_curve`, `prob_at` | `live.HourlyQuotes` reads the hourly books at each minute end (**replacement**, R6 + L2) | `has_ladder`, `ladder_value`, `ladder_gap`, `hourly_close_s`, `minute_read_end_s`, later-change 2, late-hourly tests | arithmetic verified; **equivalence of a live book read to the exchange's candle is unverified** (handoff §12) |
 | 10 | Fitted model | coefficients and empirical shape per horizon | `frozen/reports/e021/model.json` via `strategy_a_reference/value.py: load_model`, `s3` | loaded unchanged in the isolated process; digest recomputed at load | `horizon`, `span`, `f_rv`, `p_rv`, `S3`, `S3_took_the_realized_value` | verified |
 
 Not read by the rule and not built: Kraken futures (`kraken_futures` stream), Kalshi's 5 Hz index channel,
@@ -84,18 +84,69 @@ restates the lines after the guard, or supplies the same data from memory. Code:
 | R3 | `e018.options.surface` / `build` | one grid time at a time, computed when first needed from trades received by then | option columns |
 | R4 | `e018.struct.index_seconds` | from this process's index rows | `trailing_means[0..1]` |
 | R5 | `e014.features.day_frame` and the lines of `panel` / `world_new` / `market_new` behind the rule's columns | restated per second | `mid`, `eligible`, `need_bp`, `money_bp`, `to_close`, flow columns, `S0` |
-| R6 | the ladder's candle files | written from memory; `frame_keys` and `features` run frozen | ladder columns |
+| R6 | the ladder's candle files | written from memory; `frame_keys` and `features` run frozen. `features` reads one minute of an event's file, the minute that ended last, so a candle leaves memory 300 s after the minute that could last read it (research kept whole files; no value read differs) | ladder columns: the frozen batch code keeps whole files, the chain drops, and every value matches |
 | R7 | the research universe (markets a daily check saw whole) | not applied; `seen_from_open` is reported and `live.safeguards` blocks a market not observed from its open | unit test |
 | R8 | no rows across a hole longer than one hour | rows already produced inside the hole are withdrawn when the stream resumes; the hole is measured as the frozen passes measure it (Kalshi: from the second being priced; venues: from the second after the stream's last message) | the feed-hole records and the hole clock of section 5 (`strategy_a/holes.py`), with a negative control |
-| R9 | spot minutes from the venue's candle history | built from trades; a quiet minute repeats the last close | unit test; **cannot match research exactly** (handoff §12) |
-| R10 | ladder quotes from candles fetched later | read from the hourly books at the minute's end; first copy of a (strike, minute) wins, later copies are counted and ignored | late-hourly tests; **equivalence to candles unverified** |
+| R9 | the day boundary: research ran one pass a day and carried state to the next with the frozen `KalshiPass.save` / `resume` | a process that runs through midnight applies the same lines to its state in memory at the first second of each UTC day (markets, books and settlement averages older than two days are left behind; the delay samples begin again). It also drops its own notes about markets no longer held and spot minutes older than 70 days | the day-boundary record of section 5 (`holes.day_check`), with a negative control |
+
+Two more replacements sit on the engine's side of the process boundary. They are not wrapper code and do not
+change what the frozen functions compute; they change where two inputs come from, because research read both
+a day later from files a live system cannot have. Named L (live) so that they are not mistaken for wrapper
+changes. (Earlier versions of this file called them R9 and R10.)
+
+| ID | Stands in for | What the engine does | Checked by |
+|---|---|---|---|
+| L1 | spot minutes from the venue's candle history, fetched afterwards | section 4a | `tests/test_minutes.py`; **the newest minutes cannot match research exactly** (handoff §12) |
+| L2 | ladder quotes from candles fetched later | read from the hourly books at the minute's end; first copy of a (strike, minute) wins, later copies are counted and ignored | late-hourly tests; **equivalence to candles unverified** |
+
+### 4a. Spot minutes (L1) and how much history the rule needs
+
+What the frozen clock reads (`e018/clock.py`, read as text): one close for every minute; trailing means over
+15, 60, 240, 1,440 and 10,080 one-minute returns, each undefined until its window is whole and while it holds
+a missing minute; a seasonal factor for each quarter hour from the 56 days before the day in hand (at least 7,
+else the factor is 1), where a quarter hour with fewer than 15 returns is left out. The 7-day mean therefore
+needs 10,081 consecutive minutes, and the seasonal profile of the oldest of those days reaches 56 days further
+back: **63 whole days**. Research had every minute of those days from the venue's candle history.
+
+What the engine does:
+
+* **The record is the venue's candle history.** `store.Backfill` asks Coinbase's public candle history for
+  every minute not held, newest gap first, one request at a time, 300 minutes a request, and writes the
+  answers to `store.MinuteStore` (sqlite). A minute the history does not have is asked again after 5, 10,
+  20 … minutes (at most 6 hours apart) for 8 days, because one missing minute costs the 7-day mean a week.
+* **The minute just ended comes from trades.** The history lags, so `live.MinuteBuilder` builds the last
+  minute from the trade stream, and only when it can vouch for it: at least one trade in the minute, an
+  unbroken run of the venue's trade numbers that began before the minute, and the stream heard within 5 s of
+  the judging second. A minute it cannot vouch for is not handed out at all (no repeated close): the frozen
+  code then treats it as missing until the history supplies it. Earlier builds repeated the last close; that
+  invented data and is gone.
+* **Stream minutes are audited.** Each one is later asked from the history; the history's copy replaces it in
+  the store for later processes, and the differences are counted (`MinuteStore.notes`). The running process
+  keeps what it decided on. This measures, on fresh data, the difference the handoff reports between two
+  candle copies of the same day (§12).
+* **A new process can reload** the last 64 days from the store (`MinuteStore.load_from`), so a restart need
+  not cost a week.
+* **The protected window never enters.** `MinuteStore.put` refuses any minute in it, `Backfill` never asks for
+  one and drops any it is sent. The window therefore stays a permanent hole in the record: a history of 63
+  whole days with no hole in it exists from **3 March 2027** at the earliest, whatever is fetched. Until
+  then the seasonal profile is built from fewer days than research's (that is the frozen code's own
+  behaviour for a short record, not a change to it), and S3 exists 7 days after unbroken minutes begin.
+  `MinuteStore.coverage` reports the count of whole days on hand; how many the pilot must have is an owner
+  decision.
+
+Unverified: the handoff ships the candle files of the development days, not the code that fetched them, so
+the request used here (`GET /products/BTC-USD/candles`, one-minute granularity) is this engine's reading of
+the venue's public documentation. The supplemental handoff from research should confirm it.
 
 ## 5. Parity result (`kt parity`, run 2026-12-20, no network)
 
-Wrapper `strategy-a-wrapper-2` (SHA-256 of the four wrapper files `6e27ac2c…2132`), complete run, about
-4.5 minutes. Run twice with the same result: in the development container (Python 3.13.18, the strategy
-process in an empty network namespace) and as the server's engine user in the container rehearsal of the
-server (Python 3.13.14, the whole command without a network). Libraries from the handoff's own lock in both.
+Wrapper `strategy-a-wrapper-3` (SHA-256 of the four wrapper files `7273a210…8147`), complete run, 267 s, in
+the development container (Python 3.13.18, the strategy process in an empty network namespace, libraries from
+the handoff's own lock). The run before it, of `strategy-a-wrapper-2` (`6e27ac2c…2132`), gave the same result
+in two places: this container, and as the server's engine user in the container rehearsal of the server
+(Python 3.13.14, the whole command without a network). Wrapper 3 has not been run in that rehearsal. What
+wrapper 3 adds: R6's bounded memory, R9, the refusal of a second ladder listing for one event, and the frozen
+contract check reported on request.
 
 Synthetic scenario of the handoff: two adjacent made-up markets, 1,796 seconds, fed one second at a time.
 
@@ -151,6 +202,24 @@ changing the rule or knowing the future. The pilot's own safeguard (any stream s
 section 6) ends the run at that point, and the orders are inside the caps like any other. The simulated
 fill ledgers of those two markets are reported as not comparable rather than compared loosely.
 
+### The day boundary (R9)
+
+The handoff's scenario lies inside one day. A synthetic record across the midnight of 2026-11-30 was built
+from it (10,837 messages, 5,230 after midnight; made-up numbers) with four markets, one of them old enough
+to be left behind. The frozen passes were run as research ran them, a day at a time with the frozen `save`
+and `resume` between (the one place the parity process calls the frozen pickle: on a scratch file it wrote
+itself a moment before, with no network). The chain was run straight through.
+
+| Check | Result |
+|---|---|
+| Kalshi rows | 1,832 of 1,832 (932 after midnight), 166 columns each, **0 values differ** |
+| Venue seconds (Coinbase / Kraken / Bitstamp) | 1,967 / 1,967 / 1,965, 0 differ |
+| State after midnight: markets held, books, settlement averages, last-minute index values, contract check, market rows, connection counters | identical in all seven; `SYN15M-OLD-LEFT` left behind by both |
+| Negative control: the chain without its day boundary | **fails as it must** (still holds the old market; five state items differ) |
+
+What this does not show: a real day. The frozen loaders admit only the handoff's day label, so the chain
+cannot be compared with the frozen batch code on real days; the fixture runs the frozen passes directly.
+
 What parity does **not** show: that live inputs arrive as research assumed. The 20-second test above shows how
 much the ladder's delivery time can matter. Shadow mode has to measure the real delays.
 
@@ -168,7 +237,8 @@ much the ladder's delivery time can matter. Shadow mode has to measure the real 
 | Subscriptions | the collector's fixed texts (handoff, `live/feeds.py`, shipped as reference, never run here) | `sources.subscriptions`. The three venues: the collector's own texts less Coinbase's `ticker`, which the frozen pass ignores (compared by a private test that parses the collector's file as text). Kalshi: as its documentation gives them, one command per channel, only the channels the rule reads, with `use_yes_price` stated as `false` (today's default, announced to change). None has been sent to a host by this engine |
 | Lost messages | a break in Kalshi's numbering is only counted | feed unhealthy from the break until a book snapshot arrives on a later connection |
 | Restart | not a concept in research | a fault: the pilot ends for good, budgets never reset, the frozen ledger of an interrupted market is reported as unavailable |
-| Where the frozen code runs | the research machine | a separate process with no network and no credentials; on the server a sandboxed unit under another user. The engine checks what the process reports before using it |
+| Where the frozen code runs | the research machine | a separate process with no network and no credentials; on the server a sandboxed unit under another user. The engine checks what the process reports before using it. One process prices every market (`client.Core`): a second is priced once, in order, and each market reads its own row (`client.StrategyA(market, core=…)`). A second asked for out of order, or a process that stops, ends decisions for every market for good |
+| A run through midnight | one pass a day, state carried by the frozen `save` / `resume` | R9 (section 4). What the wrapper keeps is bounded: ladder candles 300 s, index 3,700 s, option trades 25 h, spot minutes 70 days, markets two days |
 | Receipt stamp | "the receipt time of a message on the recording machine (its monotonic clock plus a per-run offset)" (STRATEGY.md 3) | `pump.SteadyClock`, built the same way; each message is stamped by the thread that read it from its socket, and the wall clock is carried beside it. A wall clock that moves more than 250 ms away from the timeline makes the feed unhealthy |
 | What a second sees | "a message stamped exactly T is included; one stamped a nanosecond later is not" | `pump.Pump` decides T only after the timeline has passed T by 10 ms and every message stamped at or before T has been handed over, in stamp order across all sources. A message handed over later than that is moved to just after T, counted, and its delay kept (`late_handoffs`): research, reading the record afterwards, would have used it a second earlier. This cannot be removed, only measured |
 | A second the process missed | every second has a row | every second is still decided, in order, so the rolling windows are whole; the 300 ms safeguard blocks what was decided late |
@@ -198,5 +268,5 @@ trade and index messages are the documented ones.
 |---|---|
 | Replay / parity | none (offline) |
 | Pilot rehearsal (mock exchange) | none (offline) |
-| BTC shadow | release acknowledgment; a persistent host; Kalshi read key; permission to use the index channel (`KALSHI_SUPPORT_QUESTION.md`); the options input (rights); 7 days of fresh spot minutes; socket adapters proven against the hosts; the command that runs shadow from market to market (not built: it needs the listing request, the hourly ladder's subscription and the options carrier settled first); then the single-use shadow authorization. (Done: limited owner approval, verified parity, the connection runner on scripted connections) |
+| BTC shadow | release acknowledgment; a persistent host; Kalshi read key; permission to use the index channel (`KALSHI_SUPPORT_QUESTION.md`); the options input (rights); spot history (section 4a: 7 unbroken days before S3 exists); socket adapters and the candle request proven against the hosts; the command that runs shadow from market to market (not built yet); then the single-use shadow authorization. (Done: limited owner approval, verified parity, the connection runner, the market roll and the hourly ladder's subscriptions on scripted connections, the spot-minute record) |
 | BTC pilot | all of the above, a separate real-money approval of the model, healthy shadow, Stage A and a reconciled Stage B, verified KXBTC15M fee terms, separate owner arm |

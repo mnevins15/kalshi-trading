@@ -2,11 +2,16 @@
 
 Enough for subscribe-and-read market data. No compression, no extensions, no automatic reconnection (the caller owns
 that, so that every new connection is numbered and the strategy sees it). TLS is always used except for a loopback
-address in tests. It never sends anything except the subscribe messages it is given and protocol replies.
+address in tests. It never sends anything except the texts it is given and protocol replies.
 
-A read gives up after `read_timeout` seconds without a byte. Kalshi sends a ping only after 10 seconds without a data
-message ("do not treat a missing Ping as a dead connection; treat the connection as idle only when neither messages
-nor Pings arrive"), so the wait must be well over 10 seconds or a quiet connection would be dropped for nothing.
+ONE THREAD OWNS A CONNECTION. Reading, sending and closing all belong to the thread that opened it; nothing here is
+safe to call from another thread (a TLS connection in particular must not be read and written at the same moment).
+A reader that also has commands to send therefore reads with a short `timeout` and sends between reads.
+
+A connection counts as dead after `read_timeout` seconds without a single byte. Kalshi sends a ping only after 10
+seconds without a data message ("do not treat a missing Ping as a dead connection; treat the connection as idle only
+when neither messages nor Pings arrive"), so the limit must be well over 10 seconds or a quiet connection would be
+dropped for nothing. A ping counts as being heard from.
 """
 from __future__ import annotations
 
@@ -15,9 +20,10 @@ import hashlib
 import os
 import socket
 import ssl
-import struct
+import time
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+MAX_FRAME = 64 * 1024 * 1024         # a length beyond this is not market data: the connection is not to be trusted
 
 
 class WsClosed(ConnectionError):
@@ -37,29 +43,35 @@ class WsRefused(WsClosed):
 class WsClient:
     def __init__(self, host: str, path: str = "/", *, port: int | None = None, headers: dict | None = None, timeout: float = 10.0, tls: bool | None = None, sock=None,
                  read_timeout: float | None = 30.0):
+        self.timeout, self.read_timeout = timeout, read_timeout
+        self.buf, self.at = bytearray(), 0                     # received bytes, and how far they have been used
+        self._parts, self._kind = [], None                     # a message that is still arriving in fragments
+        self.open = False
         if sock is not None:                                   # an already-connected socket (tests)
             self.sock = sock
-            self._handshake(host, path, headers)
-            if read_timeout is not None:
-                self.sock.settimeout(read_timeout)
-            return
-        loopback = host in ("127.0.0.1", "localhost")
-        tls = (not loopback) if tls is None else tls
-        if not tls and not loopback:
-            raise ValueError("plain connections are allowed only to a loopback address")
-        raw = socket.create_connection((host, port or (443 if tls else 80)), timeout=timeout)
-        self.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=host) if tls else raw
+        else:
+            loopback = host in ("127.0.0.1", "localhost")
+            tls = (not loopback) if tls is None else tls
+            if not tls and not loopback:
+                raise ValueError("plain connections are allowed only to a loopback address")
+            raw = socket.create_connection((host, port or (443 if tls else 80)), timeout=timeout)
+            self.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=host) if tls else raw
+        self.heard = time.monotonic()
         self._handshake(host, path, headers)                   # connecting and the opening request: `timeout`
-        if read_timeout is not None:
-            self.sock.settimeout(read_timeout)
+        self.heard = time.monotonic()
 
     def _handshake(self, host, path, headers) -> None:
         key = base64.b64encode(os.urandom(16)).decode()
         lines = [f"GET {path} HTTP/1.1", f"Host: {host}", "Upgrade: websocket", "Connection: Upgrade", f"Sec-WebSocket-Key: {key}", "Sec-WebSocket-Version: 13"]
         lines += [f"{k}: {v}" for k, v in (headers or {}).items()]
+        self.sock.settimeout(self.timeout)
         self.sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
-        self.buf = b""
-        head = self._until(b"\r\n\r\n").decode("latin-1")
+        end = time.monotonic() + self.timeout
+        while (cut := self.buf.find(b"\r\n\r\n")) < 0:
+            if len(self.buf) > 65536 or not self._fill(max(end - time.monotonic(), 0.001)):
+                self.sock.close()
+                raise WsRefused("no answer to the opening request")
+        head, self.buf = bytes(self.buf[:cut]).decode("latin-1"), self.buf[cut + 4:]
         status = head.split("\r\n")[0]
         accept = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
         if " 101 " not in status + " ":
@@ -70,48 +82,91 @@ class WsClient:
             raise WsClosed("handshake refused: the server's accept key is wrong")
         self.open = True
 
-    def _fill(self) -> None:
-        chunk = self.sock.recv(65536)
+    def _fill(self, wait: float | None) -> bool:
+        """Take what the socket has, waiting at most `wait` seconds. False when nothing came in that time."""
+        self.sock.settimeout(None if wait is None else max(wait, 0.001))
+        try:
+            chunk = self.sock.recv(65536)
+        except TimeoutError:
+            return False
+        except ssl.SSLWantReadError:                           # a TLS record that is not complete yet
+            return False
         if not chunk:
             self.open = False
             raise WsClosed("the connection ended")
         self.buf += chunk
+        self.heard = time.monotonic()
+        return True
 
-    def _until(self, mark: bytes) -> bytes:
-        while mark not in self.buf:
-            self._fill()
-        out, self.buf = self.buf.split(mark, 1)
-        return out
-
-    def _take(self, n: int) -> bytes:
-        while len(self.buf) < n:
-            self._fill()
-        out, self.buf = self.buf[:n], self.buf[n:]
-        return out
+    def _frame(self):
+        """One whole frame from what has been received, as (final, opcode, payload); None while it is incomplete.
+        Nothing is used up until the frame is whole, so a wait that runs out loses nothing."""
+        b, at = self.buf, self.at
+        have = len(b) - at
+        if have < 2:
+            return None
+        b0, b1 = b[at], b[at + 1]
+        n, pos = b1 & 0x7F, at + 2
+        if n == 126:
+            if have < 4:
+                return None
+            n, pos = int.from_bytes(b[at + 2:at + 4], "big"), at + 4
+        elif n == 127:
+            if have < 10:
+                return None
+            n, pos = int.from_bytes(b[at + 2:at + 10], "big"), at + 10
+        if n > MAX_FRAME:
+            raise WsClosed(f"a frame of {n} bytes was announced")
+        mask = None
+        if b1 & 0x80:
+            if len(b) < pos + 4:
+                return None
+            mask, pos = bytes(b[pos:pos + 4]), pos + 4
+        if len(b) < pos + n:
+            return None
+        data = bytes(b[pos:pos + n])
+        self.at = pos + n
+        if self.at == len(b):
+            self.buf, self.at = bytearray(), 0
+        elif self.at > 1 << 16:
+            del b[:self.at]
+            self.at = 0
+        if mask:
+            data = bytes(x ^ mask[i % 4] for i, x in enumerate(data))
+        return b0 & 0x80, b0 & 0x0F, data
 
     def _send(self, opcode: int, payload: bytes) -> None:
         mask = os.urandom(4)
         n = len(payload)
-        head = bytes([0x80 | opcode]) + (bytes([0x80 | n]) if n < 126 else bytes([0x80 | 126]) + struct.pack(">H", n) if n < 65536 else bytes([0x80 | 127]) + struct.pack(">Q", n))
+        head = bytes([0x80 | opcode]) + (bytes([0x80 | n]) if n < 126 else bytes([0x80 | 126]) + n.to_bytes(2, "big") if n < 65536 else bytes([0x80 | 127]) + n.to_bytes(8, "big"))
+        self.sock.settimeout(self.timeout)
         self.sock.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
 
     def send_text(self, text: str) -> None:
         self._send(0x1, text.encode())
 
-    def recv(self) -> str:
-        """The next complete text message. Answers pings; raises WsClosed on a close frame or a dead socket."""
-        parts, kind = [], None
+    def recv(self, timeout: float | None = None) -> str | None:
+        """The next complete text message. With `timeout` (seconds): None when none became complete in that time, and
+        whatever part of one has arrived is kept for the next call. Answers pings. Raises WsClosed on a close frame, an
+        ended connection, or `read_timeout` seconds without a single byte."""
+        end = None if timeout is None else time.monotonic() + timeout
         while True:
-            b0, b1 = self._take(2)
-            fin, opcode, n = b0 & 0x80, b0 & 0x0F, b1 & 0x7F
-            if n == 126:
-                n = struct.unpack(">H", self._take(2))[0]
-            elif n == 127:
-                n = struct.unpack(">Q", self._take(8))[0]
-            mask = self._take(4) if b1 & 0x80 else None
-            data = self._take(n)
-            if mask:
-                data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+            frame = self._frame()
+            if frame is None:
+                now = time.monotonic()
+                wait = None
+                if self.read_timeout is not None:
+                    wait = self.heard + self.read_timeout - now
+                    if wait <= 0:
+                        self.open = False
+                        raise WsClosed(f"nothing received for {self.read_timeout:g} s")
+                if end is not None:
+                    if end - now <= 0:
+                        return None
+                    wait = end - now if wait is None else min(wait, end - now)
+                self._fill(wait)
+                continue
+            fin, opcode, data = frame
             if opcode == 0x9:
                 self._send(0xA, data)
             elif opcode == 0x8:
@@ -122,19 +177,13 @@ class WsClient:
                     pass
                 raise WsClosed("closed by the server")
             elif opcode in (0x1, 0x2, 0x0):
-                kind = opcode if opcode else kind
-                parts.append(data)
+                self._kind = opcode if opcode else self._kind
+                self._parts.append(data)
                 if fin:
+                    parts, kind = self._parts, self._kind
+                    self._parts, self._kind = [], None
                     if kind == 0x1:
-                        return b"".join(parts).decode()
-                    parts, kind = [], None          # binary messages are not expected: dropped
-
-    def abort(self) -> None:
-        """For another thread: end a `recv` that is waiting. The reading thread then sees the connection end."""
-        try:
-            self.sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
+                        return b"".join(parts).decode()        # binary messages are not expected: dropped
 
     def close(self) -> None:
         if self.open:

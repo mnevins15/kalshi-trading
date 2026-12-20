@@ -1,4 +1,5 @@
 """R8, the feed-hole fixture: the live chain across a hole in the record, against the frozen batch code.
+R9, the day boundary: the live chain across a midnight, against the frozen passes carried from one day to the next.
 
 RUNS ONLY IN THE ISOLATED STRATEGY ENVIRONMENT (`parity.py` calls `run`). Everything here is SYNTHETIC: the handoff's
 made-up scenario played twice, two hours apart, with made-up minutes, option trades and index values in between. It
@@ -33,6 +34,13 @@ What is checked
   3. A negative control: one of the records again, with the hole measured the way this wrapper first measured it
      (from the second after the stream's last message, for Kalshi's rows too). That run MUST fail; if it passes, the
      records above have stopped testing anything and the whole check fails.
+
+  4. The day boundary (`day_check`, R9). The handoff's scenario moved so that its first market closes at midnight,
+     with two long-closed made-up markets in its first listing. Research's way: one frozen pass for each day, the
+     state carried by the frozen `save` and `resume`. The chain's way: one second at a time through midnight. Every
+     row of the Kalshi pass and of the three venues' passes must be identical, and so must the state left behind:
+     which markets, books and settlement averages are still held, the frozen contract check and the market rows.
+     Its negative control is the chain run without its day boundary, which must leave a different state.
 """
 from __future__ import annotations
 
@@ -41,6 +49,7 @@ import math
 import random
 import re
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 SECOND = 1_000_000_000
 SHIFT_S = 7200                              # the second epoch: a whole number of hours later, so that quarter hours and the hourly ladder line up
@@ -147,27 +156,29 @@ def clock_check(ctx, *, sequences: int = 60, messages: int = 40, seed: int = 202
 
 
 # ------------------------------------------------------------------------------------------------- 2. records with a hole
-def _iso_later(stamp: str) -> str:
-    t = datetime.fromisoformat(stamp.replace("Z", "+00:00")) + timedelta(seconds=SHIFT_S)
+def _iso_later(stamp: str, shift_s: int = SHIFT_S) -> str:
+    t = datetime.fromisoformat(stamp.replace("Z", "+00:00")) + timedelta(seconds=shift_s)
     return t.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _later_ws(raw: str) -> str:
-    """One synthetic Kalshi stream message two hours later: its stamps moved, its market renamed, nothing else touched."""
+def _later_ws(raw: str, shift_s: int = SHIFT_S, rename: dict | None = None) -> str:
+    """One synthetic Kalshi stream message `shift_s` later (two hours, for the second epoch): its stamps moved, its
+    market renamed, nothing else touched."""
     kind = json.loads(raw)["type"]
-    for old, new in RENAME.items():
+    for old, new in (RENAME if rename is None else rename).items():
         raw = raw.replace(old, new)
-    raw, n = _STAMP.subn(lambda m: str(int(m.group(1)) + SHIFT_S * 1000), raw)
+    raw, n = _STAMP.subn(lambda m: str(int(m.group(1)) + shift_s * 1000), raw)
     if n != _STAMPS_IN[kind]:
         raise RuntimeError(f"a {kind} message carried {n} stamps, not {_STAMPS_IN[kind]}")
     return raw
 
 
-def _later_listing(raw: str, extra: list | None = None) -> str:
+def _later_listing(raw: str, extra: list | None = None, shift_s: int = SHIFT_S, rename: dict | None = None) -> str:
+    rename = RENAME if rename is None else rename
     d = json.loads(raw)
     for m in d["markets"]:
-        m["ticker"], m["event_ticker"] = RENAME[m["ticker"]], RENAME[m["event_ticker"]]
-        m["open_time"], m["close_time"] = _iso_later(m["open_time"]), _iso_later(m["close_time"])
+        m["ticker"], m["event_ticker"] = rename.get(m["ticker"], m["ticker"]), rename.get(m["event_ticker"], m["event_ticker"])
+        m["open_time"], m["close_time"] = _iso_later(m["open_time"], shift_s), _iso_later(m["close_time"], shift_s)
     d["markets"] = list(extra or []) + d["markets"]
     return j(d)
 
@@ -442,6 +453,186 @@ def negative_control(ctx, inp: dict, parity, cache: dict, key: str = "just_over_
     return {"record": r["name"], "changed": "the hole measured from the second after the stream's last message, for Kalshi's rows too", "must": "FAIL", "did": r["result"],
             "problems_it_raised": r["problems"], "unexplained_values": r["unexplained"]["values"], "earliest": r["unexplained"]["earliest"],
             "result": "PASS" if r["result"] == "FAIL" else "FAIL"}
+
+
+# ------------------------------------------------------------------------------------------------- 4. the day boundary (R9)
+DAY_SHIFT_S = 47_700                        # 13 h 15 min: the scenario's first market then closes at 2026-11-30T00:00:00Z
+VENUES3 = ("coinbase", "kraken", "bitstamp")
+
+
+class _Rows:
+    """Stands where a frozen pass keeps its rows: keeps every row whole."""
+
+    def __init__(self):
+        self.rows, self.n = [], 0
+
+    def add(self, row):
+        self.rows.append(dict(row))
+        self.n += 1
+
+
+def _alike(a, b) -> bool:
+    """Identical, with a missing number equal to a missing number."""
+    if isinstance(a, float) and isinstance(b, float) and a != a and b != b:
+        return True
+    return type(a) is type(b) and a == b
+
+
+def _book_state(b) -> dict:
+    return {name: getattr(b, name) for name in b.__slots__}
+
+
+def _pass_state(p) -> dict:
+    """What a Kalshi pass still holds, in a form two passes can be compared by. Not the second it stopped at: the
+    batch pass stops with its stream's last message, the chain goes on with the clock."""
+    return {"markets": {t: {name: getattr(m, name) for name in m.__slots__} for t, m in p.markets.items()},
+            "books": {t: _book_state(b) for t, b in p.books.items()}, "settle": dict(p.settle), "fin60": dict(p.fin60),
+            "contract": p.contract_check(), "market_rows": p.market_rows(),
+            "connection_index_and_totals": (p.conn, dict(p.seq), p.idx, p.idx_ms, p.idx_t, p.acc_close, p.acc_n, str(p.acc_sum), p.c_idx_n, p.c_idx_r2, p.c_reconnect)}
+
+
+def day_record(inp: dict) -> dict:
+    """The handoff's made-up scenario 13 h 15 min later, so that its first market closes at midnight, with two made-up
+    markets that closed long before in its first listing: one exactly two days before that midnight (research's carry
+    keeps it) and one a quarter of an hour earlier (research's carry leaves it behind)."""
+    t0_s = int(inp["t0_ns"]) // SECOND + DAY_SHIFT_S
+    midnight = (t0_s // 86_400 + 1) * 86_400
+    iso = lambda s: datetime.fromtimestamp(s, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")                      # noqa: E731
+    old = [{"ticker": name, "event_ticker": name, "open_time": iso(close - 900), "close_time": iso(close), "status": "finalized",
+            "floor_strike": 50000.0, "result": "yes", "expiration_value": "50010.00"}
+           for name, close in (("SYN15M-OLD-KEPT", midnight - 2 * 86_400), ("SYN15M-OLD-LEFT", midnight - 2 * 86_400 - 900))]
+    out = {"t0_ns": t0_s * SECOND, "midnight_s": midnight, "old": [m["ticker"] for m in old]}
+    out["kalshi_ws"] = [[at, conn, _later_ws(raw, DAY_SHIFT_S, {})] for at, conn, raw in inp["kalshi_ws"]]
+    out["kalshi_rest"] = [[at, conn, _later_listing(raw, old if n == 0 else None, DAY_SHIFT_S, {})] for n, (at, conn, raw) in enumerate(inp["kalshi_rest"])]
+    for name in VENUES3:
+        out[name] = [list(r) for r in inp[name]]
+    return out
+
+
+def _plant(p, midnight: int) -> None:
+    """Made-up settlement averages of long ago, in a pass before it runs: one the carry keeps, one it leaves."""
+    for boundary in (midnight - 2 * 86_400, midnight - 2 * 86_400 - 900):
+        p.settle[boundary] = ("50000.125", 60, (boundary - 1) * SECOND)
+        p.fin60[boundary] = ("50000.13", boundary * SECOND)
+
+
+def _day_run(ctx, rec: dict, parity, *, boundary: bool = True):
+    """The chain through the record's midnight. Its frozen Kalshi pass keeps its rows whole for the comparison."""
+    from chain import LiveChain
+    ch = LiveChain(ctx, label="day check")
+    ch.kalshi.rows = _Rows()
+    _plant(ch.kalshi, rec["midnight_s"])
+    if not boundary:
+        ch._new_day = lambda t: None
+    ev = parity.streams(rec)
+    venue_rows = {name: {} for name in VENUES3}
+    i = 0
+    for t in range(-(-ev[0][0] // SECOND), ev[-1][0] // SECOND + 1):
+        while i < len(ev) and ev[i][0] <= t * SECOND:
+            ns, _, _, kind, conn, raw = ev[i]
+            if kind == "kalshi":
+                ch.on_kalshi(ns, ns, conn, raw)
+            elif kind == "kalshi_rest":
+                ch.on_kalshi(ns, ns, conn, raw, rest=True)
+            else:
+                ch.on_venue(kind, ns, ns, conn, raw)
+            i += 1
+        ch.tick(t)
+        for name in VENUES3:
+            venue_rows[name][t] = ch.vrows[name].get(t)
+    return ch, ev, venue_rows
+
+
+def day_check(ctx, inp: dict, parity) -> dict:
+    tb = ctx.tb
+    rec = day_record(inp)
+    midnight = rec["midnight_s"]
+    cut = midnight * SECOND
+    days = [datetime.fromtimestamp(s, tz=timezone.utc).strftime("%Y-%m-%d") for s in (midnight - 1, midnight)]
+    scratch = Path(ctx.scratch("day_check"))
+    ev = parity.streams(rec)
+    out = {"what": "the chain across a midnight against the frozen passes carried from one day to the next (frozen save / resume), on a SYNTHETIC record; says nothing about any market",
+           "midnight": days[1] + "T00:00:00Z", "messages": len(ev), "messages_after_midnight": sum(e[0] >= cut for e in ev)}
+    problems = []
+    # ---- research's way: a pass for each day
+    kalshi = [(0 if kind == "kalshi" else 1, ns, ns, conn, 1, raw) for ns, _, _, kind, conn, raw in ev if kind in ("kalshi", "kalshi_rest")]
+    p1 = tb.KalshiPass(days[0])
+    p1.rows, p1.tape = _Rows(), _Rows()
+    _plant(p1, midnight)
+    p1.run(iter(e for e in kalshi if e[1] < cut))
+    held_before = sorted(p1.markets)
+    p1.save(scratch / "kalshi.pkl")
+    p2 = tb.KalshiPass.resume(scratch / "kalshi.pkl", days[1])
+    p2.rows, p2.tape = _Rows(), _Rows()
+    p2.run(iter(e for e in kalshi if e[1] >= cut))
+    want = {(r["ticker"], r["t_ns"]): r for r in p1.rows.rows + p2.rows.rows}
+    venue_want = {}
+    for name in VENUES3:
+        mine = [(ns, ns, conn, 1, raw) for ns, _, _, kind, conn, raw in ev if kind == name]
+        v1 = tb.VenuePass(name, days[0])
+        v1.rows = _Rows()
+        v1.run(iter(e for e in mine if e[0] < cut))
+        v1.save(scratch / f"{name}.pkl")
+        v2 = tb.VenuePass.resume(scratch / f"{name}.pkl", name, days[1])
+        v2.rows = _Rows()
+        v2.run(iter(e for e in mine if e[0] >= cut))
+        venue_want[name] = {r["t_ns"] // SECOND: (r.get("ready"), r.get("age_book_ms"), r.get("bid_px"), r.get("ask_px"), r["c_vol"], r["c_vol_buy"]) for r in v1.rows.rows + v2.rows.rows}
+    # ---- the chain's way
+    ch, _, venue_got = _day_run(ctx, rec, parity)
+    got = {(r["ticker"], r["t_ns"]): r for r in ch.kalshi.rows.rows}
+    differ = []
+    for key, row in want.items():
+        mine = got.get(key)
+        if mine is None:
+            differ.append((key[1], key[0], "(the whole row)", "a row", None))
+            continue
+        for name in sorted(set(row) | set(mine)):
+            if not _alike(row.get(name), mine.get(name)):
+                differ.append((key[1], key[0], name, row.get(name), mine.get(name)))
+    differ.sort(key=lambda d: (d[0], d[1], d[2]))
+    last = max(k[1] for k in want)
+    only = [k for k in got if k not in want]
+    out["kalshi"] = {"rows_from_the_frozen_two_day_carry": len(want), "rows_from_the_chain": len(got), "rows_after_midnight": sum(k[1] >= cut for k in want),
+                     "columns_in_a_row": len(next(iter(want.values()))), "values_that_differ": len(differ),
+                     "earliest": None if not differ else {"t_ns": differ[0][0], "ticker": differ[0][1], "column": differ[0][2], "research": differ[0][3], "chain": differ[0][4]},
+                     "rows_only_in_the_chain": len(only), "of_those_after_the_frozen_record_ends": sum(k[1] > last for k in only)}
+    if differ:
+        problems.append(f"{len(differ)} value(s) of the Kalshi rows differ")
+    if any(k[1] <= last for k in only) or len({k[1] for k in only}) > 2:
+        problems.append("the chain wrote Kalshi rows the frozen passes did not, beyond the record's pending last seconds")
+    if not any(k[1] >= cut for k in want):
+        problems.append("the record has no rows after midnight: the check tests nothing")
+    out["venues"] = {}
+    for name in VENUES3:
+        bad = sorted(s for s, row in venue_want[name].items() if not all(_alike(a, b) for a, b in zip(row, venue_got[name].get(s) or (object(),) * 6)))
+        out["venues"][name] = {"seconds_from_the_frozen_two_day_carry": len(venue_want[name]), "seconds_after_midnight": sum(s >= midnight for s in venue_want[name]),
+                               "seconds_that_differ": len(bad), "earliest": bad[0] if bad else None}
+        if bad:
+            problems.append(f"{name}: {len(bad)} second(s) differ")
+    # ---- the state left behind
+    a, b = _pass_state(p2), _pass_state(ch.kalshi)
+    same = {name: a[name] == b[name] for name in a}
+    out["state"] = {"markets_held_before_midnight": held_before, "markets_held_by_research_afterwards": sorted(p2.markets), "markets_held_by_the_chain_afterwards": sorted(ch.kalshi.markets),
+                    "left_behind": sorted(set(held_before) - set(p2.markets)), "settlement_averages_kept": sorted(p2.settle), "identical": same,
+                    "day_boundaries_the_chain_applied": ch.counts["day_boundaries"],
+                    "second_each_pass_stopped_at": {"research": p2.T // SECOND, "chain": ch.kalshi.T // SECOND, "note": "not compared: the batch pass stops with its stream's last message"}}
+    if not all(same.values()):
+        problems.append("the state left behind differs: " + ", ".join(name for name, ok in same.items() if not ok))
+    if rec["old"][1] in p2.markets or rec["old"][0] not in p2.markets or (midnight - 2 * 86_400 - 900) in p2.settle or (midnight - 2 * 86_400) not in p2.settle:
+        problems.append("the frozen carry did not keep and leave what this record was built to show")
+    if ch.counts["day_boundaries"] != 1:
+        problems.append(f"the chain applied {ch.counts['day_boundaries']} day boundaries, not one")
+    # ---- negative control: without the day boundary the state must differ
+    ch0, _, _ = _day_run(ctx, rec, parity, boundary=False)
+    b0 = _pass_state(ch0.kalshi)
+    differs = [name for name in a if a[name] != b0[name]]
+    out["negative_control"] = {"changed": "the chain run without its day boundary", "must": "FAIL", "did": "FAIL" if differs else "PASS", "state_that_differs": differs,
+                               "markets_still_held": sorted(set(ch0.kalshi.markets) - set(p2.markets))}
+    if not differs:
+        problems.append("the negative control passed: the check tests nothing")
+    out["problems"] = problems
+    out["result"] = "PASS" if not problems else "FAIL"
+    return out
 
 
 def run(ctx, inp: dict, parity, *, quick: bool = False) -> dict:

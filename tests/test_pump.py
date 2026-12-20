@@ -267,28 +267,25 @@ def test_a_source_that_ended_or_a_stepped_clock_makes_the_feed_unhealthy():
 
 # ------------------------------------------------------------------------------------------ a reader, step by step
 class FakeWs:
-    """A scripted connection: strings are messages, callables run between them, an exception is raised."""
+    """A scripted connection: strings are messages, a callable is a quiet moment in which it runs (the read then comes
+    back empty, as a read with a timeout does), an exception is raised. When the script is used up the connection ends."""
 
     def __init__(self, *script):
-        self.script, self.aborted, self.closed, self.sent = list(script), False, False, []
+        self.script, self.closed, self.sent = list(script), False, []
 
     def send_text(self, text):
         self.sent.append(text)
 
-    def recv(self):
-        while True:
-            if self.aborted or not self.script:
-                raise WsClosed("the connection ended")
-            x = self.script.pop(0)
-            if isinstance(x, BaseException):
-                raise x
-            if callable(x):
-                x()
-                continue
-            return x
-
-    def abort(self):
-        self.aborted = True
+    def recv(self, timeout=None):
+        if not self.script:
+            raise WsClosed("the connection ended")
+        x = self.script.pop(0)
+        if isinstance(x, BaseException):
+            raise x
+        if callable(x):
+            x()
+            return None
+        return x
 
     def close(self):
         self.closed = True
@@ -388,9 +385,34 @@ def test_drop_ends_only_the_connection_it_names():
     r, inbox, _, _ = reader([ws])
     box["r"] = r
     r._loop()
-    assert box == {"r": r, "wrong": False, "right": True} and ws.aborted
+    assert box == {"r": r, "wrong": False, "right": True} and ws.closed and ws.script == ["never read"]
     assert said(inbox) == [("connected", 1, None), ("raw", 1, "a"), ("closed", 1, "numbering broke")]
     assert r.drop(1, "again") is False                           # nothing is connected any more
+
+
+def test_a_reader_sends_what_it_is_asked_to_on_the_connection_named_and_nothing_on_another():
+    """Only the reader's own thread touches its connection: a command is queued and sent between two reads."""
+    box = {}
+    first = FakeWs("a", lambda: box.update(now=box["r"].send(1, "to the first"), wrong=box["r"].send(2, "to no connection yet")), "b",
+                   lambda: box.update(late=box["r"].send(1, "queued, then the connection ends"), drop=box["r"].drop(1, "ended by the pump")))
+    second = FakeWs("c")
+    r, inbox, _, _ = reader([first, second])
+    box["r"] = r
+    assert r.send(1, "before any connection") is False
+    r._loop()
+    assert box["now"] is True and box["wrong"] is False and box["late"] is True
+    assert first.sent == ["to the first"] and second.sent == []                  # the late one died with its connection
+    assert said(inbox) == [("connected", 1, None), ("raw", 1, "a"), ("sent", 1, "to the first"), ("raw", 1, "b"), ("closed", 1, "ended by the pump"),
+                           ("connected", 2, None), ("raw", 2, "c"), ("closed", 2, "WsClosed: the connection ended")]
+    assert r.send(2, "after the end") is False
+
+
+def test_a_connection_says_what_its_opening_subscription_named():
+    ws = FakeWs("a")
+    ws.subscribed = ("T-1", "T-2")
+    r, inbox, _, _ = reader([ws])
+    r._loop()
+    assert said(inbox)[0] == ("connected", 1, ("T-1", "T-2"))
 
 
 def test_a_poller_keeps_its_interval_backs_off_on_failures_and_stops_on_a_rate_limit_or_a_refusal():
@@ -545,30 +567,76 @@ def test_the_opener_reads_the_acknowledgment_from_the_file_at_every_attempt_and_
     control.close()
 
 
-def test_a_read_may_wait_longer_than_the_exchange_keeps_quiet():
+def test_a_connection_is_dead_only_after_long_silence_and_a_ping_counts_as_being_heard():
     """Kalshi pings only after 10 s without data, so a read that gave up at 10 s would drop a quiet connection."""
-    for kw, expect in (({}, 30.0), ({"read_timeout": 45.0}, 45.0), ({"read_timeout": None}, 5.0)):
-        a, b = socket.socketpair()
-        a.settimeout(5)
-        t = threading.Thread(target=_serve, args=(b, []), daemon=True)
-        t.start()
-        ws = WsClient("example.invalid", "/x", sock=a, **kw)
-        t.join(5)
-        assert a.gettimeout() == expect
-        ws.close()
-        b.close()
+    a, b = socket.socketpair()
+    t = threading.Thread(target=_serve, args=(b, []), daemon=True)
+    t.start()
+    assert WsClient("example.invalid", "/x", sock=a).read_timeout == 30.0          # the default: three ping intervals
+    t.join(5)
+    b.close()
+    a, b = socket.socketpair()
+    hold, pongs = threading.Event(), []
+
+    def quiet_then_ping(frame, sock):
+        time.sleep(0.25)
+        frame(0x9, b"heartbeat")
+        pongs.append(_client_frame(sock))
+        hold.wait(5)
+    threading.Thread(target=_serve, args=(b, [quiet_then_ping]), daemon=True).start()
+    ws = WsClient("example.invalid", "/x", sock=a, read_timeout=0.4)
+    began = time.monotonic()
+    assert ws.recv(0.1) is None                                  # nothing yet: a short read comes back empty, the connection lives
+    assert ws.recv(0.3) is None and pongs == [b"heartbeat"]      # the ping was answered and is no message
+    with pytest.raises(WsClosed, match="nothing received for 0.4 s"):
+        ws.recv()
+    assert 0.6 < time.monotonic() - began < 2.0                  # 0.25 s to the ping, then 0.4 s of silence: not 0.4 s from the start
+    hold.set()
+    ws.close()
+    b.close()
 
 
-def test_a_bad_subscription_opens_no_connection(tmp_path, monkeypatch):
+def test_a_read_that_runs_out_of_time_loses_no_part_of_a_message():
+    a, b = socket.socketpair()
+    go = threading.Event()
+
+    def in_pieces(frame, sock):
+        whole = bytes([0x81, 11]) + b'{"n":"one"}'
+        sock.sendall(whole[:5])                                  # the head and three bytes of the message ...
+        go.wait(5)
+        sock.sendall(whole[5:])                                  # ... and the rest
+        sock.sendall(bytes([0x01, 4]) + b'{"n"')                 # a message in two fragments, with a ping between them
+        go.clear()
+        go.wait(5)
+        frame(0x9, b"")
+        sock.sendall(bytes([0x80, 7]) + b':"two"}')
+    threading.Thread(target=_serve, args=(b, [in_pieces]), daemon=True).start()
+    ws = WsClient("example.invalid", "/x", sock=a)
+    assert ws.recv(0.1) is None
+    go.set()
+    assert ws.recv(2) == '{"n":"one"}'
+    assert ws.recv(0.1) is None
+    go.set()
+    assert ws.recv(2) == '{"n":"two"}'
+    ws.close()
+    b.close()
+
+
+def test_a_connection_opens_with_the_index_alone_until_a_market_is_known(tmp_path, monkeypatch):
     monkeypatch.delenv("KT_OFFLINE")
     control = released(tmp_path)
-    never = lambda *a, **k: pytest.fail("a connection was opened")       # noqa: E731
-    with pytest.raises(ValueError, match="at least one market ticker"):
-        live.open_source("kalshi", control, tickers=[], connect=never)
-    r = pump.Reader("kalshi", 0, queue.Queue(), Hand(), live.opener("kalshi", control.path, connect=never),
-                    wait=lambda s: pytest.fail("it waited to try again"))
-    r.run()
-    assert said(r.inbox) == [("gave_up", 0, "the source's thread failed (ValueError)")]
+    made = []
+
+    def connect(host, path, headers=None):
+        made.append(FakeWs())
+        return made[-1]
+    ws = live.open_source("kalshi", control, tickers=[], connect=connect)
+    assert [json.loads(t)["params"]["channels"] for t in ws.sent] == [["cfbenchmarks_value"]] and ws.subscribed == ()
+    ws = live.open_source("kalshi", control, tickers=["KXBTC15M-X"], connect=connect)
+    assert [json.loads(t)["params"]["channels"] for t in ws.sent] == [["cfbenchmarks_value"], ["orderbook_delta"], ["trade"]]
+    assert ws.subscribed == ("KXBTC15M-X",)
+    ws = live.open_source("kalshi_hourly", control, tickers=None, connect=connect)
+    assert ws.sent == [] and ws.subscribed == ()                 # the ladder's connection may open with nothing to ask for
     control.close()
 
 
@@ -613,41 +681,22 @@ def test_the_index_has_its_own_silence_clock():
     assert hub.status((T0 + 7) * 1000 + 200).ok
 
 
-def test_abort_wakes_a_read_that_is_waiting():
-    a, b = socket.socketpair()
-    hold = threading.Event()
-    threading.Thread(target=_serve, args=(b, [lambda frame, sock: hold.wait(10)]), daemon=True).start()
-    ws = WsClient("example.invalid", "/x", sock=a)
-    seen = []
-
-    def read():
-        try:
-            ws.recv()
-        except WsClosed as e:
-            seen.append(str(e))
-    t = threading.Thread(target=read, daemon=True)
-    t.start()
-    time.sleep(0.05)
-    ws.abort()
-    t.join(5)
-    hold.set()
-    assert not t.is_alive() and seen == ["the connection ended"]
-    ws.close()
-
-
 # ------------------------------------------------------------------------------------------ inputs built from the streams
 def test_minutes_and_ladder_quotes_are_handed_over_at_the_second_they_are_complete():
     p, run, clock = rig("kalshi", "coinbase")
     minute = T0 // 60 * 60 + 60                                  # the first whole minute after T0
     builder, quotes = live.MinuteBuilder(), live.HourlyQuotes()
-    p.routes["coinbase"] = ("coinbase", lambda raw, stamp, conn: builder.on_raw(raw, stamp))
+    p.routes["coinbase"] = ("coinbase", builder.on_raw)
     p.add_reader("kalshi_hourly", None, handler=pump.LadderFeed(p, "kalshi_hourly", quotes))
     events = {"H11-T100": "H11", "H11-T200": "H11", "H12-T100": "H12"}
     p.before_tick += [pump.minutes_from(run.hub, builder), pump.ladder_from(run.hub, quotes, events.get)]
     iso = lambda s: datetime.fromtimestamp(s, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000000Z")      # noqa: E731
-    put(p, "coinbase", (minute + 5) * NS, "connected")
-    for s, px in ((5, "50000.5"), (30, "50010.0"), (59, "50004.25"), (61, "50007.0")):
-        put(p, "coinbase", (minute + s) * NS + MS, payload=json.dumps({"type": "match", "price": px, "time": iso(minute + s)}))
+    put(p, "coinbase", (minute - 20) * NS, "connected")
+    # the trade before the subscription anchors the run of trade numbers; a minute is handed over only if none is missing
+    put(p, "coinbase", (minute - 20) * NS + MS, payload=json.dumps({"type": "last_match", "trade_id": 40, "price": "49999.0", "time": iso(minute - 25)}))
+    for number, (s, px) in enumerate(((5, "50000.5"), (30, "50010.0"), (59, "50004.25"), (61, "50007.0")), start=41):
+        put(p, "coinbase", (minute + s) * NS + MS, payload=json.dumps({"type": "match", "trade_id": number, "price": px, "time": iso(minute + s)}))
+    put(p, "coinbase", (minute + 119) * NS, payload='{"type":"heartbeat"}')                 # still being heard when the second minute ends
     put(p, "kalshi_hourly", (minute + 1) * NS, "connected")
     for n, (ticker, yes, no) in enumerate((("H11-T100", "0.6000", "0.3500"), ("H11-T200", "0.3000", "0.6500"), ("H12-T100", "0.5500", "0.4000"),
                                            ("OTHER-T1", "0.5000", "0.4500")), start=1):
