@@ -210,6 +210,9 @@ run holds the exchange client through a facade that passes reads on and refuses 
   written on the way out.
 - Exit 0 is a clean end, 2 a refusal, 3 a fault of the run. The server's unit never retries a
   refusal and restarts after a fault, where the rule above decides.
+- It prints one line when the run begins and one every ten minutes (counts, the markets running,
+  whether the feed is healthy, sources that ended), and a summary when it ends. On the server these
+  are the journal (`journalctl -u kt-shadow`); the detail is always in `shadow/status.json`.
 
 On disk, under the state folder: `shadow/status.json` (rewritten each minute),
 `shadow/<run id>.markets.jsonl` (one line per market, written when the market's result is known or

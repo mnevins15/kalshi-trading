@@ -306,7 +306,8 @@ your approval recorded here, and `parity` ending in `PASS`).
 
    `kt shadow status` shows the run, the last status the process wrote (rewritten every minute: which
    connections are up, which stream is silent, error replies, numbering breaks) and how much of the
-   spot-minute record is on hand. `sudo kt-server-check` shows whether the process is running.
+   spot-minute record is on hand. The journal has one line from the moment the run begins and one every
+   ten minutes after that. `sudo kt-server-check` shows whether the process is running.
 
 **Stopping it.** `sudo systemctl stop kt-shadow.service` stops the process and leaves the run on record: a
 later `sudo systemctl start kt-shadow.service` is a restart, which goes on only if the preview said

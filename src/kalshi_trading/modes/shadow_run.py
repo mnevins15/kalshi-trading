@@ -24,15 +24,25 @@ from .. import ledger as L
 from . import series, shadow
 
 WATCH_EVERY_S = 5                           # the STOP switch and the run's record are looked at this often; so is the watchdog fed
+LOG_EVERY_S = 600                           # one line for the journal this often; the detail is in shadow/status.json
 NOT_ARMED = "no shadow run is authorized on this ledger (none armed, or ended, or its window is over): `kt shadow preview`, then `kt shadow arm`"
 
 
+def _line(a, second: int) -> str:
+    """One line for the journal: that the run is alive, what it has counted and whether its feed is healthy."""
+    r, p = a.run.report(), a.pump.report()
+    return json.dumps(dict(shadow_run=r["run_id"], phase=r["phase"], at_s=second, counts=r["counts"], markets_running=r["markets_running"], feed=r["feed"],
+                           sources_ended=sorted(p["ended"]), reconnections=p["reconnections"], can_send_orders=False), sort_keys=True, default=str)
+
+
 def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: str, repo_root: str | None = None, notify=None,
-          halt: threading.Event | None = None, signals: bool = True, **fakes) -> dict:
+          halt: threading.Event | None = None, signals: bool = True, say=None, **fakes) -> dict:
     """Run the armed shadow run until it ends; returns its last status with `ended` saying why. Every refusal is
     raised (`shadow.ShadowBlocked`, `guards.NotReleased`) before anything connects. `connect_api()` gives the exchange
-    client (it is called only after every gate has passed); `notify` is given systemd's READY, WATCHDOG and STOPPING."""
+    client (it is called only after every gate has passed); `notify` is given systemd's READY, WATCHDOG and STOPPING;
+    `say` is given a line when the run begins and one every `LOG_EVERY_S` seconds (printed, for the journal)."""
     notify = notify or (lambda msg: None)
+    say = say or (lambda line: print(line, flush=True))
     halt = halt or threading.Event()
     extra = fakes.pop("on_ready", None)
     lock = open(os.path.join(state_dir, "shadow.lock"), "a+")
@@ -73,8 +83,12 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
             if not restart:
                 led.set_meta("shadow_started", led.now())
             led.journal("shadow_process_started", {"run_id": permit.run_id, "phase": permit.phase, "restart": restart})
+            say(json.dumps(dict(shadow_run=permit.run_id, phase=permit.phase, series=permit.series, began="after a restart" if restart else "now",
+                                until_ts=permit.end_ts, can_send_orders=False), sort_keys=True))
 
             def watch(second: int) -> None:                      # in the pump's thread, which is this one
+                if second % LOG_EVERY_S == 0:
+                    say(_line(a, second))
                 if second % WATCH_EVERY_S:
                     return
                 notify("WATCHDOG=1")

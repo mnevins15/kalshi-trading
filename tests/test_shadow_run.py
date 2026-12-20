@@ -79,9 +79,15 @@ def journal(state):
 # ------------------------------------------------------------------------------------------ the run
 def test_the_armed_run_begins_once_observes_read_only_and_stops_cleanly(tmp_path, monkeypatch):
     w, fw, state = armed(tmp_path, monkeypatch)
-    notes, calls = [], []
+    notes, calls, lines = [], [], []
+    monkeypatch.setattr(shadow_run, "LOG_EVERY_S", 1)
     st = go(w, fw, state, lambda a: a.run.counts["seconds"] >= 2 and a.run.counts["markets_begun"] == 1 and a.backfill.counts["minutes_stored"] > 0,
-            notes=notes, calls=calls)
+            notes=notes, calls=calls, say=lines.append)
+    said = [json.loads(x) for x in lines]                                         # what the journal shows: the beginning, then a line now and then
+    assert said[0] == {"shadow_run": st["run_id"], "phase": "observe", "series": "KXBTC15M", "began": "now", "until_ts": shadow.active(w.led).end_ts,
+                       "can_send_orders": False}
+    assert len(said) >= 3 and all(x["can_send_orders"] is False and x["shadow_run"] == st["run_id"] for x in said)
+    assert said[-1]["counts"]["seconds"] >= 2 and said[-1]["markets_running"] == [BTC] and said[-1]["sources_ended"] == []
     assert st["ended"] == "stopped" and st["restart"] is False and st["phase"] == "observe" and st["can_send_orders"] is False
     assert st["counts"]["markets_begun"] == 1 and st["markets_left_unreported"] == [BTC] and st["what_this_is"] == series.OBSERVE_NOTE
     assert calls == ["connect"] and notes[0] == "READY=1" and notes[-1] == "STOPPING=1" and set(notes[1:-1]) <= {"WATCHDOG=1"}
@@ -192,6 +198,7 @@ def test_the_engines_own_commands_work_beside_a_running_shadow_run_and_its_spot_
             live.append(cli._status(cfg))                                         # what the service's heartbeat does, while the run is going
         return bool(live)
     st = go(w, fw, state, minutes_on_disk)
+    assert json.loads(capsys.readouterr().out.splitlines()[0])["began"] == "now"   # the run's own line for the journal
     run_id, record = st["run_id"], os.path.join(state, "spot-minutes.db")
     assert live[0]["not_ledgers"] == ["spot-minutes.db"] and live[0]["unreadable"] == {} and sorted(live[0]["ledgers"]) == ["control.db", "shadow.db"]
 
