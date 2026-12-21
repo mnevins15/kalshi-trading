@@ -36,4 +36,7 @@ rehearse:           ## offline: the pilot path and the read-only series run with
 ladder-study:       ## offline, DEVELOPMENT ONLY: the hourly ladder 1 to 30 s late or stale, on the handoff's SYNTHETIC scenario (needs the imported handoff; about 3 minutes)
 	KT_OFFLINE=1 $(VENV)/bin/kt ladder sensitivity
 
-.PHONY: install install-live install-strategy parity verify rehearse ladder-study
+history-demo:       ## offline, DEVELOPMENT ONLY: the candle backfill on a made-up venue, then the frozen clock on its record (the clock part needs the imported handoff)
+	KT_OFFLINE=1 $(VENV)/bin/kt backfill demo
+
+.PHONY: install install-live install-strategy parity verify rehearse ladder-study history-demo

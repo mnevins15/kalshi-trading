@@ -210,7 +210,7 @@ def test_the_engines_own_commands_work_beside_a_running_shadow_run_and_its_spot_
         finally:
             db.close()
     before = minutes()
-    assert before[0] == ["absent", "minutes", "notes"] and before[1][0] > 0
+    assert before[0] == ["absent", "minutes", "notes", "revisions"] and before[1][0] > 0
     monkeypatch.setattr(L.Ledger, "now", lambda self: fw.clock())                 # the commands' own ledgers on the made-up January clock
 
     class A:

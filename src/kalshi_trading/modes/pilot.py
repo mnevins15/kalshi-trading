@@ -44,12 +44,16 @@ class PilotBlocked(Exception):
 
 
 def gates(control_ledger, artifacts_dir: str, *, feed_status=None, account_reconciled=False,
-          stage_b_passed=False, shadow_blockers: list | None = None) -> list[str]:
+          stage_b_passed=False, shadow_blockers: list | None = None, history_blockers: list | None = None) -> list[str]:
     """Every unmet precondition. Empty list is necessary but not sufficient: the owner arm is separate.
 
     `feed_status` and `shadow_blockers` are what the paper-phase shadow run's own record shows
     (`pilot_live.shadow_evidence`): with no such record every input keeps its blocker and shadow has no record of
-    healthy operation. The safety gate reads the record `kt safety-check` leaves for the code as it is on disk."""
+    healthy operation. The safety gate reads the record `kt safety-check` leaves for the code as it is on disk.
+    `history_blockers` is what the spot-minute record shows of the 63 whole days the frozen clock reads, and of the
+    one minute before them (`backfill.history_evidence`): the owner's instruction of 21 December 2026 is the full
+    63 days, so anything less blocks, and with no record at all the gate is not met. A PRELIMINARY ENGINEERING
+    SETTING, not part of Strategy A: the frozen clock itself gives a value from seven days on."""
     blockers = list(shadow.readiness(control_ledger, artifacts_dir, feed_status)["blockers"])
     if approved_pin(artifacts_dir) is not None and REAL_MONEY not in approval_scope(artifacts_dir):
         blockers.append("model: approved for infrastructure development, offline replay and paper trading only; "
@@ -57,6 +61,9 @@ def gates(control_ledger, artifacts_dir: str, *, feed_status=None, account_recon
     if shadow_blockers is None:
         blockers.append("shadow: no record of healthy shadow operation")
     blockers += [f"shadow: {why}" for why in shadow_blockers or ()]
+    if history_blockers is None:
+        blockers.append("spot history: no record of the 63 days of one-minute history the frozen clock reads")
+    blockers += [f"spot history: {why}" for why in history_blockers or ()]
     why = safety.blocker(control_ledger)
     if why:
         blockers.append(why)
@@ -97,7 +104,7 @@ def _check_market(api, pilot_ledger: L.Ledger, ticker: str, *, not_yet_open: boo
 def preview(api, control_ledger, pilot_ledger: L.Ledger, artifacts_dir: str, *, ticker: str, account: str,
             end_ts: int, market_count: int = 1, feed_status=None, account_reconciled=False,
             stage_b_passed=False, rehearsal: bool = False, model_pin=None, shadow_blockers: list | None = None,
-            extra: dict | None = None) -> dict:
+            history_blockers: list | None = None, extra: dict | None = None) -> dict:
     if market_count != 1:
         raise PilotBlocked("multi-market pilots are not enabled in this build")
     if rehearsal:
@@ -110,7 +117,7 @@ def preview(api, control_ledger, pilot_ledger: L.Ledger, artifacts_dir: str, *, 
     guards.assert_ticker_allowed(ticker)                       # protected-window markets are refused forever
     if not rehearsal:
         blockers = gates(control_ledger, artifacts_dir, feed_status=feed_status, account_reconciled=account_reconciled,
-                         stage_b_passed=stage_b_passed, shadow_blockers=shadow_blockers)
+                         stage_b_passed=stage_b_passed, shadow_blockers=shadow_blockers, history_blockers=history_blockers)
         if blockers:
             raise PilotBlocked("pilot blocked:\n  - " + "\n  - ".join(blockers))
     m = _check_market(api, pilot_ledger, ticker, not_yet_open=not rehearsal)
@@ -129,7 +136,8 @@ def preview(api, control_ledger, pilot_ledger: L.Ledger, artifacts_dir: str, *, 
 
 
 def arm(api, control_ledger, pilot_ledger: L.Ledger, artifacts_dir: str, *, run_id: str, approval: str, account: str,
-        feed_status=None, account_reconciled=False, stage_b_passed=False, shadow_blockers: list | None = None) -> tuple[WritePermit, dict]:
+        feed_status=None, account_reconciled=False, stage_b_passed=False, shadow_blockers: list | None = None,
+        history_blockers: list | None = None) -> tuple[WritePermit, dict]:
     """Consume the single-use authorization for exactly the previewed market. Every gate is checked again. Returns
     the write permit and the stored preview; the permit dies with the process (a restart never re-arms)."""
     row = pilot_ledger.db.execute("SELECT * FROM authorizations WHERE run_id=?", (run_id,)).fetchone()
@@ -143,7 +151,7 @@ def arm(api, control_ledger, pilot_ledger: L.Ledger, artifacts_dir: str, *, run_
             raise PilotBlocked("a rehearsal authorization can never arm a real exchange or a crypto market")
     else:
         blockers = gates(control_ledger, artifacts_dir, feed_status=feed_status, account_reconciled=account_reconciled,
-                         stage_b_passed=stage_b_passed, shadow_blockers=shadow_blockers)
+                         stage_b_passed=stage_b_passed, shadow_blockers=shadow_blockers, history_blockers=history_blockers)
         if blockers:
             raise PilotBlocked("pilot blocked:\n  - " + "\n  - ".join(blockers))
     guards.assert_ticker_allowed(stored["ticker"])

@@ -48,8 +48,12 @@ INPUTS = {
     "options": (sources.SOURCES["deribit"]["carries"],
                 sources.SOURCES["deribit"]["rights"] + ". The rule is not allowed to fall back silently to its realized-variance value"),
     "warmup": ("one-minute spot history before the first eligible second",
-               "BLOCKED: seven complete days of one-minute history collected after release are required (56 for the full "
-               "seasonal term); a new start is never assumed to be warm and 8-28 December 2026 can never be read"),
+               "BLOCKED: the frozen clock reads 63 days back (seven days of means, each day's seasonal term from the 56 before "
+               "it; exactly, the 63 whole days before today and one minute more) and has no value before the last seven are "
+               "whole. The history is obtained after release only (the live record, and `kt backfill` under its own "
+               "authorization); a new start is never assumed to be warm, and 7-29 December 2026 can never be read, so that "
+               "history is first unbroken on 4 March 2027. The pilot asks for all of it (the owner's instruction of "
+               "21 December 2026)"),
 }
 
 

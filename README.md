@@ -29,6 +29,7 @@ kt model-summary          # what the owner reviews before `kt approve-model`
 kt parity                 # reference parity (about 5 minutes); writes artifacts/PARITY_REPORT-*.json
 kt pilot rehearse         # the whole pilot path, Strategy A to the order engine, on the MOCK exchange
 kt shadow rehearse        # the read-only run over a series, market after market, on the handoff's scenario
+kt backfill demo          # DEVELOPMENT ONLY: the spot-history mode on a made-up venue, and the frozen clock on its record
 ```
 
 `kt pilot rehearse --stand-in` and `kt shadow rehearse --stand-in` run the same paths with a scripted

@@ -106,7 +106,10 @@ What the frozen clock reads (`e018/clock.py`, read as text): one close for every
 a missing minute; a seasonal factor for each quarter hour from the 56 days before the day in hand (at least 7,
 else the factor is 1), where a quarter hour with fewer than 15 returns is left out. The 7-day mean therefore
 needs 10,081 consecutive minutes, and the seasonal profile of the oldest of those days reaches 56 days further
-back: **63 whole days**. Research had every minute of those days from the venue's candle history.
+back: **the 63 whole UTC days before today, and the one minute before them** (the oldest day's first return
+needs that minute; without it the day's first quarter hour is incomplete and the 7-day mean differs in the
+fifth digit: measured, see "The history, measured" below). Research had every minute of those days from the
+venue's candle history.
 
 What the engine does:
 
@@ -124,19 +127,92 @@ What the engine does:
   the store for later processes, and the differences are counted (`MinuteStore.notes`). The running process
   keeps what it decided on. This measures, on fresh data, the difference the handoff reports between two
   candle copies of the same day (§12).
-* **A new process can reload** the last 64 days from the store (`MinuteStore.load_from`), so a restart need
-  not cost a week.
+* **A new process reloads** the last 64 whole days from the store (`MinuteStore.load_from`: the 63 days and
+  the day whose last minute comes before them), so a restart need not cost a week.
 * **The protected window never enters.** `MinuteStore.put` refuses any minute in it, `Backfill` never asks for
-  one and drops any it is sent. The window therefore stays a permanent hole in the record: a history of 63
-  whole days with no hole in it exists from **3 March 2027** at the earliest, whatever is fetched. Until
-  then the seasonal profile is built from fewer days than research's (that is the frozen code's own
-  behaviour for a short record, not a change to it), and S3 exists 7 days after unbroken minutes begin.
-  `MinuteStore.coverage` reports the count of whole days on hand; how many the pilot must have is an owner
-  decision.
+  one and drops any it is sent. The window therefore stays a permanent hole in the record. The 63 days first
+  lie wholly after it on 3 March 2027, and the minute before them on **4 March 2027**: from that day the rule's
+  inputs can be exactly what the frozen code computes on an unbroken history. Until then the seasonal profile
+  is built from fewer days than research's (the frozen code's own behaviour for a short record, not a change
+  to it), and S3 exists 7 days after unbroken minutes begin.
+* **The pilot waits for all of it** (the owner's instruction of 21 December 2026: the full 63-day history).
+  `pilot.gates` reads `backfill.history_evidence`: every one of the 63 days whole (or whole but for minutes the
+  venue itself has no candle for, noted after two requests) and the minute before them on hand; with no record
+  the gate is not met. A preliminary engineering setting like those of section 6a: not part of Strategy A, and
+  nothing in the registered evaluation changes with it. `kt backfill status` shows it at any time, from files.
+  A shadow run is not held back by it and says how much history it has.
 
 Unverified: the handoff ships the candle files of the development days, not the code that fetched them, so
 the request used here (`GET /products/BTC-USD/candles`, one-minute granularity) is this engine's reading of
 the venue's public documentation. The supplemental handoff from research should confirm it.
+
+#### The history mode (`kt backfill`, `modes/backfill.py`): separately authorized, after release only
+
+A shadow or pilot process fills its record as it runs. The history itself (the 63 days before a start) has a
+mode and an authorization of its own, because it is a different act: asking one public host for weeks of
+candles. It is independent of research in every part: the candles are asked afresh of Coinbase Exchange's
+public candle history by this engine and written to this engine's record (`<state>/spot-minutes.db`); the
+frozen loaders are not touched, and nothing of research's collector, recordings or files is read.
+
+| Gate | Where |
+|---|---|
+| the owner's release acknowledgment on record (a date enables nothing) | `backfill._require`; again before every request (`live.candle_fetch`) |
+| `[backfill] enabled = true` in configuration, and `KT_OFFLINE` not set | the same two places |
+| a single-use authorization: the exact phrase of a preview made within five minutes; open 24 hours (72 at most); ended by the run's completion, by `kt disarm`, by a restart or while the STOP switch is set | `preview`, `arm`, `active`, `end` |
+| the owner's own statement of why this use of the venue's data is permitted, recorded with the authorization; the engine cannot verify it and says so | `preview(permission=...)` |
+| a count of requests (twice the expected number plus 20), written before each request leaves, kept across processes, never given back | `run` |
+| one host; whole minutes; at most 299 a request; nothing before the authorized start; nothing of the protected window, whatever was authorized | `live.candle_fetch`, `store.outside_window`, `store.read_answer`, `store.put` |
+| only minutes that ended an hour or more before the preview: the present belongs to the live record | `plan` |
+| one process at a time | the writer lock on `backfill.db` |
+
+It holds no key, reads nothing of Kalshi, runs no strategy code and cannot send an order
+(`BackfillPermit.CAN_SEND_ORDERS = False`; nothing accepts the permit for one). What it fetched is recorded in
+the control ledger as held by the trading engine (`record_exposure`).
+
+What it does with what comes back (`store.read_answer`, `backfill.Fill`; tests in `tests/test_backfill.py`):
+
+| Case | Handling |
+|---|---|
+| a minute the venue does not return | noted and asked for once more, 60 s or more later. Not returned twice, it is a minute the venue has no candle for: an empty row to the rule, as the handoff requires. A request that failed makes no minute absent |
+| a candle the venue revised | `--check-days N` asks for the newest N days a second time. A copy that differs from the one kept is a revision: both copies are kept (`revisions`), the later one is handed to later processes, and the count is reported. A running strategy process keeps the copy it was first given |
+| time alignment | a candle is stamped with the first second of its minute, in UTC, as the frozen loader reads it. A stamp that is not a whole minute is left out and counted, never rounded; a row outside the range asked (the venue may send some) is left out and counted |
+| duplicates | one row a minute. An equal second copy is counted and dropped; two different copies of a minute in one answer are both left out and the minute is asked for again; twice in a row, it stays missing for that run and is listed |
+| prices no candle can have | not positive, or an open or close outside low..high: left out, counted, asked for again |
+| the rolling seasonal calculation | not computed by the engine: the frozen code computes it on the days handed to it. The mode's part is that the days are whole, begin on UTC midnights, hold one row a minute and are the venue's own |
+
+**The history, measured (`kt backfill demo`: DEVELOPMENT ONLY, made-up minutes and a made-up venue).** The
+demonstration fills a record from a scripted venue that has every fault above at once, and then runs the
+FROZEN clock, without a network, on what the record hands a strategy process, against the frozen clock on the
+venue's complete history: at six instants across three midnights, 4,541 decision minutes, with a relative
+tolerance of 1e-9 and no absolute tolerance (the means are of the order of 1e-7). Judged, and all passing:
+
+* a new process at every instant agrees with the complete history (largest relative difference 3e-11);
+* one process running through the midnights, given only the minutes that closed since, agrees with a new start;
+* pruning at a midnight (R9) and rows handed twice change nothing;
+* candles stamped with the END of their minute do not agree, in 1,440 of 1,440 minutes: the comparison sees a
+  one-minute shift (the negative control);
+* the 63 days and the minute before them are enough, and the 63 days without that minute are not: the 7-day
+  mean then differs by up to 1.7e-5 of its size (the value by less than 0.00001 probability points).
+
+Reported and not judged, to show the mechanism only. These come from made-up minutes; they are not estimates
+for BTC and no decision may rest on their size:
+
+| The clock started from | Seasonal factor | Variance forecast | Realized-variance value |
+|---|---|---|---|
+| 7 whole days | 0.7% off | up to 5.6% off | up to 0.55 probability points off |
+| 14, 28, 42 whole days | 0.8% to 2.0% off | up to 1.6% off | up to 0.08, 0.09, 0.12 points off |
+| 56 whole days | 0.03% off | up to 0.02% off | up to 0.005 points off |
+| 63 days with a 23-day hole that ended a week ago, as the live chain reads it (R1: an empty day counts as a day) | 0.1% off | up to 0.5% off | up to 0.04 points off |
+| the same hole as the frozen loader would read it (the days are not in its files, so "the 56 days before" reach 23 days further back, where that older history is held) | 2.1% off | up to 1.7% off | up to 0.06 points off |
+| one minute missing three days back | no value | no value | none until seven days after the minute |
+| one minute missing twenty days back | 0.02% off | up to 0.02% off | up to 0.001 points off |
+| four candles as they were before the venue revised them | 0.01% off | up to 0.02% off | up to 0.002 points off |
+
+Two things follow for the weeks after release. First, the hole: the live chain and the frozen loader would
+read the same holed record differently, neither reading is what research had, and the wrapper is not changed
+for it. The pilot waits until the window has left the history (4 March 2027); a shadow run before that says
+how many days its profile rests on. Second, one missing minute inside the last seven days costs the value for
+a week, which is why a minute is never given up after a single request.
 
 ### 4b. The hourly ladder (L2): ten strikes read from books at each minute's end
 

@@ -93,7 +93,7 @@ def test_shadow_needs_release_scope_parity_and_every_input_all_at_once(tmp_path)
         del feeds[name]
         with pytest.raises(shadow.ShadowBlocked, match=f"input {name}:"):
             w.preview(feed_status=feeds)
-    assert "fall back silently" in shadow.INPUTS["options"][1] and "8-28 December 2026 can never be read" in shadow.INPUTS["warmup"][1]
+    assert "fall back silently" in shadow.INPUTS["options"][1] and "7-29 December 2026 can never be read" in shadow.INPUTS["warmup"][1]
     assert set(shadow.INPUTS) == {"kalshi", "kalshi_rest", "kalshi_hourly", "coinbase", "kraken", "bitstamp", "coinbase_candles", "options", "warmup"}
     assert w.led.armed() == []
 
@@ -484,7 +484,7 @@ def test_a_ledger_is_known_by_its_tables_and_one_bad_file_never_hides_or_spares_
     assert "aaa-broken.db: COULD NOT BE READ (not readable as an SQLite file" in out
     assert "DISARM INCOMPLETE: nothing is known to be revoked in aaa-broken.db. The STOP switch is set" in out
     assert armed_now() == {"control.db": 0, "pilot.db": 0, "zz.db": 0} and os.path.exists(os.path.join(state, "STOP"))
-    assert _tables(minutes) == ["absent", "minutes", "notes"] and os.path.getsize(os.path.join(state, "empty.db")) == 0
+    assert _tables(minutes) == ["absent", "minutes", "notes", "revisions"] and os.path.getsize(os.path.join(state, "empty.db")) == 0
     assert open(broken).read() == "this is not an SQLite file " * 8
     m = store.MinuteStore(minutes, readonly=True)
     assert len(m.load(0)) == 1                                                               # the record itself is as it was

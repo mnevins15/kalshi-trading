@@ -25,6 +25,12 @@ enabled = false                # Stage C: the BTC micro-pilot (`kt pilot preview
                                # true arms nothing: every gate of `kt pilot gates` and the exact phrase of a fresh preview
                                # are still required. See docs/RUNBOOK.md section 9.
 
+[backfill]
+enabled = false                # the spot-minute history (`kt backfill preview` / `arm` / `run`): ONE public host, no key, no orders.
+                               # Leave false. Setting it true asks nothing of anyone: the release acknowledgment, a fresh preview
+                               # that carries your statement of the data permission, and its exact phrase are still required.
+                               # See docs/RUNBOOK.md section 4, "The spot history".
+
 # ---- Exchange fee schedule (execution only; the research fee methodology lives with the strategy) ----
 [fee_schedule]
 version = "example-not-for-trading"

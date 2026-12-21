@@ -25,7 +25,7 @@ DEFAULT_FIXTURE = os.path.join(os.path.dirname(__file__), "..", "..", "fixtures"
 
 def _cfg(path):
     cfg = {"state_dir": "state", "artifacts_dir": "artifacts", "fees": [], "fee_schedule": {}, "account": {},
-           "prodcheck": {"enabled": False}, "production": {"read_enabled": False}, "pilot": {"enabled": False}}
+           "prodcheck": {"enabled": False}, "production": {"read_enabled": False}, "pilot": {"enabled": False}, "backfill": {"enabled": False}}
     if path:
         with open(path, "rb") as fh:
             cfg.update(tomllib.load(fh, parse_float=Decimal))
@@ -224,7 +224,7 @@ def _disarm_all(cfg, why: str) -> tuple[list[str], list[str]]:
     'disarm' (the owner's command) or 'restart' (recovery at start). Returns (a line for every *.db file of the state
     folder, the names of those in which nothing is known to be revoked). A file that is not a ledger (the spot-minute
     record) is left exactly as it is."""
-    from .modes import shadow
+    from .modes import backfill, shadow
     ledgers, other, unreadable = _state_files(cfg)
     out, failed = [], []
     for path in ledgers:
@@ -239,6 +239,9 @@ def _disarm_all(cfg, why: str) -> tuple[list[str], list[str]]:
             if run is not None and not (why == "restart" and run.resume_after_restart):
                 shadow.end(led, why)
                 notes.append(f"shadow run {run.run_id} ended ({why})")
+            fill = backfill.end(led, why)                         # whatever the clock says; a restart never resumes a backfill: it is authorized afresh
+            if fill:
+                notes.append(f"candle backfill {fill} ended ({why})")
             if led.unresolved():
                 notes.append(f"{len(led.unresolved())} UNRESOLVED intent(s): reconcile read-only before anything else")
             if led.halted():
@@ -610,6 +613,54 @@ def cmd_shadow(a, cfg):
     return 0
 
 
+def cmd_backfill(a, cfg):
+    """Historical spot minutes for the variance clock: a separate mode with its own authorization, after release only.
+    `plan` and `status` read this engine's own files and nothing else; `demo` is offline, on made-up minutes and a
+    made-up venue. `preview` and `arm` ask nothing of any host. `run` is the only command here that makes a request:
+    to one public host, for the minutes the armed authorization names. No command here can send an order."""
+    import time
+    from .modes import backfill
+    spot = os.path.join(cfg["state_dir"], "spot-minutes.db")
+    enabled = bool(cfg["backfill"].get("enabled"))
+    if a.bf_cmd == "demo":
+        from .modes import backfill_demo
+        out = a.out or os.path.join(cfg["state_dir"], "rehearsal", "backfill-demo.json")
+        rep = backfill_demo.run(os.path.join(cfg["state_dir"], "rehearsal", "backfill-demo"), artifacts_dir=cfg["artifacts_dir"], out_path=out, clock_part=not a.no_clock)
+        print(backfill_demo.render(rep))
+        print(f"report: {out}")
+        return 0 if rep["result"] == "PASS" else 1
+    if a.bf_cmd == "status":
+        st = backfill.status(cfg["state_dir"], int(time.time()))
+        if a.json:
+            _p(st)
+        else:
+            print(backfill.render(st))
+        return 0
+    span = dict(days=a.days, from_s=_utc_ms(a.since) // 1000 if a.since else None, until_s=_utc_ms(a.until) // 1000 if a.until else None,
+                check_days=a.check_days) if a.bf_cmd in ("plan", "preview") else {}
+    if a.bf_cmd == "plan":
+        _p(backfill.plan(spot, int(time.time()), **span))
+        print("A plan only: nothing was asked of any host, and nothing can be before the owner's release acknowledgment.")
+        return 0
+    if a.bf_cmd == "run":
+        rep = backfill.run(state_dir=cfg["state_dir"], enabled=enabled, stop_file=_stop_file(cfg))
+        _p({k: rep[k] for k in ("run_id", "ended", "why", "requests_sent", "requests_at_most", "authorization_still_open", "counts")})
+        print(backfill.render(backfill.status(cfg["state_dir"], int(time.time()))))
+        return 0 if rep["ended"] == "complete" else 3
+    control, led = _db(cfg, "control.db"), _db(cfg, "backfill.db")
+    if a.bf_cmd == "preview":
+        p = backfill.preview(control, led, spot, enabled=enabled, permission=a.permission, pace_ms=a.pace_ms, open_hours=a.open_hours, **span)
+        _p(p)
+        print("\nThis authorizes requests to ONE public host for one-minute spot candles, and nothing else. It cannot send an order.\n"
+              "Read `data_permission_stated_by_the_owner` above: it is your statement, recorded with the authorization.\n"
+              f"To arm it, run within five minutes:\n  kt --config <cfg> backfill arm --run-id {p['run_id']} --approve \"{p['approval_phrase']}\"\n"
+              "and then start the run itself with:  kt --config <cfg> backfill run")
+    else:
+        permit = backfill.arm(control, led, enabled=enabled, run_id=a.run_id, approval=a.approve)
+        _p(dict(armed=permit.run_id, first_minute_s=permit.first_s, end_minute_s=permit.end_s, open_until_ts=permit.end_ts, can_send_orders=False))
+    return 0
+
+
 def cmd_ladder(a, cfg):
     """The hourly ladder: this engine's reads of the books against what the exchange published, and what the
     difference does to the rule. `report` and `export` read the shadow run's own record, files only. `revalue` and
@@ -896,6 +947,29 @@ def parser() -> argparse.ArgumentParser:
     o.add_argument("--delays", default="1,2,5,10,20,30", help="seconds, comma-separated")
     o.add_argument("--out", help="default: <state>/rehearsal/ladder-sensitivity.json")
     s.set_defaults(fn=cmd_ladder)
+    s = sub.add_parser("backfill", help="spot-minute history for the variance clock: its own authorization, after release only; cannot send orders")
+    d = s.add_subparsers(dest="bf_cmd", required=True)
+    o = d.add_parser("plan", help="what a backfill would ask for now, and how much of the 63 days is on hand (files only; no request)")
+    v = d.add_parser("preview", help="create the single-use authorization (asks nothing of any host)")
+    v.add_argument("--permission", required=True, help="your statement of why this use of the venue's market data is permitted (terms read, or a written answer, and when)")
+    v.add_argument("--pace-ms", type=int, default=2000, help="between two requests")
+    v.add_argument("--open-hours", type=int, default=24, help="how long the armed authorization stays open")
+    for x in (o, v):
+        x.add_argument("--days", type=int, default=64, help="whole days before today (default 64: what a strategy process is handed, the 63 days "
+                                                             "the frozen clock reads and the day whose last minute comes before them)")
+        x.add_argument("--since", help="UTC, e.g. 2027-01-15T00:00: the first minute, in place of --days")
+        x.add_argument("--until", help="UTC: the end of the last minute (default: an hour ago)")
+        x.add_argument("--check-days", type=int, default=0, help="ask the newest N days a second time, to find candles the venue revised")
+    o = d.add_parser("arm", help="consume the authorization with the exact phrase of its preview")
+    o.add_argument("--run-id", required=True)
+    o.add_argument("--approve", required=True)
+    d.add_parser("run", help="AFTER RELEASE, ARMED: ask the venue's candle history for the authorized minutes and store them")
+    o = d.add_parser("status", help="the authorization, the last run and the 63 days on hand (files only)")
+    o.add_argument("--json", action="store_true")
+    o = d.add_parser("demo", help="DEVELOPMENT ONLY, OFFLINE: the whole mode on MADE-UP minutes and a made-up venue, then the frozen clock on the result")
+    o.add_argument("--out", help="default: <state>/rehearsal/backfill-demo.json")
+    o.add_argument("--no-clock", action="store_true", help="leave out the part that runs the frozen clock in the strategy environment")
+    s.set_defaults(fn=cmd_backfill)
     sub.add_parser("safety-check", help="OFFLINE: run the failure-injection tests for the code on disk and record the outcome").set_defaults(fn=cmd_safety_check)
     sub.add_parser("recover", help="start-up recovery: leave nothing armed (no network)").set_defaults(fn=cmd_recover)
     s = sub.add_parser("service", help="long-running service: recovery, single instance, heartbeat (no feed, no order)")

@@ -233,8 +233,8 @@ def test_the_server_configuration_template_has_everything_off_and_no_secret():
     path = os.path.join(DEPLOY, "etc", "local.toml")
     with open(path, "rb") as fh:
         conf = tomllib.load(fh, parse_float=Decimal)
-    assert conf["production"] == {"read_enabled": False} and conf["prodcheck"] == {"enabled": False}
-    assert conf["fee_schedule"]["membership_confirmed"] is False and "fees" not in conf
+    assert conf["production"] == {"read_enabled": False} and conf["prodcheck"] == {"enabled": False} and conf["backfill"] == {"enabled": False}
+    assert conf["fee_schedule"]["membership_confirmed"] is False and "fees" not in conf and "pilot" not in conf
     assert conf["sizing"] == {"method": "fixed_contracts", "contracts": "1"}
     assert conf["state_dir"] == "/var/lib/kt/state" and conf["state_must_exist"] is True and conf["artifacts_dir"] == "/var/lib/kt/artifacts"
     text = open(path).read()

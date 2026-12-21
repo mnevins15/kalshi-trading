@@ -251,6 +251,32 @@ def run_ladder_study(what: str, artifacts_dir: str, out_path: str, *, repo_root:
     return report
 
 
+def run_clock_study(artifacts_dir: str, out_path: str, *, venue: str, record: str, instants, load_days: int, repo_root: str | None = None,
+                    timeout: int = 900) -> dict:
+    """Run `clock_study.py` in the strategy environment, with the network taken away and the handoff's files verified
+    before and after: the frozen variance clock on what the spot-minute record hands a process, against the frozen
+    clock on a made-up venue's complete history. DEVELOPMENT ONLY: `venue` and `record` hold made-up minutes
+    (`modes/backfill_demo.py`); nothing here reads a market."""
+    pin = require_scope(artifacts_dir, "offline-replay")
+    payload = verify_payload(pin["path"])
+    iso, how = isolation()
+    cmd = iso + [strategy_python(repo_root), "-I", "-B", os.path.join(HERE, "clock_study.py"), "--artifact", pin["path"], "--venue", venue, "--record", record,
+                 "--instants", ",".join(str(int(x)) for x in instants), "--load-days", str(int(load_days)), "--out", out_path]
+    if os.path.exists(out_path):
+        os.remove(out_path)
+    run = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=clean_env())
+    if not os.path.exists(out_path):
+        raise ModelNotAvailable(f"the clock study did not finish: {run.stderr.strip()[-600:]}")
+    with open(out_path) as fh:
+        report = json.load(fh)
+    verify_payload(pin["path"])                                # nothing was written into the artifact
+    report.update(model_pin=f"{pin['version']} outer={pin['outer_sha256'][:16]}", manifest_sha256=payload["manifest_sha256"],
+                  network_removed_for_the_run=True, network_removed_how=how, at=int(time.time()))
+    with open(out_path, "w") as fh:
+        json.dump(report, fh, indent=1)
+    return report
+
+
 # --------------------------------------------------------------------------- the process
 class WorkerFault(RuntimeError):
     pass

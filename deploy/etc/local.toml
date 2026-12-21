@@ -19,6 +19,9 @@ read_enabled = false                        # Stage A: authenticated READ-ONLY p
 [prodcheck]
 enabled = false                             # Stage B: one real order on an unrelated market; also needs a passing Stage A
 
+[backfill]
+enabled = false                             # the spot-minute history (kt backfill): one public host, no key, no orders; after release only
+
 # ---- Exchange fee schedule. Nothing is assumed for any series: add a row only after reading the official schedule. ----
 [fee_schedule]
 version = "unset"

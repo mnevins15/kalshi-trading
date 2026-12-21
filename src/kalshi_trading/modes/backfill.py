@@ -1,0 +1,599 @@
+"""Historical spot minutes for the variance clock: a SEPARATE mode with its own authorization, after release only.
+
+The frozen clock reads 63 days back: seven days of means, and for each of those days a seasonal profile made from the
+56 days before it. Exactly, that is the 63 whole UTC days before today and one minute more (`strategy_a/store.py`
+says why), and a strategy process is handed 64. A shadow or pilot process fills its record from the
+stream and, within what its own authorization allows, from the venue's candle history. This mode is the one place the
+owner authorizes the HISTORY itself: one-minute BTC-USD candles from Coinbase Exchange's public candle history, asked
+afresh of the venue by this engine. Nothing of research's collector, its recordings or its files is read, and the
+frozen loaders are not touched: the candles go into this engine's own record (`<state>/spot-minutes.db`), from which a
+strategy process is started.
+
+What it can do: ask ONE public host for the candles of the minutes its authorization names, and write them to that
+record. It holds no key of any venue, reads nothing of Kalshi, runs no strategy code and cannot send an order.
+
+Gates, every one of them at the preview, at arming and at the start of a run, and the first four again before EVERY
+request (`live.candle_fetch`):
+
+  * the owner's release acknowledgment is on record in the control ledger (a date enables nothing);
+  * KT_OFFLINE is not set, and the mode is enabled in configuration (`[backfill] enabled = true`);
+  * the authorization is open: armed with the exact phrase of a fresh preview (single use), not ended, not past its
+    closing time, its number of requests not used up, and the STOP switch not set;
+  * no minute of the protected window is asked for or stored, whatever was authorized (`store.outside_window`,
+    `store.read_answer`, `store.put`);
+  * the owner stated, in the preview that was approved, on what basis this use of the venue's market data is permitted.
+    The engine cannot verify that statement; it records it with the authorization.
+
+What a run does with what comes back (`store.read_answer`, `Fill`):
+
+  missing minutes     a minute the venue does not return is noted and asked for once more, a minute or more later. Not
+                      returned twice, it counts as a minute the venue has no candle for: an empty row to the rule, as the
+                      handoff says it must be. One request that failed does not make a minute absent.
+  revised candles     with `check_days`, the newest days are asked for a second time. A candle that differs from the
+                      copy kept is a revision by the venue: both copies are kept (`revisions`), the later one is handed
+                      to later processes.
+  time alignment      a candle is stamped with the first second of its minute, in UTC, and a stamp that is not a whole
+                      minute is left out and counted, never rounded. Only minutes that ended an hour or more before
+                      the preview are asked for; the present belongs to the live record.
+  duplicates          one row a minute. An equal second copy is counted and dropped; two different copies of a minute
+                      in one answer are both left out and the minute is asked for again.
+  the rolling window  nothing here computes the seasonal term: the frozen code does, on the days handed to it. This
+                      mode's part is that the days are whole, begin on UTC midnights and are the venue's own;
+                      `kt backfill demo` shows on made-up minutes that the frozen clock then gives the same values as
+                      on a complete history, day after day.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+import uuid
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+
+from .. import guards
+from .. import ledger as L
+from ..exchange import ExchangeError, RateLimited
+from ..strategy_a import live, sources, store
+
+KIND = "backfill"
+ENV = "coinbase-exchange-public"            # where it reads: one public host. No account, no key, nothing signed
+ACCOUNT = "none"
+SOURCE = "coinbase_candles"
+ARM_WITHIN_MS = 300_000
+OPEN_HOURS, MAX_OPEN_HOURS = 24, 72
+SETTLED_S = 3_600                           # only minutes that ended this long before the preview are asked for
+PACE_MS, MIN_PACE_MS = 2_000, 500           # between two requests: the pace of the live record's own poller
+RETRY_AFTER_S = 60                          # a minute not returned is asked for once more, this long after at the earliest
+MAX_FAILURES = 5                            # requests that failed in a row: the run stops and says so
+TIMEOUT_S = 10.0
+DAY_S = store.DAY_S
+
+
+class BackfillBlocked(guards.IsolationError):
+    pass
+
+
+@dataclass(frozen=True)
+class BackfillPermit:
+    """Permission to ask one public host for candles of [first_s, end_s). Nothing accepts it for an order."""
+    run_id: str
+    first_s: int
+    end_s: int
+    start_ts: int
+    end_ts: int
+    pace_ms: int
+    max_requests: int
+    check_days: int = 0
+
+    CAN_SEND_ORDERS = False
+
+
+def _utc(s: int) -> str:
+    return datetime.fromtimestamp(s, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _hash(p: dict) -> str:
+    return hashlib.sha256(json.dumps(p, sort_keys=True).encode()).hexdigest()
+
+
+def phrase(run_id: str, preview_hash: str) -> str:
+    return f"BACKFILL {run_id} {preview_hash[:16]}"
+
+
+def _minutes(ranges) -> int:
+    return sum((b - a) // 60 for a, b in ranges)
+
+
+def _requests(ranges) -> int:
+    return sum(-(-((b - a) // 60) // store.Backfill.CHUNK) for a, b in ranges)
+
+
+# ----------------------------------------------------------------------------------- what would be asked
+def plan(store_path: str, now_s: int, *, days: int = store.LOAD_DAYS, from_s: int | None = None, until_s: int | None = None,
+         check_days: int = 0) -> dict:
+    """What a backfill authorized now would ask for. Arithmetic on dates and a read of this engine's own record: no
+    network, and nothing of the protected window (its minutes are not counted as missing, because they are never
+    asked for). Usable before release, when it shows what is not on hand and why it cannot yet be asked for."""
+    if not 1 <= int(days) <= store.LOAD_DAYS:
+        raise BackfillBlocked(f"days must be 1 to {store.LOAD_DAYS}: a strategy process is handed {store.LOAD_DAYS} whole days and reads no minute before them")
+    if not 0 <= int(check_days) <= int(days):
+        raise BackfillBlocked("the days asked for a second time must be among the days asked for")
+    today = now_s // DAY_S * DAY_S
+    earliest, latest = today - store.LOAD_DAYS * DAY_S, (now_s - SETTLED_S) // 60 * 60
+    first = today - int(days) * DAY_S if from_s is None else int(from_s)
+    end = latest if until_s is None else int(until_s)
+    if first % 60 or end % 60:
+        raise BackfillBlocked("the range must begin and end on whole minutes")
+    if first < earliest:
+        raise BackfillBlocked(f"nothing before {_utc(earliest)} is asked for: a strategy process is never handed an earlier minute")
+    if end > latest:
+        raise BackfillBlocked(f"only minutes that ended {SETTLED_S} s ago or more are asked for (until {_utc(latest)}): the present belongs to the live record")
+    if first >= end:
+        raise BackfillBlocked("the range is empty")
+    ranges = store.outside_window(first, end)
+    if os.path.exists(store_path):
+        st = store.MinuteStore(store_path, readonly=True)
+        try:
+            missing = [g for a, b in st.missing(first, end) for g in store.outside_window(a, b)]
+            again = [g for a, b in st.unconfirmed_absent(first, end, store.NEVER) for g in store.outside_window(a, b)]
+            history = st.history(now_s)
+        finally:
+            st.close()
+    else:
+        missing, again = list(ranges), []
+        history = dict(days_the_clock_reads=store.CLOCK_DAYS, days_on_hand=0, complete=False, note="no record yet")
+    check_from = max(first, end - int(check_days) * DAY_S)
+    checks = store.outside_window(check_from, end) if check_days else []
+    requests = _requests(missing) + _requests(again) + _requests(checks)
+    return dict(first_minute_s=first, end_minute_s=end, first_minute=_utc(first), end_of_the_last_minute=_utc(end),
+                ranges_asked=[[a, b] for a, b in ranges], minutes_in_the_ranges=_minutes(ranges),
+                minutes_of_the_protected_window_stepped_around=(end - first) // 60 - _minutes(ranges),
+                minutes_missing_from_the_record=_minutes(missing), minutes_to_ask_once_more=_minutes(again),
+                minutes_to_ask_a_second_time_for_revisions=_minutes(checks), requests_expected=requests,
+                the_history_now=history)
+
+
+# ----------------------------------------------------------------------------------- the authorization
+def _require(control_ledger, enabled: bool, now_ms: int) -> dict:
+    if not enabled:
+        raise BackfillBlocked("the candle backfill is disabled in configuration ([backfill] enabled = false)")
+    if os.environ.get("KT_OFFLINE") == "1":
+        raise BackfillBlocked("KT_OFFLINE=1: no data request is made")
+    ack = guards.require_release(control_ledger)                 # raises NotReleased while the window is sealed
+    guards.assert_ts_allowed(now_ms, "a candle backfill")
+    return ack
+
+
+def preview(control_ledger, led: L.Ledger, store_path: str, *, enabled: bool, permission: str, days: int = store.LOAD_DAYS,
+            from_s: int | None = None, until_s: int | None = None, check_days: int = 0, pace_ms: int = PACE_MS,
+            open_hours: int = OPEN_HOURS) -> dict:
+    """What the owner is asked to authorize. Asks nothing of any host; creates an unused authorization that expires in
+    five minutes. `permission` is the owner's own statement of why this use of the venue's data is permitted."""
+    now = led.now()
+    ack = _require(control_ledger, enabled, now)
+    said = " ".join(str(permission or "").split())
+    if len(said) < 20:
+        raise BackfillBlocked("state the basis on which this use of the venue's market data is permitted (--permission \"...\"): "
+                              "which terms or which written answer, and when it was read. The engine cannot verify it and records it")
+    if not MIN_PACE_MS <= int(pace_ms) <= 60_000:
+        raise BackfillBlocked(f"the pace must be {MIN_PACE_MS} to 60000 ms between requests")
+    if not 1 <= int(open_hours) <= MAX_OPEN_HOURS:
+        raise BackfillBlocked(f"an authorization stays open 1 to {MAX_OPEN_HOURS} hours")
+    if active(led) is not None:
+        raise BackfillBlocked("a backfill is already authorized on this ledger; end it with `kt disarm` first")
+    pl = plan(store_path, now // 1000, days=days, from_s=from_s, until_s=until_s, check_days=check_days)
+    if not pl["ranges_asked"]:
+        raise BackfillBlocked("every minute of that range lies inside the protected window: nothing can be asked")
+    spec = sources.SOURCES[SOURCE]
+    run_id = "backfill-" + uuid.uuid4().hex[:16]
+    max_requests = 2 * pl["requests_expected"] + 20
+    p = dict(run_id=run_id, kind=KIND, env=ENV, account=ACCOUNT, can_send_orders=False,
+             what_it_does="asks one public host for one-minute BTC-USD candles of the minutes listed and writes them to this engine's "
+                          "spot-minute record, from which the variance clock of a later shadow or pilot process is started",
+             what_it_cannot_do="open any other source, read Kalshi, run the strategy, send an order, or ask for or store a minute of the "
+                               "protected window (7 to 29 December 2026), whatever range was named",
+             host=spec["host"], path=spec["path"], credentials="none: the endpoint is public and nothing is signed",
+             independent_of_research="asked afresh of the venue by this engine; nothing of the research collector or its recordings is read",
+             first_minute_s=pl["first_minute_s"], end_minute_s=pl["end_minute_s"], first_minute=pl["first_minute"],
+             end_of_the_last_minute=pl["end_of_the_last_minute"], ranges_asked=pl["ranges_asked"],
+             minutes_of_the_protected_window_stepped_around=pl["minutes_of_the_protected_window_stepped_around"],
+             minutes_missing_from_the_record=pl["minutes_missing_from_the_record"], check_days=int(check_days),
+             minutes_to_ask_a_second_time_for_revisions=pl["minutes_to_ask_a_second_time_for_revisions"],
+             requests_expected=pl["requests_expected"], requests_at_most=max_requests, pace_ms=int(pace_ms),
+             minutes_a_request=store.Backfill.CHUNK, about_this_long_s=pl["requests_expected"] * int(pace_ms) // 1000,
+             data_permission_stated_by_the_owner=said,
+             data_permission_note="the owner's statement; this engine has not verified it and does not judge it",
+             release_acknowledged_ts=int(ack["ts"]), the_history_now=pl["the_history_now"],
+             open_until_ts=now + int(open_hours) * 3_600_000, expires_ts=now + ARM_WITHIN_MS)
+    h = _hash(p)
+    led.create_authorization(run_id=run_id, kind=KIND, preview_hash=h, account=ACCOUNT, env=ENV, expires_ts=p["expires_ts"], preview=p)
+    return dict(p, preview_hash=h, approval_phrase=phrase(run_id, h))
+
+
+def arm(control_ledger, led: L.Ledger, *, enabled: bool, run_id: str, approval: str) -> BackfillPermit:
+    """Consume the single-use authorization. Nothing is asked of any host here either."""
+    row = led.db.execute("SELECT * FROM authorizations WHERE run_id=?", (run_id,)).fetchone()
+    if row is None or row["kind"] != KIND:
+        raise BackfillBlocked("unknown backfill run id")
+    stored = json.loads(row["preview"])
+    if approval.strip() != phrase(run_id, row["preview_hash"]) or _hash(stored) != row["preview_hash"]:
+        raise BackfillBlocked("approval does not match this exact preview")
+    now = led.now()
+    _require(control_ledger, enabled, now)
+    if active(led) is not None:                                # two previews made side by side: the second cannot replace the first,
+        raise BackfillBlocked("a backfill is already authorized on this ledger; end it with `kt disarm` first")    # nor start its count of requests anew
+    try:
+        led.consume_authorization(run_id=run_id, kind=KIND, preview_hash=row["preview_hash"], account=ACCOUNT, env=ENV)
+    except L.AuthorizationError as e:
+        raise BackfillBlocked(str(e)) from e
+    permit = BackfillPermit(run_id, stored["first_minute_s"], stored["end_minute_s"], now, stored["open_until_ts"], stored["pace_ms"],
+                            stored["requests_at_most"], stored["check_days"])
+    led.set_meta("backfill_run", json.dumps(asdict(permit), sort_keys=True))
+    led.set_meta("backfill_requests", "0")
+    led.journal("backfill_armed", {"run_id": run_id, "first_s": permit.first_s, "end_s": permit.end_s, "open_until_ts": permit.end_ts,
+                                   "data_permission_stated_by_the_owner": stored["data_permission_stated_by_the_owner"]})
+    control_ledger.record_exposure(permit.first_s * 1000, permit.end_s * 1000, "BTC-USD spot minutes (Coinbase Exchange)",
+                                   "one-minute spot candles of this interval fetched for the variance clock's history: held by the trading "
+                                   "engine from now on; no Kalshi market was read for it")
+    return permit
+
+
+def active(led: L.Ledger) -> BackfillPermit | None:
+    """The backfill this ledger holds, if it was armed, not ended and its authorization is still open."""
+    raw = led.get_meta("backfill_run")
+    if not raw:
+        return None
+    permit = BackfillPermit(**json.loads(raw))
+    if led.get_meta("backfill_ended:" + permit.run_id):
+        return None
+    return permit if led.now() < permit.end_ts else None
+
+
+def end(led: L.Ledger, why: str) -> str | None:
+    """End the backfill this ledger holds, whatever any clock says: the run id, or None when there is none or it had
+    ended. An authorization whose time is over is ended like an open one, so that nothing depends on a clock."""
+    raw = led.get_meta("backfill_run")
+    if not raw:
+        return None
+    run_id = json.loads(raw)["run_id"]
+    if led.get_meta("backfill_ended:" + run_id):
+        return None
+    led.set_meta("backfill_ended:" + run_id, why)
+    led.journal("backfill_ended", {"run_id": run_id, "why": why})
+    return run_id
+
+
+# ----------------------------------------------------------------------------------- what to ask next
+class Fill:
+    """One request at a time, the newest minutes first (the seven-day window is whole before the profiles' days are).
+
+      1. minutes of the range with neither a candle nor a note;
+      2. minutes not returned once: asked for once more, `RETRY_AFTER_S` or more after the first time;
+      3. minutes whose candle a stream built and the history has not been asked about: the venue's own takes its place;
+      4. with `check_days`: the newest days once again, whatever is kept, to find candles the venue revised.
+
+    A minute whose row cannot be used twice in a row is left as missing for this run and listed in the report."""
+
+    def __init__(self, st: store.MinuteStore, permit: BackfillPermit):
+        self.st, self.first, self.end = st, permit.first_s, permit.end_s
+        self.want: tuple[int, int] | None = None
+        self.kind = ""
+        self.unusable: dict[int, int] = {}                  # minute -> answers in a row that spoke of it and could not be used
+        self.left: set[int] = set()                         # minutes given up for this run
+        self.check_from = max(self.first, self.end - permit.check_days * DAY_S) if permit.check_days else self.end
+        self.checked_down_to = self.end                     # the second pass works backwards from the range's end
+        self.wait_until_s: int | None = None                # nothing to ask before this second (a minute waits to be asked again)
+        self.counts = dict.fromkeys(("requests_answered", "minutes_stored", "minutes_noted_as_not_returned", "minutes_the_venue_has_no_candle_for",
+                                     "stream_minutes_replaced_or_confirmed", "stream_minutes_kept_as_built", "candles_asked_a_second_time",
+                                     "candles_confirmed", "candles_the_venue_revised", "kept_candles_the_history_no_longer_returns",
+                                     "minutes_left_because_their_rows_could_not_be_used", *store.ANSWER_COUNTS), 0)
+
+    def _newest(self, runs) -> tuple[int, int] | None:
+        """The newest request of at most CHUNK minutes inside `runs`, without the minutes given up."""
+        for a, b in reversed(runs):
+            while a < b:
+                lo = max(a, b - store.Backfill.CHUNK * 60)
+                keep = [t for t in range(lo, b, 60) if t not in self.left]
+                if keep:
+                    last = keep[-1]
+                    first = last
+                    while first - 60 >= lo and first - 60 not in self.left:
+                        first -= 60
+                    return first, last + 60
+                b = lo
+        return None
+
+    def plan(self, now_s: int) -> None:
+        if self.want is not None:
+            return
+        self.wait_until_s = None
+        gaps = [g for a, b in self.st.missing(self.first, self.end) for g in store.outside_window(a, b)]
+        ask = self._newest(gaps)
+        if ask is not None:
+            self.want, self.kind = ask, "fill"
+            return
+        due = [g for a, b in self.st.unconfirmed_absent(self.first, self.end, now_s - RETRY_AFTER_S + 1) for g in store.outside_window(a, b)]
+        ask = self._newest(due)
+        if ask is not None:
+            self.want, self.kind = ask, "again"
+            return
+        ask = self._newest([g for a, b in self.st.unchecked(self.first, self.end) for g in store.outside_window(a, b)])
+        if ask is not None:
+            self.want, self.kind = ask, "stream"
+            return
+        while self.checked_down_to > self.check_from:
+            b = self.checked_down_to
+            a = max(self.check_from, b - store.Backfill.CHUNK * 60)
+            self.checked_down_to = a
+            parts = store.outside_window(a, b)
+            if parts:
+                self.want, self.kind = parts[-1], "check"
+                if len(parts) > 1:                                      # a chunk across the window: its older part is asked next
+                    self.checked_down_to = parts[0][1]
+                return
+        later = self.st.unconfirmed_absent(self.first, self.end, store.NEVER)
+        if later:                                                       # asked once, not yet due: wait, then ask once more
+            row = self.st.db.execute("SELECT MIN(asked_s) FROM absent WHERE t >= ? AND t < ? AND tries < ?", (self.first, self.end, store.ABSENT_CONFIRMED)).fetchone()
+            self.wait_until_s = int(row[0]) + RETRY_AFTER_S
+
+    def request(self) -> tuple[int, int] | None:
+        return self.want
+
+    def on_answer(self, raw: str, now_s: int) -> dict:
+        """Returns what this answer did (for the journal). Raises ValueError when the answer cannot be read at all or is
+        not the answer to what was asked: nothing is stored and the same request stays outstanding."""
+        a, b, rows, counts, unusable = store.read_answer(raw)
+        if self.want != (a, b):
+            raise ValueError("not the answer to what was asked")
+        kind, did = self.kind, {"asked": [a, b], "kind": self.kind, "rows": len(rows)}
+        for k, v in counts.items():
+            self.counts[k] += v
+        notes_before = self.st.notes()
+        if kind == "check":
+            res = self.st.revise(rows, now_s)
+            new = res["new"]
+            self.counts["candles_asked_a_second_time"] += len(rows) - len(new) - res["took_the_streams_place"]
+            self.counts["candles_confirmed"] += res["confirmed"]
+            self.counts["candles_the_venue_revised"] += len(res["revised"])
+            did.update(confirmed=res["confirmed"], revised=len(res["revised"]))
+        else:
+            new = self.st.put(rows, "rest", now_s)
+        got = {r[0] for r in rows}
+        silent = [t for t in range(a, b, 60) if t not in got and t not in unusable]
+        kept_before = self.st.sources_of(silent)
+        kept, gone = self.st.not_in_the_history(silent, now_s)
+        confirmed_gone = self.st.db.execute("SELECT COUNT(*) FROM absent WHERE tries = ? AND asked_s = ? AND t >= ? AND t < ?",
+                                            (store.ABSENT_CONFIRMED, now_s, a, b)).fetchone()[0]
+        for t in unusable:
+            self.unusable[t] = self.unusable.get(t, 0) + 1
+            if self.unusable[t] >= 2 and t not in self.left:
+                self.left.add(t)
+                self.counts["minutes_left_because_their_rows_could_not_be_used"] += 1
+        for t in got:
+            self.unusable.pop(t, None)
+        notes_after = self.st.notes()
+        self.counts["requests_answered"] += 1
+        self.counts["minutes_stored"] += len(new)
+        self.counts["minutes_noted_as_not_returned"] += gone
+        self.counts["minutes_the_venue_has_no_candle_for"] += confirmed_gone
+        self.counts["stream_minutes_kept_as_built"] += kept
+        self.counts["stream_minutes_replaced_or_confirmed"] += (int(notes_after.get("stream_minutes_checked_against_the_history", 0))
+                                                                - int(notes_before.get("stream_minutes_checked_against_the_history", 0)))
+        self.counts["kept_candles_the_history_no_longer_returns"] += sum(1 for v in kept_before.values() if v == "rest")
+        did.update(stored=len(new), not_returned=len(silent), unusable=len(unusable))
+        self.want = None
+        return did
+
+    def done(self) -> bool:
+        return self.want is None and self.wait_until_s is None
+
+
+# ----------------------------------------------------------------------------------- the run
+def drive(job: Fill, fetch, *, now_s, sleep, pace_ms: int, closes_s: int, note=None, on_request=None) -> tuple[str, str]:
+    """Ask until nothing is left to ask: (how it ended, why). `fetch()` returns the answer to `job.request()` or
+    raises; a gate that closed, a rate limit or `MAX_FAILURES` failed requests in a row end it. Nothing here knows
+    where the answers come from: `run` hands it the guarded request, the demonstration a made-up venue."""
+    failures = 0
+    while True:
+        now = now_s()
+        job.plan(now)
+        if job.request() is None:
+            if job.wait_until_s is None:
+                return "complete", ""
+            if job.wait_until_s >= closes_s:
+                return "stopped", "the authorization closes before the minutes not returned can be asked for once more"
+            sleep(max(1, job.wait_until_s - now))
+            continue
+        try:
+            did = job.on_answer(fetch(), now_s())
+        except guards.IsolationError as e:                               # a gate closed: release, authorization, STOP, the window
+            return "refused", f"{type(e).__name__}: {e}"
+        except RateLimited as e:
+            return "rate limited", str(e)
+        except (ExchangeError, OSError, ValueError) as e:
+            failures += 1
+            if note is not None:
+                note("backfill_request_failed", {"asked": list(job.request()), "why": f"{type(e).__name__}: {e}"[:200]})
+            if failures >= MAX_FAILURES:
+                return "failed", f"{failures} requests failed in a row; the last: {type(e).__name__}: {e}"[:300]
+            sleep(pace_ms / 1000 * 2 ** failures)
+            continue
+        failures = 0
+        if note is not None:
+            note("backfill_request", did)
+        if on_request is not None:
+            on_request(did)
+        sleep(pace_ms / 1000)
+
+
+def run(*, state_dir: str, enabled: bool, stop_file: str | None = None, get=live.https_get, clock=None, sleep=time.sleep,
+        timeout: float = TIMEOUT_S, on_request=None) -> dict:
+    """Fetch what the armed authorization names, until nothing is left to ask, the authorization closes, the STOP
+    switch is set or the venue refuses. One process at a time (the ledger's writer lock). `get`, `clock` and `sleep`
+    exist so that a test can stand a made-up venue and a made-up clock in their places."""
+    control_path = os.path.join(state_dir, "control.db")
+    led = L.Ledger(os.path.join(state_dir, "backfill.db"), writer=True, **({"clock": clock} if clock else {}))
+    st = None
+    try:
+        permit = active(led)
+        if permit is None:
+            raise BackfillBlocked("no backfill authorization is armed and open (kt backfill preview, then arm)")
+        control = L.Ledger(control_path, readonly=True)
+        try:
+            _require(control, enabled, led.now())
+        finally:
+            control.close()
+        st = store.MinuteStore(os.path.join(state_dir, "spot-minutes.db"))
+        job = Fill(st, permit)
+        sent = {"n": int(led.get_meta("backfill_requests") or 0)}
+        host = sources.SOURCES[SOURCE]["host"]
+
+        def check():
+            if not enabled:
+                raise BackfillBlocked("the candle backfill is disabled in configuration")
+            if stop_file and os.path.exists(stop_file):
+                raise BackfillBlocked("the STOP switch is set")
+            if active(led) is None:
+                raise BackfillBlocked("the backfill authorization is closed")
+            if sent["n"] >= permit.max_requests:
+                raise BackfillBlocked(f"the authorization's {permit.max_requests} requests are used up")
+
+        def counted(h, path, t):
+            if h != host:
+                raise BackfillBlocked(f"not the authorized host: {h}")
+            sent["n"] += 1
+            led.set_meta("backfill_requests", str(sent["n"]))            # counted before it leaves: a crash never gives requests back
+            return get(h, path, t)
+
+        fetch = live.candle_fetch(control_path, job.request, earliest_s=permit.first_s, get=counted, check=check, timeout=timeout)
+        ended, why = drive(job, fetch, now_s=lambda: led.now() // 1000, sleep=sleep, pace_ms=permit.pace_ms, closes_s=permit.end_ts // 1000,
+                           note=lambda kind, body: led.journal(kind, dict(body, run_id=permit.run_id, n=sent["n"])), on_request=on_request)
+        if ended == "complete":
+            end(led, "complete")
+        now_s = led.now() // 1000
+        report = dict(run_id=permit.run_id, ended=ended, why=why, requests_sent=sent["n"], requests_at_most=permit.max_requests,
+                      authorization_still_open=active(led) is not None, counts=job.counts,
+                      minutes_left_for_this_run=sorted(job.left)[:20], record=st.coverage(now_s),
+                      revisions_on_record=len(st.revisions(permit.first_s, permit.end_s)), at_s=now_s, can_send_orders=False)
+        led.journal("backfill_run_ended", {k: report[k] for k in ("run_id", "ended", "why", "requests_sent", "counts")})
+        folder = os.path.join(state_dir, "backfill")
+        os.makedirs(folder, exist_ok=True)
+        tmp = os.path.join(folder, permit.run_id + ".json.tmp")
+        with open(tmp, "w") as fh:
+            json.dump(report, fh, indent=1, sort_keys=True)
+        os.replace(tmp, tmp[:-4])
+        return report
+    finally:
+        if st is not None:
+            st.close()
+        led.close()
+
+
+# ----------------------------------------------------------------------------------- reading it back, files only
+def history_evidence(state_dir: str, now_s: int) -> dict:
+    """What the pilot's history gate reads: the history the frozen clock reads today, in this engine's own record,
+    files only. `blockers` is empty only when all of it is on hand (`store.MinuteStore.history`)."""
+    path = os.path.join(state_dir, "spot-minutes.db")
+    if not os.path.exists(path):
+        return dict(blockers=["no spot-minute record exists (spot-minutes.db is not there)"], history=None)
+    try:
+        st = store.MinuteStore(path, readonly=True)
+        try:
+            h = st.history(now_s)
+        finally:
+            st.close()
+    except Exception as e:  # noqa: BLE001 - a record that cannot be read is not a history
+        return dict(blockers=[f"the spot-minute record could not be read ({type(e).__name__})"], history=None)
+    why = []
+    if not h["complete"]:
+        parts = [f"{h['days_on_hand']} of the {h['days_the_clock_reads']} whole days the frozen clock reads are on hand ({h['first_day']} to {h['last_day']})"]
+        if h["days_inside_the_protected_window"]:
+            parts.append(f"{h['days_inside_the_protected_window']} of them lie inside the protected window, which is never read")
+        if h["the_minute_before_the_first_day"] not in ("on hand", "the venue has no candle for it"):
+            parts.append(f"the minute before the first of them is {h['the_minute_before_the_first_day']}")
+        if h["days_inside_the_protected_window"] or h["the_minute_before_the_first_day"] == "inside the protected window":
+            parts.append(f"the history is first unbroken on {h['complete_possible_from']}")
+        if h["days_with_minutes_missing"]:
+            parts.append(f"{h['days_with_minutes_missing']} day(s) lack {h['minutes_missing']} minute(s) (kt backfill)")
+        why.append("; ".join(parts))
+    return dict(blockers=why, history=h)
+
+
+def status(state_dir: str, now_s: int) -> dict:
+    """The authorization, the last run and the record, from files only."""
+    out: dict = {"can_send_orders": False, "authorization": None, "last_run": None}
+    path = os.path.join(state_dir, "backfill.db")
+    if os.path.exists(path) and L.is_ledger(path):
+        led = L.Ledger(path, readonly=True)
+        try:
+            raw = led.get_meta("backfill_run")
+            if raw:
+                permit = json.loads(raw)
+                ended = led.get_meta("backfill_ended:" + permit["run_id"])
+                out["authorization"] = dict(run_id=permit["run_id"], first_minute=_utc(permit["first_s"]), end_of_the_last_minute=_utc(permit["end_s"]),
+                                            open=ended is None and now_s * 1000 < permit["end_ts"], ended=ended,
+                                            closes=_utc(permit["end_ts"] // 1000), requests_sent=int(led.get_meta("backfill_requests") or 0),
+                                            requests_at_most=permit["max_requests"])
+                rep = os.path.join(state_dir, "backfill", permit["run_id"] + ".json")
+                if os.path.exists(rep):
+                    with open(rep) as fh:
+                        last = json.load(fh)
+                    out["last_run"] = {k: last.get(k) for k in ("run_id", "ended", "why", "requests_sent", "counts", "minutes_left_for_this_run", "at_s")}
+        finally:
+            led.close()
+    ev = history_evidence(state_dir, now_s)
+    out["the_history"], out["what_the_pilots_history_gate_says"] = ev["history"], ev["blockers"] or "complete"
+    spot = os.path.join(state_dir, "spot-minutes.db")
+    if os.path.exists(spot):
+        st = store.MinuteStore(spot, readonly=True)
+        try:
+            out["record"] = {k: v for k, v in st.coverage(now_s).items() if k != "the_history"}
+            out["revisions_on_record"] = len(st.revisions())
+        finally:
+            st.close()
+    return out
+
+
+def render(s: dict) -> str:
+    lines = ["SPOT-MINUTE HISTORY (this engine's own record; the backfill can never send an order)"]
+    a = s.get("authorization")
+    if a is None:
+        lines.append("  authorization: none on record")
+    else:
+        state = "OPEN until " + a["closes"] if a["open"] else f"closed ({a['ended'] or 'its time is over'})"
+        lines.append(f"  authorization {a['run_id']}: {state}; {a['first_minute']} to {a['end_of_the_last_minute']}; "
+                     f"requests {a['requests_sent']} of at most {a['requests_at_most']}")
+    r = s.get("last_run")
+    if r:
+        c = r["counts"]
+        lines.append(f"  last run: {r['ended']}{' (' + r['why'] + ')' if r.get('why') else ''}; requests {r['requests_sent']}; minutes stored {c['minutes_stored']}; "
+                     f"the venue has no candle for {c['minutes_the_venue_has_no_candle_for']}; revised by the venue {c['candles_the_venue_revised']} "
+                     f"of {c['candles_asked_a_second_time']} asked a second time")
+        left_out = {k: c[k] for k in store.ANSWER_COUNTS if c.get(k)}
+        if left_out:
+            lines.append("  rows left out of answers: " + ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in left_out.items()))
+        if r.get("minutes_left_for_this_run"):
+            lines.append(f"  minutes whose rows could not be used (still missing): {len(r['minutes_left_for_this_run'])}")
+    h = s.get("the_history")
+    if h is None:
+        lines.append("  the history: no record")
+    else:
+        lines.append(f"  the {h['days_the_clock_reads']} days the frozen clock reads today ({h['first_day']} to {h['last_day']}): {h['days_on_hand']} on hand "
+                     f"({h['days_with_every_minute']} with every minute, {h['days_whole_but_for_minutes_the_venue_does_not_have']} whole but for "
+                     f"{h['minutes_the_venue_has_no_candle_for']} minute(s) the venue has no candle for); "
+                     f"{h['days_with_minutes_missing']} with {h['minutes_missing']} minute(s) missing; "
+                     f"{h['days_inside_the_protected_window']} inside the protected window (never read)")
+        if h["minutes_not_returned_and_asked_only_once"]:
+            lines.append(f"  not returned and asked only once so far: {h['minutes_not_returned_and_asked_only_once']} minute(s)")
+        lines.append(f"  the minute before the first of them (its first return): {h['the_minute_before_the_first_day']}")
+        lines.append("  COMPLETE: the whole history the frozen clock reads is on hand" if h["complete"] else
+                     f"  NOT COMPLETE. It can first be complete on {h['complete_possible_from']}" + (f" ({h['note']})" if h.get("note") else ""))
+    rec = s.get("record")
+    if rec:
+        lines.append(f"  seven-day window whole now: {'yes' if rec['seven_day_window_whole'] else 'no'} ({rec['minutes_in_the_last_seven_days']} of {rec['of']} minutes); "
+                     f"minutes missing in the days handed to a process: {rec['minutes_still_missing']}; candles the venue revised: {rec['candles_the_venue_revised']}")
+    gate = s.get("what_the_pilots_history_gate_says")
+    lines.append("  the pilot's history gate: " + ("met" if gate == "complete" else "NOT met: " + "; ".join(gate)))
+    return "\n".join(lines)

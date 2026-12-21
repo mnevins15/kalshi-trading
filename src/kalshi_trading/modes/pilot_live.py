@@ -54,7 +54,7 @@ from .. import ledger as L
 from ..fees import FeeScheduleMissing
 from ..importer import REAL_MONEY
 from ..strategy_a import ladder
-from . import pilot, pilot_run, prodcheck, prodread, series, shadow, shadow_run
+from . import backfill, pilot, pilot_run, prodcheck, prodread, series, shadow, shadow_run
 
 HEALTHY_MARKETS = 8                         # the paper-phase shadow run's last eight reported markets (two hours) must all be clean
 HEALTHY_WITHIN_S = 3600                     # and the latest of them must have closed within the last hour
@@ -225,7 +225,9 @@ def evidence(state_dir: str, now_s: int) -> dict:
             stage_b = prodcheck.stage_b_passed(led)
         finally:
             led.close()
-    return dict(shadow=ev, gate_kw=dict(feed_status=ev["feed_status"], shadow_blockers=ev["blockers"], stage_b_passed=stage_b))
+    hist = backfill.history_evidence(state_dir, now_s)
+    return dict(shadow=ev, history=hist["history"],
+                gate_kw=dict(feed_status=ev["feed_status"], shadow_blockers=ev["blockers"], stage_b_passed=stage_b, history_blockers=hist["blockers"]))
 
 
 def account_blockers(api, state_dir: str) -> list[str]:
@@ -339,6 +341,9 @@ def preview(*, state_dir: str, artifacts_dir: str, connect_api, fees, ticker: st
                         "market is reported",
             fee_rule=f"{rule.series} taker {rule.taker_rate} x{rule.multiplier} ({rule.source})",
             fee_schedule_version=fees.version, exchange_fee_model=f"{m.fee_type or 'not reported'} x{m.fee_multiplier or '?'}",
+            spot_history=None if ev["history"] is None else
+            f"{ev['history']['days_on_hand']} of the {ev['history']['days_the_clock_reads']} whole days the frozen clock reads are on hand "
+            f"({ev['history']['first_day']} to {ev['history']['last_day']}); minutes the venue has no candle for: {ev['history']['minutes_the_venue_has_no_candle_for']}",
             stage_a_ts=stage_a["ts"], shadow_evidence=f"{ev['shadow']['markets_read']} markets of {ev['shadow']['run_id']}, to {ev['shadow'].get('last_market')}",
             # for the owner to judge: this engine sets no tolerance for how often live quotes and published candles differ
             hourly_ladder_against_published_candles=ev["shadow"].get("hourly_ladder_against_published_candles"))

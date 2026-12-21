@@ -227,10 +227,12 @@ candle history (299 minutes a request, the newest gap first; every stream-built 
 checked against it). By default the history begins at the release acknowledgment;
 `--history-from` lets it begin earlier, never inside the protected window, and the preview shows
 the second it would begin at. The frozen clock needs 10,081 consecutive minutes (seven days)
-before the rule has its first value, and its seasonal profile reads 63 whole days: with a history
-that begins on 30 December 2026 the rule's inputs are as research had them from 3 March 2027.
-`shadow status` shows how much of that is on hand. The micro-pilot's own minimum (seven days, or
-the full 63) is an owner decision that is still open.
+before the rule has its first value, and its seasonal profile reads 63 whole days and the minute
+before them: with a history that begins on 30 December 2026 the rule's inputs are as research had
+them from 4 March 2027. `shadow status` shows how much of that is on hand, and `kt backfill status`
+whether all of it is. The micro-pilot waits for all of it (the owner's instruction of 21 December
+2026; `kt pilot gates` lists it as `spot history`). The history can be fetched ahead of a run:
+see "The spot history" below.
 
 **Each paper market is its own micro-pilot replica**: the live caps ($5 a market), one contract a
 second, nothing carried to the next market. A paper pilot stops for good at its market's first
@@ -284,6 +286,43 @@ none may be used to tune the rule, and none goes to the research repository.
 An order decided on a read that was not whole, or on a read whose window held a strike in its first minute, is
 blocked in the paper pilot (and would be in the real one) and recorded with its kind. `shadow report` sums these
 blocks by kind and shows what they cost against the frozen ledger (`frozen_minus_pilot_by_cause`).
+
+### The spot history: `kt backfill` (its own authorization; after release only)
+
+The 63 days of one-minute history the frozen clock reads can be fetched once, ahead of a shadow run, instead
+of being waited for. This is a mode of its own. It asks ONE public host (Coinbase Exchange's candle history)
+for the minutes it names and writes them to `spot-minutes.db`. It holds no key, reads nothing of Kalshi, runs
+no strategy code and cannot send an order. It needs the release acknowledgment, `[backfill] enabled = true`
+in the configuration, the host `api.exchange.coinbase.com` reachable, and your own statement of why this use
+of the venue's data is permitted (`DATA_RIGHTS_INQUIRIES.md` has the question to ask the venue first).
+
+```
+kt --config $CFG backfill plan                    # files only, at any time: what would be asked, what is on hand
+kt --config $CFG backfill status                  # files only: the authorization, the last run, the 63 days, the pilot's history gate
+kt --config $CFG backfill demo                    # offline, DEVELOPMENT ONLY: made-up minutes and venue; the frozen clock on the record
+kt --config $CFG backfill preview --permission "which terms or written answer you rely on, and when you read it" [--check-days 3]
+kt --config $CFG backfill arm --run-id <id> --approve "BACKFILL <id> <hash16>"    # within five minutes of the preview
+kt --config $CFG backfill run                     # THE ONLY COMMAND HERE THAT ASKS A HOST FOR ANYTHING
+```
+
+(On the server the demonstration runs the frozen code and so goes through `sudo kt-offline backfill demo`.)
+
+- The preview asks nothing. It shows the first and last minute, the ranges (the protected window is stepped
+  around whatever you name), the number of requests expected and the most the authorization allows, the pace
+  (one request every two seconds by default; about ten minutes for 64 days), and your statement as it will
+  be recorded. Arming asks nothing either. Only `run` makes requests, and before each one it checks again:
+  release on record, enabled, not offline, authorization open, STOP switch not set, requests not used up.
+- Order of operations: fetch the history first, then start (or restart) the shadow run. A running strategy
+  process keeps the minutes it was started with; a new one is started from the record.
+- A run ends `complete` (and ends its own authorization), or says why not: `refused` (a gate closed),
+  `rate limited` (the venue said so: wait and run again, never in a loop), `failed` (five requests in a row
+  failed), `stopped` (the authorization closes before minutes not returned can be asked for once more). Run it
+  again under the same authorization while it is open; it asks only for what is still missing. Exit 0 means
+  complete, 3 anything else, 2 a refusal before it began.
+- `--check-days N` asks for the newest N days a second time and reports candles the venue changed in between.
+- `kt disarm` ends an authorized backfill; so does a restart of the service. It is never resumed by itself.
+- What `status` says about the 63 days is what the pilot's history gate reads. Before 4 March 2027 it cannot
+  say COMPLETE, whatever is fetched: the protected window lies inside the 63 days and is never read.
 
 ### Rehearsal (offline, made-up input)
 
@@ -367,7 +406,8 @@ market and $5 for the whole pilot, stop at the first cap, expiry, fault or close
 auto-roll, no budget reset on restart. Multi-market runs are refused.
 
 Today the pilot is blocked by, at least: the sealed window; no permitted options source (so no paper-phase
-shadow run, and so no record of healthy shadow operation); no real-money approval of the model; no verified
+shadow run, and so no record of healthy shadow operation); the spot history (63 unbroken days and the minute
+before them, which cannot exist before 4 March 2027); no real-money approval of the model; no verified
 KXBTC15M fee rule; no Stage B. Nothing in this build can meet those for you.
 
 ### The live run (`modes/pilot_live.py`): never run against a host

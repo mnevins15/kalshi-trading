@@ -93,17 +93,21 @@ no fallback to the two-source or plain-value variants.
 
 * The model's volatility inputs use 7 days of complete one-minute history, and the seasonal term uses up to
   56 days. A single missing minute makes the 7-day mean undefined for 7 days (measured on the wrapper).
-* December 8–28 data may never enter this repository. So warm-up can use only minutes dated after the
-  protected window, collected or downloaded after the release acknowledgment: at the earliest, the first
-  eligible decision is about 7 days after collection starts if only post-window data is used, and the full
-  seasonal window fills after 56 days. Whether public candles for dates **after** the window may be
-  backfilled rather than waited for is an owner decision; nothing is fetched either way before release.
+* December 8–28 data may never enter this repository (the engine refuses 7 to 29 December). So the history
+  holds only minutes dated outside the protected window, fetched after the release acknowledgment.
+  **Owner decision, 21 December 2026: the full 63-day history, through a separately authorized backfill.**
+  `kt backfill` (`MAPPING.md` 4a) asks Coinbase Exchange's public candle history afresh, after release, under
+  its own single-use authorization, and records the owner's statement of the data permission it relies on.
+  The question that would settle that permission is drafted in `DATA_RIGHTS_INQUIRIES.md` (not sent). Nothing
+  is fetched before release, and nothing of research's collector or recordings is ever read.
 * Research used exchange candles. The engine uses the same history for every finished minute and builds only
   the minute just ended from trades (L1, `MAPPING.md` 4a); each such minute is later compared with the
   history's copy and the differences are counted.
-* The frozen clock reaches back 63 whole days (7 days of means, each day's profile from the 56 before it).
-  The protected window can never be filled in, so a 63-day history with no hole exists from 3 March 2027
-  at the earliest. Before that the seasonal profile rests on fewer days than research's.
+* The frozen clock reads the 63 whole days before today (7 days of means, each day's profile from the 56
+  before it) and the one minute before them. The protected window can never be filled in, so that history
+  first exists on **4 March 2027** (the 63 days from 3 March, the minute before them from 4 March). The
+  pilot's history gate waits for it; a shadow run may run earlier, on a profile that rests on fewer days than
+  research's, and says so.
 
 ## The observe phase: how the open points above get measured
 

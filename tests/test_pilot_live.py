@@ -20,9 +20,9 @@ from kalshi_trading import ledger as L
 from kalshi_trading.engine import Health
 from kalshi_trading.exchange import MockExchange
 from kalshi_trading.fees import FeeBook, FeeSchedule
-from kalshi_trading.modes import pilot, pilot_live, prodcheck, prodread, series, shadow, standin
+from kalshi_trading.modes import backfill, pilot, pilot_live, prodcheck, prodread, series, shadow, standin
 from kalshi_trading.money import TickTable
-from kalshi_trading.strategy_a import ladder, roll
+from kalshi_trading.strategy_a import ladder, roll, store
 from kit import listing
 
 BTC, jan = ts.BTC, ts.jan
@@ -387,22 +387,40 @@ class PilotWorld(ts.FakeWorld):
         return L.Ledger(os.path.join(self.state, "pilot.db"), readonly=True)
 
 
+WHOLE_HISTORY = dict(days_on_hand=63, days_the_clock_reads=63, first_day="2026-11-03", last_day="2027-01-04", minutes_the_venue_has_no_candle_for=0, complete=True)
+real_history_evidence = backfill.history_evidence
+
+
+def whole_history(monkeypatch):
+    """The history gate met by a stand-in. No record can meet it on the made-up day these tests play (5 January 2027:
+    the 63 days before it hold the protected window), which is the gate working; its own tests are below and in
+    test_backfill."""
+    monkeypatch.setattr(backfill, "history_evidence", lambda state_dir, now_s: dict(blockers=[], history=dict(WHOLE_HISTORY)))
+
+
 @pytest.fixture
 def gates_open(monkeypatch):
     monkeypatch.delenv("KT_OFFLINE")                                              # sockets stay forbidden by conftest; the transports are fakes
     monkeypatch.setattr(shadow, "parity_blocker", lambda artifacts_dir, pin: None)      # the parity gate has its own tests; none of it exists in CI
     monkeypatch.setattr(prodcheck, "stage_b_passed", lambda led: True)                 # Stage B has its own tests (test_stages)
+    whole_history(monkeypatch)
 
 
 def test_every_gate_is_needed_and_nothing_connects_while_one_is_unmet(tmp_path, monkeypatch):
     monkeypatch.setattr(shadow, "parity_blocker", lambda artifacts_dir, pin: None)
     monkeypatch.setattr(prodcheck, "stage_b_passed", lambda led: True)
+    whole_history(monkeypatch)
     w = PilotWorld(tmp_path / "ok")
     control = L.Ledger(w.control, clock=w.clock)
     kw = pilot_live.evidence(w.state, w.clock() // 1000)["gate_kw"]
     assert pilot.gates(control, w.art, account_reconciled=True, **kw) == []       # every gate met, with made-up records: still nothing is armed
     assert pilot.gates(control, w.art, **kw) == ["account: not reconciled"]
     assert "stage B" in pilot.gates(control, w.art, account_reconciled=True, **dict(kw, stage_b_passed=False))[0]
+    # the spot history: no evidence at all, no record, and a record that is not the whole history
+    assert pilot.gates(control, w.art, account_reconciled=True, **dict(kw, history_blockers=None)) == [
+        "spot history: no record of the 63 days of one-minute history the frozen clock reads"]
+    assert pilot.gates(control, w.art, account_reconciled=True, **dict(kw, history_blockers=real_history_evidence(w.state, w.clock() // 1000)["blockers"])) == [
+        "spot history: no spot-minute record exists (spot-minutes.db is not there)"]
     control.close()
     with pytest.raises(pilot.PilotBlocked, match="disabled in configuration"):
         pilot_live.preview(ticker=BTC, **dict(w.common(), enabled=False))
@@ -430,6 +448,36 @@ def test_every_gate_is_needed_and_nothing_connects_while_one_is_unmet(tmp_path, 
     with pytest.raises(guards.IsolationError):
         pilot_live.preview(ticker="KXBTC15M-26DEC151515-00", **w.common())
     assert w.connected == 0
+
+
+def test_the_pilot_waits_for_the_whole_spot_history_whatever_else_is_in_place(tmp_path, monkeypatch):
+    """The owner's instruction of 21 December 2026: the full 63 days. On 5 January 2027 the days before today hold the
+    protected window, so no record can be whole, and the pilot's preview is refused before anything is connected."""
+    monkeypatch.delenv("KT_OFFLINE")
+    monkeypatch.setattr(shadow, "parity_blocker", lambda artifacts_dir, pin: None)
+    monkeypatch.setattr(prodcheck, "stage_b_passed", lambda led: True)
+    w = PilotWorld(tmp_path / "none")
+    with pytest.raises(pilot.PilotBlocked, match=r"spot history: no spot-minute record exists"):
+        w.preview()
+    # every minute that can ever be had, from the window's end to this morning: still not the history the clock reads
+    now = w.clock() // 1000
+    first, today = jan(0) - 6 * 86_400, now // 86_400 * 86_400
+    assert first == guards.PROTECTED_END_MS // 1000
+    st = store.MinuteStore(os.path.join(w.state, "spot-minutes.db"))
+    with st.db:
+        st.db.executemany("INSERT INTO minutes VALUES (?,99.0,101.0,100.0,100.5,'rest',?)", [(t, now) for t in range(first, today, 60)])
+    st.close()
+    with pytest.raises(pilot.PilotBlocked, match=r"spot history: 6 of the 63 whole days the frozen clock reads are on hand \(2026-11-03 to 2027-01-04\); "
+                                                 r"23 of them lie inside the protected window, which is never read; the minute before the first of them is missing; "
+                                                 r"the history is first unbroken on 2027-03-04; 34 day\(s\) lack 48960 minute\(s\)"):
+        w.preview()
+    assert w.connected == 0 and w.sockets == [] and w.listings == [] and not os.path.exists(os.path.join(w.state, "pilot.db"))
+    ev = pilot_live.evidence(w.state, now)
+    assert ev["history"]["complete"] is False and ev["history"]["complete_possible_from"] == "2027-03-04" and len(ev["gate_kw"]["history_blockers"]) == 1
+    # and with the history gate met by a stand-in, the same world previews: the gate, and nothing else, was what refused
+    whole_history(monkeypatch)
+    p = w.preview()
+    assert p["spot_history"] == "63 of the 63 whole days the frozen clock reads are on hand (2026-11-03 to 2027-01-04); minutes the venue has no candle for: 0"
 
 
 def test_the_preview_needs_stage_a_a_reconciled_account_a_verified_fee_rule_and_a_market_not_yet_open(tmp_path, gates_open):
