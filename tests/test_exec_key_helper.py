@@ -28,6 +28,11 @@ def load():
 
 kx = load()
 
+# Making a key needs the `cryptography` package. CI installs no live extras, so these tests skip there; on the
+# server the helper runs on Ubuntu's python3-cryptography, which the set-up installs.
+needs_crypto = pytest.mark.skipif(importlib.util.find_spec("cryptography") is None,
+                                  reason="making a key needs the cryptography package (not installed: no live extras)")
+
 
 class FakeKalshi:
     """The API-keys endpoints as documented: list, create (needs `write`), delete (needs `write`), signed requests."""
@@ -171,6 +176,7 @@ def test_it_takes_no_argument_and_needs_root_and_a_terminal(tmp_path):
     assert not (etc / "exec").exists() and ex.calls == []
 
 
+@needs_crypto
 def test_new_keeps_the_private_half_here_for_the_engine_user_only_and_prints_only_the_public_half(tmp_path):
     etc = server(tmp_path)
     w = FakeWorld(tmp_path, FakeKalshi())
@@ -187,6 +193,7 @@ def test_new_keeps_the_private_half_here_for_the_engine_user_only_and_prints_onl
     assert w.exchange.calls == [] and w2.exchange.calls == []                           # `new` contacts nobody
 
 
+@needs_crypto
 def test_install_binds_the_key_id_the_owner_types_and_nothing_else(tmp_path):
     etc = server(tmp_path)
     ex = FakeKalshi()
@@ -212,6 +219,7 @@ def test_install_binds_the_key_id_the_owner_types_and_nothing_else(tmp_path):
 
 
 # ------------------------------------------------------------------------------------------------ register through the API
+@needs_crypto
 def test_register_sends_one_signed_request_for_exactly_read_and_trade_then_verifies_and_deletes_the_temporary_key(tmp_path):
     etc = server(tmp_path, subaccount=0)
     ex = FakeKalshi()
@@ -230,6 +238,7 @@ def test_register_sends_one_signed_request_for_exactly_read_and_trade_then_verif
     no_secret(w)
 
 
+@needs_crypto
 def test_register_refuses_before_any_write_when_the_temporary_key_is_not_an_administrator_of_this_account(tmp_path):
     server(tmp_path)
     ex = FakeKalshi()
@@ -243,6 +252,7 @@ def test_register_refuses_before_any_write_when_the_temporary_key_is_not_an_admi
     assert not (tmp_path / "etc-kt" / "exec" / "env").exists()
 
 
+@needs_crypto
 def test_the_owner_can_stop_before_the_one_write_and_the_temporary_key_is_still_deleted(tmp_path):
     server(tmp_path)
     ex = FakeKalshi()
@@ -252,6 +262,7 @@ def test_the_owner_can_stop_before_the_one_write_and_the_temporary_key_is_still_
 
 
 @pytest.mark.parametrize("fault, installed", [("after", True), ("before", False)])
+@needs_crypto
 def test_an_uncertain_answer_is_never_sent_again_and_the_list_decides(tmp_path, fault, installed):
     etc = server(tmp_path)
     ex = FakeKalshi()
@@ -264,6 +275,7 @@ def test_an_uncertain_answer_is_never_sent_again_and_the_list_decides(tmp_path, 
 
 
 @pytest.mark.parametrize("status", [400, 403, 409])
+@needs_crypto
 def test_a_refusal_by_the_exchange_installs_nothing(tmp_path, status):
     etc = server(tmp_path)
     ex = FakeKalshi()
@@ -274,6 +286,7 @@ def test_a_refusal_by_the_exchange_installs_nothing(tmp_path, status):
 
 
 @pytest.mark.parametrize("grant", [["read", "write"], ["read"], ["read", "write::trade", "write::transfer"]])
+@needs_crypto
 def test_a_key_the_exchange_reports_with_other_scopes_is_not_installed_and_its_private_half_is_destroyed(tmp_path, grant):
     etc = server(tmp_path)
     ex = FakeKalshi(grant=grant)
@@ -284,6 +297,7 @@ def test_a_key_the_exchange_reports_with_other_scopes_is_not_installed_and_its_p
     assert ex.count("POST") == 1
 
 
+@needs_crypto
 def test_a_lock_the_exchange_does_not_report_is_recorded_as_such(tmp_path):
     etc = server(tmp_path, subaccount=0)
     ex = FakeKalshi(lock_reported=False)
@@ -292,6 +306,7 @@ def test_a_lock_the_exchange_does_not_report_is_recorded_as_such(tmp_path):
 
 
 # ------------------------------------------------------------------------------------------------ revoke and remove
+@needs_crypto
 def test_revoke_deletes_the_installed_key_at_kalshi_and_here(tmp_path):
     etc = server(tmp_path)
     ex = FakeKalshi()
@@ -304,6 +319,7 @@ def test_revoke_deletes_the_installed_key_at_kalshi_and_here(tmp_path):
     no_secret(w)
 
 
+@needs_crypto
 def test_remove_deletes_only_this_servers_copy_and_says_how_to_revoke(tmp_path):
     etc = server(tmp_path)
     ex = FakeKalshi()

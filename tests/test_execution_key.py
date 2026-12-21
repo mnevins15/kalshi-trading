@@ -211,6 +211,7 @@ def no_keys(monkeypatch):
 
 
 def keyfile(tmp_path, name, mode=0o600):
+    pytest.importorskip("cryptography")        # CI installs no live extras
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import ed25519
     p = tmp_path / name
