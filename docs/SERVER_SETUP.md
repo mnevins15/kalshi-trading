@@ -32,14 +32,25 @@ Pasting a block a second time is harmless everywhere in steps 2 to 5.
 The server installs **one exact commit** and stays on it until you move it yourself:
 
 ```
-3099bf02c52846ed574c80d876117253f0795268
+e04a5ee5a217a1e0220d492ef924a13e8bcd6dc8
 ```
 
-That commit passed the whole offline test suite (418 tests in the build session, with the private handoff;
-405 passed and 13 skipped on GitHub, run #14, where the handoff is never present) and the offline end-to-end
-runs. Development continues in later commits of the same branch. The server never follows the branch on its
-own: it moves only when you run `sudo kt-update` with a commit id (step 6), and an id is named for deployment
-only after it has passed the same checks.
+It is commit `3099bf0` (the engine, the strategy wrapper and the configuration that passed the offline
+end-to-end runs) with two additions and nothing else: this guide, and two corrections to the set-up scripts
+that were found by running them on a real `systemd` (the server check's clock line, and waiting for a busy
+package system). No file of the engine, the strategy code or the configuration differs between the two. The
+whole offline test suite passed on it: 420 tests in the build session, with the private handoff; 407 passed and 13 skipped on
+GitHub (run #16), where the handoff is never present. Its set-up script, its units and its commands were then run on a
+throwaway machine with a real `systemd` (the table at the end of this guide says exactly what was and was not
+run there).
+
+Development continues in later commits of the same branch. The server never follows the branch on its own: it
+moves only when you run `sudo kt-update` with a commit id (step 6), and an id is named for deployment only
+after it has passed the same checks.
+
+**If you already installed an earlier id** (these steps were first given with `3099bf0...`): nothing is wrong
+with that server. Paste the third block of step 6 once. It takes a minute or two, replaces one file
+(`/usr/local/sbin/kt-server-check`) and leaves the service disarmed, exactly as it was.
 
 Why a commit id and not a tag or a second branch: the build session is allowed to push to one branch only, and
 GitHub refused its tag. A commit id is also the stricter pin: a tag can be moved, a commit id cannot. If you
@@ -120,7 +131,7 @@ deployment commit and runs the set-up script. Paste it whole. Its last line take
 a great deal; leave the tab open and in front until the prompt is back.
 
 ```sh
-KT_COMMIT=3099bf02c52846ed574c80d876117253f0795268
+KT_COMMIT=e04a5ee5a217a1e0220d492ef924a13e8bcd6dc8
 echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" | sudo -u kt-deploy -H tee /var/lib/kt-deploy/.ssh/known_hosts > /dev/null
 sudo -u kt-deploy -H ssh-keygen -lf /var/lib/kt-deploy/.ssh/known_hosts
 sudo install -d -o kt-deploy -g kt-deploy -m 755 /opt/kalshi-trading
@@ -159,8 +170,12 @@ If something else happens:
   prints the same key again), then paste this block again.
 * `Host key verification failed`: stop and say so. Do not work around it.
 * `destination path '/opt/kalshi-trading' already exists`: only means the block ran before. Harmless.
-* `Could not get lock`: the server is installing its own updates. Wait two minutes, then paste only the last
-  line of the block again.
+* `the package system is busy or could not be reached; trying again in 20 s`: the server is installing its
+  own updates. The script waits by itself, for up to four minutes. If it then gives up, nothing is half-done:
+  wait a few minutes and paste only the last line of the block again.
+* `FAIL clock is NOT following any time server yet`: the time service needs a minute after its first start.
+  Wait two minutes and paste `sudo kt-server-check`. If it still fails, copy the list of checks into the
+  conversation with the build session.
 * The terminal closes or freezes while the script runs: open it again (step 2) and paste only the last line
   of the block. The script looks first and changes only what is still missing.
 * Any `FAIL` line: copy the whole list of checks into the conversation with the build session. It contains no
@@ -191,10 +206,11 @@ sudo kt-emergency-stop
 ```
 
 **Move the server to another commit.** Only to a commit id named for deployment. The id below is the one this
-guide installs, so today the command changes nothing; either way the service comes back disarmed:
+guide installs: on a server installed from this guide the command changes nothing, and on a server installed
+with an earlier id it moves it to this one. Either way the service comes back disarmed:
 
 ```sh
-sudo kt-update 3099bf02c52846ed574c80d876117253f0795268
+sudo kt-update e04a5ee5a217a1e0220d492ef924a13e8bcd6dc8
 ```
 
 `kt` runs the engine's command line as the engine's user with the server's configuration. Commands that run
@@ -408,6 +424,12 @@ it starts by itself only if you ran `sudo systemctl enable kt-shadow.service`, a
 resume goes on. A start that is refused (nothing armed, a gate no longer met, a changed key) is not retried;
 a fault is retried up to five times in fifteen minutes.
 
+**If a start is refused.** `systemctl` then prints `Job for kt-shadow.service failed`, and `sudo
+kt-server-check` shows the shadow run as "not running: its last start was refused or ended with an error".
+That is the refusal working, not damage, and nothing was read from any host. The reason is the line beginning
+`REFUSED:` in `journalctl -u kt-shadow -n 20 --no-pager`. `sudo systemctl reset-failed kt-shadow.service`
+clears the mark; so does the next successful start.
+
 **Unproven until this first run.** No part of the shadow run has met a real host from the build session: the
 connections, the subscription commands and the two history requests were written from the venues' public
 documentation and exercised on stand-ins. The first observe run is where a wrong assumption shows, in
@@ -422,17 +444,28 @@ snapshots. Delete the deploy key on GitHub and any API key at Kalshi.
 
 ## What was verified, and where
 
-| Piece | In the build container | On a real server |
-|---|---|---|
-| `bootstrap.sh`: users, folders, permissions, hash-locked Python and libraries, configuration, commands | **run for real** (Ubuntu 24.04, as root) | not run |
-| `bootstrap.sh` twice; `kt-update` to a new commit | **run for real**: second run writes nothing | not run |
-| `apt-get`, `ufw`, `sshd`, `systemctl` steps | recorded only (replaced by recorders) | not run |
-| Service units under a running systemd (sandboxing, watchdog, restart, socket activation), the shadow unit included | units accepted by `systemd-analyze verify`; **never started** | not run |
-| The shadow run's process (`kt shadow run`): begins only an armed run, stops on the STOP switch, a disarm, a signal and the end of its window | **run for real** on stand-in connections (no host was contacted) | not run |
-| Engine service command: recovery first, heartbeat, clean stop, second instance refused | **run for real** as user `kt` | not run |
-| Strategy process as another user, no network, behind a socket; pilot rehearsal through it | **run for real**, with `systemd-socket-activate` and `unshare -n` standing in for the units | not run |
-| Import, approval record, complete parity as user `kt` with no network on the server's Python 3.13.14 | **run for real** (a rehearsal approval record in the container, not yours) | not run |
-| `kt-set-key` with a throwaway key; `kt-emergency-stop` | **run for real** (`systemctl` recorded only) | not run |
-| Deploy key against GitHub: accepted, and refused for writing | not possible there | not run: `kt-server-check` checks both |
-| Lightsail console steps, browser terminal, firewall, snapshots, the Amazon time source | from AWS's public pages | not run |
-| `--restrict-outbound` (filter outgoing traffic by port) | command list only | not run: leave it off until the server has run for a while |
+Three places, and they are not the same thing. **Container**: the build session's own Linux container, where
+no `systemd` runs. **Rig**: a throwaway machine inside that container with a real `systemd` 255 as its first
+process and Ubuntu 24.04.5's own programs (21 December 2026), installed by pasting this guide's blocks against
+a local stand-in for GitHub; it was discarded afterwards. **Your server**: nothing has been run there by the
+build session, and nothing can be.
+
+| Piece | Container | Rig (real `systemd` 255) | Your server |
+|---|---|---|---|
+| Guide blocks of steps 2, 3 and 5, pasted as written, installing the pinned commit | parsed and compared with the scripts | **run for real**; exit 0 | not run |
+| `bootstrap.sh`: packages, users, folders, permissions, time-service file, SSH settings (accepted by `sshd -t`), nightly updates, hash-locked Python 3.13.14 and libraries, configuration, units enabled and started | **run for real** except the system steps (recorded only) | **run for real**, every section | not run |
+| `bootstrap.sh` again; `kt-update` to the same commit, to a later one and back | **run for real**: second run writes nothing | **run for real**: service back, disarmed, STOP switch as it was | not run |
+| Waiting for a busy package system | stand-in commands | **run for real** with the package locks held: it waited, tried again and went through | not run |
+| Firewall (`ufw`): deny incoming, allow SSH | recorded only | **run for real once** (`ufw status`: active, incoming denied, port 22 allowed), then switched off again because the rig shares the build container's network; left out of the other runs | not run |
+| Engine service under `systemd`: starts disarmed, reports ready, heartbeat, watchdog, sandbox | command run as user `kt`; units accepted by `systemd-analyze verify` | **run for real**: active as user `kt`, heartbeats in the journal, alive after the two-minute watchdog, sandbox score 1.5 | not run |
+| A crash of the engine service (`kill -9`) | restart rule read from the unit | **run for real**: back after 10 s, recovery first, STOP switch still set | not run |
+| Strategy process: its own user, no network, started by the socket unit; pilot rehearsal through it | **run for real** with stand-ins for the units | **run for real** through the units: one loopback interface only, rehearsal reconciled | not run |
+| Step 9: import with no network, summary, approval record, complete parity (4 min 12 s), rehearsal | **run for real** | **run for real** with a rehearsal approval record that existed only there (not yours) | not run |
+| Shadow unit started with nothing armed | process run on stand-in connections | **run for real**: refused in one line, not restarted, unit marked failed (step 10) | not run |
+| `kt-emergency-stop`, and coming back as step 6 says | **run for real** (`systemctl` recorded) | **run for real** | not run |
+| `kt-server-check`, every line | parts taken out and run with stand-ins | **run for real**; this is where the clock line was found wrong (it passed with no time source) and corrected | not run |
+| The clock following the Amazon time service | not possible | **not possible** there (no time source can be reached): the corrected check failed, as it must | not run: `kt-server-check` checks it |
+| Deploy key against GitHub: accepted, and refused for writing | not possible | **not possible** there (a local stand-in was used) | not run: `kt-server-check` checks both |
+| Memory and task limits of the units, a reboot of the machine | read from the units | not run | not run |
+| Lightsail console steps, browser terminal, snapshots | from AWS's public pages | not possible | not run |
+| `--restrict-outbound` (filter outgoing traffic by port) | command list only | not run | not run: leave it off until the server has run for a while |
