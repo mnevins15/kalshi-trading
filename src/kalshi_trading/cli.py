@@ -525,7 +525,10 @@ def _stage_a(cfg):
         for role in keyscope.ROLES:
             rec = prodread.latest(led, role)
             out[role] = rec and dict(passed=rec["passed"], ts=rec["ts"], account=rec["account"], latency_ms=rec.get("latency_ms"),
-                                     key_fingerprint=rec.get("key_fingerprint"), key_scopes=rec.get("key_scopes"))
+                                     key_fingerprint=rec.get("key_fingerprint"), key_scopes=rec.get("key_scopes"),
+                                     key_subaccount_lock=rec.get("key_subaccount_lock"))
+            if rec and role == keyscope.EXECUTION:
+                out[role].update(data_key_fingerprint=rec.get("data_key_fingerprint"), execution_read=rec.get("execution_read"))
         old = prodread.latest(led)
         if old and not old.get("key_role"):
             out["before_key_roles"] = dict(passed=old["passed"], ts=old["ts"], account=old["account"],
@@ -582,10 +585,18 @@ def cmd_prod(a, cfg):
                             expected_user_id=cfg["account"].get("expected_user_id"))
     for c in r["checks"]:
         print(f"[{'ok' if c['ok'] else 'FAIL'}] {c['check']}: {c['detail']}")
-    print(f"balance: ${r['info'].get('balance', 'not read')}   (shown here only; not stored or logged)")
     lock = r.get("key_subaccount_lock")
-    print(f"key: {r['key_role']} {r.get('key_fingerprint') or '(fingerprint not read)'}  scopes reported by the exchange: "
-          f"{r.get('key_scopes') or 'not read'}  subaccount lock: {'none reported' if lock is None else lock}")
+    if r["key_role"] == "execution":
+        print("balance: not shown (the execution key's own read proves the key; the data key's Stage A shows the balance)")
+        print(f"key: execution {r.get('key_fingerprint') or '(not shown in the list)'}  scopes reported by the exchange: "
+              f"{r.get('key_scopes') or 'not read'}  subaccount lock: {lock if lock is not None else 'not proven'}")
+        print(f"read by: data key {r.get('data_key_fingerprint') or '(list not read)'} (lock: {r.get('data_key_lock') or 'not read'}; "
+              "absent or null = account-wide)   own read by the execution key: "
+              + ("passed" if r.get("execution_read") else "not passed"))
+    else:
+        print(f"balance: ${r['info'].get('balance', 'not read')}   (shown here only; not stored or logged)")
+        print(f"key: {r['key_role']} {r.get('key_fingerprint') or '(fingerprint not read)'}  scopes reported by the exchange: "
+              f"{r.get('key_scopes') or 'not read'}  subaccount lock: {'none (account-wide)' if lock is None else lock}")
     print(f"account binding: {r['account']}\n{r['note']}")
     use = "valid 24h for Stage B" if r["key_role"] == "execution" else "the data key never writes; Stage B needs `--key execution`"
     print("STAGE A: " + (f"PASSED (read-only; 0 writes attempted; {use})" if r["passed"] else "FAILED"))

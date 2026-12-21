@@ -18,10 +18,15 @@ The first production order (Stage B, <= $5) is itself the first live test
 of the request body; nothing here claims otherwise.
 
 Two keys (`keyscope.py`). A client holds one of them and knows which: the DATA key (read scopes only; every read,
-market data, Stage A of the data key) or the EXECUTION key (exactly read and write::trade; Stage B's one order).
-Only an execution-key client can write, and only once a Stage A of that same key and subaccount, whose scope check
-passed, has opened its gate. The execution key is read from its own two variables and only from a file: never from
-key text in the environment.
+market data, Stage A of the data key) or the EXECUTION key (exactly read and write::trade, locked to subaccount 0;
+Stage B's one order). An execution-key client signs exactly two requests, its balance read and the order
+(EXECUTION_REQUESTS); anything else it is asked for is refused before it is signed. It writes only once a Stage A of
+that same key and subaccount, whose binding check passed, has opened its gate. The execution key is read from its own
+two variables and only from a file: never from key text in the environment.
+
+`TwoKeyClient` (what `connect(role="execution")` returns) holds both: the execution key for those two requests, the
+account-wide data key for every other read (the key list that proves the execution key's scopes and lock, the market
+and the account before the order, and the order, its fills and the settlement after it).
 """
 from __future__ import annotations
 
@@ -46,6 +51,9 @@ from .money import ONE, ZERO, TickTable, dec, fmt_count, fmt_price
 HOSTS = {"demo": "external-api.demo.kalshi.co", "prod": "external-api.kalshi.com"}
 API_PREFIX = "/trade-api/v2"
 ORDERS_PATH = API_PREFIX + "/portfolio/events/orders"       # the only write path
+BALANCE_PATH = API_PREFIX + "/portfolio/balance"
+# Everything the execution key ever signs: its one portfolio read (`keyscope.execution_read`) and the order.
+EXECUTION_REQUESTS = frozenset({("GET", BALANCE_PATH), ("POST", ORDERS_PATH)})
 WS_PATH = "/trade-api/ws/v2"                                # market data; read only
 SCHEMA_CHECKED_ON = "2026-12-20 (docs read; no host round-trip yet)"
 STAGE_A_MAX_AGE_MS = 24 * 3600 * 1000
@@ -246,10 +254,12 @@ class KalshiClient:
         if (not stage_a or not stage_a.get("passed") or stage_a.get("env") != self.env
                 or stage_a.get("account") != self.account):
             raise PermitError("no passing Stage A read-only verification for this environment and account")
+        lock = stage_a.get("key_subaccount_lock")
         if (stage_a.get("key_role") != keyscope.EXECUTION or sorted(stage_a.get("key_scopes") or []) != sorted(keyscope.EXECUTION_SCOPES)
-                or stage_a.get("key_fingerprint") != keyscope.fingerprint(self._key_id)):
-            raise PermitError("the Stage A on record is not a passing check of THIS execution key's scopes; run "
-                              "`kt prod read-check --key execution` again")
+                or stage_a.get("key_fingerprint") != keyscope.fingerprint(self._key_id)
+                or stage_a.get("execution_read") is not True or type(lock) is not int or lock != self.subaccount):
+            raise PermitError("the Stage A on record is not a passing check of THIS execution key's scopes, lock and own "
+                              "read; run `kt prod read-check --key execution` again")
         if not (0 <= now_ms - stage_a.get("ts", 0) <= STAGE_A_MAX_AGE_MS):
             raise PermitError("Stage A read-only verification is older than 24 hours; run it again")
         self._write_gate = dict(stage_a)
@@ -268,6 +278,9 @@ class KalshiClient:
             raise PermitError("the only permitted write is order creation")
         if self.host != HOSTS[self.env]:
             raise PermitError("host is not on this environment's allowlist")
+        if self.key_role == keyscope.EXECUTION and (method, path) not in EXECUTION_REQUESTS:
+            raise PermitError(f"the execution key signs only its balance read and the order; {method} {path} is the data "
+                              "key's to sign")
         ts = str(int(self._clock() * 1000))
         headers = {"KALSHI-ACCESS-KEY": self._key_id, "KALSHI-ACCESS-TIMESTAMP": ts,
                    "KALSHI-ACCESS-SIGNATURE": self._sign((ts + method + path).encode()),
@@ -285,7 +298,9 @@ class KalshiClient:
         """Signed headers for the opening request of the market-data WebSocket. Per the documentation the signature
         "follows the same pattern as REST API requests": timestamp + "GET" + "/trade-api/ws/v2", no query, no host.
         Good for one attempt only (the timestamp must be within 30 seconds of the exchange's clock), so a caller asks
-        for new ones at every connection. This sends nothing and is not a write."""
+        for new ones at every connection. This sends nothing and is not a write. Market data is the data key's."""
+        if self.key_role == keyscope.EXECUTION:
+            raise PermitError("the execution key does not sign market-data connections; the data key does")
         ts = str(int(self._clock() * 1000))
         return {"KALSHI-ACCESS-KEY": self._key_id, "KALSHI-ACCESS-TIMESTAMP": ts,
                 "KALSHI-ACCESS-SIGNATURE": self._sign((ts + "GET" + WS_PATH).encode())}
@@ -405,8 +420,9 @@ class KalshiClient:
                           o.get("user_id") or None)
 
     def account_identity(self) -> str | None:
-        """Exchange-confirmed user id. Only order objects carry one, so this is None until the account has an order."""
-        d = self._get("/portfolio/orders", {"limit": 1, "subaccount": self.subaccount})
+        """Exchange-confirmed user id. Only order objects carry one, so this is None until the account has an order.
+        Account-wide (no subaccount: the documentation's "all subaccounts"), so that an order made on the website counts."""
+        d = self._get("/portfolio/orders", {"limit": 1})
         orders = d.get("orders") or []
         return (orders[0].get("user_id") or None) if orders else None
 
@@ -435,11 +451,11 @@ class KalshiClient:
             raise ExchangeError(f"read /api_keys returned HTTP {status}")
         return json.loads(data)
 
-    def _orders(self, ticker: str, status: str | None = None) -> list[OrderState]:
+    def _orders(self, ticker: str, status: str | None = None, account_wide: bool = False) -> list[OrderState]:
         out, cursor = [], None
         for _ in range(50):
             d = self._get("/portfolio/orders", {"ticker": ticker, "status": status, "cursor": cursor, "limit": 200,
-                                                "subaccount": self.subaccount})
+                                                "subaccount": None if account_wide else self.subaccount})
             out += [self._order(o) for o in d.get("orders", [])]
             cursor = d.get("cursor")
             if not cursor:
@@ -449,8 +465,9 @@ class KalshiClient:
     def find_order_by_client_id(self, ticker: str, client_order_id: str) -> OrderState | None:
         return next((o for o in self._orders(ticker) if o.client_order_id == client_order_id), None)
 
-    def resting_orders(self, ticker: str) -> list[OrderState]:
-        return self._orders(ticker, "resting")
+    def resting_orders(self, ticker: str, account_wide: bool = False) -> list[OrderState]:
+        """This subaccount's resting orders; `account_wide`: every subaccount's (the query then names none)."""
+        return self._orders(ticker, "resting", account_wide)
 
     def get_fills(self, *, ticker=None, order_id=None, cursor=None):
         d = self._get("/portfolio/fills", {"ticker": ticker, "order_id": order_id, "cursor": cursor, "limit": 200,
@@ -504,10 +521,119 @@ class KalshiClient:
         return None
 
 
-def connect(env: str, repo_root: str | None = None, subaccount: int = 0, role: str = keyscope.DATA) -> KalshiClient:
-    """A client holding one key. `role` "execution" loads the execution key, and remembers the data key's id (not a
-    secret) so that `keyscope.verify` can require both keys to be on one account."""
+class TwoKeyClient:
+    """The execution binding: two clients, one per key, each signing only what is its own (docs/EXECUTION_KEY.md,
+    the request table).
+
+      execution key  `GET /portfolio/balance` of its subaccount (`execution_read`: proof that this server holds the
+                     listed key and that the exchange accepts it) and `POST /portfolio/events/orders` (the one order).
+                     Nothing else: it never lists keys, never reads account limits, orders or fills.
+      data key       every other read: the key list (both keys' scopes and locks), the market, the position and resting
+                     orders before the order, and the order, its fills and the settlement after it. It is account-wide,
+                     so it also sees orders made on the website, which a key locked to a subaccount may not.
+
+    Its account (the ledger binding) is the execution key's: a new execution key or another subaccount is another
+    binding, as before."""
+
+    key_role = keyscope.EXECUTION
+
+    def __init__(self, data: KalshiClient, execution: KalshiClient):
+        if data.key_role != keyscope.DATA or execution.key_role != keyscope.EXECUTION:
+            raise PermitError("a two-key client needs the data key and the execution key, one each")
+        if data.env != execution.env or data.subaccount != execution.subaccount:
+            raise PermitError("the two keys must serve the same environment and subaccount")
+        if data.key_id == execution.key_id:
+            raise PermitError("the execution key and the data key are the same key; they must be two different keys")
+        self.data, self.execution = data, execution
+        self.env, self.account, self.subaccount = execution.env, execution.account, execution.subaccount
+        self.data_key_id = data.key_id
+
+    @property
+    def key_id(self) -> str:
+        return self.execution.key_id
+
+    @property
+    def _permit(self):
+        return self.execution._permit
+
+    @property
+    def requests_made(self) -> int:
+        return self.data.requests_made + self.execution.requests_made
+
+    # ---- the execution key ---------------------------------------------------------------------------------------
+    def bind_permit(self, permit: WritePermit):
+        self.execution.bind_permit(permit)
+
+    def open_write_gate(self, stage_a: dict | None, now_ms: int | None = None):
+        self.execution.open_write_gate(stage_a, now_ms)
+
+    def create_order(self, req: OrderRequest) -> OrderAck:
+        return self.execution.create_order(req)
+
+    def execution_read(self) -> Decimal:
+        return self.execution.get_balance()
+
+    # ---- the data key --------------------------------------------------------------------------------------------
+    def list_api_keys(self) -> dict:
+        return self.data.list_api_keys()
+
+    def account_identity(self) -> str | None:
+        return self.data.account_identity()
+
+    def get_limits(self) -> dict:
+        return self.data.get_limits()
+
+    def get_balance(self) -> Decimal:
+        return self.data.get_balance()
+
+    def ping_market(self, ticker: str) -> bool:
+        return self.data.ping_market(ticker)
+
+    def get_market(self, ticker: str) -> MarketInfo:
+        return self.data.get_market(ticker)
+
+    def get_order(self, order_id: str) -> OrderState | None:
+        return self.data.get_order(order_id)
+
+    def find_order_by_client_id(self, ticker: str, client_order_id: str) -> OrderState | None:
+        return self.data.find_order_by_client_id(ticker, client_order_id)
+
+    def resting_orders(self, ticker: str) -> list[OrderState]:
+        """This subaccount's resting orders AND every subaccount's: whether an order made on the website carries
+        subaccount 0 is not documented, and any resting order of the account on this market must be seen."""
+        mine = self.data.resting_orders(ticker)
+        seen = {o.order_id for o in mine}
+        return mine + [o for o in self.data.resting_orders(ticker, account_wide=True) if o.order_id not in seen]
+
+    def get_fills(self, **kw):
+        return self.data.get_fills(**kw)
+
+    def get_position(self, ticker: str) -> Decimal:
+        return self.data.get_position(ticker)
+
+    def get_settlement(self, ticker: str) -> dict | None:
+        return self.data.get_settlement(ticker)
+
+
+def connect(env: str, repo_root: str | None = None, subaccount: int = 0, role: str = keyscope.DATA):
+    """A client for `role`. "data": the data key alone. "execution": a `TwoKeyClient`, the execution key AND the data
+    key (both must be installed: the data key is how the execution key's scopes, lock and account are proven)."""
+    if role == keyscope.EXECUTION:
+        missing, dc, ec = [], None, None             # say everything that is missing, the execution key first
+        try:
+            ec = Credentials.from_environment(env, repo_root, subaccount, role=keyscope.EXECUTION)
+        except PermitError as e:
+            missing.append(str(e))
+        try:
+            dc = Credentials.from_environment(env, repo_root, subaccount, role=keyscope.DATA)
+        except PermitError as e:
+            missing.append(f"the execution key works only beside the read-only data key, which proves its scopes, lock and "
+                           f"account: {e}")
+        if missing:
+            raise PermitError("; and ".join(missing))
+        data = KalshiClient(env, dc.account, dc.key_id, dc.signer(), subaccount=dc.subaccount, key_role=keyscope.DATA)
+        execution = KalshiClient(env, ec.account, ec.key_id, ec.signer(), subaccount=ec.subaccount,
+                                 key_role=keyscope.EXECUTION, data_key_id=dc.key_id)
+        return TwoKeyClient(data, execution)
     creds = Credentials.from_environment(env, repo_root, subaccount, role=role)
-    data_kid = os.environ.get(Credentials.ENV_VARS["prod"][0]) if role == keyscope.EXECUTION else None
-    return KalshiClient(env, creds.account, creds.key_id, creds.signer(), subaccount=creds.subaccount, key_role=creds.role,
-                        data_key_id=data_kid)
+    return KalshiClient(env, creds.account, creds.key_id, creds.signer(), subaccount=creds.subaccount, key_role=creds.role)

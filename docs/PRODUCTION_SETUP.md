@@ -101,9 +101,11 @@ private key, shows nothing you paste, checks that it is a private key, stores it
 
 * The data key: **read** scope only, checked against Kalshi's own key list at every Stage A
   (`kt prod read-check --key data`). It stays installed.
-* The execution key, for Stage B: **exactly** read + write::trade, made on the server with `sudo kt-exec-key`,
-  checked at its own Stage A (`--key execution`), again at the preview and again just before the order, and
-  deleted at Kalshi when the stage ends (docs/EXECUTION_KEY.md). The services cannot read it.
+* The execution key, for Stage B: **exactly** read + write::trade and locked to subaccount 0, made on the server
+  with `sudo kt-exec-key register`. The data key reads Kalshi's key list for both keys; the execution key signs
+  only its own balance read and the one order. Checked at its own Stage A (`--key execution`), again at the preview
+  and again just before the order, and deleted at Kalshi when the stage ends (docs/EXECUTION_KEY.md). The services
+  cannot read it.
 * A changed key is a different account binding: Stage A must be repeated, and a ledger with history
   needs `kt rebind`.
 * `KALSHI_PROD_PRIVATE_KEY_PEM` still exists in the client for completeness; do not use it.
@@ -132,9 +134,10 @@ The exact commands, ready to paste into the server's browser terminal from an iP
 7. Read that market's series on https://kalshi.com/fee-schedule. Paste the `[[fees]]` block with the
    series, rate, multiplier and today's date filled in; it also confirms your membership type and
    switches the order stage on. A row whose date was left as the placeholder is refused.
-8. Make the execution key (exactly read + write::trade) with `sudo kt-exec-key register`, or on the website
-   with `sudo kt-exec-key new` and `install` (docs/EXECUTION_KEY.md). The read-only key stays installed. Then
-   run its own read check: `kt prod read-check --key execution --ticker <T>`.
+8. Make the execution key (exactly read + write::trade, locked to subaccount 0) with
+   `sudo kt-exec-key register` (docs/EXECUTION_KEY.md; the website route only if its form offers exactly those
+   scopes and the lock). The read-only key stays installed. Do whatever the command's last lines say is left on
+   the website. Then run the key's own read check: `kt prod read-check --key execution --ticker <T>`.
 9. `kt prodcheck preview --ticker <T> --side <yes|no> --count <N> --limit <0.xx>`
    Read-only. Shows terms, wire price, maximum cost, fee bound and possible loss, all under $5.
 10. Remove the STOP switch (`kt resume --confirm REMOVE-STOP`), then, **which moves money**, if you agree

@@ -359,7 +359,9 @@ class PilotWorld(ts.FakeWorld):
         control.close()
         check = L.Ledger(os.path.join(self.state, "prodcheck.db"), clock=self.clock)
         check.set_meta(prodread.META_KEY + ":execution", json.dumps({"passed": True, "env": "prod", "account": "acct-1", "ts": self.clock(),
-                                                                     "key_role": "execution", "key_scopes": ["read", "write::trade"], "key_fingerprint": keyscope.fingerprint("mock-exec-key")}))
+                                                                     "key_role": "execution", "key_scopes": ["read", "write::trade"], "key_fingerprint": keyscope.fingerprint("mock-exec-key"),
+                                                                     "key_subaccount_lock": 0, "execution_read": True,
+                                                                     "data_key_fingerprint": keyscope.fingerprint("mock-data-key")}))
         check.close()
         self.ex = FakeProd(self, cash=D("100"), clock=self.clock)
         self.ex.add_market(BTC, series="KXBTC15M", ticks=TickTable.linear_cent(), close_ts=self.close_s * 1000, status=status)
@@ -510,13 +512,18 @@ def test_the_preview_needs_stage_a_a_reconciled_account_a_verified_fee_rule_and_
     for name, record, why in (("failed", {"passed": False, "ts_back": 0}, "stage A: .*has not passed for this environment, key and subaccount"),
                               ("other-key", {"passed": True, "account": "someone-else", "ts_back": 0}, "stage A: .*has not passed for this environment, key and subaccount"),
                               ("old", {"passed": True, "ts_back": 25 * 3_600_000}, "stage A: Stage A result is older than 24 hours"),
-                              ("unlabelled", {"passed": True, "ts_back": 0, "role": None}, "stage A: the Stage A on record does not say which key")):
+                              ("unlabelled", {"passed": True, "ts_back": 0, "role": None}, "stage A: the Stage A on record does not say which key"),
+                              ("one-key", {"passed": True, "ts_back": 0, "one_key": True}, "stage A: the execution key's Stage A on record predates the two-key binding")):
         w = PilotWorld(tmp_path / name)
         check = L.Ledger(os.path.join(w.state, "prodcheck.db"))
         rec = {"passed": record["passed"], "env": "prod", "account": record.get("account", "acct-1"), "ts": w.clock() - record["ts_back"],
-               "key_role": "execution", "key_scopes": ["read", "write::trade"], "key_fingerprint": keyscope.fingerprint("mock-exec-key")}
+               "key_role": "execution", "key_scopes": ["read", "write::trade"], "key_fingerprint": keyscope.fingerprint("mock-exec-key"),
+               "key_subaccount_lock": 0, "execution_read": True, "data_key_fingerprint": keyscope.fingerprint("mock-data-key")}
         if "role" in record:
             rec.pop("key_role")
+        if record.get("one_key"):                                   # made by the build before the two-key binding
+            for k in ("key_subaccount_lock", "execution_read", "data_key_fingerprint"):
+                rec.pop(k)
         check.set_meta(prodread.META_KEY + ":execution", json.dumps(rec))
         check.close()
         with pytest.raises(pilot.PilotBlocked, match=why):

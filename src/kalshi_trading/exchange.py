@@ -116,13 +116,17 @@ class MockExchange:
         self.create_calls = 0
         self._ids = itertools.count(1)
         self._clock = clock or (lambda: 0)
-        # The key this simulated client holds and the account's key list (`keyscope.py`). By default the execution key
-        # of an account that also holds a read-only data key; tests change these to see each refusal.
-        self.key_role, self.key_id, self.data_key_id = "execution", "mock-exec-key", "mock-data-key"
-        self.api_keys = [{"api_key_id": "mock-exec-key", "scopes": ["read", "write::trade"]},
-                         {"api_key_id": "mock-data-key", "scopes": ["read"]}]
+        # The keys this simulated client holds, as a `TwoKeyClient` does (`keyscope.py`): by default the execution key
+        # (read + write::trade, locked to subaccount 0) of an account that also holds an account-wide read-only data
+        # key, and the account's key list as the DATA key reads it. Tests change these to see each refusal.
+        self.key_role, self.key_id, self.data_key_id, self.subaccount = "execution", "mock-exec-key", "mock-data-key", 0
+        self.api_keys = [{"api_key_id": "mock-exec-key", "name": "kt-execution-mock", "scopes": ["read", "write::trade"],
+                          "subaccount": 0},
+                         {"api_key_id": "mock-data-key", "name": "kt-data", "scopes": ["read"]}]
         self.api_keys_fault: Exception | None = None     # raised by list_api_keys, to simulate a failed read
         self.api_key_reads = 0
+        self.execution_read_fault: Exception | None = None   # raised by execution_read (401 revoked, 403 refused, ...)
+        self.execution_reads = 0
 
     # ---- setup helpers ---------------------------------------------------------
     def add_market(self, ticker, *, category="Synthetic", series=None, title="synthetic test market",
@@ -247,10 +251,18 @@ class MockExchange:
         return page, nxt
 
     def list_api_keys(self) -> dict:
+        """The key list as the DATA key reads it."""
         self.api_key_reads += 1
         if self.api_keys_fault is not None:
             raise self.api_keys_fault
         return {"api_keys": [dict(k) for k in self.api_keys]}
+
+    def execution_read(self) -> Decimal:
+        """The execution key's own balance read (`TwoKeyClient.execution_read`)."""
+        self.execution_reads += 1
+        if self.execution_read_fault is not None:
+            raise self.execution_read_fault
+        return self.cash
 
     def get_position(self, ticker) -> Decimal:
         """Net position: positive = YES contracts, negative = NO contracts."""

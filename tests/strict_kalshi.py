@@ -1,0 +1,258 @@
+"""A strict stand-in for Kalshi's REST API, for the execution binding's tests (test_execution_binding.py). It is a
+transport function the real client calls: nothing leaves the process, and no credential is real.
+
+It follows the documentation as read for docs/EXECUTION_KEY.md, section 1, and is STRICT where the documentation is
+silent, so that the engine is shown to work without relying on anything undocumented:
+
+  - every request must carry a registered key and a valid signature of timestamp + method + path (no query), with a
+    timestamp within 30 seconds; otherwise 401. A deleted key is unknown: 401.
+  - scopes: every GET needs `read` (the balance also accepts `read::portfolio_balance`); the order needs
+    `write::trade` (or `write`). No `write` scope grants `read`. Missing scope: 403.
+  - a key locked to a subaccount: its portfolio reads act on that subaccount, and naming any other is refused (400).
+    Undocumented, and refused here (403): the key list (GET /api_keys) and the account limits (GET /account/limits).
+  - an order made on the website carries no subaccount identity: a request naming a subaccount does not match it,
+    and a locked key never sees it (undocumented; the strict reading of "subaccount-scoped requests match rows
+    created through the API with an explicit subaccount identity").
+  - query parameters are checked per endpoint: an unknown one is a 400.
+
+Every request is recorded with the key that signed it, so a test can assert which identity made which request.
+Signatures: an HMAC per key stands in for the key pair (no `cryptography` needed); a key registered with a real
+Ed25519 public key is verified as Kalshi would verify it.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import math
+import os
+import urllib.parse
+from decimal import Decimal
+
+PREFIX = "/trade-api/v2"
+HOST = "external-api.kalshi.com"
+ABSENT = object()                    # a key whose list entry has no `subaccount` field at all
+
+
+class Key:
+    def __init__(self, kid, user, name, scopes, lock, public_key=None):
+        self.kid, self.user, self.name, self.scopes, self.lock = kid, user, name, list(scopes), lock
+        self.secret, self.public_key = os.urandom(16), public_key
+
+    def entry(self) -> dict:
+        e = {"api_key_id": self.kid, "name": self.name, "scopes": list(self.scopes)}
+        if self.lock is not ABSENT:
+            e["subaccount"] = self.lock
+        return e
+
+    @property
+    def restricted(self) -> bool:
+        return isinstance(self.lock, int) and not isinstance(self.lock, bool)
+
+
+class StrictKalshi:
+    QUERY = {"/api_keys": set(), "/account/limits": set(), "/portfolio/balance": {"subaccount"},
+             "/portfolio/orders": {"ticker", "status", "cursor", "limit", "subaccount"},
+             "/portfolio/fills": {"ticker", "order_id", "cursor", "limit", "subaccount"},
+             "/portfolio/positions": {"ticker", "subaccount", "cursor", "limit"},
+             "/portfolio/settlements": {"ticker", "subaccount", "cursor", "limit"}}
+
+    def __init__(self, clock, *, ticker="KXHIGHNY-27JAN01-T50", user="user-A"):
+        self.clock = clock                       # milliseconds, the tests' Clock
+        self.keys: dict[str, Key] = {}
+        self.log: list[tuple] = []               # (key id, method, path, query, body, status)
+        self.faults: dict[tuple, object] = {}    # (key id or "*", method, path) -> HTTP status, or an exception to raise
+        self.orders: list[dict] = []
+        self.fills: list[dict] = []
+        self.balances: dict[tuple, Decimal] = {(user, 0): Decimal("25.0000")}
+        self.asks: dict[str, list] = {}          # ticker -> [(yes price, count)] the next IOC buy can take
+        self.lose_ack_after_create = False       # the order is made, its answer never arrives
+        self.restricted_may_list_keys = False    # undocumented; strict: a locked key is refused the key list
+        self.ticker, self.user = ticker, user
+        self.market = {"ticker": ticker, "event_ticker": "KXHIGHNY-27JAN01", "status": "active",
+                       "title": "Highest temperature in NYC on Jan 1, 2027?", "close_time": "2031-01-01T00:00:00Z",
+                       "price_ranges": [{"start": "0.0000", "end": "1.0000", "step": "0.0100"}]}
+        self.event = {"event_ticker": "KXHIGHNY-27JAN01", "series_ticker": "KXHIGHNY", "title": "NYC high temperature"}
+        self.series = {"ticker": "KXHIGHNY", "category": "Climate and Weather", "fee_type": "quadratic", "fee_multiplier": 1}
+        self._n = 0
+
+    # ---- the account -------------------------------------------------------------------------------------------
+    def add_key(self, kid, *, user=None, name, scopes, lock=ABSENT, public_key=None):
+        """Register a key; returns the signer the client gets (an HMAC stand-in unless `public_key` is given)."""
+        k = Key(kid, user or self.user, name, scopes, lock, public_key)
+        self.keys[kid] = k
+        return lambda message: base64.b64encode(hmac.new(k.secret, message, hashlib.sha256).digest()).decode()
+
+    def delete_key(self, kid):
+        self.keys.pop(kid)
+
+    def website_order(self, ticker, *, status="resting", user=None, count="1.00"):
+        """An order the owner placed on the website: no subaccount identity."""
+        return self._order(user or self.user, None, ticker, f"web-{len(self.orders)}", status, Decimal(count), Decimal(0))
+
+    def requests_by(self, kid) -> list[tuple]:
+        return [(m, p) for k, m, p, *_ in self.log if k == kid]
+
+    # ---- the transport ------------------------------------------------------------------------------------------
+    def __call__(self, method, host, path, headers, body):
+        assert host == HOST, host
+        url = urllib.parse.urlsplit(path)
+        route, query = url.path, dict(urllib.parse.parse_qsl(url.query, keep_blank_values=True))
+        kid = headers.get("KALSHI-ACCESS-KEY")
+        doc = json.loads(body) if body else None
+        for who in (kid, "*"):
+            fault = self.faults.get((who, method, route.removeprefix(PREFIX)))
+            if isinstance(fault, BaseException):
+                self.log.append((kid, method, route.removeprefix(PREFIX), query, doc, type(fault).__name__))
+                raise fault
+            if fault is not None:
+                return self._answer(kid, method, route, query, doc, fault, {"error": {"code": "injected"}})
+        status, payload = self._handle(kid, method, route, query, doc, headers)
+        if status == 201 and self.lose_ack_after_create:
+            self.log.append((kid, method, route.removeprefix(PREFIX), query, doc, "lost"))
+            raise TimeoutError("the order was made; its answer was lost")
+        return self._answer(kid, method, route, query, doc, status, payload)
+
+    def _answer(self, kid, method, route, query, doc, status, payload):
+        self.log.append((kid, method, route.removeprefix(PREFIX), query, doc, status))
+        return status, json.dumps(payload).encode()
+
+    def _authenticate(self, kid, method, route, headers):
+        k = self.keys.get(kid)
+        if k is None:
+            return None
+        ts, sig = headers.get("KALSHI-ACCESS-TIMESTAMP", ""), headers.get("KALSHI-ACCESS-SIGNATURE", "")
+        if not ts.isdigit() or abs(int(ts) - self.clock()) > 30_000:
+            return None
+        message = (ts + method + route).encode()
+        if k.public_key is not None:
+            try:
+                k.public_key.verify(base64.b64decode(sig), message)
+            except Exception:  # noqa: BLE001
+                return None
+        elif not hmac.compare_digest(sig, base64.b64encode(hmac.new(k.secret, message, hashlib.sha256).digest()).decode()):
+            return None
+        return k
+
+    def _handle(self, kid, method, route, query, doc, headers):  # noqa: C901
+        k = self._authenticate(kid, method, route, headers)
+        if k is None:
+            return 401, {"error": {"code": "authentication_error"}}
+        r = route.removeprefix(PREFIX)
+        if method == "POST" and r == "/portfolio/events/orders":
+            if not ({"write::trade", "write"} & set(k.scopes)):
+                return 403, {"error": {"code": "permission_denied"}}
+            return self._create(k, doc)
+        if method != "GET":
+            return 405, {"error": {"code": "method_not_allowed"}}
+        balance_scope = r == "/portfolio/balance" and "read::portfolio_balance" in k.scopes
+        if "read" not in k.scopes and not balance_scope:
+            return 403, {"error": {"code": "permission_denied"}}
+        base = "/portfolio/orders" if r.startswith("/portfolio/orders/") else r
+        if base in self.QUERY and set(query) - self.QUERY[base]:
+            return 400, {"error": {"code": "invalid_parameters"}}
+        if r in ("/api_keys", "/account/limits"):
+            if k.restricted and not (r == "/api_keys" and self.restricted_may_list_keys):
+                return 403, {"error": {"message": "this API key is restricted to a single sub-account and cannot access this endpoint"}}
+            if r == "/api_keys":
+                return 200, {"api_keys": [x.entry() for x in self.keys.values() if x.user == k.user]}
+            return 200, {"usage_tier": "basic", "read": {}, "write": {}}
+        if r == f"/markets/{self.ticker}":
+            return 200, {"market": self.market}
+        if r == f"/events/{self.event['event_ticker']}":
+            return 200, {"event": self.event}
+        if r == f"/series/{self.series['ticker']}":
+            return 200, {"series": self.series}
+        if r.startswith("/portfolio/"):
+            sub = self._subaccount(k, query, default_all=r in ("/portfolio/orders", "/portfolio/fills", "/portfolio/settlements"))
+            if sub == "bad":
+                return 400, {"error": {"code": "invalid_subaccount"}}
+            if r == "/portfolio/balance":
+                b = self.balances.get((k.user, 0 if sub == "all" else sub), Decimal(0))
+                return 200, {"balance": int(b * 100), "balance_dollars": f"{b:.4f}"}
+            if r == "/portfolio/orders":
+                rows = [o for o in self._orders_for(k, sub) if o["ticker"] == query.get("ticker", o["ticker"])
+                        and o["status"] == query.get("status", o["status"])]
+                return 200, {"orders": [self._public(o) for o in rows], "cursor": ""}
+            if r.startswith("/portfolio/orders/"):
+                oid = r.rsplit("/", 1)[1]
+                o = next((o for o in self._orders_for(k, "all" if not k.restricted else k.lock) if o["order_id"] == oid), None)
+                return (200, {"order": self._public(o)}) if o else (404, {"error": {"code": "not_found"}})
+            if r == "/portfolio/fills":
+                mine = {o["order_id"] for o in self._orders_for(k, sub)}
+                rows = [f for f in self.fills if f["order_id"] in mine and f["order_id"] == query.get("order_id", f["order_id"])
+                        and f["ticker"] == query.get("ticker", f["ticker"])]
+                return 200, {"fills": rows, "cursor": ""}
+            if r == "/portfolio/positions":
+                net = Decimal(0)
+                for f in self.fills:
+                    o = next(o for o in self.orders if o["order_id"] == f["order_id"])
+                    if o["user"] == k.user and (o["sub"] if o["sub"] is not None else 0) == sub and f["ticker"] == query.get("ticker"):
+                        net += Decimal(f["count_fp"]) * (1 if f["outcome_side"] == "yes" else -1)
+                rows = [{"ticker": query["ticker"], "position_fp": f"{net:.2f}"}] if net else []
+                return 200, {"market_positions": rows, "cursor": ""}
+            if r == "/portfolio/settlements":
+                return 200, {"settlements": [], "cursor": ""}
+        return 404, {"error": {"code": "not_found"}}
+
+    @staticmethod
+    def _subaccount(k, query, *, default_all):
+        """The subaccount a portfolio read acts on: "all", a number, or "bad" (refused)."""
+        raw = query.get("subaccount")
+        if raw is not None and (not raw.isdigit() or int(raw) > 63):
+            return "bad"
+        if k.restricted:
+            return k.lock if raw is None or int(raw) == k.lock else "bad"   # naming another subaccount is refused
+        if raw is None:
+            return "all" if default_all else 0
+        return int(raw)
+
+    def _orders_for(self, k, sub):
+        """A subaccount-scoped view matches only orders with that explicit subaccount; "all" sees every order of the
+        login, the website's included."""
+        return [o for o in self.orders if o["user"] == k.user and (sub == "all" or o["sub"] == sub)]
+
+    @staticmethod
+    def _public(o):
+        return {x: o[x] for x in ("order_id", "client_order_id", "ticker", "status", "user_id", "side", "action",
+                                  "initial_count_fp", "fill_count_fp", "remaining_count_fp")}
+
+    def _order(self, user, sub, ticker, client_id, status, count, filled):
+        self._n += 1
+        o = dict(order_id=f"ord-{self._n}", client_order_id=client_id, ticker=ticker, status=status, user=user, user_id=user,
+                 sub=sub, side="yes", action="buy", initial_count_fp=f"{count:.2f}", fill_count_fp=f"{filled:.2f}",
+                 remaining_count_fp=f"{(count - filled) if status == 'resting' else 0:.2f}")
+        self.orders.append(o)
+        return o
+
+    def _create(self, k, doc):
+        """Create Order V2 as this engine sends it: YES-perspective `side` bid/ask and `price`, IOC, taker_at_cross."""
+        allowed = {"ticker", "side", "price", "count", "time_in_force", "self_trade_prevention_type", "client_order_id",
+                   "subaccount"}
+        if not isinstance(doc, dict) or set(doc) - allowed or (allowed - {"subaccount"}) - set(doc):
+            return 400, {"error": {"code": "invalid_order"}}
+        sub = doc.get("subaccount", k.lock if k.restricted else 0)
+        if k.restricted and sub != k.lock:
+            return 400, {"error": {"code": "invalid_subaccount"}}   # "must omit this field or pass their locked subaccount"
+        if doc["time_in_force"] != "immediate_or_cancel" or doc["side"] not in ("bid", "ask"):
+            return 400, {"error": {"code": "invalid_order"}}
+        count, limit = Decimal(doc["count"]), Decimal(doc["price"])
+        filled, fills = Decimal(0), []
+        if doc["side"] == "bid":                                  # buys YES at the price or better; asks are YES prices
+            for price, qty in self.asks.get(doc["ticker"], []):
+                if price > limit or filled == count:
+                    break
+                take = min(qty, count - filled)
+                filled += take
+                fee = Decimal(math.ceil(Decimal("0.07") * take * price * (1 - price) * 100)) / 100
+                fills.append((take, price, fee))
+        o = self._order(k.user, sub, doc["ticker"], doc["client_order_id"], "executed" if filled else "canceled", count, filled)
+        for take, price, fee in fills:
+            self.fills.append({"fill_id": f"fill-{len(self.fills) + 1}", "order_id": o["order_id"], "ticker": o["ticker"],
+                               "outcome_side": "yes", "action": "buy", "count_fp": f"{take:.2f}",
+                               "yes_price_dollars": f"{price:.4f}", "no_price_dollars": f"{1 - price:.4f}",
+                               "fee_cost": f"{fee:.4f}", "created_time": "2030-01-01T00:00:00Z"})
+            self.balances[(k.user, sub)] = self.balances.get((k.user, sub), Decimal(0)) - take * price - fee
+        return 201, {"order_id": o["order_id"], "client_order_id": o["client_order_id"], "fill_count_fp": o["fill_count_fp"],
+                     "remaining_count_fp": "0.00"}

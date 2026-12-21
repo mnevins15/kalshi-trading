@@ -478,3 +478,28 @@ means the bytes equal a file of the approved model package.
      acceptable. Nothing here changes without the owner's decision.
    * **Options.** The frozen strategy stays blocked from live use until the options input is resolved. The Ohio
      result does not change that.
+
+### The owner's decisions of 21 December 2026, recorded only
+
+Recorded for the later BTC work. **Nothing in the code changed for them in this round**, and no release is authorized.
+
+* **Settings kept.** Zero ladder discrepancies stays the initial pilot requirement (D1). The preliminary 300 ms and
+  eight-market settings stay. So do the seven-day completeness check and the 63-day pilot requirement, and the date
+  exclusions and their buffers (§6). Under those assumptions 4 March 2027 is the earliest full calculation.
+* **S1 and S2** have been requested separately. Until S1 is resolved, the 5 pm overlap is **blocked before any
+  affected subscription or data use**: advance listing, recording and later comparison included. No automatic
+  realized-only substitution. No masked content is opened. *Not yet enforced in code:* today the engine's only date
+  guard is the protected window, and every BTC mode is held by the release gate. Before any BTC subscription, a
+  guard must refuse the affected events until S1 is answered. This is a BTC-pilot blocker.
+* **Before the first observe run, D5 to D8 and D13** must be addressed, in a separate change:
+  * invalidation on sequence gaps;
+  * explicit snapshot recovery, with a bounded reconnect fallback;
+  * venue-specific keep-alives, and Bitstamp's reconnect request handled;
+  * silence thresholds consistent with research;
+  * bounded, jittered backoff;
+  * for D13, Kalshi's single `orderbook_delta` subscription per connection kept, with a failure to add a ticker
+    isolated.
+
+  A missing strike is never treated as an empty book.
+* **Coinbase.** The owner reports permission. The scope of that reply is kept apart from the project's own date
+  restrictions, which it does not lift. No new data use follows from it in this round.

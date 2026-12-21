@@ -396,10 +396,12 @@ kt --config $CFG prod read-check --key execution --ticker <UNRELATED-NON-CRYPTO-
 kt --config $CFG prodcheck preview --ticker <T> --side <yes|no> --count <N> --limit <0.xx>
 ```
 
-Two keys (docs/EXECUTION_KEY.md): the data key must hold read scopes only; the execution key exactly
-`read` and `write::trade`, on the same Kalshi account as the data key, and not locked to another
-subaccount. Each Stage A reads Kalshi's own key list. The preview and the order load the execution
-key and read that list again; only a Stage A of that very key opens a write.
+Two keys (docs/EXECUTION_KEY.md): the data key must hold read scopes only and no subaccount lock; the
+execution key exactly `read` and `write::trade` and a lock that Kalshi reports as the integer 0 (absent or
+null is no lock, and refuses). The account-wide data key reads Kalshi's own key list for both keys; the
+execution key never lists keys: it signs only its own balance read and the one order. Its Stage A, the
+preview and the last look before the order each repeat both steps, and only a Stage A of that very key,
+with the same data key, opens a write. Anything that cannot be proven refuses; nothing broader is tried.
 
 The preview prints the market, payout side, wire price, maximum purchase cost, expected fee, fee
 bound, possible loss, a run id and an approval phrase. It expires in 5 minutes. No order is sent.

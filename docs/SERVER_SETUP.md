@@ -287,9 +287,10 @@ activity it has no record of, but do not rely on that alone.
    sudo sed -i '/^\[prodcheck\]/,/^enabled/ s/^enabled = false/enabled = true /' /etc/kt/local.toml
    ```
 
-2. Make the execution key: a second key with exactly `read` and `write::trade`, kept apart from the read-only
-   key, which stays installed (docs/EXECUTION_KEY.md explains this and the website route). Then check it, read-only,
-   with the same ticker:
+2. Make the execution key: a second key with exactly `read` and `write::trade`, locked to subaccount 0, kept apart
+   from the read-only key, which stays installed (docs/EXECUTION_KEY.md explains this). If the command ends with
+   `BLOCKED until you do this on the website`, do those steps first. Then check the key, read-only, with the same
+   ticker:
 
    ```sh
    sudo kt-exec-key register

@@ -116,7 +116,7 @@ set-up and updates:  github.com (deploy key), Ubuntu's package mirrors, PyPI, th
 | Repository access | a deploy key made on the server, added on GitHub **without** write access; GitHub's host key is pinned. `kt-server-check` proves the key cannot push |
 | Supply chain | every package is installed with `--require-hashes` from the lock files in the repo, as `kt-deploy`; Python itself comes from a pinned, hash-locked installer |
 | Key file | `/etc/kt/kalshi.key`, mode 0600, owner `kt`, installed with `sudo kt-set-key` (nothing is echoed; only the public fingerprint is shown); never in the repo, shell history or a chat |
-| Key scope | a read-only data key (Stage A; market data); a separate execution key with exactly read + write::trade only for Stage B, made and revoked with `sudo kt-exec-key` (docs/EXECUTION_KEY.md), checked against Kalshi's own key list before any order; the services cannot read it |
+| Key scope | a read-only data key (Stage A; market data); a separate execution key with exactly read + write::trade, locked to subaccount 0, only for Stage B, made and revoked with `sudo kt-exec-key` (docs/EXECUTION_KEY.md), checked in Kalshi's own key list (read by the data key) and by its own read before any order; it signs nothing but that read and the order; the services cannot read it (tested under systemd in CI) |
 | Stop | `sudo kt-emergency-stop`: STOP switch, stop the units, revoke every authorization. `kt stop` sets the switch alone. Stopping the instance in the console also works: it comes back disarmed |
 | Money at risk | bounded by the cash in the Kalshi account as well as by the engine's caps: fund it with small amounts |
 

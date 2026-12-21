@@ -38,7 +38,8 @@ def client(env, responses, permit=True, auth=None, gate=True, role="execution"):
 def stage_a(env="demo", account="acct", ts=1000, passed=True, **kw):
     """A passing Stage A of the execution key "key-id", as `prodread.read_check` records it."""
     return dict(dict(env=env, account=account, ts=ts, passed=passed, key_role="execution",
-                     key_scopes=["read", "write::trade"], key_fingerprint=kc.keyscope.fingerprint("key-id")), **kw)
+                     key_scopes=["read", "write::trade"], key_fingerprint=kc.keyscope.fingerprint("key-id"),
+                     key_subaccount_lock=0, execution_read=True), **kw)
 
 
 def test_socket_headers_are_signed_like_a_read_and_send_nothing():
@@ -83,7 +84,10 @@ def test_writes_refused_until_a_read_only_verification_opens_the_gate():
     for bad in (None, stage_a(passed=False), stage_a(env="prod"), stage_a(account="other"),
                 stage_a(ts=1000 - kc.STAGE_A_MAX_AGE_MS - 1), stage_a(ts=2000),       # stale, or from the future
                 legacy, stage_a(key_role="data"), stage_a(key_scopes=["read"]), stage_a(key_scopes=["read", "write"]),
-                stage_a(key_scopes=["read", "write::trade", "write"]), stage_a(key_fingerprint=kc.keyscope.fingerprint("other-key"))):
+                stage_a(key_scopes=["read", "write::trade", "write"]), stage_a(key_fingerprint=kc.keyscope.fingerprint("other-key")),
+                stage_a(key_subaccount_lock=None), stage_a(key_subaccount_lock=3), stage_a(key_subaccount_lock=False),
+                stage_a(key_subaccount_lock="0"), stage_a(execution_read=False), stage_a(execution_read="yes"),
+                {k: v for k, v in stage_a().items() if k != "execution_read"}):     # made before the two-key binding
         with pytest.raises(PermitError):
             c.open_write_gate(bad)
         with pytest.raises(PermitError):
@@ -194,7 +198,8 @@ def test_fill_parsing_requires_fee_cost_and_paginates():
                         "created_time": "2030-01-01T00:00:00Z"}], "cursor": "c2"}
     c, tr = client("demo", [(200, json.dumps(page1).encode()),
                             (200, json.dumps({"fills": [{"fill_id": "F2", "order_id": "O1", "ticker": T, "outcome_side": "no",
-                                                         "count_fp": "1.00", "no_price_dollars": "0.15"}]}).encode())])
+                                                         "count_fp": "1.00", "no_price_dollars": "0.15"}]}).encode())],
+                   permit=False, gate=False, role="data")
     fills, cur = c.get_fills(order_id="O1")
     assert cur == "c2" and fills[0].price == D("0.15") and fills[0].count == D("0.5") and fills[0].fee == D("0.01")
     with pytest.raises(Exception, match="fee_cost"):
@@ -230,7 +235,7 @@ def test_market_read_uses_series_category_price_ranges_and_fee_model():
                                           {"start": "0.9000", "end": "1.0000", "step": "0.0010"}]}}
     event = {"event": {"event_ticker": "KXWEATHER-TEST", "series_ticker": "KXWEATHER", "title": "Weather"}}
     series = {"series": {"category": "Climate and Weather", "fee_type": "quadratic", "fee_multiplier": 1}}
-    c, tr = client("demo", [_j(market), _j(event), _j(series)], permit=False)
+    c, tr = client("demo", [_j(market), _j(event), _j(series)], permit=False, gate=False, role="data")
     m = c.get_market(T)
     assert (m.status, m.series, m.category, m.fee_type, m.result) == ("active", "KXWEATHER", "Climate and Weather", "quadratic", None)
     assert [x[2] for x in tr.calls] == ["/trade-api/v2/markets/" + T, "/trade-api/v2/events/KXWEATHER-TEST",
@@ -240,7 +245,8 @@ def test_market_read_uses_series_category_price_ranges_and_fee_model():
     for side, lim in (("yes", "0.0009"), ("no", "0.0009")):     # would land on 0.00 / 1.00: never tradable
         with pytest.raises(MoneyError):
             to_wire(side, D(lim), m.ticks)
-    c, _ = client("demo", [_j({"market": dict(market["market"], price_ranges=[])}), _j(event), _j(series)], permit=False)
+    c, _ = client("demo", [_j({"market": dict(market["market"], price_ranges=[])}), _j(event), _j(series)], permit=False,
+                  gate=False, role="data")
     with pytest.raises(Exception, match="price_ranges"):
         c.get_market(T)
 
@@ -253,7 +259,7 @@ def test_account_reads_parse_fixed_point_fields():
         _j({"market_positions": [{"ticker": T, "position_fp": "-3.00"}], "cursor": ""}),
         _j({"balance": 1234, "balance_dollars": "12.3456"}),
         _j({"settlements": [{"ticker": T, "market_result": "no", "revenue_dollars": "3.0000", "fee_cost": "0.0000",
-                             "settled_time": "2030-01-01T00:20:00Z"}], "cursor": ""})], permit=False)
+                             "settled_time": "2030-01-01T00:20:00Z"}], "cursor": ""})], permit=False, gate=False, role="data")
     o = c.get_order("O1")
     assert (o.status, o.count, o.filled, o.client_order_id) == ("canceled", D("2"), D("0.5"), "kt-abc")
     assert c.get_order("O2") is None                             # a just-created order can briefly 404

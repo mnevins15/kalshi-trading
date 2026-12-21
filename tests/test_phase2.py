@@ -201,10 +201,12 @@ def test_exchange_confirmed_identity_is_pinned_and_a_different_account_halts(tmp
 
 
 def test_client_reports_identity_from_order_objects():
+    """The identity read is account-wide, whatever subaccount the client uses: an older order made on the website, or
+    in another subaccount, identifies the account too (docs/EXECUTION_KEY.md, section 3)."""
     import json
 
     def tr(method, host, path, headers, body):
-        assert "subaccount=4" in path
+        assert path == "/trade-api/v2/portfolio/orders?limit=1"          # no subaccount: every subaccount
         return 200, json.dumps({"orders": [{"order_id": "O", "user_id": "u-123"}]}).encode()
     c = kc.KalshiClient("demo", "a", "k", lambda m: "s", transport=tr, subaccount=4)
     assert c.account_identity() == "u-123"
