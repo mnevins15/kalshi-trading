@@ -20,7 +20,6 @@
 from __future__ import annotations
 
 import json
-import os
 from collections import deque
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -52,7 +51,7 @@ class SourceBlocked(guards.IsolationError):
 
 def open_source(name: str, control_ledger, *, tickers=None, headers=None, connect=None):
     """Open one WebSocket source and subscribe. Never called by tests, CI, replay, parity or any startup path."""
-    if os.environ.get("KT_OFFLINE") == "1":
+    if guards.offline():
         raise SourceBlocked("KT_OFFLINE=1: no data connection is opened")
     spec = sources.SOURCES[name]
     if spec["host"] in sources.BLOCKED_HOSTS:
@@ -95,7 +94,7 @@ def _released(control_path: str, check=None) -> dict:
     """The gates every guarded read passes at EVERY call, before anything leaves this machine: not offline, the
     caller's authorization still open (`check` raises otherwise), and the owner's release acknowledgment on record in
     the control ledger's file at this moment. Returns the acknowledgment."""
-    if os.environ.get("KT_OFFLINE") == "1":
+    if guards.offline():
         raise SourceBlocked("KT_OFFLINE=1: no data request is made")
     if check is not None:
         check()
@@ -107,6 +106,11 @@ def _released(control_path: str, check=None) -> dict:
         return guards.require_release(control)
     finally:
         control.close()
+
+
+def gates_open(control_path: str, check=None) -> dict:
+    """The gates of `_released`, for a caller that waits between two requests and must not outlast them while it does."""
+    return _released(control_path, check)
 
 
 def https_get(host: str, path: str, timeout: float) -> tuple[int, bytes]:
@@ -134,10 +138,16 @@ def candle_fetch(control_path: str, want, *, earliest_s: int, get=https_get, che
     them; nothing before `earliest_s` (the owner's choice of where the history may begin); nothing inside the
     protected window, whatever was asked. A rate limit ends the poller (`RateLimited`), as everywhere in this engine.
 
-    The request asks for the candles from `a` to `b`. Whether the venue counts the candle that begins at `b` is not
-    known to this engine (the handoff does not ship the code that fetched research's candles), so the range is one
-    short of the venue's limit of 300, which is within the limit under either reading, and whoever reads the answer
-    keeps only [a, b). NEVER SENT TO THE HOST by this engine: the request is a reading of the venue's documentation."""
+    The request names the range's first second and its LAST second: `end` is one second before `b`. How the venue
+    reads `end` is not known to this engine (the handoff does not ship the code that fetched research's candles).
+    Read as the last candle wanted, or as the instant to stop before, the candles of [a, b) are what it covers; and
+    the instant `b` itself is never named, which matters where a range ends at the first instant of the protected
+    window. The range is one short of the venue's limit of 300, and whoever reads the answer keeps only [a, b),
+    whatever comes back. NEVER SENT TO THE HOST by this engine: the request is a reading of the venue's documentation.
+
+    Raises what a poller or the history mode handles and nothing else: a refusal (`guards.IsolationError`),
+    `RateLimited`, `ExchangeError` (a status other than 200, an answer that is cut short or is not a list) or OSError."""
+    import http.client
     spec = sources.SOURCES["coinbase_candles"]
 
     def fetch() -> str:
@@ -152,14 +162,17 @@ def candle_fetch(control_path: str, want, *, earliest_s: int, get=https_get, che
             raise SourceBlocked("candles: the range begins before the history is allowed to begin")
         if store.outside_window(a, b) != [(a, b)]:
             raise SourceBlocked("candles: the range touches the protected window; nothing is asked")
-        status, body = get(spec["host"], f"{spec['path']}?granularity=60&start={_iso(a)}&end={_iso(b)}", timeout)
+        try:
+            status, body = get(spec["host"], f"{spec['path']}?granularity=60&start={_iso(a)}&end={_iso(b - 1)}", timeout)
+        except http.client.HTTPException as e:                       # cut short, or not HTTP at all: a failed request like any other
+            raise ExchangeError(f"candles: the answer could not be read ({type(e).__name__})") from e
         if status == 429:
             raise RateLimited("candles: rate limited")
         if status != 200:
             raise ExchangeError(f"candles: HTTP {status}")
         try:
             candles = json.loads(body)
-        except ValueError as e:
+        except (ValueError, RecursionError) as e:
             raise ExchangeError("candles: the answer is not JSON") from e
         if not isinstance(candles, list):
             raise ExchangeError("candles: the answer is not a list")

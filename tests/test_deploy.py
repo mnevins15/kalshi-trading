@@ -318,6 +318,15 @@ def test_the_server_scripts_read_the_status_the_engine_really_prints(tmp_path, c
     assert fed("kt-update") == (0, "2\n")                                    # refused unless the owner insists
     assert fed("kt-emergency-stop")[1].startswith("  armed authorizations  1\n")
     assert "WARN  armed authorizations or pilots: 1" in fed("kt-server-check")[1]
+    # an armed candle backfill counts too: an update would end it
+    led = L.Ledger(str(state / "backfill.db"))
+    led.set_meta("backfill_run", '{"run_id": "b", "first_s": 0, "end_s": 60, "start_ts": 0, "end_ts": 4000000000000, "pace_ms": 2000, "max_requests": 1, "check_days": 0}')
+    led.close()
+    assert fed("kt-update") == (0, "3\n")
+    led = L.Ledger(str(state / "backfill.db"))
+    led.set_meta("backfill_ended:b", "disarm")
+    led.close()
+    assert fed("kt-update") == (0, "2\n")
     # a file that cannot be read: nobody knows what it holds, so nothing counts as quiet
     (state / "junk.db").write_text("not an SQLite file " * 10)
     assert fed("kt-update") == (0, "3\n")

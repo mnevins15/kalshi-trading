@@ -6,6 +6,9 @@
 #                KALSHI_PROD_PRIVATE_KEY_PEM   (key text, for hosts with no private filesystem)
 # See docs/PRODUCTION_SETUP.md. The demo host is not used.
 
+# Every on/off setting below is the word true or false WITHOUT quotes. Anything else ("true", 1, yes) is an
+# error, and no command runs until the file is corrected: a switch is never read by guesswork.
+
 state_dir = "state"            # ledgers, STOP switch (git-ignored)
 artifacts_dir = "artifacts"    # verified private handoff (git-ignored)
 

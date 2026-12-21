@@ -34,12 +34,16 @@ The separate history mode (`modes/backfill.py`) adds three things here: `read_an
 venue's history strictly and counts what it leaves out (a stamp off the minute, a row outside what was asked, a second
 copy, prices no candle can have); `revise`, which stores a candle that was asked for a second time and keeps both
 copies where the venue changed it; and `history`, which says day by day how much of the 63 days the clock reads is on
-hand. The live `Backfill` below is unchanged by them.
+hand. A day counts as on hand with at most `ABSENT_DAY_MOST` minutes the venue has no candle for: more than that is not
+accepted without a look, whoever noted them. Every write is one transaction that begins by taking the record's write
+lock, so that the history mode and a live run can use one record at the same time without either acting on what the
+other has since changed.
 """
 from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import contextmanager
 
 from .. import guards
 from . import sources
@@ -50,6 +54,9 @@ CLOCK_DAYS = 63                     # whole days before today that a second read
 LOAD_DAYS = 64                      # whole days before today handed to a new strategy process: CLOCK_DAYS, and the day whose last minute gives
 #                                     the oldest of them its first return
 ABSENT_CONFIRMED = 2                # a minute counts as one the venue has no candle for once it was asked for twice and not returned
+ABSENT_DAY_MOST = 60                # a day with more such minutes is NOT on hand: an hour without a candle in one day is not accepted
+#                                     without a look (a request the venue answers with nothing would otherwise read as a whole history).
+#                                     A PRELIMINARY ENGINEERING SETTING, not part of the frozen rule; raising it is a reviewed change
 WEEK_MIN = 10_080
 ORIGINS = ("stream", "rest")
 AGAIN_FIRST_S, AGAIN_MOST_S = 300, 21_600   # an absent minute is asked for again after 5, 10, 20 ... minutes, six hours at most,
@@ -94,18 +101,26 @@ def read_answer(raw: str) -> tuple[int, int, list[list], dict, set]:
 
     `unusable` holds the minutes of the last two kinds: the answer spoke of them and nothing can be kept, which is not
     the same as the venue having no candle. Raises ValueError when the answer as a whole cannot be read."""
-    d = json.loads(raw)
+    try:
+        d = json.loads(raw)
+    except RecursionError as e:                                          # brackets nested without end
+        raise ValueError("not an answer of the candle history") from e
     if not isinstance(d, dict) or not isinstance(d.get("asked"), list) or len(d["asked"]) != 2 or not isinstance(d.get("candles"), list):
         raise ValueError("not an answer of the candle history")
-    a, b = int(d["asked"][0]), int(d["asked"][1])
+    try:
+        a, b = int(d["asked"][0]), int(d["asked"][1])
+    except (TypeError, ValueError, OverflowError) as e:
+        raise ValueError("not an answer of the candle history") from e
     counts, seen, unusable = dict.fromkeys(ANSWER_COUNTS, 0), {}, set()
     for c in d["candles"]:
         try:
             t = c[0]
-            if isinstance(t, bool) or not isinstance(t, (int, float)) or t != int(t):
+            if isinstance(t, bool) or not isinstance(t, (int, float)) or t != int(t):      # int() of an infinity raises OverflowError
                 raise ValueError("the stamp is not a whole second")
+            if any(isinstance(v, bool) for v in c[1:5]):
+                raise ValueError("true or false is not a price")
             row = [int(t), float(c[1]), float(c[2]), float(c[3]), float(c[4])]
-        except (TypeError, ValueError, IndexError, KeyError):
+        except (TypeError, ValueError, IndexError, KeyError, OverflowError):
             counts["rows_that_cannot_be_read"] += 1
             continue
         t, low, high, open_, close = row
@@ -159,10 +174,24 @@ class MinuteStore:
         self.db.close()
 
     # ---- writing ---------------------------------------------------------------------------------
-    def put(self, rows, source: str, received_s: int) -> list[list]:
-        """Store candles [t, low, high, open, close]. Returns the rows of minutes that had no candle before."""
-        if source not in ORIGINS:
-            raise ValueError(f"unknown origin {source!r}")
+    @contextmanager
+    def _writing(self):
+        """One write, whole or not at all, with the record's write lock held from before its first read: a second
+        process on the same record (the history mode beside a live run) waits here, up to the connection's five
+        seconds, and then acts on what the first one stored, never on what it read before."""
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            self.db.rollback()
+            raise
+        else:
+            self.db.commit()
+
+    @staticmethod
+    def _checked(rows) -> list[list]:
+        """The rows as [t, low, high, open, close], or an error before anything is written: a stamp off the minute, a
+        price no trade can have, a minute of the protected window."""
         rows = [[int(r[0]), float(r[1]), float(r[2]), float(r[3]), float(r[4])] for r in rows]
         for r in rows:
             if r[0] % 60:
@@ -171,24 +200,34 @@ class MinuteStore:
                 raise ValueError(f"a candle at {r[0]} with a price no trade can have")
             if protected_minute(r[0]):
                 raise guards.IsolationError(f"a spot minute at {r[0]} lies inside the protected December 2026 window: not stored")
+        return rows
+
+    def put(self, rows, source: str, received_s: int) -> list[list]:
+        """Store candles [t, low, high, open, close]. Returns the rows of minutes that had no candle before."""
+        if source not in ORIGINS:
+            raise ValueError(f"unknown origin {source!r}")
+        rows = self._checked(rows)
+        with self._writing():
+            return self._put(rows, source, received_s)
+
+    def _put(self, rows, source: str, received_s: int) -> list[list]:
         new = []
-        with self.db:
-            for r in rows:
-                old = self.db.execute("SELECT low, high, open, close, source FROM minutes WHERE t=?", (r[0],)).fetchone()
-                if old is None:
-                    self.db.execute("INSERT INTO minutes VALUES (?,?,?,?,?,?,?)", (*r, source, int(received_s)))
-                    self.db.execute("DELETE FROM absent WHERE t=?", (r[0],))
-                    new.append(r)
-                elif source == "rest" and old[4] != "rest":      # the venue's own candle takes the stream's place
-                    self._count("stream_minutes_checked_against_the_history")
-                    if list(old[:4]) != r[1:]:
-                        self._count("stream_minutes_that_differed_from_the_history")
-                        if old[3] != r[4]:
-                            self._count("of_those_with_a_different_close")
-                            self._largest("largest_close_difference_bp", abs(old[3] / r[4] - 1) * 1e4)
-                    self.db.execute("UPDATE minutes SET low=?, high=?, open=?, close=?, source=?, received_s=? WHERE t=?", (*r[1:], source, int(received_s), r[0]))
-                elif source == old[4] and list(old[:4]) != r[1:]:
-                    self._count(f"second_copies_from_the_{source}_that_differed")      # the first copy of an origin stays
+        for r in rows:
+            old = self.db.execute("SELECT low, high, open, close, source FROM minutes WHERE t=?", (r[0],)).fetchone()
+            if old is None:
+                self.db.execute("INSERT INTO minutes VALUES (?,?,?,?,?,?,?)", (*r, source, int(received_s)))
+                self.db.execute("DELETE FROM absent WHERE t=?", (r[0],))
+                new.append(r)
+            elif source == "rest" and old[4] != "rest":      # the venue's own candle takes the stream's place
+                self._count("stream_minutes_checked_against_the_history")
+                if list(old[:4]) != r[1:]:
+                    self._count("stream_minutes_that_differed_from_the_history")
+                    if old[3] != r[4]:
+                        self._count("of_those_with_a_different_close")
+                        self._largest("largest_close_difference_bp", abs(old[3] / r[4] - 1) * 1e4)
+                self.db.execute("UPDATE minutes SET low=?, high=?, open=?, close=?, source=?, received_s=? WHERE t=?", (*r[1:], source, int(received_s), r[0]))
+            elif source == old[4] and list(old[:4]) != r[1:]:
+                self._count(f"second_copies_from_the_{source}_that_differed")      # the first copy of an origin stays
         return new
 
     def revise(self, rows, received_s: int) -> dict:
@@ -198,16 +237,13 @@ class MinuteStore:
         own and DIFFERENT was revised by the venue: both copies are written to `revisions`, and the later one, which
         is the venue's record now, takes the earlier one's place for later processes. A strategy process that is
         running keeps the copy it was first given (`chain.add_minutes`); a new one is started from the record."""
-        rows = [[int(r[0]), float(r[1]), float(r[2]), float(r[3]), float(r[4])] for r in rows]
-        kept = {r[0]: self.db.execute("SELECT low, high, open, close, source, received_s FROM minutes WHERE t=?", (r[0],)).fetchone() for r in rows}
-        first = [r for r in rows if kept[r[0]] is None or kept[r[0]][4] != "rest"]
-        new = self.put(first, "rest", received_s)                       # refuses a protected minute and an impossible price for the whole batch
-        again = [r for r in rows if kept[r[0]] is not None and kept[r[0]][4] == "rest"]
-        for r in again:
-            if protected_minute(r[0]):
-                raise guards.IsolationError(f"a spot minute at {r[0]} lies inside the protected December 2026 window: not stored")
-        out = {"new": new, "took_the_streams_place": len(first) - len(new), "confirmed": 0, "revised": []}
-        with self.db:
+        rows = self._checked(rows)                                      # refuses a protected minute and an impossible price for the whole batch
+        with self._writing():
+            kept = {r[0]: self.db.execute("SELECT low, high, open, close, source, received_s FROM minutes WHERE t=?", (r[0],)).fetchone() for r in rows}
+            first = [r for r in rows if kept[r[0]] is None or kept[r[0]][4] != "rest"]
+            new = self._put(first, "rest", received_s)
+            again = [r for r in rows if kept[r[0]] is not None and kept[r[0]][4] == "rest"]
+            out = {"new": new, "took_the_streams_place": len(first) - len(new), "confirmed": 0, "revised": []}
             for r in again:
                 old = kept[r[0]]
                 if list(old[:4]) == r[1:]:
@@ -230,8 +266,10 @@ class MinuteStore:
         try:
             cur = self.db.execute("SELECT t, was_low, was_high, was_open, was_close, was_received_s, low, high, open, close, received_s FROM revisions "
                                   "WHERE t >= ? AND t < ? ORDER BY id", (from_s, NEVER if to_s is None else to_s))
-        except sqlite3.OperationalError:                                # a record made before revisions were kept
-            return []
+        except sqlite3.OperationalError as e:
+            if "no such table" not in str(e):                           # any other failure is a failure, not "no revisions"
+                raise
+            return []                                                   # a record made before revisions were kept
         return [dict(t=r[0], was=list(r[1:5]), was_received_s=r[5], now=list(r[6:10]), received_s=r[10]) for r in cur]
 
     def sources_of(self, minutes) -> dict:
@@ -248,6 +286,11 @@ class MinuteStore:
         return _runs(r[0] for r in self.db.execute("SELECT t FROM absent WHERE t >= ? AND t < ? AND tries < ? AND asked_s < ? ORDER BY t",
                                                     (from_s, to_s, ABSENT_CONFIRMED, asked_before_s)))
 
+    def asked_once(self, from_s: int, to_s: int) -> list[tuple[int, int]]:
+        """(minute, the second it was asked for) of the minutes noted as absent after fewer than `ABSENT_CONFIRMED` requests."""
+        return [(r[0], r[1]) for r in self.db.execute("SELECT t, asked_s FROM absent WHERE t >= ? AND t < ? AND tries < ? ORDER BY t",
+                                                      (from_s, to_s, ABSENT_CONFIRMED))]
+
     def _count(self, key: str, by: int = 1) -> None:
         self.db.execute("INSERT INTO notes VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + ? AS TEXT)", (key, str(by), by))
 
@@ -256,16 +299,20 @@ class MinuteStore:
         if old is None or float(old[0]) < value:
             self.db.execute("INSERT OR REPLACE INTO notes VALUES (?, ?)", (key, repr(round(value, 4))))
 
-    def not_in_the_history(self, minutes, asked_s: int) -> tuple[int, int]:
+    def not_in_the_history(self, minutes, asked_s: int, *, min_gap_s: int = 0) -> tuple[int, int]:
         """Minutes the venue's history did not return. One the stream had built is kept as built and not asked for
         again; one with no candle at all is noted as absent, with the second it will be asked for again. Returns how
-        many of each were newly so."""
+        many of each were newly so. With `min_gap_s`, a minute already noted counts as asked once more only when this
+        request came that long after the one on record: two requests seconds apart are one look, not two."""
         kept = gone = 0
-        with self.db:
+        with self._writing():
             for t in minutes:
                 old = self.db.execute("SELECT source FROM minutes WHERE t=?", (int(t),)).fetchone()
                 if old is None:
-                    tries = (self.db.execute("SELECT tries FROM absent WHERE t=?", (int(t),)).fetchone() or (0,))[0] + 1
+                    note = self.db.execute("SELECT tries, asked_s FROM absent WHERE t=?", (int(t),)).fetchone()
+                    if min_gap_s and note is not None and int(asked_s) - note[1] < min_gap_s:
+                        continue
+                    tries = (note[0] if note else 0) + 1
                     again = NEVER if asked_s - int(t) >= GIVE_UP_S else int(asked_s) + min(AGAIN_MOST_S, AGAIN_FIRST_S << min(tries - 1, 20))
                     self.db.execute("INSERT OR REPLACE INTO absent VALUES (?,?,?,?)", (int(t), int(asked_s), tries, again))
                     gone += tries == 1
@@ -315,7 +362,9 @@ class MinuteStore:
         """The history the frozen clock reads today, day by day: the `CLOCK_DAYS` whole UTC days before today and the
         one minute before them. A day is ON HAND when every one of its 1,440 minutes has a candle, or is noted as one
         the venue has no candle for after at least `ABSENT_CONFIRMED` requests (the venue's own record has such
-        minutes, and the frozen clock has its own rule for them). A day of the protected window can never be on hand:
+        minutes, and the frozen clock has its own rule for them), and at most `ABSENT_DAY_MOST` of its minutes are of
+        that second kind: a day that is mostly notes is not a day of the venue's history, however often it was asked
+        for. A day of the protected window can never be on hand:
         the history is COMPLETE only when all 63 days and the minute before them are, which no day before
         `complete_possible_from` can be. Counts and days only: no price is shown."""
         today = now_s // DAY_S
@@ -324,15 +373,18 @@ class MinuteStore:
         gone = dict(self.db.execute("SELECT t / 86400, COUNT(*) FROM absent WHERE t >= ? AND t < ? AND tries >= ? GROUP BY 1",
                                     (first * DAY_S, today * DAY_S, ABSENT_CONFIRMED)))
         once = self.db.execute("SELECT COUNT(*) FROM absent WHERE t >= ? AND t < ? AND tries < ?", (first * DAY_S, today * DAY_S, ABSENT_CONFIRMED)).fetchone()[0]
-        whole = with_absent = short = protected = missing = 0
+        whole = with_absent = short = protected = missing = too_absent = 0
         not_on_hand = []
         for day in range(first, today):
             if outside_window(day * DAY_S, (day + 1) * DAY_S) != [(day * DAY_S, (day + 1) * DAY_S)]:
                 protected += 1
             elif have.get(day, 0) == 1440:
                 whole += 1
-            elif have.get(day, 0) + gone.get(day, 0) == 1440:
+            elif have.get(day, 0) + gone.get(day, 0) == 1440 and gone.get(day, 0) <= ABSENT_DAY_MOST:
                 with_absent += 1
+            elif have.get(day, 0) + gone.get(day, 0) == 1440:          # every minute answered for, and too many of them with nothing
+                too_absent += 1
+                not_on_hand.append(_day(day))
             else:
                 short += 1
                 missing += 1440 - have.get(day, 0) - gone.get(day, 0)
@@ -353,6 +405,7 @@ class MinuteStore:
                     days_on_hand=whole + with_absent, days_with_every_minute=whole, days_whole_but_for_minutes_the_venue_does_not_have=with_absent,
                     minutes_the_venue_has_no_candle_for=sum(gone.values()), minutes_not_returned_and_asked_only_once=once,
                     days_with_minutes_missing=short, minutes_missing=missing, days_not_on_hand=not_on_hand[:5] + (["..."] if len(not_on_hand) > 5 else []),
+                    days_with_more_minutes_without_a_candle_than_accepted=too_absent, minutes_without_a_candle_accepted_in_a_day=ABSENT_DAY_MOST,
                     days_inside_the_protected_window=protected, the_minute_before_the_first_day=minute,
                     complete=whole + with_absent == CLOCK_DAYS and minute in ("on hand", "the venue has no candle for it"),
                     complete_possible_from=_day(max(today, after + CLOCK_DAYS + 1)) if blocked else _day(today),
@@ -397,8 +450,8 @@ class Backfill:
     `plan` and `on_answer` run in the pump's thread; `request` is all the poller's thread reads. The newest gap is
     filled first: the short windows come back before the week does."""
 
-    CHUNK = 299                      # minutes asked at once: the venue returns at most 300 candles, and whether it counts the
-                                     # candle at the range's end is not known here (`live.candle_fetch`); 299 fits either way
+    CHUNK = 299                      # minutes asked at once: the venue returns at most 300 candles, and how it reads the end of a
+                                     # range is not known here (`live.candle_fetch` names the range's last second); 299 fits any reading
     SETTLE_S = 5                     # a minute is asked for this long after it ended, not before
     ABSENT_AFTER_S = 300             # not in the history this long after it ended: the venue has no candle for it
     AGAIN_S = 15                     # a minute asked for and not answered is not asked for again sooner
@@ -451,8 +504,12 @@ class Backfill:
             if not asked:
                 return
             a, b = int(asked[0]), int(asked[1])
-            rows = [r for r in sources.coinbase_candle_rows(d.get("candles") or []) if a <= r[0] < b and r[0] % 60 == 0 and all(0 < v < float("inf") for v in r[1:])]
-        except (ValueError, TypeError, IndexError):
+            candles = d.get("candles") or []
+            for c in candles:                                           # a stamp is a whole second or the answer is not read: never rounded to one
+                if isinstance(c[0], bool) or not isinstance(c[0], (int, float)) or c[0] != int(c[0]) or any(isinstance(v, bool) for v in c[1:5]):
+                    raise ValueError("not a candle")
+            rows = [r for r in sources.coinbase_candle_rows(candles) if a <= r[0] < b and r[0] % 60 == 0 and all(0 < v < float("inf") for v in r[1:])]
+        except (ValueError, TypeError, IndexError, KeyError, OverflowError, RecursionError):
             self.counts["unreadable_answers"] += 1
             self.want = None
             return

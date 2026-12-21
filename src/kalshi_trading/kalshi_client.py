@@ -134,7 +134,7 @@ class Credentials:
 
 def https_transport(method: str, host: str, path: str, headers: dict, body: bytes | None, timeout: float = 5.0):
     """One attempt, no redirects, no retries. Refuses to run when KT_OFFLINE=1 (CI, tests)."""
-    if os.environ.get("KT_OFFLINE") == "1":
+    if guards.offline():
         raise OfflineError("network disabled (KT_OFFLINE=1)")
     conn = http.client.HTTPSConnection(host, timeout=timeout)
     try:

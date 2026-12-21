@@ -108,6 +108,13 @@ class FeeSchedule:
         return ceil_to(self.worst_case(count, paid_limit), CENT) + self.rounding_slack
 
 
+def _flag(value, name: str) -> bool:
+    """A yes-or-no setting of the fee schedule: the boolean itself. A quoted "false" or a 1 is an error, not a yes."""
+    if not isinstance(value, bool):
+        raise ValueError(f"fee schedule: {name} must be true or false, written without quotes; it is {value!r}")
+    return value
+
+
 class FeeBook:
     """A versioned fee schedule: rules + the account's membership type."""
 
@@ -135,10 +142,10 @@ class FeeBook:
                 raise ValueError(f"invalid fee rule: as_of must be the date the source was read, YYYY-MM-DD: {r!r}") from None
             out.append(FeeSchedule(key, rate, r["source"], str(r["as_of"]), dec(r.get("rounding_slack", "0.01")), mult,
                                    scope, r.get("fee_type", "quadratic"), str(r.get("effective_from", "0000-00-00")),
-                                   str(r.get("effective_to", "9999-99-99")), bool(r.get("verified", False)),
-                                   bool(r.get("fractional_fills", True))))
+                                   str(r.get("effective_to", "9999-99-99")), _flag(r.get("verified", False), "verified"),
+                                   _flag(r.get("fractional_fills", True), "fractional_fills")))
         return FeeBook(out, version=str(meta.get("version", "unversioned")), membership=meta.get("membership", "direct"),
-                       membership_confirmed=bool(meta.get("membership_confirmed", False)))
+                       membership_confirmed=_flag(meta.get("membership_confirmed", False), "membership_confirmed"))
 
     def for_ticker(self, ticker: str, event_ticker: str | None = None, on_date: str | None = None) -> FeeSchedule:
         """Most specific rule in force on `on_date` (YYYY-MM-DD): event beats series, longest prefix, latest start."""

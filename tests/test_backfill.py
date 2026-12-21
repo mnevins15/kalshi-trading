@@ -202,9 +202,10 @@ def test_a_run_asks_only_what_was_authorized_steps_around_the_window_and_ends_it
     kept = w.kept()
     assert kept == want and len(kept) == 2880 and not any(store.protected_minute(t) for t in kept) and w.absent() == []
     c = rep["counts"]
-    # the venue sent the candle that begins at a range's end (7 December 00:00) and candles before a start (29 December):
-    # rows of the window, dropped and counted, never stored
-    assert c["rows_of_the_protected_window"] > 0 and c["minutes_stored"] == 2880 and c["candles_asked_a_second_time"] == 1440 == c["candles_confirmed"]
+    # the venue sent candles before a start it was given (29 December, 23:57 to 23:59): rows of the window, dropped and
+    # counted, never stored. The candle of 7 December 00:00 was not even sent: no request named that instant
+    assert c["rows_of_the_protected_window"] == 2 * 3 and w.venue.sent["rows_at_the_end"] == 0
+    assert c["minutes_stored"] == 2880 and c["candles_asked_a_second_time"] == 1440 == c["candles_confirmed"]
     with open(os.path.join(w.state, "backfill", p["run_id"] + ".json")) as fh:
         assert json.load(fh)["ended"] == "complete"
     with pytest.raises(backfill.BackfillBlocked, match="no backfill authorization is armed and open"):
@@ -345,7 +346,7 @@ def test_only_the_authorized_host_is_asked_and_only_for_whole_minutes_outside_th
         return w.venue.get(host, path, timeout)
     assert w.run(get=get)["ended"] == "complete"
     assert {h for h, _ in seen} == {"api.exchange.coinbase.com"} and all(path.startswith("/products/BTC-USD/candles?granularity=60&start=") for _, path in seen)
-    assert seen[0][1].endswith("start=2027-01-02T06:01:00Z&end=2027-01-02T11:00:00Z")           # the newest minutes first, 299 of them
+    assert seen[0][1].endswith("start=2027-01-02T06:01:00Z&end=2027-01-02T10:59:59Z")           # the newest minutes first, 299 of them: first second, last second
     # the guarded request itself refuses what a planner must never ask, whoever asks
     control = os.path.join(w.state, "control.db")
     for asked, why in (((at(2026, 12, 29, 23), at(2026, 12, 30, 1)), "touches the protected window"), ((at(2026, 12, 6, 23), at(2026, 12, 7, 0, 1)), "touches the protected window"),
@@ -417,8 +418,9 @@ def test_a_minute_not_returned_is_asked_for_once_more_a_minute_later_before_it_c
     job = backfill.Fill(st, backfill.BackfillPermit("t", first, end, clock(), clock() + 3_600_000, 2_000, 100))
     ended, why = backfill.drive(job, lambda: venue.answer(*job.request()), now_s=clock.now_s, sleep=clock.sleep, pace_ms=2_000, closes_s=NOW + 3_600)
     assert (ended, why) == ("complete", "")
-    # one request for the two hours; then, sixty seconds or more after it, each run of minutes not returned once more
-    assert venue.asked == [(first, end), (first + 5_400, first + 5_460), (first + 1_200, first + 1_260), (first + 600, first + 720)]
+    # one request for the two hours; then, sixty seconds or more after it, each run of minutes not returned once more,
+    # with the two minutes on each side of it: the second answer holds candles, or it confirms nothing
+    assert venue.asked == [(first, end), (first + 5_280, first + 5_580), (first + 1_080, first + 1_380), (first + 480, first + 840)]
     rows = {r[0]: r[1:] for r in st.db.execute("SELECT t, asked_s, tries FROM absent")}
     assert sorted(rows) == gone and all(tries == 2 and asked >= NOW + 60 for asked, tries in rows.values())
     assert first + 1_200 in {r[0] for r in st.load(first, end)} and len(st.load(first, end)) == 120 - 3      # left out of one answer, there in the next: kept, never absent
@@ -458,15 +460,17 @@ def test_the_whole_mode_on_a_made_up_venue_with_every_fault_at_once(tmp_path, ca
     cfg.write_text(f'state_dir = "{tmp_path / "state"}"\nartifacts_dir = "{tmp_path / "no-artifacts"}"\n')
     assert cli.main(["--config", str(cfg), "backfill", "demo", "--no-clock", "--out", str(out)]) == 0
     text, rep = capsys.readouterr().out, json.loads(out.read_text())
-    checks = [c for part in ("summer", "winter") for c in rep[part]["checks"]]
-    assert rep["result"] == "PASS" and len(checks) == 21 and all(c["result"] == "PASS" for c in checks), [c for c in checks if c["result"] != "PASS"]
+    checks = [c for part in ("summer", "winter", "nothing") for c in rep[part]["checks"]]
+    assert rep["result"] == "PASS" and len(checks) == 25 and all(c["result"] == "PASS" for c in checks), [c for c in checks if c["result"] != "PASS"]
     assert rep["frozen_clock"] is None and rep["result_covers"].startswith("the record's handling only")
     assert "DEVELOPMENT ONLY: made-up minutes and a made-up venue" in text and "RESULT: PASS" in text and "left out (--no-clock)" in text
     assert rep["winter"]["the_history"]["complete_possible_from"] == "2027-03-04" and rep["summer"]["the_history"]["complete"] is True
     # With the clock part asked for and no approved handoff to run it on: NOT RUN, which is not a pass.
     assert cli.main(["--config", str(cfg), "backfill", "demo", "--out", str(out)]) == 1
     text, rep = capsys.readouterr().out, json.loads(out.read_text())
-    assert rep["frozen_clock"]["result"] == "NOT RUN" and rep["result"] == "FAIL" and all(c["result"] == "PASS" for part in ("summer", "winter") for c in rep[part]["checks"])
+    assert rep["frozen_clock"]["result"] == "NOT RUN" and rep["result"] == "FAIL"
+    assert all(c["result"] == "PASS" for part in ("summer", "winter", "nothing") for c in rep[part]["checks"])
+    assert "a venue that answers with nothing" in text and "the run stopped itself after three answers that held no candle" in text
     assert "the frozen clock on the record: NOT RUN" in text and "RESULT: FAIL" in text
 
 
@@ -549,3 +553,365 @@ def test_the_operators_commands_read_files_and_refuse_to_ask_anything_offline(tm
     enabled.write_text(cfg.read_text() + "[backfill]\nenabled = true\n")
     assert cli.main(["--config", str(enabled), "backfill", "preview", "--permission", SAID]) == 2 and "KT_OFFLINE" in capsys.readouterr().err
     assert not os.path.exists(state / "spot-minutes.db")
+
+
+# ------------------------------------------------------------------------------------------ findings of the independent review
+def at_minute(state, t):
+    st = store.MinuteStore(os.path.join(state, "spot-minutes.db"), readonly=True)
+    try:
+        return st.db.execute("SELECT tries, asked_s FROM absent WHERE t=?", (t,)).fetchone()
+    finally:
+        st.close()
+
+
+def test_a_run_goes_on_only_under_the_authorization_it_was_started_under(tmp_path, online):
+    """A run sleeps between two requests; meanwhile its authorization is ended and ANOTHER one is armed. The old
+    process must not go on under the new one, count its requests into it, or end it."""
+    w = World(tmp_path)
+    a = w.preview(days=3)
+    w.arm(a)
+    made = {}
+
+    def swap(did):
+        if w.venue.requests == 2 and not made:
+            led = L.Ledger(os.path.join(w.state, "backfill.db"), clock=w.clock)       # what `kt disarm` does to it
+            assert backfill.end(led, "disarm") == a["run_id"]
+            led.close()
+            made["b"] = w.preview(days=1)
+            w.arm(made["b"])
+    rep = w.run(on_request=swap)
+    b = made["b"]
+    assert rep["run_id"] == a["run_id"] and rep["ended"] == "refused" and "the backfill authorization is closed" in rep["why"]
+    assert rep["requests_sent"] == 2 == w.venue.requests and rep["authorization_still_open"] is False      # not "open" because another one is
+    s = backfill.status(w.state, w.clock.now_s())["authorization"]
+    assert s["run_id"] == b["run_id"] and s["open"] is True and s["requests_sent"] == 0                     # the new one: untouched, its count its own
+    led = L.Ledger(os.path.join(w.state, "backfill.db"), readonly=True, clock=w.clock)
+    assert backfill.active(led).run_id == b["run_id"] and led.get_meta(backfill.REQUESTS + a["run_id"]) == "2"
+    assert backfill.end(led, "complete", run_id=a["run_id"]) is None                                       # and nothing ends it but its own run or a disarm
+    led.close()
+    rep = w.run()
+    assert rep["run_id"] == b["run_id"] and rep["ended"] == "complete" and rep["requests_sent"] == b["requests_expected"]
+    assert w.venue.requests == 2 + b["requests_expected"]
+
+
+def test_arming_records_what_may_be_held_first_and_then_arms_in_one_step(tmp_path, online):
+    w = World(tmp_path / "a", venue_from=at(2026, 12, 5), venue_days=29)
+    p = w.preview(from_s=at(2026, 12, 6), until_s=at(2026, 12, 31))
+
+    class Broken:                                                # a control ledger whose record of exposure cannot be written
+        def __init__(self, real):
+            self.real = real
+
+        def __getattr__(self, name):
+            return getattr(self.real, name)
+
+        def record_exposure(self, *a, **k):
+            raise OSError("disk full")
+    with pytest.raises(OSError):
+        w._with(lambda c, led: backfill.arm(Broken(c), led, enabled=True, run_id=p["run_id"], approval=p["approval_phrase"]))
+    led = L.Ledger(os.path.join(w.state, "backfill.db"), readonly=True, clock=w.clock)
+    assert backfill.active(led) is None and [r["run_id"] for r in led.armed()] == [p["run_id"]]              # nothing armed; the authorization is unused
+    led.close()
+    w.arm(p)                                                     # and can still be armed once the record can be written
+    control = L.Ledger(os.path.join(w.state, "control.db"), readonly=True)
+    rows = [(r["start_ts"] // 1000, r["end_ts"] // 1000, r["note"]) for r in control.exposures()]
+    control.close()
+    assert [r[:2] for r in rows] == [(at(2026, 12, 6), at(2026, 12, 7)), (at(2026, 12, 30), at(2026, 12, 31))]      # one row a range: none spans the window
+    assert all(p["run_id"] in note and "authorized to be fetched" in note for *_, note in rows)
+    assert not any(guards.is_protected_ts(t * 1000) for a_, b_, _ in rows for t in (a_, b_ - 1))
+    # the ledger's own guarantee that the arming rests on: what `then` writes is stored with the use, or nothing is used
+    led = L.Ledger(str(tmp_path / "l.db"))
+    which = dict(run_id="r", kind="k", preview_hash="h", account="acct", env="e")
+    led.create_authorization(**which, expires_ts=led.now() + 60_000, preview={})
+
+    def fails(db):
+        db.execute("INSERT INTO meta(k,v) VALUES('written-with-the-use','1')")
+        raise RuntimeError("no")
+    with pytest.raises(RuntimeError):
+        led.consume_authorization(**which, then=fails)
+    assert led.get_meta("written-with-the-use") is None and len(led.armed()) == 1
+    led.authorization_usable(**which)                           # still usable, and looking changes nothing
+    led.consume_authorization(**which, then=lambda db: db.execute("INSERT INTO meta(k,v) VALUES('written-with-the-use','1')"))
+    assert led.get_meta("written-with-the-use") == "1" and led.armed() == []
+    with pytest.raises(L.AuthorizationError, match="already used"):
+        led.authorization_usable(**which)
+    led.close()
+
+
+@pytest.mark.parametrize("reading", backfill_demo.Venue.READINGS)
+def test_no_request_names_an_instant_of_the_window_however_the_venue_reads_the_end_of_a_range(tmp_path, online, reading):
+    from urllib.parse import parse_qs, urlsplit
+    w = World(tmp_path, venue_from=at(2026, 12, 5), venue_days=29, reading=reading)       # the venue holds every day of the window too
+    p = w.preview(from_s=at(2026, 12, 6), until_s=at(2026, 12, 31))
+    w.arm(p)
+    rep = w.run()
+    assert rep["ended"] == "complete" and len(w.venue.paths) == 10
+    for path in w.venue.paths:
+        q = parse_qs(urlsplit(path).query)
+        first, last = (int(datetime.strptime(q[k][0], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()) for k in ("start", "end"))
+        assert first % 60 == 0 and last % 60 == 59 and 0 < last + 1 - first <= 299 * 60                    # the first second and the LAST second of whole minutes
+        assert not guards.is_protected_ts(first * 1000) and not guards.is_protected_ts(last * 1000)
+    assert any(path.endswith("&end=2026-12-06T23:59:59Z") for path in w.venue.paths)                         # the range that ends where the window begins
+    want = {t: v for t, v in w.record.items() if at(2026, 12, 6) <= t < at(2026, 12, 7) or at(2026, 12, 30) <= t < at(2026, 12, 31)}
+    assert w.kept() == want and w.absent() == []                 # the same record under every reading: no minute lost at the end of a request
+    if reading == backfill_demo.Venue.READINGS[2]:               # a venue that sends the next candle anyway: dropped, counted, never stored
+        assert w.venue.sent["rows_at_the_end"] == 10 and rep["counts"]["rows_of_the_protected_window"] == 3 + 1
+    else:                                                        # otherwise the candle of 7 December 00:00 is not even sent
+        assert w.venue.sent["rows_at_the_end"] == 0 and rep["counts"]["rows_of_the_protected_window"] == 3
+
+
+def test_a_venue_that_answers_with_nothing_never_becomes_a_history(tmp_path, online):
+    w = World(tmp_path, venue_days=0)                            # every request is answered: 200, and an empty list
+    w.arm(w.preview(days=3))
+    rep = w.run()
+    assert rep["ended"] == "stopped" and rep["why"].startswith("3 answers in a row held no candle") and rep["requests_sent"] == 3
+    assert rep["authorization_still_open"] is True and rep["counts"]["answers_that_held_no_candle"] == 3
+    assert rep["counts"]["minutes_noted_as_not_returned"] == 3 * 299 and rep["counts"]["minutes_the_venue_has_no_candle_for"] == 0
+    ends = []
+    for _ in range(12):                                          # started again and again
+        try:
+            ends.append(w.run()["ended"])
+        except backfill.BackfillBlocked:
+            break
+    assert ends[-1] == "incomplete" and set(ends[:-1]) == {"stopped"}                                        # and when all was asked twice, it ended itself
+    assert w.kept() == {} and all(tries == 1 for _, tries in w.absent()) and len(w.absent()) == 3 * 1440 + 660
+    s = backfill.status(w.state, w.clock.now_s() + 4 * DAY)
+    assert s["authorization"]["open"] is False and s["authorization"]["ended"] == "incomplete" and s["last_run"]["ended"] == "incomplete"
+    assert "the second time by an answer that held no candle at all" in s["last_run"]["why"]
+    assert s["the_history"]["days_on_hand"] == 0 and s["the_history"]["minutes_the_venue_has_no_candle_for"] == 0 and s["what_the_pilots_history_gate_says"] != "complete"
+    text = backfill.render(s)
+    assert "closed (incomplete)" in text and "answers that held no candle at all" in text and "the pilot's history gate: NOT met" in text
+
+
+def test_a_second_answer_confirms_an_absence_only_if_it_holds_a_candle(tmp_path):
+    first, end = at(2027, 1, 1), at(2027, 1, 1, 0, 10)
+    record = backfill_demo.made_up_minutes(first, 1)
+
+    def fill(name, venue_record):
+        venue, clock = backfill_demo.Venue(venue_record), backfill_demo.Clock(NOW)
+        st = store.MinuteStore(str(tmp_path / name))
+        job = backfill.Fill(st, backfill.BackfillPermit("t", first, end, clock(), clock() + 3_600_000, 2_000, 100))
+        ended, why = backfill.drive(job, lambda: venue.answer(*job.request()), now_s=clock.now_s, sleep=clock.sleep, pace_ms=2_000, closes_s=NOW + 3_600)
+        rows = [tuple(r) for r in st.db.execute("SELECT t, tries FROM absent ORDER BY t")]
+        st.close()
+        return ended, why, venue.asked, rows, job
+    # the venue holds the first three of the ten minutes: the second request reaches two of them, and with them in its answer the seven are absent
+    ended, why, asked, rows, job = fill("some.db", {t: v for t, v in record.items() if t < first + 180})
+    assert (ended, why) == ("complete", "") and asked == [(first, end), (first + 60, end)]
+    assert rows == [(t, 2) for t in range(first + 180, end, 60)] and job.counts["minutes_the_venue_has_no_candle_for"] == 7
+    # the venue holds none of them: the second answer is as empty as the first, and confirms nothing
+    ended, why, asked, rows, job = fill("none.db", {})
+    assert ended == "incomplete" and why.startswith("10 minute(s) were not returned twice, the second time by an answer that held no candle at all")
+    assert asked == [(first, end), (first, end)] and rows == [(t, 1) for t in range(first, end, 60)]
+    assert job.counts["minutes_asked_twice_and_not_confirmed_as_absent"] == 10 and job.counts["minutes_the_venue_has_no_candle_for"] == 0
+
+
+def test_a_day_that_is_mostly_notes_is_not_a_day_of_history(tmp_path):
+    day0 = at(2027, 6, 1)
+    now = day0 + 3_600
+    st = store.MinuteStore(str(tmp_path / "spot-minutes.db"))
+    st.put(flat(day0 - 63 * DAY - 60, day0), "rest", now)
+    assert st.history(now)["complete"]
+    hole = [day0 - 10 * DAY + 60 * i for i in range(store.ABSENT_DAY_MOST)]             # an hour without a candle, asked for twice: accepted
+    with st.db:
+        st.db.executemany("DELETE FROM minutes WHERE t=?", [(t,) for t in hole])
+    st.not_in_the_history(hole, now)
+    st.not_in_the_history(hole, now + 61)
+    h = st.history(now)
+    assert h["complete"] and h["days_whole_but_for_minutes_the_venue_does_not_have"] == 1 and h["minutes_the_venue_has_no_candle_for"] == 60
+    more = hole[-1] + 60                                                                 # one minute more: every minute still answered for, and the day NOT on hand
+    with st.db:
+        st.db.execute("DELETE FROM minutes WHERE t=?", (more,))
+    st.not_in_the_history([more], now)
+    st.not_in_the_history([more], now + 61)
+    h = st.history(now)
+    assert not h["complete"] and h["days_on_hand"] == 62 and h["days_with_more_minutes_without_a_candle_than_accepted"] == 1
+    assert h["days_with_minutes_missing"] == 0 and h["days_not_on_hand"] == ["2027-05-22"] and h["minutes_without_a_candle_accepted_in_a_day"] == 60
+    st.close()
+    ev = backfill.history_evidence(str(tmp_path), now)["blockers"]
+    assert ev == ["62 of the 63 whole days the frozen clock reads are on hand (2027-03-30 to 2027-05-31); "
+                  "1 day(s) hold more minutes without a candle than the 60 a day that are accepted without a look"]
+    assert "NOT on hand although every minute was answered for: 1 day(s)" in backfill.render(backfill.status(str(tmp_path), now))
+
+
+def test_a_run_never_spins_on_a_minute_it_has_given_up(tmp_path):
+    """Not returned once, then sent twice as two different candles: the minute is given up, and the run ENDS. (It used
+    to wait a second for it, for ever, without another look at any gate.)"""
+    first, end = at(2027, 1, 1), at(2027, 1, 1, 2)
+    record = backfill_demo.made_up_minutes(first, 1)
+    bad = first + 1_800
+    venue, clock = backfill_demo.Venue(record, miss_once=[bad], twice_always=[bad]), backfill_demo.Clock(NOW)
+    st = store.MinuteStore(str(tmp_path / "m.db"))
+    job = backfill.Fill(st, backfill.BackfillPermit("t", first, end, clock(), clock() + 3_600_000, 2_000, 100))
+    slept = []
+
+    def sleep(seconds):
+        slept.append(seconds)
+        assert len(slept) < 200, "the run does not end"
+        clock.sleep(seconds)
+    ended, why = backfill.drive(job, lambda: venue.answer(*job.request()), now_s=clock.now_s, sleep=sleep, pace_ms=2_000, closes_s=NOW + 3_600)
+    assert (ended, why) == ("incomplete", "1 minute(s) whose rows could not be used are still missing") and job.left == {bad}
+    assert venue.asked == [(first, end), (bad - 120, bad + 180), (bad - 120, bad + 180)] and clock.now_s() - NOW < 120
+    assert [tuple(r) for r in st.db.execute("SELECT t, tries FROM absent")] == [(bad, 1)] and bad not in {r[0] for r in st.load(first, end)}
+    st.close()
+
+
+def test_a_run_that_waits_looks_at_its_gates_every_few_seconds(tmp_path, online):
+    w = World(tmp_path, miss_once=[at(2027, 1, 1, 12)])           # one minute to ask for once more, sixty seconds on
+    w.arm(w.preview(from_s=at(2027, 1, 1), until_s=at(2027, 1, 2), pace_ms=60_000))
+    began, waits = w.clock.now_s(), []
+
+    def sleep(seconds):
+        waits.append(seconds)
+        w.clock.sleep(seconds)
+        if w.venue.requests == 5 and w.clock.now_s() - began >= 4 * 60 + 12 and not os.path.exists(w.stop):
+            open(w.stop, "w").close()                              # the STOP switch, set while the run waits for the minute to be due
+    rep = w.run(sleep=sleep)
+    assert rep["ended"] == "refused" and "the STOP switch is set" in rep["why"] and rep["requests_sent"] == 5 == w.venue.requests
+    assert max(waits) <= backfill.WAIT_SLICE_S and w.clock.now_s() - began <= 4 * 60 + 15      # seconds after the switch, not a minute
+    os.remove(w.stop)
+    rep = w.run()
+    assert rep["ended"] == "complete" and at_minute(w.state, at(2027, 1, 1, 12)) is None and len(w.kept()) == 1440
+
+
+def test_a_second_look_seconds_after_the_first_is_not_a_second_request(tmp_path):
+    """With a second pass over the newest days, a minute the venue did not return was looked at again two seconds
+    later, and those two looks used to make it absent. Now only a request a minute or more after the first counts."""
+    first, end = at(2027, 1, 1), at(2027, 1, 1, 2)
+    record = backfill_demo.made_up_minutes(first, 1)
+    gone = first + 3_600
+    del record[gone]
+    venue, clock = backfill_demo.Venue(record), backfill_demo.Clock(NOW)
+    st = store.MinuteStore(str(tmp_path / "m.db"))
+    job = backfill.Fill(st, backfill.BackfillPermit("t", first, end, clock(), clock() + 3_600_000, 2_000, 100, 1))
+    seen, on_answer = [], job.on_answer
+
+    def watched(raw, now_s):
+        did = on_answer(raw, now_s)
+        seen.append((did["kind"], now_s - NOW, tuple(st.db.execute("SELECT tries, asked_s FROM absent WHERE t=?", (gone,)).fetchone())))
+        return did
+    job.on_answer = watched
+    ended, why = backfill.drive(job, lambda: venue.answer(*job.request()), now_s=clock.now_s, sleep=clock.sleep, pace_ms=2_000, closes_s=NOW + 3_600)
+    assert (ended, why) == ("complete", "")
+    assert seen == [("fill", 0, (1, NOW)), ("check", 2, (1, NOW)), ("again", 60, (2, NOW + 60))]
+    st.close()
+
+
+def test_what_goes_wrong_under_a_run_is_said_in_its_report(tmp_path, online, monkeypatch):
+    import http.client
+    import sqlite3
+    w = World(tmp_path)
+    p = w.preview(days=3)
+    w.arm(p)
+    calls = {"n": 0}
+
+    def cut_short(host, path, timeout):                          # not an OSError: it used to end the process with no report
+        calls["n"] += 1
+        if calls["n"] in (2, 3):
+            raise http.client.IncompleteRead(b"[[")
+        if calls["n"] == 4:
+            return 200, b"[" * 200_000                           # brackets without end
+        return w.venue.get(host, path, timeout)
+    put, puts = store.MinuteStore._put, {"n": 0}
+
+    def locked(self, rows, source, received_s):
+        puts["n"] += 1
+        if puts["n"] == 3:
+            raise sqlite3.OperationalError("database is locked")
+        return put(self, rows, source, received_s)
+    monkeypatch.setattr(store.MinuteStore, "_put", locked)
+    rep = w.run(get=cut_short)
+    assert rep["ended"] == "failed" and rep["why"] == "an error that is not a failed request stopped the run (OperationalError: database is locked)"
+    assert rep["requests_sent"] == 6 and rep["counts"]["requests_answered"] == 3 and rep["authorization_still_open"] is True
+    assert len(w.kept()) == 2 * 299                              # the third answer was not stored in part: all of it or none
+    with open(os.path.join(w.state, "backfill", p["run_id"] + ".json")) as fh:
+        assert json.load(fh)["ended"] == "failed"
+    rep = w.run()                                                # the owner looks, and starts it again
+    assert rep["ended"] == "complete" and w.kept() == {t: v for t, v in w.record.items() if p["first_minute_s"] <= t < p["end_minute_s"]}
+
+
+def test_an_answer_with_numbers_no_candle_has_is_counted_and_never_ends_the_reader():
+    a = at(2027, 1, 1)
+    raw = ('{"asked": [%d, %d], "candles": [[Infinity, 1, 2, 1, 2, 1], [-Infinity, 1, 2, 1, 2, 1], [NaN, 1, 2, 1, 2, 1], [%d, %s, 2, 1, 2, 1], '
+           '[%d, true, true, true, true, 1], [%d, 1e999, 1e999, 1e999, 1e999, 1], {"0": %d}, [%d, 90000.0, 90020.0, 90005.0, 90010.0, 1.5]]}'
+           % (a, a + 600, a, "9" * 400, a + 60, a + 120, a + 180, a + 240))
+    x, y, rows, counts, unusable = store.read_answer(raw)
+    assert rows == [[a + 240, 90000.0, 90020.0, 90005.0, 90010.0]] and unusable == {a + 120}
+    assert counts["rows_that_cannot_be_read"] == 6 and counts["rows_with_prices_no_candle_can_have"] == 1
+    for raw in ('{"asked": [1e999, 5], "candles": []}', '{"asked": [null, 5], "candles": []}', "[" * 200_000):
+        with pytest.raises(ValueError):
+            store.read_answer(raw)
+
+
+def test_the_switch_is_the_boolean_true_and_a_run_reads_it_again_before_every_request(tmp_path, online, capsys):
+    w = World(tmp_path / "state")
+    p = w.preview(days=3)
+    for not_true in ("true", 1, "false", None):
+        with pytest.raises(backfill.BackfillBlocked, match="disabled in configuration"):
+            w.arm(p, enabled=not_true)
+    w.arm(p)
+    cfg = tmp_path / "kt.toml"
+    cfg.write_text(f'state_dir = "{w.state}"\nartifacts_dir = "{tmp_path / "artifacts"}"\n[backfill]\nenabled = true\n')
+    assert cli._switch(str(cfg), "backfill", "enabled") is True
+
+    def off(did):
+        if w.venue.requests == 2:
+            cfg.write_text(cfg.read_text().replace("enabled = true", "enabled = false"))
+    rep = w.run(enabled=lambda: cli._switch(str(cfg), "backfill", "enabled"), on_request=off)       # as `kt backfill run` hands it
+    assert rep["ended"] == "refused" and "disabled in configuration" in rep["why"] and rep["requests_sent"] == 2 == w.venue.requests
+    cfg.write_text(cfg.read_text().replace("enabled = false", 'enabled = "true"'))                   # quoted: not a switch at all
+    with pytest.raises(backfill.BackfillBlocked, match=r"the configuration could not be read \(ValueError\)"):
+        w.run(enabled=lambda: cli._switch(str(cfg), "backfill", "enabled"))                          # a run does not begin on it
+    assert cli.main(["--config", str(cfg), "backfill", "status"]) == 2
+    assert "[backfill] enabled must be true or false, written without quotes; it is 'true'" in capsys.readouterr().err
+    cfg.write_text(cfg.read_text().replace('enabled = "true"', "enabled = true"))
+
+    def lose(did):
+        if w.venue.requests == 4:
+            os.remove(cfg)                                         # the file gone while a run is under way: nothing is switched on by its absence
+    rep = w.run(enabled=lambda: cli._switch(str(cfg), "backfill", "enabled"), on_request=lose)
+    assert rep["ended"] == "refused" and "the configuration could not be read (FileNotFoundError)" in rep["why"] and w.venue.requests == 4
+
+
+def test_status_shows_an_armed_backfill(tmp_path, online, capsys):
+    w = World(tmp_path / "state")
+    cfg = tmp_path / "kt.toml"
+    cfg.write_text(f'state_dir = "{w.state}"\nartifacts_dir = "{tmp_path / "artifacts"}"\n')
+
+    def status() -> dict:
+        assert cli.main(["--config", str(cfg), "status"]) == 0
+        return json.loads(capsys.readouterr().out)
+    st = status()
+    assert st["candle_backfill_enabled_in_config"] is False and all(v["backfill_run"] is None for v in st["ledgers"].values())
+    p = w.preview(days=3)
+    w.arm(p)
+    led = L.Ledger(os.path.join(w.state, "backfill.db"))
+    permit = json.loads(led.get_meta("backfill_run"))
+    for closes, shown in ((4 * 10**12, {"run_id": p["run_id"], "end_ts": 4 * 10**12, "can_send_orders": False}), (1, None)):
+        led.set_meta("backfill_run", json.dumps(dict(permit, end_ts=closes)))       # `kt status` reads with the machine's own clock
+        assert status()["ledgers"]["backfill.db"]["backfill_run"] == shown
+    led.close()
+
+
+def test_a_time_typed_with_an_offset_keeps_its_offset():
+    assert cli._utc_ms("2027-01-01T00:00:00") == cli._utc_ms("2027-01-01T00:00:00+00:00") == cli._utc_ms("2027-01-01T00:00:00Z") == at(2027, 1, 1) * 1000
+    assert cli._utc_ms("2026-12-31T19:00:00-05:00") == at(2027, 1, 1) * 1000 and cli._utc_ms("2027-01-01") == at(2027, 1, 1) * 1000
+
+
+def test_two_processes_on_one_record_never_act_on_what_the_other_has_since_changed(tmp_path):
+    """The history mode and a live run can share the spot-minute record. A write takes the record's lock BEFORE it
+    reads what is there, so the second writer waits and then sees the first one's rows."""
+    import sqlite3
+    path, t = str(tmp_path / "spot-minutes.db"), at(2027, 1, 1)
+    one, two = store.MinuteStore(path), store.MinuteStore(path)
+    two.db.execute("PRAGMA busy_timeout = 50")
+    row = [t, 99.0, 101.0, 100.0, 100.5]
+    with one._writing():                                         # the first is in the middle of a write
+        assert one._put([row], "rest", NOW) == [row]
+        for write in (lambda: two.put([row], "stream", NOW), lambda: two.revise([row], NOW), lambda: two.not_in_the_history([t + 60], NOW)):
+            with pytest.raises(sqlite3.OperationalError, match="locked"):       # the second waits (here: fifty milliseconds), it does not read and go on
+                write()
+    assert two.put([[t, 99.0, 101.0, 100.0, 100.75]], "rest", NOW + 1) == []    # then it sees the first one's candle: no second row, no error
+    assert one.load(t) == [row] and one.notes().get("second_copies_from_the_rest_that_differed") == "1"
+    one.close()
+    two.close()

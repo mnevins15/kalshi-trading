@@ -377,6 +377,29 @@ def test_an_answer_that_cannot_be_read_stores_nothing_and_frees_the_request(tmp_
     s.close()
 
 
+def test_an_answer_with_a_row_that_is_no_candle_is_not_read_at_all_and_nothing_escapes(tmp_path):
+    """A row that is an object, a stamp of Infinity, a stamp between two seconds, a price that is true: each used to
+    end the planner with an error it did not expect, or was rounded into a candle."""
+    s, hub = store.MinuteStore(str(tmp_path / "minutes.db")), Hub()
+    f = store.Backfill(s, hub, earliest_s=M)
+    f.plan(M + 600)
+    want = f.request()
+    good = "[%d, 1, 2, 1.5, 1.7, 9]" % (M + 60)
+    for n, row in enumerate(('{"0": %d}' % M, "[Infinity, 1, 2, 1.5, 1.7, 9]", "[NaN, 1, 2, 1.5, 1.7, 9]", "[%d.5, 1, 2, 1.5, 1.7, 9]" % M,
+                             "[%d, true, 2, 1.5, 1.7, 9]" % M, "[true, 1, 2, 1.5, 1.7, 9]", '["%d", 1, 2, 1.5, 1.7, 9]' % M,
+                             "[%d, %s, 2, 1.5, 1.7, 9]" % (M, "9" * 400)), start=1):
+        f.want = want
+        f.on_answer('{"asked": [%d, %d], "candles": [%s, %s]}' % (*want, good, row), (M + 601) * NS)
+        assert f.counts["unreadable_answers"] == n and f.request() is None and s.load(0) == [] and hub.slow == []
+    f.want = want
+    f.on_answer("[" * 200_000, (M + 601) * NS)                           # brackets without end
+    assert f.counts["unreadable_answers"] == 9 and s.load(0) == []
+    f.want = want
+    f.on_answer('{"asked": [%d, %d], "candles": [%s]}' % (*want, good), (M + 602) * NS)
+    assert [r[0] for r in s.load(0)] == [M + 60]                         # and an answer of candles is read as before
+    s.close()
+
+
 def test_minutes_the_stream_built_are_checked_against_the_history_in_batches(tmp_path):
     s, hub = store.MinuteStore(str(tmp_path / "minutes.db")), Hub()
     f = store.Backfill(s, hub, earliest_s=M)

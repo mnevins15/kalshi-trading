@@ -23,12 +23,37 @@ from .ledger import Ledger, LedgerError, is_ledger
 DEFAULT_FIXTURE = os.path.join(os.path.dirname(__file__), "..", "..", "fixtures", "synthetic", "basic.json")
 
 
-def _cfg(path):
+_SWITCHES = (("prodcheck", "enabled"), ("production", "read_enabled"), ("pilot", "enabled"), ("backfill", "enabled"),
+             ("fee_schedule", "membership_confirmed"))
+
+
+def _read_cfg(path) -> dict:
+    """The configuration file over the defaults, and nothing else (no folder is made). A switch is on only when it is
+    the TOML boolean `true`: a quoted "false", a 1 or any other value is an error here, before any command runs,
+    because code that asked only whether the value was "truthy" would have read each of them as on."""
     cfg = {"state_dir": "state", "artifacts_dir": "artifacts", "fees": [], "fee_schedule": {}, "account": {},
            "prodcheck": {"enabled": False}, "production": {"read_enabled": False}, "pilot": {"enabled": False}, "backfill": {"enabled": False}}
     if path:
         with open(path, "rb") as fh:
             cfg.update(tomllib.load(fh, parse_float=Decimal))
+    for table, key in _SWITCHES:
+        if not isinstance(cfg.get(table), dict):
+            raise ValueError(f"configuration: [{table}] must be a table")
+        if key in cfg[table] and not isinstance(cfg[table][key], bool):
+            raise ValueError(f"configuration: [{table}] {key} must be true or false, written without quotes; it is {cfg[table][key]!r}. "
+                             "Nothing is switched on by a value that is not exactly true")
+    if not isinstance(cfg.get("state_must_exist", False), bool):
+        raise ValueError(f"configuration: state_must_exist must be true or false, written without quotes; it is {cfg['state_must_exist']!r}")
+    return cfg
+
+
+def _switch(path, table: str, key: str) -> bool:
+    """One switch, read from the configuration file as it is NOW (a long run asks before every request)."""
+    return _read_cfg(path)[table].get(key) is True
+
+
+def _cfg(path):
+    cfg = _read_cfg(path)
     if cfg.get("state_must_exist") and not os.path.isdir(cfg["state_dir"]):
         # a server: persistent storage that is not there is an error, never a fresh, empty ledger
         raise RuntimeError(f"the state folder {cfg['state_dir']} is missing; nothing is created in its place (state_must_exist)")
@@ -156,7 +181,7 @@ def _state_files(cfg) -> tuple[list[str], list[str], dict]:
 
 
 def _status(cfg) -> dict:
-    from .modes import pilot, shadow
+    from .modes import backfill, pilot, shadow
     from . import kalshi_client
     from .strategy import approval_scope
     ledgers, other, unreadable = _state_files(cfg)
@@ -165,11 +190,12 @@ def _status(cfg) -> dict:
         led = None
         try:                                                     # one ledger that cannot be read never hides the others
             led = Ledger(path, readonly=True)
-            run = shadow.active(led)
+            run, fill = shadow.active(led), backfill.active(led)
             out["ledgers"][os.path.basename(path)] = dict(
                 binding=led.get_meta("binding"), halted=led.halted(), unresolved=len(led.unresolved()),
                 armed_authorizations=[dict(r) for r in led.armed()], pilot_armed=led.get_meta("pilot_armed"),
-                pilot_stopped=led.get_meta("pilot_stopped"), shadow_run=run and dict(run_id=run.run_id, end_ts=run.end_ts))
+                pilot_stopped=led.get_meta("pilot_stopped"), shadow_run=run and dict(run_id=run.run_id, end_ts=run.end_ts),
+                backfill_run=fill and dict(run_id=fill.run_id, end_ts=fill.end_ts, can_send_orders=False))
         except Exception as e:  # noqa: BLE001 - reported by name; nothing is assumed about what it holds
             unreadable[os.path.basename(path)] = f"{type(e).__name__}: {e}"
         finally:
@@ -180,15 +206,16 @@ def _status(cfg) -> dict:
     out["model_approval_scope"] = list(approval_scope(cfg["artifacts_dir"]))
     out["shadow"] = shadow.readiness(control, cfg["artifacts_dir"])["blockers"]
     out["pilot_blockers"] = _pilot_gates(cfg, control)
-    out["pilot_enabled_in_config"] = bool(cfg["pilot"].get("enabled"))
-    out["stage_a_read_enabled_in_config"] = bool(cfg["production"].get("read_enabled"))
-    out["stage_b_order_enabled_in_config"] = bool(cfg["prodcheck"].get("enabled"))
+    out["pilot_enabled_in_config"] = cfg["pilot"].get("enabled") is True
+    out["stage_a_read_enabled_in_config"] = cfg["production"].get("read_enabled") is True
+    out["stage_b_order_enabled_in_config"] = cfg["prodcheck"].get("enabled") is True
+    out["candle_backfill_enabled_in_config"] = cfg["backfill"].get("enabled") is True
     out["stage_a_last_result"] = _stage_a(cfg)
     out["stage_b_reconciled_execution_on_record"] = _stage_b(cfg)
     out["order_schema_docs_read_on"] = kalshi_client.SCHEMA_CHECKED_ON
     out["fee_schedule"] = dict(version=cfg["fee_schedule"].get("version", "unversioned"),
                                membership=cfg["fee_schedule"].get("membership", "direct"),
-                               membership_confirmed=bool(cfg["fee_schedule"].get("membership_confirmed", False)),
+                               membership_confirmed=cfg["fee_schedule"].get("membership_confirmed", False) is True,
                                rules=[f.get("event") or f.get("series") for f in cfg["fees"]])
     control.close()
     return out
@@ -324,6 +351,7 @@ def cmd_service(a, cfg, *, sleep=None, beats: int | None = None):
                         unresolved=sum(v["unresolved"] for v in st["ledgers"].values()),
                         armed=sum(len(v["armed_authorizations"]) for v in st["ledgers"].values()),
                         shadow_runs=sorted(v["shadow_run"]["run_id"] for v in st["ledgers"].values() if v["shadow_run"]),
+                        candle_backfills=sorted(v["backfill_run"]["run_id"] for v in st["ledgers"].values() if v["backfill_run"]),
                         unreadable=sorted(st["unreadable"]), trading=trading)
         except Exception as e:  # noqa: BLE001 - a status that cannot be read is reported, not died of: a restart would end runs for nothing
             beat = dict(heartbeat=n, status_error=f"{type(e).__name__}: {e}", trading=trading)
@@ -535,8 +563,11 @@ def cmd_prodcheck(a, cfg):
 
 
 def _utc_ms(text: str) -> int:
+    """A time the operator typed, in milliseconds: UTC when it names no offset, and its own offset when it does."""
     from datetime import datetime, timezone
-    return int(datetime.fromisoformat(text).replace(tzinfo=timezone.utc).timestamp() * 1000)
+    t = datetime.fromisoformat(text)
+    t = t.replace(tzinfo=timezone.utc) if t.tzinfo is None else t.astimezone(timezone.utc)
+    return int(t.timestamp() * 1000)
 
 
 def cmd_shadow(a, cfg):
@@ -621,7 +652,7 @@ def cmd_backfill(a, cfg):
     import time
     from .modes import backfill
     spot = os.path.join(cfg["state_dir"], "spot-minutes.db")
-    enabled = bool(cfg["backfill"].get("enabled"))
+    enabled = cfg["backfill"].get("enabled") is True
     if a.bf_cmd == "demo":
         from .modes import backfill_demo
         out = a.out or os.path.join(cfg["state_dir"], "rehearsal", "backfill-demo.json")
@@ -643,7 +674,7 @@ def cmd_backfill(a, cfg):
         print("A plan only: nothing was asked of any host, and nothing can be before the owner's release acknowledgment.")
         return 0
     if a.bf_cmd == "run":
-        rep = backfill.run(state_dir=cfg["state_dir"], enabled=enabled, stop_file=_stop_file(cfg))
+        rep = backfill.run(state_dir=cfg["state_dir"], enabled=lambda: _switch(a.config, "backfill", "enabled"), stop_file=_stop_file(cfg))
         _p({k: rep[k] for k in ("run_id", "ended", "why", "requests_sent", "requests_at_most", "authorization_still_open", "counts")})
         print(backfill.render(backfill.status(cfg["state_dir"], int(time.time()))))
         return 0 if rep["ended"] == "complete" else 3

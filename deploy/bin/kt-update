@@ -28,13 +28,14 @@ import json, sys
 st = json.load(sys.stdin)
 n = len(st["unreadable"])
 for v in st["ledgers"].values():
-    n += len(v["armed_authorizations"]) + bool(v["pilot_armed"] and not v["pilot_stopped"]) + bool(v["shadow_run"])
+    n += len(v["armed_authorizations"]) + bool(v["pilot_armed"] and not v["pilot_stopped"]) + bool(v["shadow_run"]) + bool(v.get("backfill_run"))
 print(n)' 2>/dev/null || echo unknown)
 fi
 if [ "$armed" != 0 ] && [ "$force" != "--even-if-armed" ]; then
     echo "REFUSED: something is armed or the state could not be read (armed, running or unreadable: $armed)." >&2
-    echo "Updating stops the services: an armed pilot ends for good, and a shadow run goes on afterwards only if its" >&2
-    echo "authorization allows resuming. Look (kt status), disarm first (kt disarm), or add --even-if-armed." >&2
+    echo "Updating stops the services: an armed pilot ends for good, an armed candle backfill ends, and a shadow run" >&2
+    echo "goes on afterwards only if its authorization allows resuming. Look (kt status), disarm first (kt disarm)," >&2
+    echo "or add --even-if-armed." >&2
     exit 3
 fi
 if [ -n "$(git_ status --porcelain --untracked-files=no)" ]; then

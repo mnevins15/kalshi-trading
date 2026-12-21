@@ -2,6 +2,7 @@
 # here on the server. NO CREDENTIALS IN THIS FILE: the API key lives in /etc/kt/kalshi.key (sudo kt-set-key).
 #
 # Everything that could move money is off. Turning a stage on is something you do yourself, here, for that stage.
+# An on/off setting is the word true or false WITHOUT quotes; anything else is an error and no command runs.
 
 state_dir = "/var/lib/kt/state"
 state_must_exist = true                     # a missing folder is an error, never a fresh, empty ledger

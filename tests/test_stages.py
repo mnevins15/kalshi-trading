@@ -192,6 +192,39 @@ def test_cli_production_stages_are_off_by_default(tmp_path, capsys, monkeypatch)
     assert '"stage_b_reconciled_execution_on_record": false' in out and "stage B" in out
 
 
+@pytest.mark.parametrize("table, key", [("production", "read_enabled"), ("prodcheck", "enabled"), ("pilot", "enabled"), ("backfill", "enabled"),
+                                        ("fee_schedule", "membership_confirmed")])
+@pytest.mark.parametrize("value", ['"false"', '"true"', "1", "0", '"no"', "[]"])
+def test_a_switch_that_is_not_the_boolean_true_or_false_is_an_error_before_any_command_runs(tmp_path, capsys, table, key, value):
+    """`enabled = "false"` is a text, and a text is "truthy": read as it used to be, it switched the stage ON."""
+    cfg = tmp_path / "kt.toml"
+    cfg.write_text(f'state_dir = "{tmp_path / "state"}"\nartifacts_dir = "{tmp_path / "artifacts"}"\n[{table}]\n{key} = {value}\n')
+    for command in (["status"], ["prod", "read-check", "--ticker", PC], ["prodcheck", "status", "--order-id", "x"], ["disarm"]):
+        assert cli.main(["--config", str(cfg), *command]) == 2
+        err = capsys.readouterr().err
+        assert f"configuration: [{table}] {key} must be true or false, written without quotes" in err and "Nothing is switched on" in err
+    assert not os.path.exists(tmp_path / "state")                # refused before anything was made or read
+    with pytest.raises(ValueError):
+        cli._switch(str(cfg), table, key)
+
+
+def test_the_other_yes_or_no_settings_are_booleans_too(tmp_path, capsys):
+    cfg = tmp_path / "kt.toml"
+    cfg.write_text(f'state_dir = "{tmp_path / "state"}"\nartifacts_dir = "{tmp_path / "artifacts"}"\nstate_must_exist = "false"\n')
+    assert cli.main(["--config", str(cfg), "status"]) == 2 and "state_must_exist must be true or false" in capsys.readouterr().err
+    cfg.write_text(f'state_dir = "{tmp_path / "state"}"\nartifacts_dir = "{tmp_path / "artifacts"}"\nbackfill = true\n')
+    assert cli.main(["--config", str(cfg), "status"]) == 2 and "[backfill] must be a table" in capsys.readouterr().err
+    rule = dict(series="KXHIGHNY", taker_rate="0.07", source="s", as_of="2027-01-05")
+    for flag in ("verified", "fractional_fills"):
+        for value in ("false", "true", 1, 0, None):
+            with pytest.raises(ValueError, match=f"fee schedule: {flag} must be true or false"):
+                FeeBook.from_config([dict(rule, **{flag: value})], {})
+    with pytest.raises(ValueError, match="fee schedule: membership_confirmed must be true or false"):
+        FeeBook.from_config([rule], dict(membership_confirmed="false"))
+    book = FeeBook.from_config([dict(rule, verified=True, fractional_fills=False)], dict(membership_confirmed=True))
+    assert book.membership_confirmed is True and book.for_ticker("KXHIGHNY-X").verified is True
+
+
 def test_stage_a_module_cannot_reach_strategy_or_research_code():
     forbidden = {"strategy", "replay", "shadow", "pilot", "pilot_core", "measure", "importer", "health", "demo",
                  "feeds", "live_loop", "engine"}

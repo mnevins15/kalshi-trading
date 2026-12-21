@@ -311,14 +311,33 @@ kt --config $CFG backfill run                     # THE ONLY COMMAND HERE THAT A
   around whatever you name), the number of requests expected and the most the authorization allows, the pace
   (one request every two seconds by default; about ten minutes for 64 days), and your statement as it will
   be recorded. Arming asks nothing either. Only `run` makes requests, and before each one it checks again:
-  release on record, enabled, not offline, authorization open, STOP switch not set, requests not used up.
+  release on record, enabled, not offline, the authorization it was started under still open, STOP switch not
+  set, requests not used up. While it waits it makes the same checks every five seconds, so `kt stop`,
+  `kt disarm` or `enabled = false` ends a run within seconds, not at its next request.
+- `enabled` must be the word `true` without quotes. `"true"`, `1` or `yes` is an error and no command runs
+  until the file is corrected (the same holds for every on/off setting in the file). A run reads the file again
+  before every request: setting `enabled = false` ends it.
 - Order of operations: fetch the history first, then start (or restart) the shadow run. A running strategy
   process keeps the minutes it was started with; a new one is started from the record.
-- A run ends `complete` (and ends its own authorization), or says why not: `refused` (a gate closed),
-  `rate limited` (the venue said so: wait and run again, never in a loop), `failed` (five requests in a row
-  failed), `stopped` (the authorization closes before minutes not returned can be asked for once more). Run it
-  again under the same authorization while it is open; it asks only for what is still missing. Exit 0 means
-  complete, 3 anything else, 2 a refusal before it began.
+- A run ends in one of six ways, and says which:
+
+  | It says | Meaning | What to do |
+  |---|---|---|
+  | `complete` | nothing is left to ask and nothing was given up. The authorization is ended | nothing |
+  | `incomplete` | it asked all it could and had to give minutes up; the report lists them and why. The authorization is ended | read the reason; a later run needs a new preview |
+  | `stopped` | the authorization closes before a minute can be asked for once more, OR three answers in a row held no candle at all | the second case means the request may not be what the venue expects: tell the engineer before another run |
+  | `refused` | a gate closed: release, `enabled`, STOP, the authorization, the protected window | `kt backfill status` says which |
+  | `rate limited` | the venue said so | wait, then run again by hand. Never in a loop |
+  | `failed` | five requests in a row failed, or the record or the ledger failed under the run | read `why` in the report |
+
+  `stopped`, `refused`, `rate limited` and `failed` do not end the authorization by themselves: while it is
+  open, `kt backfill run` again asks only for what is still missing. Exit 0 means complete, 3 anything else,
+  2 a refusal before it began.
+- A minute the venue does not return is asked for once more, a minute or more later, together with its
+  neighbours. Only if that second answer holds candles does the minute count as one the venue has no candle
+  for; an answer with nothing in it confirms nothing. A day counts as on hand with up to 60 such minutes (a
+  preliminary engineering setting, yours to change); `status` names any day with more.
+- A backfill may run beside a shadow run: both write the same record, one write at a time.
 - `--check-days N` asks for the newest N days a second time and reports candles the venue changed in between.
 - `kt disarm` ends an authorized backfill; so does a restart of the service. It is never resumed by itself.
 - What `status` says about the 63 days is what the pilot's history gate reads. Before 4 March 2027 it cannot

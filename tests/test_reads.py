@@ -90,9 +90,10 @@ def test_one_request_for_the_minutes_wanted_and_the_answer_fills_the_record(tmp_
     fill.plan(M + 30)
     assert fill.request() == (M - 600, M)
     raw = fetch()
-    assert get.calls == [("api.exchange.coinbase.com", f"/products/BTC-USD/candles?granularity=60&start={iso(M - 600)}&end={iso(M)}")]
+    # the request names the range's first second and its LAST second: the instant after the range is never named
+    assert get.calls == [("api.exchange.coinbase.com", f"/products/BTC-USD/candles?granularity=60&start={iso(M - 600)}&end={iso(M - 1)}")]
     d = json.loads(raw)
-    assert d["asked"] == [M - 600, M] and len(d["candles"]) == 11                   # this fake venue counted the end as well
+    assert d["asked"] == [M - 600, M] and len(d["candles"]) == 11                   # this fake venue sent the candle after the range as well
     fill.on_answer(raw, (M + 31) * 10**9)
     assert [r[0] for r in s.load(0)] == list(range(M - 600, M, 60)) and fill.request() is None    # the candle at the end is not kept
     assert Hub.slow[-1][0] == "minutes" and len(Hub.slow[-1][2]["rows"]) == 10

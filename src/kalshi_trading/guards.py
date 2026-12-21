@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import datetime, timezone
 
@@ -32,6 +33,13 @@ _TICKER_DATE_RE = re.compile(r"(\d{2})(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|N
 
 class IsolationError(Exception):
     pass
+
+
+def offline() -> bool:
+    """Whether this process is forbidden every use of a network. The switch is written `KT_OFFLINE=1` everywhere
+    (tests, CI, the offline wrapper on the server); it is read as set for ANY value but the empty one and `0`, so
+    that `true`, `yes` or a stray space never reads as permission to connect."""
+    return os.environ.get("KT_OFFLINE", "").strip() not in ("", "0")
 
 
 class NotReleased(IsolationError):

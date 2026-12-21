@@ -10,12 +10,15 @@ is run on what the record hands a strategy process and compared with the frozen 
 What it does not show: anything about the real venue, the real series or any market; and the authorization's gates,
 which have their own tests (`tests/test_backfill.py`). The prices are a random walk from a fixed seed.
 
-Two made-up calendars:
+Three parts, on made-up calendars:
   summer   80 days from 6 July 2026, read on 19 September 2026 and again four days later: no day of it lies in the
            protected window, and every day is before research's seal, so the frozen loader itself can read the made-up
            history for the comparison.
   winter   read from 10 January 2027: the days before it hold the protected window. Shows that the window is
            stepped around, that a row of it is dropped if the venue sends one, and what the history gate then says.
+  nothing  a venue that answers every request with an empty list, as one would that read the request differently
+           than this engine wrote it. Shows that the run stops, and that however often it is started again no minute
+           comes to count as one the venue has no candle for.
 """
 from __future__ import annotations
 
@@ -61,8 +64,11 @@ class Venue:
     """A scripted candle history. `record` is what it holds: minute -> [low, high, open, close]. Every answer is the
     venue's shape, newest first: [[time, low, high, open, close, volume], ...].
 
-    Habits (always):   candles of minutes BEFORE the start that was asked may come along; the candle that begins at the
-                       end of the range comes along too; a minute it has no candle for is simply not there.
+    Habits (always):   candles of minutes BEFORE the start that was asked come along; a minute it has no candle for is
+                       simply not there. Asked directly (`answer`), the candle that begins at the end of the range
+                       comes along too. Asked as the engine really asks (`get`, the shape of an HTTP request whose
+                       `end` is the range's last second), what comes at the end depends on `reading`, how this venue
+                       reads `end`: one of `READINGS`. The engine's request must give the same record under each.
     Faults (scripted): `miss_once`    minutes left out of the first answer that should hold them;
                        `bad_once`     minutes sent once with a low above the high;
                        `twice_once`   minutes sent once as two different candles in one answer;
@@ -72,9 +78,15 @@ class Venue:
                        `later`        minute -> the candle the venue holds from the second time the minute is asked for
                                       (a revision between two requests);
                        `fail`         the numbers of the requests that fail (HTTP 500); `limit` the one that is rate limited.
-    `asked` keeps every range asked, for the checks."""
+    `asked` keeps every range asked, for the checks; `paths` every request as it was sent."""
 
-    def __init__(self, record: dict, *, miss_once=(), bad_once=(), twice_once=(), twice_always=(), repeat=(), off_minute=(), later=None, fail=(), limit=None):
+    READINGS = ("the last candle wanted", "the instant to stop before", "rounded up to the minute, and that candle sent too")
+
+    def __init__(self, record: dict, *, miss_once=(), bad_once=(), twice_once=(), twice_always=(), repeat=(), off_minute=(), later=None, fail=(), limit=None,
+                 reading: str = READINGS[0]):
+        if reading not in self.READINGS:
+            raise ValueError(f"unknown reading {reading!r}")
+        self.reading, self.paths = reading, []
         self.record = dict(record)
         self.miss_once, self.bad_once, self.twice_once = set(miss_once), set(bad_once), set(twice_once)
         self.twice_always, self.repeat, self.off_minute = set(twice_always), set(repeat), set(off_minute)
@@ -89,10 +101,10 @@ class Venue:
         """What the history holds once every scripted revision has happened."""
         return {**self.record, **{t: row for t, row in self.later.items() if t in self.record}}
 
-    def _rows(self, a: int, b: int) -> list:
+    def _rows(self, a: int, b: int, at_end: bool = True) -> list:
         self.asked.append((a, b))
         rows = []
-        for t in range(a - 180, b + 60, 60):
+        for t in range(a - 180, b + (60 if at_end else 0), 60):
             if t not in self.record:
                 continue
             inside = a <= t < b
@@ -135,13 +147,18 @@ class Venue:
         """The same history behind the shape of an HTTP GET, for the tests of the guarded request."""
         from urllib.parse import parse_qs, urlsplit
         q = parse_qs(urlsplit(path).query)
-        a, b = (int(datetime.strptime(q[k][0], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()) for k in ("start", "end"))
+        a, end = (int(datetime.strptime(q[k][0], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()) for k in ("start", "end"))
+        self.paths.append(path)
         self.requests += 1
         if self.requests == self.limit:
             return 429, b"{}"
         if self.requests in self.fail:
             return 500, b"{}"
-        return 200, json.dumps(self._rows(a, b)).encode()
+        if self.reading == self.READINGS[0]:                    # candles whose minute begins at or before `end`
+            b, at_end = end // 60 * 60 + 60, False
+        else:                                                   # candles whose minute begins before `end`; the third reading sends one more
+            b, at_end = -(-end // 60) * 60, self.reading == self.READINGS[2]
+        return 200, json.dumps(self._rows(a, b, at_end)).encode()
 
 
 class Clock:
@@ -204,7 +221,8 @@ def summer(folder: str) -> dict:
         kept = {r[0]: r[1:] for r in st.load(first, end)}
         want = {t: v for t, v in final.items() if first <= t < end and t != day(32) + 240}
         asked_first = list(venue.asked)
-        _check(checks, "the run ended complete", ended == "complete", why)
+        _check(checks, "the run asked all it could and ended INCOMPLETE, naming the one minute it had to leave missing",
+               ended == "incomplete" and why == "1 minute(s) whose rows could not be used are still missing", why)
         _check(checks, "every minute the venue holds is in the record with the venue's final candle", all(kept.get(t) == v for t, v in want.items()),
                f"{len(want)} minutes compared")
         extra = sorted(set(kept) - set(want))
@@ -294,13 +312,46 @@ def winter(folder: str) -> dict:
         st.close()
 
 
+def nothing(folder: str) -> dict:
+    """A venue that answers every request with an empty list. Nothing of it may become a history."""
+    now, state = SUMMER_NOW, os.path.join(folder, "nothing")
+    os.makedirs(state)
+    path = os.path.join(state, "spot-minutes.db")
+    pl = backfill.plan(path, now, days=3)
+    first, end = pl["first_minute_s"], pl["end_minute_s"]
+    venue, clock, checks = Venue({}), Clock(now), []
+    st = store.MinuteStore(path)
+    try:
+        notes = lambda op: st.db.execute(f"SELECT COUNT(*) FROM absent WHERE tries {op} ?", (store.ABSENT_CONFIRMED,)).fetchone()[0]     # noqa: E731
+        job, ended, why = _fill(st, venue, clock, first, end, 1)
+        _check(checks, "the run stopped itself after three answers that held no candle", ended == "stopped" and venue.requests == backfill.EMPTY_ANSWERS_MOST
+               and why.startswith("3 answers in a row held no candle"), f"{venue.requests} requests")
+        _check(checks, "the minutes it asked for are noted as not returned ONCE; none counts as a minute the venue has no candle for",
+               notes(">=") == 0 and notes("<") == 3 * store.Backfill.CHUNK and st.load(0) == [], f"{notes('<')} noted once, {notes('>=')} counted as absent")
+        runs, ends = 0, []
+        while runs < 12 and (not ends or ends[-1] != "incomplete"):                 # the owner starts it again, and again
+            runs += 1
+            last, ended, why = _fill(st, venue, clock, first, end, 0)
+            ends.append(ended)
+        h = st.history(now + 4 * DAY_S)
+        _check(checks, "started again and again it asks every minute twice, and still counts none as absent: the last run says why it is incomplete",
+               ends[-1] == "incomplete" and set(ends[:-1]) == {"stopped"} and notes(">=") == 0 and notes("<") == (end - first) // 60
+               and "the second time by an answer that held no candle at all" in why, f"{runs} more runs, {venue.requests} requests in all")
+        ev = backfill.history_evidence(state, now + 4 * DAY_S)["blockers"]
+        _check(checks, "no day is on hand and the pilot's history gate is not met", h["days_on_hand"] == 0 and not h["complete"] and len(ev) == 1,
+               f"{h['minutes_not_returned_and_asked_only_once']} minutes asked and not returned")
+        return dict(calendar="nothing", read_from=backfill._utc(now), requests=venue.requests, counts=last.counts, the_history=h, checks=checks)
+    finally:
+        st.close()
+
+
 def run(folder: str, *, artifacts_dir: str | None = None, out_path: str | None = None, clock_part: bool = True, repo_root: str | None = None) -> dict:
     if os.path.isdir(folder):
         shutil.rmtree(folder)
     os.makedirs(folder)
-    s, w = summer(folder), winter(folder)
+    s, w, n = summer(folder), winter(folder), nothing(folder)
     venue, first, end, absent = s.pop("venue"), s.pop("first_s"), s.pop("end_s"), s.pop("absent")
-    rep = {"what_this_is": LABEL, "summer": s, "winter": w, "frozen_clock": None}
+    rep = {"what_this_is": LABEL, "summer": s, "winter": w, "nothing": n, "frozen_clock": None}
     if clock_part:
         from ..strategy_a import client
         venue_path = os.path.join(folder, "venue.json")
@@ -313,7 +364,7 @@ def run(folder: str, *, artifacts_dir: str | None = None, out_path: str | None =
                                                          load_days=store.LOAD_DAYS)
         except Exception as e:  # noqa: BLE001 - no strategy environment or no approved artifact: said, and not a pass
             rep["frozen_clock"] = {"result": "NOT RUN", "why": f"{type(e).__name__}: {e}"[:300]}
-    bad = [c for part in (s, w) for c in part["checks"] if c["result"] != "PASS"]
+    bad = [c for part in (s, w, n) for c in part["checks"] if c["result"] != "PASS"]
     fc = rep["frozen_clock"]
     rep["result"] = "PASS" if not bad and (fc is None or fc.get("result") == "PASS") else "FAIL"
     if fc is None:
@@ -370,10 +421,11 @@ def render_clock(fc: dict) -> str:
 
 def render(rep: dict) -> str:
     lines = ["CANDLE BACKFILL ON MADE-UP MINUTES", rep["what_this_is"]]
-    for name in ("summer", "winter"):
+    for name in ("summer", "winter", "nothing"):
         p = rep[name]
         c = p["counts"]
-        lines.append(f"\n{name} calendar, read from {p['read_from']}: {p['requests']} requests; minutes stored {c['minutes_stored']}; the venue has no candle for "
+        title = f"{name} calendar" if name != "nothing" else "a venue that answers with nothing"
+        lines.append(f"\n{title}, read from {p['read_from']}: {p['requests']} requests; minutes stored {c['minutes_stored']}; the venue has no candle for "
                      f"{c['minutes_the_venue_has_no_candle_for']}; revised {c['candles_the_venue_revised']} of {c['candles_asked_a_second_time']} asked a second time")
         for ch in p["checks"]:
             lines.append(f"  {ch['result']}  {ch['check']}" + (f"  [{ch['detail']}]" if ch["detail"] else ""))

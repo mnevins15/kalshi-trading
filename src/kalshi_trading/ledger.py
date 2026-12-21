@@ -282,25 +282,38 @@ class Ledger:
                 (run_id, kind, preview_hash, account, env, expires_ts, self.now(), json.dumps(preview, sort_keys=True)))
             self.journal("authorization_created", {"run_id": run_id, "kind": kind, "preview_hash": preview_hash})
 
-    def consume_authorization(self, *, run_id, kind, preview_hash, account, env) -> dict:
-        """Atomic single use. Any mismatch, expiry, revocation or reuse raises."""
+    def _usable_authorization(self, db, *, run_id, kind, preview_hash, account, env):
+        r = db.execute("SELECT * FROM authorizations WHERE run_id=?", (run_id,)).fetchone()
+        if r is None:
+            raise AuthorizationError("no such authorization")
+        if r["consumed_ts"] is not None:
+            raise AuthorizationError("authorization already used")
+        if r["revoked_ts"] is not None:
+            raise AuthorizationError("authorization revoked (disarmed)")
+        if (r["kind"], r["preview_hash"], r["account"], r["env"]) != (kind, preview_hash, account, env):
+            raise AuthorizationError("authorization does not match this preview/account/environment")
+        if self.now() >= r["expires_ts"]:
+            raise AuthorizationError("authorization expired")
+        return r
+
+    def authorization_usable(self, *, run_id, kind, preview_hash, account, env) -> None:
+        """Raises exactly as `consume_authorization` would, and changes nothing: for a caller that must write
+        something elsewhere before it consumes. Never in place of consuming, which checks again."""
+        self._usable_authorization(self.db, run_id=run_id, kind=kind, preview_hash=preview_hash, account=account, env=env)
+
+    def consume_authorization(self, *, run_id, kind, preview_hash, account, env, then=None) -> dict:
+        """Atomic single use. Any mismatch, expiry, revocation or reuse raises. `then(db)`, if given, runs inside the
+        same transaction once the authorization is marked used: what it writes is stored with the use or not at all,
+        and if it raises, nothing is used."""
         with self.tx() as db:
-            r = db.execute("SELECT * FROM authorizations WHERE run_id=?", (run_id,)).fetchone()
-            if r is None:
-                raise AuthorizationError("no such authorization")
-            if r["consumed_ts"] is not None:
-                raise AuthorizationError("authorization already used")
-            if r["revoked_ts"] is not None:
-                raise AuthorizationError("authorization revoked (disarmed)")
-            if (r["kind"], r["preview_hash"], r["account"], r["env"]) != (kind, preview_hash, account, env):
-                raise AuthorizationError("authorization does not match this preview/account/environment")
-            if self.now() >= r["expires_ts"]:
-                raise AuthorizationError("authorization expired")
+            r = self._usable_authorization(db, run_id=run_id, kind=kind, preview_hash=preview_hash, account=account, env=env)
             cur = db.execute("UPDATE authorizations SET consumed_ts=? WHERE run_id=? AND consumed_ts IS NULL",
                              (self.now(), run_id))
             if cur.rowcount != 1:
                 raise AuthorizationError("authorization already used")
             self.journal("authorization_consumed", {"run_id": run_id})
+            if then is not None:
+                then(db)
             return json.loads(r["preview"])
 
     def revoke_authorizations(self) -> int:

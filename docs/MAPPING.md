@@ -137,14 +137,20 @@ What the engine does:
   to it), and S3 exists 7 days after unbroken minutes begin.
 * **The pilot waits for all of it** (the owner's instruction of 21 December 2026: the full 63-day history).
   `pilot.gates` reads `backfill.history_evidence`: every one of the 63 days whole (or whole but for minutes the
-  venue itself has no candle for, noted after two requests) and the minute before them on hand; with no record
-  the gate is not met. A preliminary engineering setting like those of section 6a: not part of Strategy A, and
+  venue itself has no candle for: noted after two requests of which the second held candles, and at most 60 of
+  them in a day, `store.ABSENT_DAY_MOST`) and the minute before them on hand; with no record the gate is not
+  met. A preliminary engineering setting like those of section 6a: not part of Strategy A, and
   nothing in the registered evaluation changes with it. `kt backfill status` shows it at any time, from files.
   A shadow run is not held back by it and says how much history it has.
 
 Unverified: the handoff ships the candle files of the development days, not the code that fetched them, so
 the request used here (`GET /products/BTC-USD/candles`, one-minute granularity) is this engine's reading of
-the venue's public documentation. The supplemental handoff from research should confirm it.
+the venue's public documentation. In particular it is not known whether the venue reads `end` as the last
+candle wanted or as the instant to stop before. A request therefore names the first second of its range and
+its LAST second (`end` is one second before the range's end): either reading covers the range, the reader keeps
+only the minutes asked, and the first instant of the protected window is never named, even by a range that
+ends there (`live.candle_fetch`; `tests/test_backfill.py` runs the mode against all three readings of `end`).
+The request has never been sent to the host. The supplemental handoff from research should confirm it.
 
 #### The history mode (`kt backfill`, `modes/backfill.py`): separately authorized, after release only
 
@@ -157,27 +163,36 @@ frozen loaders are not touched, and nothing of research's collector, recordings 
 | Gate | Where |
 |---|---|
 | the owner's release acknowledgment on record (a date enables nothing) | `backfill._require`; again before every request (`live.candle_fetch`) |
-| `[backfill] enabled = true` in configuration, and `KT_OFFLINE` not set | the same two places |
-| a single-use authorization: the exact phrase of a preview made within five minutes; open 24 hours (72 at most); ended by the run's completion, by `kt disarm`, by a restart or while the STOP switch is set | `preview`, `arm`, `active`, `end` |
+| `[backfill] enabled = true` in configuration: the TOML boolean and nothing else (`"true"`, `1` or `yes` is an error and no command runs), read from the file again at every look, so that switching it off ends a run; and `KT_OFFLINE` not set | the same two places; `cli._read_cfg`, `cli._switch` |
+| a single-use authorization: the exact phrase of a preview made within five minutes; open 24 hours (72 at most); ended by a run that asked all it could, by `kt disarm` or by a restart; closed while the STOP switch is set | `preview`, `arm`, `active`, `end` |
+| arming is one step: every refusing check first; then the record of what may be held; then ONE ledger transaction that uses the authorization, records the run and sets its request count to zero. A `kt disarm` at any moment finds either an unused authorization (and revokes it) or an armed run (and ends it) | `arm`, `ledger.consume_authorization(then=...)` |
+| a run goes on only under the authorization it was started under: its run id is compared before every request, and a run never ends or counts against another authorization | `run` (`mine`, `check`), `end(run_id=...)` |
+| while a run waits (between requests, or for a minute to be asked once more) it looks at all of these every 5 seconds | `drive`, `_wait`, `live.gates_open` |
 | the owner's own statement of why this use of the venue's data is permitted, recorded with the authorization; the engine cannot verify it and says so | `preview(permission=...)` |
-| a count of requests (twice the expected number plus 20), written before each request leaves, kept across processes, never given back | `run` |
+| a count of requests for each authorization (twice the expected number plus 20), written before each request leaves, kept across processes, never given back | `run` |
 | one host; whole minutes; at most 299 a request; nothing before the authorized start; nothing of the protected window, whatever was authorized | `live.candle_fetch`, `store.outside_window`, `store.read_answer`, `store.put` |
 | only minutes that ended an hour or more before the preview: the present belongs to the live record | `plan` |
 | one process at a time | the writer lock on `backfill.db` |
 
 It holds no key, reads nothing of Kalshi, runs no strategy code and cannot send an order
-(`BackfillPermit.CAN_SEND_ORDERS = False`; nothing accepts the permit for one). What it fetched is recorded in
-the control ledger as held by the trading engine (`record_exposure`).
+(`BackfillPermit.CAN_SEND_ORDERS = False`; nothing accepts the permit for one). What it is authorized to fetch
+is recorded in the control ledger as held by the trading engine BEFORE it is armed (`record_exposure`: one row
+for each range asked, so that no row spans the protected window; the note names the run).
 
 What it does with what comes back (`store.read_answer`, `backfill.Fill`; tests in `tests/test_backfill.py`):
 
 | Case | Handling |
 |---|---|
-| a minute the venue does not return | noted and asked for once more, 60 s or more later. Not returned twice, it is a minute the venue has no candle for: an empty row to the rule, as the handoff requires. A request that failed makes no minute absent |
+| a minute the venue does not return | noted and asked for once more, 60 s or more later, together with the two minutes on each side of it. Not returned twice, it is a minute the venue has no candle for (an empty row to the rule, as the handoff requires), but only when that second answer held at least one usable candle. A request that failed makes no minute absent, and a second look seconds after the first is not a second request |
+| an answer with no usable candle in it | confirms nothing, whatever it was asked: no minute becomes absent on its strength. After such a second request the minutes stay "not returned, asked once" and are given up for this run. Three such answers in a row end the run (`stopped`): a history does not look like that, a request the venue reads differently does |
+| a day with many minutes the venue has no candle for | counts as on hand with up to 60 of them (`store.ABSENT_DAY_MOST`, a preliminary engineering setting; the venue's maintenance minutes are the case it allows for). With more, the day is not on hand for the history gate, whatever the notes say, and `status` names it |
 | a candle the venue revised | `--check-days N` asks for the newest N days a second time. A copy that differs from the one kept is a revision: both copies are kept (`revisions`), the later one is handed to later processes, and the count is reported. A running strategy process keeps the copy it was first given |
 | time alignment | a candle is stamped with the first second of its minute, in UTC, as the frozen loader reads it. A stamp that is not a whole minute is left out and counted, never rounded; a row outside the range asked (the venue may send some) is left out and counted |
 | duplicates | one row a minute. An equal second copy is counted and dropped; two different copies of a minute in one answer are both left out and the minute is asked for again; twice in a row, it stays missing for that run and is listed |
-| prices no candle can have | not positive, or an open or close outside low..high: left out, counted, asked for again |
+| prices no candle can have | not positive, not a number (JSON `true`, infinity, text), or an open or close outside low..high: left out, counted, asked for again |
+| an answer that is not a list of rows, is cut short, or nests without end | a failed request like any other: nothing is stored, five in a row end the run (`failed`). Nothing an answer holds can end the process without a report |
+| how a run ends | `complete` (nothing left to ask, nothing given up), `incomplete` (it asked all it could and gave minutes up: the report lists them and why), `stopped`, `refused`, `rate limited`, `failed`. `complete` and `incomplete` end the authorization; only `complete` exits 0 |
+| two processes on one record (a backfill beside a shadow run) | every write to the record is one `BEGIN IMMEDIATE` transaction that reads what it decides on inside it (`MinuteStore._writing`), so neither acts on a copy the other has since changed |
 | the rolling seasonal calculation | not computed by the engine: the frozen code computes it on the days handed to it. The mode's part is that the days are whole, begin on UTC midnights, hold one row a minute and are the venue's own |
 
 **The history, measured (`kt backfill demo`: DEVELOPMENT ONLY, made-up minutes and a made-up venue).** The
