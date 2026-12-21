@@ -21,8 +21,29 @@ It has **not** run on an AWS instance, under a running systemd, behind `ufw`, or
 deploy key. The last command of step 5 (`kt-server-check`) is what verifies those on your machine. See the
 table at the end.
 
-Tips for the browser terminal on an iPad: paste each grey block whole (touch and hold in the terminal, then
-Paste) and wait for the prompt to come back before the next one. No step needs a Control key or a text editor.
+**Pasting on an iPad.** Copy one grey block at a time, whole. In the terminal, touch and hold, then choose
+**Paste** (if no Paste appears, look for a clipboard button at the edge of the terminal window; AWS's own help
+page could not be opened from the build session, so that detail is unchecked). Then wait until the prompt, a
+line ending in `$`, is back before pasting the next block. No step needs a Control key or a text editor.
+Pasting a block a second time is harmless everywhere in steps 2 to 5.
+
+## Which commit the server runs
+
+The server installs **one exact commit** and stays on it until you move it yourself:
+
+```
+3099bf02c52846ed574c80d876117253f0795268
+```
+
+That commit passed the whole offline test suite (418 tests in the build session, with the private handoff;
+405 passed and 13 skipped on GitHub, run #14, where the handoff is never present) and the offline end-to-end
+runs. Development continues in later commits of the same branch. The server never follows the branch on its
+own: it moves only when you run `sudo kt-update` with a commit id (step 6), and an id is named for deployment
+only after it has passed the same checks.
+
+Why a commit id and not a tag or a second branch: the build session is allowed to push to one branch only, and
+GitHub refused its tag. A commit id is also the stricter pin: a tag can be moved, a commit id cannot. If you
+would like a name for it, add a tag or a release for that commit on GitHub yourself; nothing here needs one.
 
 ---
 
@@ -37,46 +58,82 @@ Paste) and wait for the prompt to come back before the next one. No step needs a
    the HTTP (80) rule and keep SSH (22) with "Allow Lightsail browser SSH" ticked. If the IPv6 firewall lists
    rules, make them the same.
 
+**If the instance already exists**, check point 3 and the snapshots before going on: a static IP attached, no
+HTTP (80) rule, SSH (22) kept, automatic snapshots on (the instance's **Snapshots** tab).
+
 ## 2. Open the terminal
 
 On the instance's **Connect** tab choose **Connect using SSH**. A terminal opens in Safari, logged in as
 `ubuntu`. Everything below is pasted there.
 
-## 3. Make the server's read-only key
+A first paste, to see that pasting works and that this is the machine the guide expects. It changes nothing:
 
 ```sh
-sudo apt-get update -q && sudo apt-get install -y -q git openssh-client
+grep PRETTY_NAME /etc/os-release
+uname -m
+free -m
+df -h /
+```
+
+Expect a line with `Ubuntu 24.04` (a third number and `LTS` follow); then `x86_64`; then a line beginning
+`Mem:` whose first number is near 1900; then a line ending in `/` with more than 50G available. If the first
+two differ, stop and say so: the set-up script refuses any other system.
+
+## 3. Make the server's read-only key
+
+This block makes sure `git` is installed, creates a user named `kt-deploy` that cannot log in, makes a key
+pair for it and prints the public half:
+
+```sh
+sudo apt-get update -q && sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -q git openssh-client
 sudo useradd --system --user-group --home-dir /var/lib/kt-deploy --no-create-home --shell /usr/sbin/nologin kt-deploy
 sudo install -d -o kt-deploy -g kt-deploy -m 700 /var/lib/kt-deploy /var/lib/kt-deploy/.ssh
 sudo test -e /var/lib/kt-deploy/.ssh/id_ed25519 || sudo -u kt-deploy -H ssh-keygen -q -t ed25519 -N "" -C "kalshi-trading server, read-only" -f /var/lib/kt-deploy/.ssh/id_ed25519
 echo; echo "===== copy the next line (it starts with ssh-ed25519) ====="; sudo cat /var/lib/kt-deploy/.ssh/id_ed25519.pub
 ```
 
-The private half of this key never leaves the server. The line it prints is the public half; it is not a
-secret. Copy it.
+What you should see: some lines from `apt-get`, then the `=====` line, then **one long line** that begins
+`ssh-ed25519 AAAA` and ends `kalshi-trading server, read-only`. Copy that whole line.
+
+* The private half of this key never leaves the server. The line it prints is the public half; it is not a
+  secret.
+* `useradd: user 'kt-deploy' already exists` means only that the block ran before. The block prints the same
+  key again.
+* A line with `Could not get lock` means the server is busy installing its own updates. Wait two minutes and
+  paste the block again.
 
 ## 4. Give that key read access to the repository
 
-Safari → `github.com/mnevins15/kalshi-trading` → **Settings** → **Deploy keys** → **Add deploy key**.
-Title: `kt-prod server`. Key: paste the line. **Leave "Allow write access" unticked.** Add key.
+1. In Safari open `github.com/mnevins15/kalshi-trading` and sign in.
+2. Open the repository's own **Settings** tab (not your account's settings) → **Deploy keys** → **Add deploy
+   key**.
+3. Title: `kt-prod server`. Key: paste the line. **Leave "Allow write access" unticked.** **Add key.** GitHub
+   may ask for your password or passkey.
 
-(If Settings is missing, switch Safari to the desktop site. The menu names are from memory; GitHub's own
-help page is "Managing deploy keys".)
+(If the Settings tab is missing, switch Safari to the desktop site. The menu names are from memory; GitHub's
+own help page is "Managing deploy keys".)
 
 ## 5. Fetch the code and run the set-up
 
+This block pins GitHub's server key, fetches the repository with the read-only key, switches to the
+deployment commit and runs the set-up script. Paste it whole. Its last line takes several minutes and prints
+a great deal; leave the tab open and in front until the prompt is back.
+
 ```sh
-KT_REF=claude/loving-mccarthy-f251ue
+KT_COMMIT=3099bf02c52846ed574c80d876117253f0795268
 echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" | sudo -u kt-deploy -H tee /var/lib/kt-deploy/.ssh/known_hosts > /dev/null
 sudo -u kt-deploy -H ssh-keygen -lf /var/lib/kt-deploy/.ssh/known_hosts
 sudo install -d -o kt-deploy -g kt-deploy -m 755 /opt/kalshi-trading
-sudo -u kt-deploy -H git clone --branch "$KT_REF" git@github.com:mnevins15/kalshi-trading.git /opt/kalshi-trading
+sudo -u kt-deploy -H env GIT_SSH_COMMAND="ssh -o BatchMode=yes -o StrictHostKeyChecking=yes" git clone --branch claude/loving-mccarthy-f251ue git@github.com:mnevins15/kalshi-trading.git /opt/kalshi-trading
+sudo -u kt-deploy -H git -C /opt/kalshi-trading -c advice.detachedHead=false checkout --quiet --detach "$KT_COMMIT"
+sudo -u kt-deploy -H git -C /opt/kalshi-trading log -1 --format="installing commit %H"
 sudo bash /opt/kalshi-trading/deploy/bootstrap.sh
 ```
 
-`KT_REF` is the branch to install. Use `main` once this work is merged there.
+The branch named in the fifth line is only where the commit is fetched from. What is installed is the commit
+of the first line, and the line `installing commit ...` shows it before the script starts.
 
-**Check one thing by eye.** The second line prints the fingerprint of GitHub's server key that this server will
+**Check one thing by eye.** The third line prints the fingerprint of GitHub's server key that this server will
 insist on:
 
 ```
@@ -87,29 +144,57 @@ Compare it with the Ed25519 line on GitHub's help page "GitHub's SSH key fingerp
 written from memory: the build session could not open GitHub's help pages. If it were wrong the clone would
 simply fail (the server refuses any other key); it cannot make the server trust a wrong host.
 
-The script takes a few minutes (it downloads Python 3.13 and the locked libraries). It ends with a list of
-checks. On a new server, expect:
+The script ends with a list of checks. On a new server, expect:
 
 * `SKIP no API key installed yet` and `SKIP no approved model on this server yet`;
 * possibly `WARN no heartbeat in the journal yet` (run `sudo kt-server-check` again after a minute);
+* `WARN shadow run (read-only) is not running`: correct, nothing has started one;
 * `PASS the deploy key is READ-ONLY`. If this line says the key **can write**, delete the deploy key on GitHub
   and add it again with "Allow write access" unticked;
-* every other line `PASS`, and `STOP switch is set`.
+* every other line `PASS`, among them `STOP switch is set`, and at the very end `ALL CHECKS PASSED`.
 
-If the clone fails with "Permission denied (publickey)", the key of step 4 was not saved; repeat steps 3–4
-(step 3 prints the same key again). Running any block twice is harmless.
+If something else happens:
+
+* `Permission denied (publickey)` at the clone: the key of step 4 was not saved. Repeat steps 3 and 4 (step 3
+  prints the same key again), then paste this block again.
+* `Host key verification failed`: stop and say so. Do not work around it.
+* `destination path '/opt/kalshi-trading' already exists`: only means the block ran before. Harmless.
+* `Could not get lock`: the server is installing its own updates. Wait two minutes, then paste only the last
+  line of the block again.
+* The terminal closes or freezes while the script runs: open it again (step 2) and paste only the last line
+  of the block. The script looks first and changes only what is still missing.
+* Any `FAIL` line: copy the whole list of checks into the conversation with the build session. It contains no
+  secret.
 
 The server now runs the engine service, disarmed, doing nothing: this build's service reads no feed and sends
 no order.
 
 ## 6. Everyday commands
 
+**Look.** This block changes nothing and is safe to paste at any time:
+
 ```sh
-kt status                         # switches, halts, gates, what is armed (nothing)
-sudo kt-server-check              # the read-only check of the whole server
-journalctl -u kt -n 20 --no-pager # the service's last lines (a heartbeat every 30 s)
-sudo kt-emergency-stop            # STOP switch, stop the service and a shadow run, revoke every authorization
-sudo kt-update main               # move to another branch, tag or commit; the service comes back disarmed
+kt status
+sudo kt-server-check
+journalctl -u kt -n 20 --no-pager
+```
+
+`kt status` shows the switches, halts, gates and what is armed (nothing). `sudo kt-server-check` is the
+read-only check of the whole server. The last line prints the service's latest lines: one heartbeat every 30
+seconds.
+
+**Stop everything.** Not part of the set-up: it is here for the day you need it. It sets the STOP switch,
+stops the service and a shadow run, and revokes every authorization (more below):
+
+```sh
+sudo kt-emergency-stop
+```
+
+**Move the server to another commit.** Only to a commit id named for deployment. The id below is the one this
+guide installs, so today the command changes nothing; either way the service comes back disarmed:
+
+```sh
+sudo kt-update 3099bf02c52846ed574c80d876117253f0795268
 ```
 
 `kt` runs the engine's command line as the engine's user with the server's configuration. Commands that run
