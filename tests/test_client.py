@@ -23,9 +23,10 @@ class Transport:
         return r
 
 
-def client(env, responses, permit=True, auth=None, gate=True):
+def client(env, responses, permit=True, auth=None, gate=True, role="execution"):
+    """A client holding the EXECUTION key (only that key writes; `keyscope.py`)."""
     tr = Transport(responses)
-    c = kc.KalshiClient(env, "acct", "key-id", lambda m: "sig", transport=tr, clock=lambda: 1.0)
+    c = kc.KalshiClient(env, "acct", "key-id", lambda m: "sig", transport=tr, clock=lambda: 1.0, key_role=role)
     if permit:
         mode = "demo" if env == "demo" else "prodcheck"
         c.bind_permit(WritePermit(env, "acct", mode, frozenset([T]), max_orders=1, authorization_run_id=auth))
@@ -34,8 +35,10 @@ def client(env, responses, permit=True, auth=None, gate=True):
     return c, tr
 
 
-def stage_a(env="demo", account="acct", ts=1000, passed=True):
-    return dict(env=env, account=account, ts=ts, passed=passed)
+def stage_a(env="demo", account="acct", ts=1000, passed=True, **kw):
+    """A passing Stage A of the execution key "key-id", as `prodread.read_check` records it."""
+    return dict(dict(env=env, account=account, ts=ts, passed=passed, key_role="execution",
+                     key_scopes=["read", "write::trade"], key_fingerprint=kc.keyscope.fingerprint("key-id")), **kw)
 
 
 def test_socket_headers_are_signed_like_a_read_and_send_nothing():
@@ -76,8 +79,11 @@ def test_writes_refused_until_a_read_only_verification_opens_the_gate():
     c, tr = client("demo", [], gate=False)
     with pytest.raises(PermitError, match="write gate"):
         c.create_order(req())
+    legacy = {k: v for k, v in stage_a().items() if not k.startswith("key_")}      # made before keys had roles
     for bad in (None, stage_a(passed=False), stage_a(env="prod"), stage_a(account="other"),
-                stage_a(ts=1000 - kc.STAGE_A_MAX_AGE_MS - 1), stage_a(ts=2000)):      # stale, or from the future
+                stage_a(ts=1000 - kc.STAGE_A_MAX_AGE_MS - 1), stage_a(ts=2000),       # stale, or from the future
+                legacy, stage_a(key_role="data"), stage_a(key_scopes=["read"]), stage_a(key_scopes=["read", "write"]),
+                stage_a(key_scopes=["read", "write::trade", "write"]), stage_a(key_fingerprint=kc.keyscope.fingerprint("other-key"))):
         with pytest.raises(PermitError):
             c.open_write_gate(bad)
         with pytest.raises(PermitError):

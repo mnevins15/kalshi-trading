@@ -42,6 +42,9 @@ INDEX = re.compile(r'^\{\s*"type"\s*:\s*"cfbenchmarks_value"')
 BOOK = "orderbook_delta"
 KEEP_AFTER_CLOSE_S = 180            # the collector's rule: a market is followed until this long after its close
 LISTED_BACK_S = 900                 # how far back the listing request reaches, so that a result is seen when it comes
+LISTED_AHEAD_S = 3600               # and how far ahead: the collector's own bound (operational handoff, section 3.3: "Both bounds
+#                                     matter: the listing is sorted latest first and capped"), so that markets far ahead never fill
+#                                     the answer and push out the one that is open
 REPLY_TIMEOUT_MS = 10_000           # a subscription command unanswered for this long is a fault
 LADDER_AROUND = 8                   # strikes held each side of a level; the rule reads five each side of the strike
 LADDER_LEAD_S = 120                 # a strike is subscribed this long before the listing says it opens
@@ -303,8 +306,10 @@ class Series:
 
     def query(self, now_s: int) -> dict:
         """The listing request. `min_close_ts` may be combined with no status filter (documented), and takes every
-        market that has not closed, plus those that closed in the last quarter of an hour."""
-        return {"series_ticker": self.series, "min_close_ts": (int(now_s) - self.listed_back_s) // 60 * 60, "limit": 200}
+        market that closes within the next hour, plus those that closed in the last quarter of an hour: about twenty
+        markets, far below the page's 200, so that one answer is the whole listing."""
+        return {"series_ticker": self.series, "min_close_ts": (int(now_s) - self.listed_back_s) // 60 * 60,
+                "max_close_ts": int(now_s) + LISTED_AHEAD_S, "limit": 200}
 
     def on_listing(self, raw: str, stamp: int, number: int = 0) -> None:
         now_s = stamp // 1_000_000_000

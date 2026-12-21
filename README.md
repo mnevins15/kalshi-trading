@@ -49,8 +49,8 @@ Without make: `pip install --require-hashes -r requirements/dev.lock && pip inst
 |---|---|---|---|
 | `replay` (default) | nothing | in-process mock only | working, synthetic fixtures |
 | `demo` | Kalshi demo host | demo host (mock funds) | simulated scenarios only; the real demo host is not used (owner decision 2026-12-20) |
-| `prod read-check` (Stage A) | Kalshi production, read-only | nothing (no write permit exists) | implemented, tested on a fake transport only, **disabled** |
-| `prodcheck` (Stage B) | Kalshi production, one unrelated market | one IOC, $5 hard ceiling, owner-approved, needs a passing Stage A | implemented, tested on the mock only, **disabled** |
+| `prod read-check` (Stage A) | Kalshi production, read-only, per key (`--key data` or `--key execution`) | nothing (no write permit exists) | implemented, tested on a fake transport only, **disabled** |
+| `prodcheck` (Stage B) | Kalshi production, one unrelated market | one IOC, $5 hard ceiling, owner-approved, only on the execution key (exactly read + write::trade, docs/EXECUTION_KEY.md) with its passing Stage A | implemented, tested on the mock only, **disabled** |
 | `shadow` | BTC feeds, read-only | nothing: its own authorization (`kt shadow preview` / `arm`) cannot send an order | the run from market to market (`kt shadow run`) and its two phases are built and tested on made-up input and fake connections only; sealed until release. Observe phase (inputs only, model unarmed): can be armed after release. Paper phase: blocked, the options input has no permitted source |
 | `pilot` | production KXBTC15M | one market, $5 total | whole path rehearsed on the mock (`kt pilot rehearse`), with restarts, feed faults, partial fills, stale signals and exchange errors injected. The live run (`kt pilot preview` / `run`: one listed, not-yet-open market through the shadow run's sources, armed for that market only) is built and tested on fake transports and the mock exchange only, **disabled** in configuration, and blocked by its gates |
 

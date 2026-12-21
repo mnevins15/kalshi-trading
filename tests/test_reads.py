@@ -218,7 +218,7 @@ def test_the_listing_poll_checks_the_release_at_every_call_and_shows_it_to_the_c
         fetch()
     monkeypatch.delenv("KT_OFFLINE")
     assert json.loads(fetch())["cursor"] == "next"                                  # one page, as the exchange sent it
-    assert api.calls == [({"series_ticker": "KXBTC15M", "min_close_ts": (NOW - 900) // 60 * 60, "limit": 200}, "owner")]
+    assert api.calls == [({"series_ticker": "KXBTC15M", "min_close_ts": (NOW - 900) // 60 * 60, "max_close_ts": NOW + 3600, "limit": 200}, "owner")]
     # the hourly ladder: every page, joined, or nothing
     ladder = roll.Ladder("KXBTCD")
     whole = json.loads(live.listing_fetch(path, api, lambda: ladder.query(NOW), pages=True)())
@@ -228,6 +228,14 @@ def test_the_listing_poll_checks_the_release_at_every_call_and_shows_it_to_the_c
     early = epoch(2026, 12, 30, 0, 5)
     live.listing_fetch(path, api, lambda: series.query(early))()
     assert api.calls[-1][0]["min_close_ts"] == epoch(2026, 12, 30, 0, 0)
+    # but an upper bound inside it is never moved (that would widen the request across the window): refused, unsent
+    n = len(api.calls)
+    for wrong_clock in (epoch(2026, 12, 6, 23, 30), epoch(2026, 12, 15, 12, 0)):
+        with pytest.raises(guards.IsolationError, match="max_close_ts falls inside the protected window"):
+            live.listing_fetch(path, api, lambda: series.query(wrong_clock))()
+        with pytest.raises(guards.IsolationError, match="max_close_ts"):
+            live.listing_fetch(path, api, lambda: ladder.query(wrong_clock), pages=True)()
+    assert len(api.calls) == n
     # sealed, or the authorization over: the client is never reached
     n = len(api.calls)
     sealed = control(tmp_path / "s" if (tmp_path / "s").mkdir() is None else None, released=False)

@@ -20,7 +20,8 @@ from kalshi_trading import cli
 
 REPO = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
 DEPLOY = os.path.join(REPO, "deploy")
-SCRIPTS = ["bootstrap.sh", "bin/kt", "bin/kt-offline", "bin/kt-emergency-stop", "bin/kt-update", "bin/kt-set-key", "bin/kt-server-check", "bin/kt-scan-keys"]
+SCRIPTS = ["bootstrap.sh", "bin/kt", "bin/kt-offline", "bin/kt-emergency-stop", "bin/kt-update", "bin/kt-set-key", "bin/kt-exec-key", "bin/kt-server-check",
+           "bin/kt-scan-keys"]
 UNITS = ["kt.service", "kt-strategy.socket", "kt-strategy@.service", "kt-shadow.service"]
 
 
@@ -93,8 +94,12 @@ def test_bootstrap_is_idempotent_and_never_touches_what_is_the_owners(tmp_path):
     assert "var/lib/kt-deploy/.ssh/id_ed25519" not in after_first          # the key is made on the server, by the owner's first block
     assert after_first["etc/systemd/system/kt.service"][0] == "0o644"
     for name in ("usr/local/bin/kt", "usr/local/sbin/kt-emergency-stop", "usr/local/sbin/kt-offline", "usr/local/sbin/kt-update",
-                 "usr/local/sbin/kt-set-key", "usr/local/sbin/kt-server-check", "usr/local/sbin/kt-scan-keys"):
+                 "usr/local/sbin/kt-set-key", "usr/local/sbin/kt-exec-key", "usr/local/sbin/kt-server-check", "usr/local/sbin/kt-scan-keys"):
         assert after_first[name][0] == "0o755"
+    # root's key tool: root's own copy of the module, and the execution key's folder made before the services start
+    assert after_first["usr/local/lib/kt-admin/kt_exec_key.py"] == (
+        "0o644", hashlib.sha256(open(os.path.join(DEPLOY, "admin", "kt_exec_key.py"), "rb").read()).hexdigest())
+    assert after_first["etc/kt/exec"] == ("0o750", "dir") and not [k for k in after_first if k.startswith("etc/kt/exec/")]
     for name in UNITS:
         assert after_first[f"etc/systemd/system/{name}"][1] == hashlib.sha256(open(os.path.join(DEPLOY, "systemd", name), "rb").read()).hexdigest()
     assert "var/lib/kt/state/.kt-state" in after_first and "var/lib/kt/state/STOP" in after_first      # a new server starts stopped
@@ -106,11 +111,15 @@ def test_bootstrap_is_idempotent_and_never_touches_what_is_the_owners(tmp_path):
     (root / "etc/kt/local.toml").write_text("# the owner's edit\n")
     (root / "etc/kt/kalshi.key").write_text("not a real key\n")
     (root / "etc/kt/env").write_text("KALSHI_PROD_KEY_ID=x\n")
+    (root / "etc/kt/exec/env").write_text("KALSHI_PROD_EXEC_KEY_ID=y\n")
+    (root / "etc/kt/exec/kalshi-exec.key").write_text("not a real key either\n")
     os.remove(root / "var/lib/kt/state/STOP")                               # the owner removed the STOP switch deliberately
     (root / "var/lib/kt/state/pilot.db").write_text("a ledger")
     again = bootstrap(root)
     assert (root / "etc/kt/local.toml").read_text() == "# the owner's edit\n"
     assert (root / "etc/kt/kalshi.key").read_text() == "not a real key\n" and (root / "etc/kt/env").read_text() == "KALSHI_PROD_KEY_ID=x\n"
+    assert (root / "etc/kt/exec/env").read_text() == "KALSHI_PROD_EXEC_KEY_ID=y\n"
+    assert (root / "etc/kt/exec/kalshi-exec.key").read_text() == "not a real key either\n"
     assert not (root / "var/lib/kt/state/STOP").exists()                    # set on a first install only
     assert (root / "var/lib/kt/state/pilot.db").read_text() == "a ledger"
     assert again == second
@@ -123,6 +132,7 @@ def test_what_bootstrap_would_run_on_a_server_arms_nothing_and_contacts_no_excha
                    "useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin kt-strategy",
                    "ufw default deny incoming", "ufw allow 22/tcp", "ufw default allow outgoing", "ufw --force enable", "sshd -t",
                    "chown kt:kt /var/lib/kt/state", "chown kt:kt-strategy /var/lib/kt/artifacts", "chown root:kt /etc/kt/local.toml",
+                   "chown root:kt /etc/kt/exec", "chown root:root /usr/local/lib/kt-admin/kt_exec_key.py", "python3-cryptography",
                    "systemctl daemon-reload", "systemctl enable --now kt-strategy.socket", "systemctl enable kt.service", "systemctl restart kt.service"):
         assert needed in text, needed
     # every package is installed against a hash-locked file, as the unprivileged deploy user
@@ -161,6 +171,7 @@ def test_the_engine_service_starts_disarmed_restarts_itself_and_may_write_only_i
     assert svc["Type"] == ["notify"] and int(svc["WatchdogSec"][0]) >= 3 * interval          # a hang is noticed, a slow beat is not one
     assert svc["Restart"] == ["always"] and svc["User"] == ["kt"] and svc["Group"] == ["kt"]
     assert svc["EnvironmentFile"] == ["-/etc/kt/env"]                       # optional: a fresh server has no credentials
+    assert svc["InaccessiblePaths"] == ["-/etc/kt/exec"]                    # the execution key is not the service's
     assert not any("KALSHI" in v for v in svc.get("Environment", []))       # and none are written into the unit
     assert svc["ReadWritePaths"] == ["/var/lib/kt/state"] and svc["ProtectSystem"] == ["strict"] and svc["NoNewPrivileges"] == ["yes"]
     assert svc["CapabilityBoundingSet"] == [""] and svc["StandardOutput"] == ["journal"]
@@ -192,7 +203,7 @@ def test_the_shadow_unit_runs_the_read_only_command_is_never_started_for_the_own
     assert 'notify("WATCHDOG=1")' in run and 'notify("READY=1")' in run
     assert run.index("shadow.require_ready(") < run.index("api = connect_api()") < run.index("series.live_run(")    # every gate, then the client, then the run
     # the same confinement as the engine service: its own user, the state folder and nothing else, no privilege
-    for key in ("User", "Group", "UMask", "EnvironmentFile", "ReadWritePaths", "ProtectSystem", "NoNewPrivileges", "CapabilityBoundingSet",
+    for key in ("User", "Group", "UMask", "EnvironmentFile", "InaccessiblePaths", "ReadWritePaths", "ProtectSystem", "NoNewPrivileges", "CapabilityBoundingSet",
                 "RestrictAddressFamilies", "SystemCallFilter", "PrivateTmp", "ProtectHome", "StandardOutput"):
         assert svc[key] == engine[key], key
     assert not any("KALSHI" in v for v in svc.get("Environment", []))
@@ -438,6 +449,25 @@ def test_the_clock_check_passes_only_when_chrony_follows_a_time_server(tmp_path)
     assert run(tracking("A9FEA97B (169.254.169.123)", "0.000012345", "Insert second")).startswith("PASS")   # following a source, a leap second pending
 
 
+def test_the_setup_runs_uv_from_a_folder_every_user_can_read_and_with_no_configuration_file(tmp_path, monkeypatch):
+    """The earlier regression on the server: started from /home/ubuntu (0750 on Ubuntu), `uv` running as kt-deploy could
+    not open ./uv.toml there and stopped ("failed to open file `/home/ubuntu/uv.toml`: Permission denied (os error
+    13)"). The set-up and the update now move to / before anything runs, and every `uv` they start reads no
+    configuration file at all (`UV_NO_CONFIG=1`), wherever it was started from."""
+    uv = [c for c in bootstrap(tmp_path / "root") if "/uv " in c or "install-strategy" in c]
+    assert len(uv) == 2 and all(c.startswith("as kt-deploy: env UV_NO_CONFIG=1 ") for c in uv), uv
+    for name, first in (("bootstrap.sh", "\nsay()"), ("bin/kt-update", "\ngit_()")):
+        text = open(os.path.join(DEPLOY, name)).read()
+        moved = re.search(r"^cd /(\s|$)", text, re.M)
+        assert moved and moved.start() < text.index(first) and moved.start() < text.index("sudo -u"), name
+    # a dry run started from another folder with a RELATIVE root still writes under that root, not under /
+    monkeypatch.chdir(tmp_path)
+    env = {k: v for k, v in os.environ.items() if k != "SUDO_USER"}
+    run = subprocess.run(["bash", os.path.join(DEPLOY, "bootstrap.sh")], capture_output=True, text=True, env=dict(env, KT_BOOTSTRAP_DRYROOT="rel"))
+    assert run.returncode == 0, run.stderr + run.stdout
+    assert (tmp_path / "rel" / ".would-run").exists() and (tmp_path / "rel" / "etc" / "kt").is_dir()
+
+
 def test_the_setup_script_waits_for_a_busy_package_system_and_gives_up_cleanly(tmp_path):
     """A new server holds the package lock for its own first update, and `apt-get` then fails at once. The set-up
     script tries again for four minutes; its function is taken from the script and run with stand-ins for `apt-get`
@@ -576,7 +606,7 @@ def test_every_server_command_and_unit_the_setup_guide_names_is_installed_by_the
                 assert w in units, words
         if words[0] == "journalctl":
             assert words[words.index("-u") + 1] + ".service" in units, words
-    assert named == {"kt", "kt-offline", "kt-emergency-stop", "kt-update", "kt-set-key", "kt-server-check"}       # each one is explained
+    assert named == {"kt", "kt-offline", "kt-emergency-stop", "kt-update", "kt-set-key", "kt-exec-key", "kt-server-check"}       # each one is explained
 
 
 def test_the_setup_guide_makes_the_deploy_user_exactly_as_the_bootstrap_would(tmp_path):
@@ -654,3 +684,21 @@ def test_the_setup_guides_configuration_edits_do_what_the_guide_says(tmp_path):
     _paste(stage_b_off, conf)                                                # pasting any of them twice changes nothing more
     _paste(stage_a, conf)
     assert at(conf) == cfg
+
+
+def test_only_the_owners_own_commands_can_load_the_execution_key():
+    """The `kt` command reads the execution key's settings when they are there (Stage B's commands load the key); the
+    services cannot see its folder; the offline runner hides it; root's key tool runs on root's files with an empty
+    environment."""
+    wrapper = open(os.path.join(DEPLOY, "bin", "kt")).read()
+    assert "if [ -r /etc/kt/exec/env ]; then . /etc/kt/exec/env; fi" in wrapper
+    assert "-p InaccessiblePaths=-/etc/kt/exec" in open(os.path.join(DEPLOY, "bin", "kt-offline")).read()
+    for name in ("kt.service", "kt-shadow.service"):
+        assert unit(name)["Service"]["InaccessiblePaths"] == ["-/etc/kt/exec"], name
+    assert "-/etc/kt" in unit("kt-strategy@.service")["Service"]["InaccessiblePaths"][0].split()
+    tool = open(os.path.join(DEPLOY, "bin", "kt-exec-key")).read()
+    assert "exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 /usr/bin/python3 -I -B /usr/local/lib/kt-admin/kt_exec_key.py" in tool
+    check = open(os.path.join(DEPLOY, "bin", "kt-server-check")).read()
+    for needed in ("mode_is /etc/kt/exec 750 root:kt", "mode_is /etc/kt/exec/kalshi-exec.key 600 kt:kt", "cannot kt-strategy -r /etc/kt/exec/kalshi-exec.key",
+                   "cannot kt-deploy -r /etc/kt/exec/kalshi-exec.key", "systemctl show -p InaccessiblePaths kt.service"):
+        assert needed in check, needed

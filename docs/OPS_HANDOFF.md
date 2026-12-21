@@ -11,12 +11,15 @@ trading engine does today in each area the owner asked to have compared.
 |---|---|
 | File received | `strategy-a-ops-v1.zip`, 307,168 bytes |
 | SHA-256 of the file as received (computed here) | `8e36bafb21613abfe7b78426057f42ef1481ad32a8bdb75509dccb7fb0bd27d0` |
-| The separately supplied `EXPECTED_SHA256` line | **not received** |
-| State | **unopened**. No entry of it has been listed, extracted or read |
+| The separately supplied `EXPECTED_SHA256` line | received from the owner on 21 December 2026, outside the pasted request: **the same value** |
+| State | **imported masked** (`artifacts/HANDOFF_RECORD-8e36bafb21613abf.json`: 61 entries, the manifest verified, 60 written masked, 1 left in the archive); **five files opened** with the blocks that name the period kept masked (`artifacts/HANDOFF_OPENED-8e36bafb21613abf.jsonl`); nothing executed, imported, installed or loaded |
 
-A digest computed from the file that arrived proves nothing about that file. The line has to come from the
-research session by another route, as it did for the model. Until it does, everything in section 3 that says
-"to be confirmed" stays unconfirmed, and nothing in this repository was changed on the strength of the package.
+A digest computed from the file that arrived proves nothing about that file; the owner's line, supplied
+separately, does. The comparison with this engine, file by file and point by point, is in
+**`OPS_HANDOFF_COMPARISON.md`**: what is verified, divergent, masked and unavailable; the discrepancies and what
+was done about each; the warm-up dates after the release; and what only the owner can supply or decide. Its
+first conclusion: the documents alone cannot establish that this engine's live adapters are equivalent to
+research's collector.
 
 ## 2. How it is opened (two layers: everything masked, then one file at a time)
 
@@ -110,8 +113,8 @@ words alone, with no date beside it, is not caught. So the reading has rules of 
 The trading engine's side, as built. "Rests on" says where each choice came from: **v1** is the first handoff
 (the frozen code and research's own subscription texts, both verified by digest and unchanged), **docs** the
 venue's public documentation as read on the date given in `KALSHI_API_NOTES.md`, **engine** a choice made here.
-The last column is what the operational package is expected to show. No live host has been contacted for any
-row.
+The last column is what the operational package was expected to show; what it does show, row by row, is in
+`OPS_HANDOFF_COMPARISON.md` section 4. No live host has been contacted for any row.
 
 | ID | Area | What the trading engine does today | Where | Rests on | To be confirmed from the package |
 |---|---|---|---|---|---|

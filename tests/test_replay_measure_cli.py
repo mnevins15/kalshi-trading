@@ -171,10 +171,13 @@ def test_cli_offline_commands(tmp_path, capsys):
 
 
 def test_cli_prodcheck_enabled_in_config_still_needs_production_credentials(tmp_path, capsys):
+    """Stage B sends with the EXECUTION key only (read and write::trade, `sudo kt-exec-key`): with it absent, nothing
+    is sent whatever the configuration says, and the refusal names what is missing."""
     cfg = tmp_path / "c.toml"
     cfg.write_text(f'state_dir = "{tmp_path}/state"\n[prodcheck]\nenabled = true\n')
     assert cli.main(["--config", str(cfg), "prodcheck", "execute", "--run-id", "x", "--approve", "y"]) == 2
-    assert "credentials not configured" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "no execution key is installed (KALSHI_PROD_EXEC_KEY_ID and KALSHI_PROD_EXEC_PRIVATE_KEY_FILE" in err
 
 
 def test_cli_phase2_commands(tmp_path, capsys):

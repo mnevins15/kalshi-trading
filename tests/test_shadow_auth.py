@@ -246,7 +246,8 @@ def test_nothing_that_sends_orders_accepts_a_shadow_permit(tmp_path):
     with pytest.raises(PermitError, match="only under a WritePermit"):
         Engine(ledger=led, api=ex, mode="pilot", account="acct", fees=fees, scopes={}, permit=fake, stop_file=str(tmp_path / "STOP"), run_id="r", model_pin="m")
     led.close()
-    c = kc.KalshiClient("prod", "acct", "key-id", lambda m: "sig", transport=lambda *a: pytest.fail("a request was attempted"), clock=lambda: 1.0)
+    c = kc.KalshiClient("prod", "acct", "key-id", lambda m: "sig", transport=lambda *a: pytest.fail("a request was attempted"), clock=lambda: 1.0,
+                        key_role="execution")                                             # even the key that may write
     for bad in (permit, fake):
         with pytest.raises(PermitError, match="only a WritePermit"):
             c.bind_permit(bad)

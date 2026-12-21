@@ -26,6 +26,8 @@ WorkingDirectory=/var/lib/kt
 Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 # Credentials, when the owner has installed them with `sudo kt-set-key`. Absent on a fresh server.
 EnvironmentFile=-/etc/kt/env
+# The execution key (read + write::trade, `sudo kt-exec-key`) is not this process's: it cannot even see the folder.
+InaccessiblePaths=-/etc/kt/exec
 ExecStart=/opt/kalshi-trading/.venv/bin/kt --config /etc/kt/local.toml service --interval 30
 
 # Automatic recovery: a crash, a hang (no heartbeat for 120 s) or a reboot all end in a fresh start, and every fresh

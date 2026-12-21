@@ -426,7 +426,7 @@ or hold back the pilot's preview. All of them are yours to change.
 | Hourly ladder not read whole | section 4b | `ladder.Coverage.block` | the orders decided on that minute's read |
 | Hourly ladder holding a strike in its first minute | section 4b | `ladder.Coverage.block` | the orders decided on that minute's read |
 | Healthy shadow before a pilot | the last 8 markets of the paper-phase shadow run, the latest closed within an hour, each clean (a result, seen from its open, every second on a healthy feed, a frozen ledger, the ladder read whole in every second judged) | `pilot_live.HEALTHY_MARKETS`, `HEALTHY_WITHIN_S` | the pilot's preview |
-| Ladder compared before a pilot | the comparison with published candles exists for each of those 8 markets, and no strike handed to the rule lacks a published candle or a published quote. How often quotes differ is shown and left to you: the engine sets no tolerance | `pilot_live.ladder_evidence` | the pilot's preview |
+| Ladder compared before a pilot | the comparison with published candles exists for each of those 8 markets, no strike handed to the rule lacks a published candle or a published quote, and no quote differs from the published candle (`LADDER_DIFFERENCES_ACCEPTED`, 0, provisional: a completed comparison alone never qualifies a ladder whose quotes differ; the tolerance is yours to set from the measured comparison) | `pilot_live.ladder_evidence` | the pilot's preview |
 
 Every block is recorded with its kind (`live.SAFEGUARD_KINDS`), and its effect is measured apart from the caps':
 each market's report, the shadow report's sums and the pilot's report carry `safeguard_blocks_by_kind` and

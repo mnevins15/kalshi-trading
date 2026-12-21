@@ -24,7 +24,7 @@ exec systemd-run --quiet --wait --collect --pipe \
     -p PrivateNetwork=yes -p IPAddressDeny=any \
     -p NoNewPrivileges=yes -p CapabilityBoundingSet= -p AmbientCapabilities= \
     -p ProtectSystem=strict -p ReadWritePaths=/var/lib/kt -p ProtectHome=yes -p PrivateTmp=yes -p PrivateDevices=yes \
-    -p InaccessiblePaths=-/etc/kt/kalshi.key -p InaccessiblePaths=-/etc/kt/env -p InaccessiblePaths=-/var/lib/kt-deploy \
+    -p InaccessiblePaths=-/etc/kt/kalshi.key -p InaccessiblePaths=-/etc/kt/env -p InaccessiblePaths=-/etc/kt/exec -p InaccessiblePaths=-/var/lib/kt-deploy \
     -p RestrictSUIDSGID=yes -p LockPersonality=yes -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectControlGroups=yes \
     -E KT_OFFLINE=1 -E PYTHONDONTWRITEBYTECODE=1 -E LANG=C.UTF-8 \
     /opt/kalshi-trading/.venv/bin/kt --config /etc/kt/local.toml "$@"

@@ -21,6 +21,7 @@ two say exactly what was made to differ. Nothing here is a market, and no test o
 import json
 from decimal import Decimal
 
+import pytest
 from kit import MS, NS, T0
 
 from kalshi_trading.modes import pilot_live, series, standin
@@ -347,10 +348,21 @@ def test_a_whole_hour_of_the_ladder_is_read_recorded_and_compared(tmp_path):
     assert rep["candles_fetched_more_than_once"] == 150 and rep["candles_that_changed_between_fetches"] == 0
 
     # ---- what the pilot's gates read of it: the two markets whose ladder was not read whole are not healthy markets; the
-    # comparison itself shows no strike handed to the rule without a published quote
+    # comparison shows no strike handed to the rule without a published quote, but a completed comparison does not
+    # qualify a ladder whose quotes differ: the one ask a cent off and the strike given no row in its first minute block
+    # until the owner says how much difference to accept (a provisional setting, 0)
     store.flush()
     blockers, shown = pilot_live.ladder_evidence(str(state), out["markets"])
-    assert blockers == [] and shown["strikes"] == rep["strikes"] and shown["market_minutes_compared"] == 75
+    assert blockers == ["hourly ladder: 1 of the 739 strike(s) compared had a minute-end quote other than the exchange's published "
+                        "candle; 1 strike(s) in their first minute were given no row where the exchange published a quote"
+                        ". 0 accepted: a completed comparison does not qualify a ladder whose quotes differ, and how much difference is "
+                         "acceptable is the owner's decision (a provisional setting)"]
+    assert shown["strikes"] == rep["strikes"] and shown["market_minutes_compared"] == 75
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(pilot_live, "LADDER_DIFFERENCES_ACCEPTED", 2)
+        assert pilot_live.ladder_evidence(str(state), out["markets"])[0] == []
+        mp.setattr(pilot_live, "LADDER_DIFFERENCES_ACCEPTED", 1)
+        assert len(pilot_live.ladder_evidence(str(state), out["markets"])[0]) == 1
     faults = {m["ticker"]: pilot_live._market_faults(m) for m in out["markets"]}
     assert faults == {MARKETS[0]: [], MARKETS[1]: ["the hourly ladder was not read whole in 60 second(s)"],
                       MARKETS[2]: ["the hourly ladder was not read whole in 110 second(s)"], MARKETS[3]: [], MARKETS[4]: []}

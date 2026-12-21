@@ -138,12 +138,14 @@ def candle_fetch(control_path: str, want, *, earliest_s: int, get=https_get, che
     them; nothing before `earliest_s` (the owner's choice of where the history may begin); nothing inside the
     protected window, whatever was asked. A rate limit ends the poller (`RateLimited`), as everywhere in this engine.
 
-    The request names the range's first second and its LAST second: `end` is one second before `b`. How the venue
-    reads `end` is not known to this engine (the handoff does not ship the code that fetched research's candles).
-    Read as the last candle wanted, or as the instant to stop before, the candles of [a, b) are what it covers; and
-    the instant `b` itself is never named, which matters where a range ends at the first instant of the protected
-    window. The range is one short of the venue's limit of 300, and whoever reads the answer keeps only [a, b),
-    whatever comes back. NEVER SENT TO THE HOST by this engine: the request is a reading of the venue's documentation.
+    The request names the range's first second and its LAST second: `end` is one second before `b`. Research's reader
+    (operational handoff, coinbase.py `CoinbaseTape.candles`) named instead the START of the last minute wanted
+    (`end` = b - 60), 290 minutes a request, and met no missing minute in 623,520: so the venue reads `end` as the last
+    candle wanted, and under that reading both forms ask for the same candles. Read as the instant to stop before,
+    this form still covers [a, b); and the instant `b` itself is never named, which matters where a range ends at the
+    first instant of the protected window. NOT DEMONSTRATED: that the venue accepts an `end` that is not on a minute;
+    a refusal would be loud (`ExchangeError`), never a silent gap. The range is one short of the venue's limit of 300,
+    and whoever reads the answer keeps only [a, b), whatever comes back. NEVER SENT TO THE HOST by this engine.
 
     Raises what a poller or the history mode handles and nothing else: a refusal (`guards.IsolationError`),
     `RateLimited`, `ExchangeError` (a status other than 200, an answer that is cut short or is not a list) or OSError."""
@@ -185,17 +187,22 @@ def listing_fetch(control_path: str, api, query, *, check=None, pages: bool = Fa
     `pages=True` (its listing may take several requests and must be whole, `roll.paged`). `api` is a read-only view of
     the exchange client (`modes.shadow.ReadOnlyApi`); `query()` gives the filters for this moment. The gates of
     `_released` are passed at every call, and the acknowledgment read there is shown to the client, which refuses a
-    BTC listing without it. A close-time filter that reaches back into the protected window is moved to its end:
-    a market that closed inside it is not asked for."""
+    BTC listing without it. A lower close-time bound that reaches back into the protected window is moved to its end:
+    a market that closed inside it is not asked for. An UPPER bound inside the window is never moved (moving it to
+    the window's end would widen the request across the whole window): the request is refused. With the clock right,
+    an upper bound is an hour or two after a moment after the release, so this happens only with a clock weeks
+    wrong."""
     from . import roll
     floor_s = guards.PROTECTED_END_MS // 1000
 
     def fetch() -> str:
         shown = _Ack(_released(control_path, check))
         q = dict(query())
-        for k in ("min_close_ts", "max_close_ts"):
-            if q.get(k) is not None and guards.is_protected_ts(int(q[k]) * 1000):
-                q[k] = floor_s
+        if q.get("max_close_ts") is not None and guards.is_protected_ts(int(q["max_close_ts"]) * 1000):
+            raise guards.IsolationError("listing filter max_close_ts falls inside the protected window: moving it would "
+                                        "widen the request across the window, so nothing is asked (is the clock right?)")
+        if q.get("min_close_ts") is not None and guards.is_protected_ts(int(q["min_close_ts"]) * 1000):
+            q["min_close_ts"] = floor_s
         if pages:
             return roll.paged(lambda one: api.markets_text(one, control_ledger=shown), q)
         return api.markets_text(q, control_ledger=shown)

@@ -26,8 +26,10 @@ What the gates read. These are defaults chosen here; the owner may change them (
   the hourly ladder compared     the same markets' ladder reads against the candles the exchange published afterwards
                                  (`<state>/shadow/ladder.db`): the comparison must EXIST for each of them, and no
                                  strike handed to the rule may lack a published candle or a published quote (the
-                                 live rows would then not be what research had). How often the quotes differ is shown
-                                 in the preview and left to the owner: this engine sets no tolerance for it
+                                 live rows would then not be what research had), and no more than
+                                 LADDER_DIFFERENCES_ACCEPTED strikes (0) may have had a quote other than the published
+                                 candle's. A comparison that merely EXISTS never qualifies a ladder whose quotes differ:
+                                 how much difference is acceptable is the owner's decision, from the measured comparison
   safety tests                   `kt safety-check` for the code as it is on disk (`safety.py`)
   account reconciled             no ledger of the state folder unresolved or halted, the balance readable, the market
                                  flat with no resting order
@@ -58,6 +60,11 @@ from . import backfill, pilot, pilot_run, prodcheck, prodread, series, shadow, s
 
 HEALTHY_MARKETS = 8                         # the paper-phase shadow run's last eight reported markets (two hours) must all be clean
 HEALTHY_WITHIN_S = 3600                     # and the latest of them must have closed within the last hour
+LADDER_DIFFERENCES_ACCEPTED = 0             # strikes handed to the rule whose minute-end quote may differ from the published candle. The live
+#                                             ladder REPLACES research's input (candles read a day later), so every difference is a different
+#                                             input until the owner, from the measured comparison, says how much is acceptable. A PRELIMINARY
+#                                             ENGINEERING SETTING like the two above, not part of the rule; raising it is a reviewed change
+DIFFERENT_QUOTES = ("bid differs", "ask differs", "both differ")
 READ_ON_S = series.RESULT_WAIT_S + 300      # reading goes on this long after the market's close: its result, then its report
 WATCH_EVERY_S = 5
 FOLDER = "pilot"
@@ -154,7 +161,9 @@ def ladder_evidence(state_dir: str, markets: list[dict]) -> tuple[list[str], dic
     (`<state>/shadow/ladder.db`), files only. Asked for: the comparison with the exchange's published candles exists
     for every one of these markets, and every strike handed to the rule had a published candle with a quote. A strike
     with a live row and no published quote is a difference of KIND (the rule here read a row research's data did not
-    hold), not of timing, and is not tolerated. How often quotes differ is reported and not judged here."""
+    hold), not of timing, and is not tolerated. Nor is a quote that differs from the published candle, beyond
+    `LADDER_DIFFERENCES_ACCEPTED` (none), counting the strikes in their first minute that were given no row where the
+    exchange published a quote: a completed comparison is a measurement, not a qualification."""
     path = os.path.join(state_dir, "shadow", "ladder.db")
     if not os.path.exists(path):
         return ["the hourly ladder has no record to compare with the exchange's published candles (shadow/ladder.db is not there)"], None
@@ -177,6 +186,13 @@ def ladder_evidence(state_dir: str, markets: list[dict]) -> tuple[list[str], dic
     for kind, said in NOT_WHAT_RESEARCH_HAD.items():
         if rep["strikes"].get(kind):
             why.append(f"hourly ladder: {rep['strikes'][kind]} strike(s) handed to the rule had {said}: the live rows are not what research had")
+    differ = sum(rep["strikes"].get(k, 0) for k in DIFFERENT_QUOTES)
+    kept_back = sum(n for k, n in rep["strikes_in_their_first_minute_whose_row_was_kept_back"].items() if k.startswith("candle published with a quote"))
+    if differ + kept_back > LADDER_DIFFERENCES_ACCEPTED:
+        parts = ([f"{differ} of the {rep['strikes_compared']} strike(s) compared had a minute-end quote other than the exchange's published candle"] if differ else []) + (
+            [f"{kept_back} strike(s) in their first minute were given no row where the exchange published a quote"] if kept_back else [])
+        why.append("hourly ladder: " + "; ".join(parts) + f". {LADDER_DIFFERENCES_ACCEPTED} accepted: a completed comparison does not qualify a ladder "
+                   "whose quotes differ, and how much difference is acceptable is the owner's decision (a provisional setting)")
     keys = ("market_minutes", "market_minutes_read_whole", "market_minutes_compared", "market_minutes_with_every_strike_equal",
             "market_minutes_with_the_two_strikes_around_K_equal", "market_minutes_where_the_listing_as_last_seen_gives_other_strikes", "strikes_compared",
             "strikes", "share_of_strikes_equal", "share_of_market_minutes_with_every_strike_equal", "by_state_of_the_live_book",
@@ -268,6 +284,11 @@ def _offline_gates(control, artifacts_dir: str, ev: dict) -> None:
 
 
 def _stage_a(state_dir: str, api, kw: dict) -> dict:
+    if getattr(api, "key_role", None) != "execution":
+        # The pilot sends orders, and orders need the execution key (`keyscope.py`). Its market data and its orders still
+        # run on ONE client here; until they are split onto the two keys, a pilot on the data key stops at this line.
+        raise pilot.PilotBlocked("stage A: the pilot's client holds the data key, and orders need the execution key; the pilot "
+                                 "does not yet keep its market data and its orders on two keys (docs/EXECUTION_KEY.md, section 6)")
     path = os.path.join(state_dir, "prodcheck.db")
     if not os.path.exists(path):
         raise pilot.PilotBlocked("stage A: no read-only production check is on record (`kt prod read-check`)")
@@ -345,7 +366,7 @@ def preview(*, state_dir: str, artifacts_dir: str, connect_api, fees, ticker: st
             f"{ev['history']['days_on_hand']} of the {ev['history']['days_the_clock_reads']} whole days the frozen clock reads are on hand "
             f"({ev['history']['first_day']} to {ev['history']['last_day']}); minutes the venue has no candle for: {ev['history']['minutes_the_venue_has_no_candle_for']}",
             stage_a_ts=stage_a["ts"], shadow_evidence=f"{ev['shadow']['markets_read']} markets of {ev['shadow']['run_id']}, to {ev['shadow'].get('last_market')}",
-            # for the owner to judge: this engine sets no tolerance for how often live quotes and published candles differ
+            # the measured comparison, for the owner to judge; any difference beyond LADDER_DIFFERENCES_ACCEPTED (none) is also a blocker
             hourly_ladder_against_published_candles=ev["shadow"].get("hourly_ladder_against_published_candles"))
         p = pilot.preview(api, control, led, artifacts_dir, ticker=ticker, account=api.account, end_ts=m.close_ts, account_reconciled=True,
                           extra=extra, **ev["gate_kw"])

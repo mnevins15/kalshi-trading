@@ -157,22 +157,31 @@ def test_real_client_stage_a_then_gate_binding(tmp_path):
               "/account/limits": {"usage_tier": "basic"}, f"/markets/{PC}": market,
               "/events/KXHIGHNY-TEST": {"event": {"series_ticker": "KXHIGHNY", "title": "NYC high temp"}},
               "/series/KXHIGHNY": {"series": {"category": "Climate and Weather", "fee_type": "quadratic", "fee_multiplier": 1}},
-              "/portfolio/positions": {"market_positions": []}, "/portfolio/fills": {"fills": []}}
+              "/portfolio/positions": {"market_positions": []}, "/portfolio/fills": {"fills": []},
+              "/api_keys": {"api_keys": [{"api_key_id": "kid", "scopes": ["read", "write::trade"]},
+                                         {"api_key_id": "data-kid", "scopes": ["read"]}]}}
 
     def transport(method, host, path, headers, body):
         calls.append((method, host, path))
         return 200, json.dumps(routes[path.split("?")[0].removeprefix("/trade-api/v2")]).encode()
     clock = Clock()
-    c = kc.KalshiClient("prod", "prod-key-abc-sub0", "kid", lambda m: "sig", transport=transport, clock=lambda: clock.t / 1000)
+    c = kc.KalshiClient("prod", "prod-key-abc-sub0", "kid", lambda m: "sig", transport=transport, clock=lambda: clock.t / 1000,
+                        key_role="execution", data_key_id="data-kid")
     led = L.Ledger(str(tmp_path / "prodcheck.db"), writer=True, clock=clock)
     r = prodread.read_check(c, led, FeeBook([]), account=c.account, ticker=PC, sleep=lambda s: None)
     assert r["passed"], r["checks"]
     assert calls and all(m == "GET" and h == "external-api.kalshi.com" for m, h, _ in calls)
+    assert ("GET", "external-api.kalshi.com", "/trade-api/v2/api_keys") in calls
+    assert r["key_scopes"] == ["read", "write::trade"] and r["key_fingerprint"] == kc.keyscope.fingerprint("kid")
     assert r["info"]["fee_rule_ready"] is False                              # no verified fee rule: Stage B would refuse
-    c.open_write_gate(prodread.latest(led))
-    other = kc.KalshiClient("prod", "prod-key-zzz-sub0", "kid2", lambda m: "sig", transport=transport, clock=lambda: clock.t / 1000)
+    c.open_write_gate(prodread.latest(led, "execution"))
+    other = kc.KalshiClient("prod", "prod-key-zzz-sub0", "kid2", lambda m: "sig", transport=transport, clock=lambda: clock.t / 1000,
+                            key_role="execution", data_key_id="data-kid")
     with pytest.raises(PermitError):
-        other.open_write_gate(prodread.latest(led))                          # rotated key: Stage A must be repeated
+        other.open_write_gate(prodread.latest(led, "execution"))             # rotated key: Stage A must be repeated
+    data = kc.KalshiClient("prod", "prod-key-abc-sub0", "data-kid", lambda m: "sig", transport=transport, clock=lambda: clock.t / 1000)
+    with pytest.raises(PermitError, match="data key"):
+        data.open_write_gate(prodread.latest(led, "execution"))              # the data key never writes, whatever is on record
 
 
 def test_cli_production_stages_are_off_by_default(tmp_path, capsys, monkeypatch):

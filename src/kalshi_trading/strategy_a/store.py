@@ -323,6 +323,17 @@ class MinuteStore:
         return kept, gone
 
     # ---- reading ---------------------------------------------------------------------------------
+    def absent_in_the_longest_window(self, now_s: int) -> list[int]:
+        """Minutes noted as ones the venue has no candle for, among those the frozen clock's seven-day mean reads at
+        `now_s`: the 10,080 minutes up to the last one that closed, and the minute before them (the first return's).
+        The frozen rule gives a window that holds an empty row no value, so while one of these is in it that mean has
+        none, whatever `history` counts as on hand: a day may hold up to `ABSENT_DAY_MOST` of them and still be on
+        hand, which accounts for a minute and never makes it a candle. Nothing here fills one. Only minutes asked for
+        `ABSENT_CONFIRMED` times count: one asked for once is simply missing, and `history` already says so."""
+        end = now_s // 60 * 60
+        return [r[0] for r in self.db.execute("SELECT t FROM absent WHERE t >= ? AND t < ? AND tries >= ? ORDER BY t",
+                                              (end - (WEEK_MIN + 1) * 60, end, ABSENT_CONFIRMED))]
+
     def load(self, from_s: int, to_s: int | None = None) -> list[list]:
         q = "SELECT t, low, high, open, close FROM minutes WHERE t >= ?" + ("" if to_s is None else " AND t < ?") + " ORDER BY t"
         return [list(r) for r in self.db.execute(q, (from_s,) if to_s is None else (from_s, to_s))]

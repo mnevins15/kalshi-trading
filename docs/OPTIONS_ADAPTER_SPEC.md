@@ -25,7 +25,7 @@ computed by anyone else:
 | `strike` | strike, USD | from `instrument_name` |
 | `call` | true for a call | from `instrument_name` |
 | `direction` | `"buy"` when the taker bought. Read into the table; **no column the rule uses depends on it** | `direction` |
-| `expiry_ms` | the option's expiry, milliseconds | from `instrument_name` (see open point O1) |
+| `expiry_ms` | the option's expiry, milliseconds | from `instrument_name`: 08:00 UTC of the named day, as research's reader derived it (O1, closed) |
 | `block_trade_id` | empty for a screen trade | `block_trade_id` |
 | `block_rfq_id` | empty for a screen trade | `block_rfq_id` |
 
@@ -70,6 +70,13 @@ each as known 60 seconds after its stamp (`MARGIN_MS`): "a margin, not a measure
   counts late trades, the grid times they touched, and the seconds in which a decision read the earlier fit.
 * A Block RFQ trade can be published hours after its stamp. It is excluded by its id column, which is why that
   column must be present from the first message, not filled in later.
+* **An empty answer is not an answer of "no trades".** Research's reader accepted an empty page without comment
+  (`History.page`), so its record cannot tell an empty market from an empty answer. Bitcoin options normally trade
+  many times an hour, so a window of an hour or more that comes back empty is treated by an adapter as
+  **unavailable**, never as an empty market: the fit at that grid time has no trades it can trust, the input is
+  unhealthy, and nothing is armed on it. The owner's REST test from the Ohio server
+  (HTTP 200, no trades, for a sample day of 1 December 2026) is such an answer: it shows that the host answered,
+  and nothing about coverage, about whether a US address is served the data, or about permission.
 
 ## 3. What makes a source compliant
 
@@ -203,7 +210,8 @@ Run after release, read-only, on the route's real data, and reported with every 
    registered convention.
 4. **Arithmetic**: the handoff's `value_core / option_fits` fixtures through the adapter's normalizer and the
    chain (the chain's part passes today: `kt parity`).
-5. **Expiry**: open point O1 closed.
+5. **Expiry**: open point O1 closed (21 December 2026, operational handoff): research's reader takes 08:00 UTC of
+   the named day, and `sources.deribit_trade_row` now reads names with research's own pattern.
 6. **Start-up**: a process started cold reaches the same fits as one that has run for two days, at every
    common grid time.
 7. **A second look at the same trades**, if a permitted second source exists for the period (for example a
@@ -237,8 +245,8 @@ second is a different rule that research never replayed after its correction (`R
 
 | # | Point | Who can close it |
 |---|---|---|
-| O1 | How research's record derived `expiry_ms` (this engine reads the instrument name and takes 08:00 UTC). A difference of an hour changes which expiry is "at least 60 minutes away" | the supplemental operational handoff, once its checksum has been verified |
-| O2 | Whether research's record held every trade the venue's history returns (pagination, the block-trade endpoints) | the same |
+| O1 | **Closed.** Research's reader (`e018/deribit.py`, `parse_instrument`) matches `^BTC-(\d{1,2})([A-Z]{3})(\d{2})-(\d+)-([CP])$` and takes **08:00 UTC** of the named day (`EXPIRY_HOUR_UTC = 8`). This engine reads names with the same pattern and hour (`sources.deribit_trade_row`; tested) | operational handoff, digest verified 21 December 2026 |
+| O2 | **Answered, as far as the reader's code shows.** Every trade the method returned was kept: windows read inclusively, halved while `has_more`, de-duplicated by `trade_id`, ordered by stamp, `trade_seq`, id; every field of section 1 kept, block, Block RFQ and combo trades included (the frozen screen leaves out the first two; combo legs count as screen trades, as in research). The block-trade endpoints were not read: the method's own rows carry the block ids. What the code cannot show: whether the venue's history holds every trade it executed, and how recent its newest trade is. An empty page was accepted silently, hence the rule of section 2 | the same; completeness of the venue's history only by the acceptance run of section 6 |
 | O3 | C1 to C4 for any route | the owner, with the vendor's written answer |
 | O4 | The measured delay of the chosen route, and the count of late trades | acceptance run, after release |
 | O5 | Cost | the owner; no quote was requested |

@@ -14,7 +14,7 @@ from decimal import Decimal as D
 import pytest
 
 import test_series as ts
-from kalshi_trading import cli, guards, safety
+from kalshi_trading import cli, guards, keyscope, safety
 from kalshi_trading import importer as im
 from kalshi_trading import ledger as L
 from kalshi_trading.engine import Health
@@ -49,10 +49,11 @@ def no_ladder_record(state: str) -> str:
     return path
 
 
-def ladder_record(state: str, rows: list, *, not_fetched=(), candles=None, quotes=None) -> None:
+def ladder_record(state: str, rows: list, *, not_fetched=(), candles=None, quotes=None, young=()) -> None:
     """The hourly ladder's record of the same markets, as the shadow run leaves it: a read a minute for each, ten
     strikes two-sided at 0.40 / 0.50, and the candles the exchange published for them fetched and showing the same.
-    `candles` and `quotes` map a (strike number, minute number of the market) to another quote, or to None for none."""
+    `candles` and `quotes` map a (strike number, minute number of the market) to another quote, or to None for none;
+    `young` holds the (strike number, minute number) pairs whose strike was in its first minute (no row handed over)."""
     path = no_ladder_record(state)
     st = ladder.QuoteStore(path)
     for m in rows:
@@ -64,7 +65,8 @@ def ladder_record(state: str, rows: list, *, not_fetched=(), candles=None, quote
         published = []
         for n, e in enumerate(range(open_s, close_s, 60)):
             st.put_read({"market": m["ticker"], "minute": e, "hour": hour, "strike": 91100.0, "event": event, "read": [[t, x["strike"]] for t, x in strikes.items()],
-                         "below": 5, "whole": True, "unknown": {}, "young": [], "problem": None}, strikes=strikes, version=1)
+                         "below": 5, "whole": True, "unknown": {}, "problem": None,
+                         "young": [t for i, t in enumerate(strikes) if (i, n) in young]}, strikes=strikes, version=1)
             live_q = {t: (quotes or {}).get((i, n), ("0.4000", "0.5000", "two-sided")) for i, t in enumerate(strikes)}
             st.put_quotes(e, {t: q for t, q in live_q.items() if q is not None}, 1)
             for i, t in enumerate(strikes):
@@ -142,11 +144,34 @@ def test_the_hourly_ladder_must_have_been_read_whole_and_compared_with_the_publi
     shadow_record(state, rows, not_fetched=(rows[3]["ticker"],))
     ev = pilot_live.shadow_evidence(state, now)
     assert ev["blockers"] == [f"{rows[3]['ticker']}: its hourly ladder has not been compared with the exchange's published candles"]
-    # quotes that differ are counted and left to the owner: this engine sets no tolerance for how often
+    # quotes that differ: the comparison is complete, and that alone does not qualify the ladder. Every difference blocks
+    # until the owner, from the measured comparison, sets how much is acceptable (a provisional setting, 0 today)
     shadow_record(state, rows, candles={(4, 7): ("0.4100", "0.5000"), (5, 7): ("0.4000", "0.5100")})
     ev = pilot_live.shadow_evidence(state, now)
-    assert ev["healthy"] and ev["hourly_ladder_against_published_candles"]["strikes"] == {"equal": 1184, "bid differs": 8, "ask differs": 8}
+    assert not ev["healthy"] and ev["feed_status"] is None
+    assert ev["hourly_ladder_against_published_candles"]["strikes"] == {"equal": 1184, "bid differs": 8, "ask differs": 8}
     assert ev["hourly_ladder_against_published_candles"]["market_minutes_with_the_two_strikes_around_K_equal"] == 112
+    assert ev["blockers"] == ["hourly ladder: 16 of the 1200 strike(s) compared had a minute-end quote other than the exchange's published candle. "
+                              "0 accepted: a completed comparison does not qualify a ladder whose quotes differ, and how much difference is "
+                              "acceptable is the owner's decision (a provisional setting)"]
+    # one strike in one minute of each market: still a different input
+    shadow_record(state, rows, candles={(0, 0): ("0.3900", "0.5000")})
+    assert "hourly ladder: 8 of the 1200 strike(s) compared" in pilot_live.shadow_evidence(state, now)["blockers"][0]
+    # every quote different and every comparison complete: the same
+    shadow_record(state, rows, candles={(i, n): ("0.1000", "0.9000") for i in range(10) for n in range(15)})
+    ev = pilot_live.shadow_evidence(state, now)
+    assert ev["hourly_ladder_against_published_candles"]["share_of_strikes_equal"] == 0.0 and "1200 of the 1200" in ev["blockers"][0]
+    # a strike in its first minute given no row where the exchange published a quote is a difference too
+    shadow_record(state, rows, young={(3, 0)})
+    ev = pilot_live.shadow_evidence(state, now)
+    assert not ev["healthy"] and "8 strike(s) in their first minute were given no row where the exchange published a quote" in ev["blockers"][0]
+    # the setting is what decides, and only the owner raises it
+    shadow_record(state, rows, candles={(4, 7): ("0.4100", "0.5000"), (5, 7): ("0.4000", "0.5100")})
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(pilot_live, "LADDER_DIFFERENCES_ACCEPTED", 16)
+        assert pilot_live.shadow_evidence(state, now)["healthy"]
+        mp.setattr(pilot_live, "LADDER_DIFFERENCES_ACCEPTED", 15)
+        assert not pilot_live.shadow_evidence(state, now)["healthy"]
     # a strike handed to the rule for which the exchange published no candle, or a candle without a quote, is a difference
     # of KIND: the rule here read a row research's data did not hold. Not tolerated.
     shadow_record(state, rows, candles={(0, 0): None})
@@ -333,7 +358,8 @@ class PilotWorld(ts.FakeWorld):
         safety.run(control, runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="9 passed\n", stderr=""))
         control.close()
         check = L.Ledger(os.path.join(self.state, "prodcheck.db"), clock=self.clock)
-        check.set_meta(prodread.META_KEY, json.dumps({"passed": True, "env": "prod", "account": "acct-1", "ts": self.clock()}))
+        check.set_meta(prodread.META_KEY + ":execution", json.dumps({"passed": True, "env": "prod", "account": "acct-1", "ts": self.clock(),
+                                                                     "key_role": "execution", "key_scopes": ["read", "write::trade"], "key_fingerprint": keyscope.fingerprint("mock-exec-key")}))
         check.close()
         self.ex = FakeProd(self, cash=D("100"), clock=self.clock)
         self.ex.add_market(BTC, series="KXBTC15M", ticks=TickTable.linear_cent(), close_ts=self.close_s * 1000, status=status)
@@ -481,17 +507,26 @@ def test_the_pilot_waits_for_the_whole_spot_history_whatever_else_is_in_place(tm
 
 
 def test_the_preview_needs_stage_a_a_reconciled_account_a_verified_fee_rule_and_a_market_not_yet_open(tmp_path, gates_open):
-    for name, record, why in (("failed", {"passed": False, "ts_back": 0}, "stage A: .*has not passed for this environment and account"),
-                              ("other-key", {"passed": True, "account": "someone-else", "ts_back": 0}, "stage A: .*has not passed for this environment and account"),
-                              ("old", {"passed": True, "ts_back": 25 * 3_600_000}, "stage A: Stage A result is older than 24 hours")):
+    for name, record, why in (("failed", {"passed": False, "ts_back": 0}, "stage A: .*has not passed for this environment, key and subaccount"),
+                              ("other-key", {"passed": True, "account": "someone-else", "ts_back": 0}, "stage A: .*has not passed for this environment, key and subaccount"),
+                              ("old", {"passed": True, "ts_back": 25 * 3_600_000}, "stage A: Stage A result is older than 24 hours"),
+                              ("unlabelled", {"passed": True, "ts_back": 0, "role": None}, "stage A: the Stage A on record does not say which key")):
         w = PilotWorld(tmp_path / name)
         check = L.Ledger(os.path.join(w.state, "prodcheck.db"))
-        check.set_meta(prodread.META_KEY, json.dumps({"passed": record["passed"], "env": "prod", "account": record.get("account", "acct-1"),
-                                                      "ts": w.clock() - record["ts_back"]}))
+        rec = {"passed": record["passed"], "env": "prod", "account": record.get("account", "acct-1"), "ts": w.clock() - record["ts_back"],
+               "key_role": "execution", "key_scopes": ["read", "write::trade"], "key_fingerprint": keyscope.fingerprint("mock-exec-key")}
+        if "role" in record:
+            rec.pop("key_role")
+        check.set_meta(prodread.META_KEY + ":execution", json.dumps(rec))
         check.close()
         with pytest.raises(pilot.PilotBlocked, match=why):
             w.preview()
         assert w.ex.create_calls == 0 and not os.path.exists(os.path.join(w.state, "pilot.db"))
+    w = PilotWorld(tmp_path / "data-key")
+    w.ex.key_role = "data"                     # the CLI connects the pilot with the data key: orders need the execution key
+    with pytest.raises(pilot.PilotBlocked, match="stage A: the pilot's client holds the data key"):
+        w.preview()
+    assert w.ex.create_calls == 0 and w.ex.api_key_reads == 0 and not os.path.exists(os.path.join(w.state, "pilot.db"))
     w = PilotWorld(tmp_path / "halted")
     other = L.Ledger(os.path.join(w.state, "prodcheck.db"))
     other.halt("something unresolved")

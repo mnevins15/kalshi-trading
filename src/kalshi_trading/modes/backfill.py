@@ -647,7 +647,9 @@ def run(*, state_dir: str, enabled, stop_file: str | None = None, get=live.https
 # ----------------------------------------------------------------------------------- reading it back, files only
 def history_evidence(state_dir: str, now_s: int) -> dict:
     """What the pilot's history gate reads: the history the frozen clock reads today, in this engine's own record,
-    files only. `blockers` is empty only when all of it is on hand (`store.MinuteStore.history`)."""
+    files only. `blockers` is empty only when all of it is on hand (`store.MinuteStore.history`) and no minute of the
+    seven days the frozen clock's longest mean reads is one the venue has no candle for: the history's tolerance for
+    such minutes accounts for them, and the frozen rule gives that mean no value while one is in it."""
     path = os.path.join(state_dir, "spot-minutes.db")
     if not os.path.exists(path):
         return dict(blockers=["no spot-minute record exists (spot-minutes.db is not there)"], history=None)
@@ -655,6 +657,7 @@ def history_evidence(state_dir: str, now_s: int) -> dict:
         st = store.MinuteStore(path, readonly=True)
         try:
             h = st.history(now_s)
+            week = st.absent_in_the_longest_window(now_s)
         finally:
             st.close()
     except Exception as e:  # noqa: BLE001 - a record that cannot be read is not a history
@@ -674,6 +677,9 @@ def history_evidence(state_dir: str, now_s: int) -> dict:
             parts.append(f"{h['days_with_more_minutes_without_a_candle_than_accepted']} day(s) hold more minutes without a candle than the "
                          f"{h['minutes_without_a_candle_accepted_in_a_day']} a day that are accepted without a look")
         why.append("; ".join(parts))
+    if week:
+        why.append(f"{len(week)} minute(s) of the seven days the frozen clock's longest mean reads have no candle at the venue (the newest "
+                   f"{_utc(week[-1])}): that mean has no value until {_utc(week[-1] + (store.WEEK_MIN + 2) * 60)}, and nothing fills them")
     return dict(blockers=why, history=h)
 
 

@@ -1,0 +1,13 @@
+#!/bin/sh
+# /usr/local/sbin/kt-exec-key: the owner's tool for the Kalshi EXECUTION key (exactly read + write::trade).
+#
+#   sudo kt-exec-key status | new | install | register | revoke | remove        (docs/EXECUTION_KEY.md)
+#
+# It runs as root with an EMPTY environment and the system's own Python (root's files only: never the engine's
+# environment, which another user owns). It takes no other argument, so nothing secret can reach a command line.
+set -eu
+if [ "$(id -u)" != 0 ]; then
+    echo "kt-exec-key: run it with sudo" >&2
+    exit 1
+fi
+exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 /usr/bin/python3 -I -B /usr/local/lib/kt-admin/kt_exec_key.py "$@"

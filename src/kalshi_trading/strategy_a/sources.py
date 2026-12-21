@@ -12,6 +12,8 @@ texts, shipped in the handoff as reference. This engine has sent none of them to
 """
 from __future__ import annotations
 
+import re
+
 KALSHI_WS_HOST = "external-api-ws.kalshi.com"
 KALSHI_WS_PATH = "/trade-api/ws/v2"
 
@@ -134,25 +136,30 @@ def subscriptions(source: str, *, tickers: list[str] | None = None) -> list[dict
 
 
 _MONTHS = {m: i + 1 for i, m in enumerate("JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split())}
+# Research's own reading of an option's name, from the reader that built the record the rule was fitted on
+# (operational handoff, e018/deribit.py: `_OPTION`, `parse_instrument`, EXPIRY_HOUR_UTC = 8): the same pattern, the
+# same months, the expiry at 08:00 UTC of the named day.
+_DERIBIT_OPTION = re.compile(r"^BTC-(\d{1,2})([A-Z]{3})(\d{2})-(\d+)-([CP])$")
+DERIBIT_EXPIRY_HOUR_UTC = 8
 
 
 def deribit_trade_row(tr: dict) -> list | None:
     """One Deribit public option trade as the ten columns `e018.options.COLS` reads: timestamp (ms), iv (percent),
     index_price, amount, strike, call, direction, expiry_ms, block_trade_id, block_rfq_id. Strike, type and expiry are
-    read from the instrument name (BTC-27DEC26-90000-C; expiries are at 08:00 UTC). None for anything that is not a
-    BTC option trade. UNVERIFIED against how the research record derived `expiry_ms`: confirm before any use."""
-    import calendar
-    parts = str(tr.get("instrument_name", "")).split("-")
-    if len(parts) != 4 or parts[0] != "BTC" or parts[3] not in ("C", "P"):
+    read from the instrument name exactly as research's reader did (BTC-29JAN27-90000-C: expiry 08:00 UTC of the named
+    day; open point O1 of OPTIONS_ADAPTER_SPEC.md, closed by the operational handoff). None for anything that is not a
+    BTC option by that pattern, and for a name with an impossible date (research's reader would have stopped there).
+    Every field the venue sends is passed through unaltered; blocks are kept here and left out by the frozen screen."""
+    from datetime import datetime, timezone
+    m = _DERIBIT_OPTION.match(str(tr.get("instrument_name")))
+    if m is None or m.group(2) not in _MONTHS:
         return None
-    d = parts[1]
+    d, mon, yy, strike, cp = m.groups()
     try:
-        day, mon, yy = int(d[:-5]), _MONTHS[d[-5:-2]], 2000 + int(d[-2:])
-        expiry_ms = calendar.timegm((yy, mon, day, 8, 0, 0)) * 1000
-        strike = float(parts[2])
-    except (KeyError, ValueError):
+        expiry_ms = int(datetime(2000 + int(yy), _MONTHS[mon], int(d), DERIBIT_EXPIRY_HOUR_UTC, tzinfo=timezone.utc).timestamp()) * 1000
+    except ValueError:
         return None
-    return [int(tr["timestamp"]), tr.get("iv"), tr.get("index_price"), tr.get("amount"), strike, parts[3] == "C", tr.get("direction"), float(expiry_ms),
+    return [int(tr["timestamp"]), tr.get("iv"), tr.get("index_price"), tr.get("amount"), float(strike), cp == "C", tr.get("direction"), float(expiry_ms),
             tr.get("block_trade_id"), tr.get("block_rfq_id")]
 
 

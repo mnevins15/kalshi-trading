@@ -307,7 +307,9 @@ def run(a) -> dict:
         gone = today - back * DAY_S + 11 * 3_600 + 60 * 7
         part = [r for r in rows if r[0] != gone]
         rep["a_missing_minute"].append(dict(st.against(st._live(st._chain(part, now), now), ref_values, now), which=label,
-                                            seven_day_mean_whole_again_at=time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(gone + 60 + 10_080 * 60))))
+                                            # the first second whose last closed minute's 10,080 returns hold neither the empty row
+                                            # nor the return after it (which needs the empty row's close): two minutes after the week
+                                            seven_day_mean_whole_again_at=time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(gone + 120 + 10_080 * 60))))
     # a process that holds the candles as they were before the venue revised them
     try:
         was = {r[0]: list(r[1:]) for r in st.db.execute("SELECT t, was_low, was_high, was_open, was_close FROM revisions ORDER BY id")}

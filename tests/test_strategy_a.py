@@ -141,6 +141,16 @@ def test_deribit_and_coinbase_rows_take_the_shape_the_frozen_loaders_read():
     assert row[7] == 1_795_766_400_000.0                                 # 2026-11-27 08:00 UTC
     assert sources.deribit_trade_row({"instrument_name": "BTC-PERPETUAL"}) is None
     assert sources.deribit_trade_row({"instrument_name": "ETH-27NOV26-3000-C"}) is None
+    # research's own pattern (operational handoff, e018/deribit.py): what it read is read; nothing else is
+    one = dict(tr, instrument_name="BTC-5JAN27-95000-C")
+    assert sources.deribit_trade_row(one)[4:6] == [95000.0, True] and sources.deribit_trade_row(one)[7] == 1_799_136_000_000.0   # 5 January 2027 08:00 UTC
+    for name in ("BTC-27NOV26-90000.5-P", "BTC-27NOV26-1e5-P", "BTC-127NOV26-90000-P", "BTC-27Nov26-90000-P", "BTC-27NOV2026-90000-P",
+                 "BTC-27XYZ26-90000-P", "BTC-31FEB27-90000-P", "BTC-27NOV26-90000-X", "BTC-27NOV26", "BTC-CS-27NOV26-90000_95000",
+                 "BTC-27NOV26-90000-P-X", "btc-27NOV26-90000-P", " BTC-27NOV26-90000-P", None):
+        assert sources.deribit_trade_row(dict(tr, instrument_name=name)) is None, name
+    # a block or Block RFQ trade is passed through with its ids: the frozen screen leaves it out, not this row
+    blk = sources.deribit_trade_row(dict(tr, block_trade_id="BLOCK-1", block_rfq_id=7))
+    assert blk[8:] == ["BLOCK-1", 7]
     assert sources.coinbase_candle_rows([[120, 1, 2, 1.5, 1.7, 9], [60, 1, 2, 1.5, 1.6, 9]]) == [[60, 1.0, 2.0, 1.5, 1.6], [120, 1.0, 2.0, 1.5, 1.7]]
 
 

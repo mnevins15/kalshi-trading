@@ -35,6 +35,8 @@ WorkingDirectory=/var/lib/kt
 Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 # The read-only API key, when the owner has installed it with `sudo kt-set-key`.
 EnvironmentFile=-/etc/kt/env
+# The execution key (read + write::trade, `sudo kt-exec-key`) is not this process's: it cannot even see the folder.
+InaccessiblePaths=-/etc/kt/exec
 ExecStart=/opt/kalshi-trading/.venv/bin/kt --config /etc/kt/local.toml shadow run
 
 WatchdogSec=120

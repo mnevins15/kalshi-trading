@@ -391,9 +391,15 @@ the market's series and `membership_confirmed = true`.
 
 ```
 make install-live
-kt --config $CFG prod read-check --ticker <UNRELATED-NON-CRYPTO-TICKER>          # Stage A, valid 24 h
+kt --config $CFG prod read-check --key data --ticker <UNRELATED-NON-CRYPTO-TICKER>       # the read-only key
+kt --config $CFG prod read-check --key execution --ticker <UNRELATED-NON-CRYPTO-TICKER>  # Stage A of the order key, valid 24 h
 kt --config $CFG prodcheck preview --ticker <T> --side <yes|no> --count <N> --limit <0.xx>
 ```
+
+Two keys (docs/EXECUTION_KEY.md): the data key must hold read scopes only; the execution key exactly
+`read` and `write::trade`, on the same Kalshi account as the data key, and not locked to another
+subaccount. Each Stage A reads Kalshi's own key list. The preview and the order load the execution
+key and read that list again; only a Stage A of that very key opens a write.
 
 The preview prints the market, payout side, wire price, maximum purchase cost, expected fee, fee
 bound, possible loss, a run id and an approval phrase. It expires in 5 minutes. No order is sent.
@@ -493,10 +499,10 @@ the registered evaluation, and they are yours to change (`modes/pilot_live.py`):
 | Gate | What it reads | Default |
 |---|---|---|
 | inputs ready, healthy shadow | the paper-phase shadow run's own market reports | its last 8 markets (two hours), the latest closed within the last hour, each with a result, seen from its open, every second on a healthy feed, eligible seconds, a frozen ledger, no fault, and the hourly ladder read whole in every second that was judged |
-| hourly ladder compared | `shadow/ladder.db`: the same 8 markets' ladder reads against the candles the exchange published afterwards | the comparison exists for each of them, and no strike handed to the rule lacks a published candle or a published quote. How often quotes differ is shown in the preview and left to you: no tolerance is set |
+| hourly ladder compared | `shadow/ladder.db`: the same 8 markets' ladder reads against the candles the exchange published afterwards | the comparison exists for each of them, no strike handed to the rule lacks a published candle or a published quote, and no quote differs from the published candle (`LADDER_DIFFERENCES_ACCEPTED` = 0, provisional; the counts are in the preview, and the tolerance is yours to set) |
 | safety tests | the record `kt safety-check` leaves | passing, for the engine source and test files exactly as they are on disk |
 | account reconciled | every ledger of the state folder, then the exchange | none unresolved or halted; the balance readable; the market flat with no resting order |
-| Stage A | `kt prod read-check` | passing, same key and subaccount, within 24 hours |
+| Stage A | `kt prod read-check --key execution` | passing, the execution key's exact scopes, same key and subaccount, within 24 hours |
 | Stage B | the check ledger | a reconciled real fill on record |
 | fee rule | the configured schedule and the exchange's own fee model for the market | a `verified` KXBTC15M row whose multiplier equals what the exchange reports; membership confirmed |
 

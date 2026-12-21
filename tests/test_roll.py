@@ -276,7 +276,7 @@ def test_a_listing_of_several_pages_is_read_to_its_end_or_not_at_all():
 def test_the_series_follows_a_market_from_its_listing_until_three_minutes_after_its_close():
     T = T0 // 900 * 900 + 900
     s = roll.Series("SYN15M")
-    assert s.query(T + 30) == {"series_ticker": "SYN15M", "min_close_ts": T - 900, "limit": 200}
+    assert s.query(T + 30) == {"series_ticker": "SYN15M", "min_close_ts": T - 900, "max_close_ts": T + 30 + 3600, "limit": 200}   # both bounds: the collector's
     s.on_listing(listing((A, T, T + 900), (B, T + 900, T + 1800)), (T - 120) * NS)
     assert [m["ticker"] for m in s.take_fresh()] == [A, B] and s.take_fresh() == []
     assert s.following(T) == [A, B] and s.following(T + 900 + 179) == [A, B] and s.following(T + 900 + 180) == [B]

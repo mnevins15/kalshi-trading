@@ -734,6 +734,51 @@ def test_a_day_that_is_mostly_notes_is_not_a_day_of_history(tmp_path):
     assert "NOT on hand although every minute was answered for: 1 day(s)" in backfill.render(backfill.status(str(tmp_path), now))
 
 
+def test_the_tolerance_accounts_for_a_minute_without_a_candle_and_never_makes_it_one(tmp_path):
+    """A day of the history counts as ON HAND with up to `ABSENT_DAY_MOST` minutes the venue has no candle for (asked
+    twice, never returned). That accounts for such a minute; it never makes it a candle. It is not stored, not filled
+    from its neighbours and not handed to a strategy process, so the live chain lays it out as an empty row, and the
+    frozen rule gives every window that holds it no value (`kt backfill demo`, "one minute missing", shows that with
+    the frozen code). While it lies in the seven days the longest mean reads, the pilot's history gate stays shut."""
+    day0 = at(2027, 6, 1)
+    now = day0 + 3_600
+    st = store.MinuteStore(str(tmp_path / "spot-minutes.db"))
+    st.put(flat(day0 - 63 * DAY - 60, now - 60), "rest", now)
+    assert st.history(now)["complete"] and backfill.history_evidence(str(tmp_path), now)["blockers"] == []
+    gone = day0 - 3 * DAY + 11 * 3_600 + 7 * 60                                      # 29 May 2027 11:07: inside the seven days
+    with st.db:
+        st.db.execute("DELETE FROM minutes WHERE t=?", (gone,))
+    st.not_in_the_history([gone], now)
+    assert st.absent_in_the_longest_window(now) == [] and not st.history(now)["complete"]   # asked once: simply missing, and the history says so
+    st.not_in_the_history([gone], now + 61)                                           # asked twice: the venue has no candle for it
+    h = st.history(now)
+    assert h["complete"] and h["minutes_the_venue_has_no_candle_for"] == 1 and h["days_whole_but_for_minutes_the_venue_does_not_have"] == 1
+    # accounted for, and still no candle: nothing stored, nothing taken from its neighbours, nothing handed to a process
+    assert st.db.execute("SELECT COUNT(*) FROM minutes WHERE t=?", (gone,)).fetchone()[0] == 0
+    assert [r[0] for r in st.load(gone - 120, gone + 180)] == [gone - 120, gone - 60, gone + 60, gone + 120]
+    assert st.coverage(now)["seven_day_window_whole"] is False and st.missing(gone - 60, gone + 120) == []      # noted, so not "missing" either
+    assert st.absent_in_the_longest_window(now) == [gone]
+    assert backfill.history_evidence(str(tmp_path), now)["blockers"] == [
+        "1 minute(s) of the seven days the frozen clock's longest mean reads have no candle at the venue (the newest 2027-05-29 11:07 UTC): "
+        "that mean has no value until 2027-06-05 11:09 UTC, and nothing fills them"]
+    # the 10,080 returns of the last closed minute need the minute before them: the empty row counts until the minute
+    # whose window starts two minutes after it, and not one minute longer
+    last = gone + (store.WEEK_MIN + 1) * 60
+    assert st.absent_in_the_longest_window(last) == [gone] and st.absent_in_the_longest_window(last + 59) == [gone]
+    assert st.absent_in_the_longest_window(last + 60) == []
+    # a day with one minute more than the tolerance is not on hand at all; the tolerance never stretches
+    more = [day0 - 30 * DAY + 60 * i for i in range(store.ABSENT_DAY_MOST + 1)]
+    with st.db:
+        st.db.executemany("DELETE FROM minutes WHERE t=?", [(t,) for t in more])
+    st.not_in_the_history(more, now)
+    st.not_in_the_history(more, now + 61)
+    assert not st.history(now)["complete"] and all(st.db.execute("SELECT 1 FROM minutes WHERE t=?", (t,)).fetchone() is None for t in more)
+    # when the venue does return it, it is a candle again and the note goes
+    st.put(flat(gone, gone + 60), "rest", now + 120)
+    assert st.absent_in_the_longest_window(now) == [] and [r[0] for r in st.load(gone, gone + 60)] == [gone]
+    st.close()
+
+
 def test_a_run_never_spins_on_a_minute_it_has_given_up(tmp_path):
     """Not returned once, then sent twice as two different candles: the minute is given up, and the run ENDS. (It used
     to wait a second for it, for ever, without another look at any gate.)"""
@@ -915,3 +960,25 @@ def test_two_processes_on_one_record_never_act_on_what_the_other_has_since_chang
     assert one.load(t) == [row] and one.notes().get("second_copies_from_the_rest_that_differed") == "1"
     one.close()
     two.close()
+
+
+def test_the_three_warm_up_dates_reported_to_the_owner_are_the_store_s_own(tmp_path):
+    """The dates of OPS_HANDOFF_COMPARISON.md section 6, read from the engine's own arithmetic on made-up candles. With
+    nothing of [7 December, 30 December) ever stored, the seven-day mean is first whole at the decision second
+    2027-01-06T00:01:00Z (the minute before its first return is 2026-12-30T00:00Z), and the 63-day history is first
+    complete on 2027-03-04: its first day is 2026-12-31 and the minute before that day is 2026-12-30T23:59Z."""
+    st = store.MinuteStore(str(tmp_path / "dates.db"))
+    first = at(2026, 12, 30)                                                  # the first minute this engine may hold
+    with pytest.raises(guards.IsolationError):
+        st.put(flat(first - 60, first), "rest", first)                       # 23:59 on 29 December: never stored
+    st.put(flat(first, at(2027, 3, 4)), "rest", at(2027, 3, 4))
+    week = lambda t: st.coverage(t)["seven_day_window_whole"]                 # noqa: E731
+    assert not week(at(2027, 1, 6, 0, 0, 59))                                 # its first return would need 23:59 on 29 December
+    assert week(at(2027, 1, 6, 0, 1, 0))
+    for t in (at(2027, 1, 6, 0, 1), at(2027, 3, 3, 23, 59, 59)):
+        h = st.history(t)
+        assert not h["complete"] and h["complete_possible_from"] == "2027-03-04"
+    assert st.history(at(2027, 3, 3, 12))["the_minute_before_the_first_day"] == "inside the protected window"
+    h = st.history(at(2027, 3, 4))
+    assert h["complete"] and (h["first_day"], h["last_day"], h["the_minute_before_the_first_day"]) == ("2026-12-31", "2027-03-03", "on hand")
+    st.close()

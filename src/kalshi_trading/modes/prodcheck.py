@@ -10,6 +10,11 @@ Three different outcomes are reported and never conflated:
   fill_confirmed      authenticated fill records add up on a terminal order
   settlement_reconciled   the market settled and the payout matched the ledger
 An unfilled order tests only submission and cancellation.
+
+The key: Stage B runs on the EXECUTION key only (exactly read and write::trade, `keyscope.py`), never on the
+read-only data key. It needs a passing Stage A of that same key and subaccount within 24 hours, and the exchange's own
+list of the key's scopes is read again at the preview and again just before the one submission: a key whose scopes
+changed, a key that is not the data key's account, a list that cannot be read, all refuse before anything is sent.
 """
 from __future__ import annotations
 
@@ -18,7 +23,7 @@ import json
 import uuid
 from decimal import Decimal
 
-from .. import guards, reconcile
+from .. import guards, keyscope, reconcile
 from . import prodread
 from .. import ledger as L
 from ..engine import Engine, Signal, WritePermit
@@ -78,19 +83,37 @@ def phrase(run_id: str, preview_hash: str) -> str:
     return f"APPROVE {run_id} {preview_hash[:16]}"
 
 
+def _key(api) -> dict:
+    """The execution key's scopes and account, as the exchange reports them now. Refuses on any doubt."""
+    if getattr(api, "key_role", None) != keyscope.EXECUTION:
+        raise CheckRefused("Stage B runs on the execution key only (read + write::trade); this client holds the "
+                           f"{getattr(api, 'key_role', 'unknown')} key. Install one with `sudo kt-exec-key` (docs/EXECUTION_KEY.md)")
+    if not getattr(api, "data_key_id", None):
+        raise CheckRefused("the data key is not configured, so the execution key cannot be shown to be on the same account")
+    try:
+        return keyscope.verify(api, keyscope.EXECUTION, also_listed=[api.data_key_id])
+    except keyscope.KeyScopeError as e:
+        raise CheckRefused(f"execution key refused: {e}") from e
+
+
 def preview(api, ledger: L.Ledger, fees: FeeBook, *, ticker, side, count, limit, account, ttl_ms=300_000) -> dict:
     """Read-only. Stores a single-use authorization bound to these exact terms, account and expiry."""
     if api.env not in ("prod", "mock"):
         raise CheckRefused("the production check does not run against the demo environment")
     if ledger.intents():
         raise CheckRefused("this check ledger already contains an order; a second check needs a fresh ledger file")
+    key = _key(api)
     try:
-        prodread.require_stage_a(ledger, env=api.env, account=account)
+        stage_a = prodread.require_stage_a(ledger, env=api.env, account=account, role=keyscope.EXECUTION)
     except prodread.StageARequired as e:
         raise CheckRefused(str(e)) from e
+    if stage_a.get("key_fingerprint") != key["key_fingerprint"]:
+        raise CheckRefused("the Stage A on record checked another execution key; run it again with this one")
     p = _terms(api, fees, ticker, side, count, limit)
     run_id = "pc-" + uuid.uuid4().hex[:16]
-    p.update(run_id=run_id, env=api.env, account=account, expires_ts=ledger.now() + ttl_ms)
+    p.update(run_id=run_id, env=api.env, account=account, expires_ts=ledger.now() + ttl_ms,
+             key_fingerprint=key["key_fingerprint"], key_scopes=key["key_scopes"], subaccount=getattr(api, "subaccount", 0),
+             key_subaccount_lock=key["key_subaccount_lock"])
     h = _hash(p)
     ledger.create_authorization(run_id=run_id, kind=KIND, preview_hash=h, account=account, env=api.env,
                                 expires_ts=p["expires_ts"], preview=p)
@@ -106,9 +129,14 @@ def execute(api, ledger: L.Ledger, fees: FeeBook, *, run_id: str, approval: str,
     if approval.strip() != phrase(run_id, row["preview_hash"]) or _hash(stored) != row["preview_hash"]:
         raise CheckRefused("approval does not match this exact preview")
     try:
-        stage_a = prodread.require_stage_a(ledger, env=api.env, account=account)
+        stage_a = prodread.require_stage_a(ledger, env=api.env, account=account, role=keyscope.EXECUTION)
     except prodread.StageARequired as e:
         raise CheckRefused(str(e)) from e
+    key = _key(api)                                     # read again now: the last look before the one submission
+    if (key["key_fingerprint"] != stored.get("key_fingerprint") or key["key_scopes"] != stored.get("key_scopes")
+            or stage_a.get("key_fingerprint") != key["key_fingerprint"] or getattr(api, "subaccount", 0) != stored.get("subaccount")
+            or key["key_subaccount_lock"] != stored.get("key_subaccount_lock")):
+        raise CheckRefused("the execution key, its scopes or the subaccount differ from the preview; run a new preview")
     fresh = _terms(api, fees, stored["ticker"], stored["side"], stored["count"], stored["economic_limit"])
     if any(fresh[k] != stored[k] for k in fresh):
         raise CheckRefused("market terms changed since the preview; run a new preview")

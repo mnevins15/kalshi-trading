@@ -88,6 +88,18 @@ if [ -e /etc/kt/kalshi.key ]; then
 else
     skip "no API key installed yet (sudo kt-set-key, when you run Stage A)"
 fi
+check "/etc/kt/exec is root's, readable by kt (750)" mode_is /etc/kt/exec 750 root:kt
+check "the engine service cannot see the execution key's folder" sh -c 'systemctl show -p InaccessiblePaths kt.service | grep -q "/etc/kt/exec"'
+check "the shadow unit cannot see the execution key's folder" sh -c 'systemctl show -p InaccessiblePaths kt-shadow.service | grep -q "/etc/kt/exec"'
+check "root's key tool is root's own copy" mode_is /usr/local/lib/kt-admin/kt_exec_key.py 644 root:root
+if [ -e /etc/kt/exec/kalshi-exec.key ]; then
+    check "execution key file is the engine user's alone (600)" mode_is /etc/kt/exec/kalshi-exec.key 600 kt:kt
+    check "/etc/kt/exec/env is root's, readable by kt (640)" mode_is /etc/kt/exec/env 640 root:kt
+    check "the strategy user cannot read the execution key" cannot kt-strategy -r /etc/kt/exec/kalshi-exec.key
+    check "the deploy user cannot read the execution key" cannot kt-deploy -r /etc/kt/exec/kalshi-exec.key
+else
+    skip "no execution key installed (sudo kt-exec-key, only before Stage B)"
+fi
 keys=$(/usr/local/sbin/kt-scan-keys "$REPO" 2>&1); rc=$?
 case "$rc" in
     0) pass "no private key inside the code folder" ;;

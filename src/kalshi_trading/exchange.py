@@ -116,6 +116,13 @@ class MockExchange:
         self.create_calls = 0
         self._ids = itertools.count(1)
         self._clock = clock or (lambda: 0)
+        # The key this simulated client holds and the account's key list (`keyscope.py`). By default the execution key
+        # of an account that also holds a read-only data key; tests change these to see each refusal.
+        self.key_role, self.key_id, self.data_key_id = "execution", "mock-exec-key", "mock-data-key"
+        self.api_keys = [{"api_key_id": "mock-exec-key", "scopes": ["read", "write::trade"]},
+                         {"api_key_id": "mock-data-key", "scopes": ["read"]}]
+        self.api_keys_fault: Exception | None = None     # raised by list_api_keys, to simulate a failed read
+        self.api_key_reads = 0
 
     # ---- setup helpers ---------------------------------------------------------
     def add_market(self, ticker, *, category="Synthetic", series=None, title="synthetic test market",
@@ -238,6 +245,12 @@ class MockExchange:
         page = rows[start:start + self.page_size]
         nxt = str(start + self.page_size) if start + self.page_size < len(rows) else None
         return page, nxt
+
+    def list_api_keys(self) -> dict:
+        self.api_key_reads += 1
+        if self.api_keys_fault is not None:
+            raise self.api_keys_fault
+        return {"api_keys": [dict(k) for k in self.api_keys]}
 
     def get_position(self, ticker) -> Decimal:
         """Net position: positive = YES contracts, negative = NO contracts."""

@@ -1,0 +1,441 @@
+"""The two keys (`keyscope.py`): the read-only DATA key and the EXECUTION key, which holds exactly read and
+write::trade. Every test here is offline: the in-process mock exchange, or the real client on a fake transport. No key
+is provisioned, no credential is real (the key files are made here and thrown away), and no request leaves the test."""
+import json
+import os
+from decimal import Decimal as D
+
+import pytest
+
+from kalshi_trading import cli, keyscope, kalshi_client as kc, ledger as L
+from kalshi_trading.engine import PermitError
+from kalshi_trading.exchange import ExchangeError, MockExchange, RateLimited
+from kalshi_trading.fees import FeeBook, FeeSchedule
+from kalshi_trading.modes import prodcheck, prodread
+
+from conftest import Clock
+
+PC = "KXHIGHNY-TEST-1"
+EXEC = ["read", "write::trade"]
+KEY_VARS = ("KALSHI_PROD_KEY_ID", "KALSHI_PROD_PRIVATE_KEY_FILE", "KALSHI_PROD_PRIVATE_KEY_PEM",
+            "KALSHI_PROD_EXEC_KEY_ID", "KALSHI_PROD_EXEC_PRIVATE_KEY_FILE")
+
+
+def rig(path, env="prod"):
+    path.mkdir(parents=True, exist_ok=True)
+    clock = Clock()
+    ex = MockExchange(clock=clock)                    # by default: the execution key of an account that also holds a data key
+    ex.env = env
+    ex.add_market(PC, category="Climate and Weather", title="Highest temperature in NYC today?")
+    ex.set_book(PC, yes_asks=[(D("0.10"), D("5"))])
+    led = L.Ledger(str(path / "prodcheck.db"), writer=True, clock=clock)
+    book = FeeBook([FeeSchedule("KXHIGHNY", D("0.07"), "t", "n/a", verified=True)], membership_confirmed=True)
+    return ex, led, book, clock
+
+
+def stage_a(ex, led, book):
+    return prodread.read_check(ex, led, book, account="acct", ticker=PC, sleep=lambda s: None)
+
+
+def detail(r, name="key_scopes"):
+    return next(c for c in r["checks"] if c["check"] == name)["detail"]
+
+
+def preview(ex, led, book, count="1"):
+    return prodcheck.preview(ex, led, book, ticker=PC, side="yes", count=count, limit="0.15", account="acct")
+
+
+def execute(ex, led, book, p, tmp_path):
+    return prodcheck.execute(ex, led, book, run_id=p["run_id"], approval=p["approval_phrase"], account="acct",
+                             stop_file=str(tmp_path / "STOP"))
+
+
+def as_data_key(ex):
+    ex.key_role, ex.key_id, ex.data_key_id = "data", "mock-data-key", None
+
+
+# ------------------------------------------------------------------------------------------------ the scope rule itself
+@pytest.mark.parametrize("scopes", [["read", "write::trade"], ["write::trade", "read"]])
+def test_the_execution_key_holds_exactly_read_and_trade(scopes):
+    keyscope.check(keyscope.EXECUTION, scopes)
+
+
+@pytest.mark.parametrize("scopes, why", [
+    (["read"], r"missing \['write::trade'\]"),                                          # omitted: it could not trade
+    (["write::trade"], r"missing \['read'\]"),                                          # omitted: it could not reconcile
+    ([], "no scopes at all"),
+    (["read", "write"], r"missing \['write::trade'\]; not allowed \['write'\]"),        # full access, what a key made without scopes gets
+    (["read", "write::trade", "write"], r"not allowed \['write'\]"),                    # broader than asked for
+    (["read", "write::trade", "write::transfer"], r"not allowed \['write::transfer'\]"),  # any other write scope (made-up name)
+    (["read", "write::trade", "admin"], r"not allowed \['admin'\]"),                    # unknown
+    (["read", "write::trade", "read::portfolio"], r"not allowed \['read::portfolio'\]"),
+    (["READ", "write::trade"], r"missing \['read'\]; not allowed \['READ'\]"),          # no case folding, no guessing
+])
+def test_an_execution_key_with_any_other_set_of_scopes_is_refused(scopes, why):
+    with pytest.raises(keyscope.KeyScopeError, match=why):
+        keyscope.check(keyscope.EXECUTION, scopes)
+
+
+def test_the_data_key_holds_read_scopes_only():
+    keyscope.check(keyscope.DATA, ["read"])
+    keyscope.check(keyscope.DATA, ["read", "read::portfolio_balance", "read::block_trade_accept"])   # documented children of read
+    with pytest.raises(keyscope.KeyScopeError, match="the read scope itself"):
+        keyscope.check(keyscope.DATA, ["read::portfolio_balance"])                                  # cannot read markets
+    for bad in (["read", "write::trade"], ["read", "write"], ["write"], ["read", "read::not-in-the-docs"]):
+        with pytest.raises(keyscope.KeyScopeError, match="read scopes only"):
+            keyscope.check(keyscope.DATA, bad)
+    with pytest.raises(keyscope.KeyScopeError, match="no scopes at all"):
+        keyscope.check(keyscope.DATA, [])
+    with pytest.raises(keyscope.KeyScopeError, match="unknown key role"):
+        keyscope.check("admin", ["read"])
+
+
+@pytest.mark.parametrize("listing, why", [
+    (None, "could not be read"), ([], "could not be read"), ({}, "could not be read"), ({"api_keys": {}}, "could not be read"),
+    ({"api_keys": []}, "not in the account's key list"),
+    ({"api_keys": [{"api_key_id": "other", "scopes": EXEC}]}, "not in the account's key list"),
+    ({"api_keys": [{"api_key_id": "k", "scopes": EXEC}, {"api_key_id": "k", "scopes": EXEC}]}, "more than once"),
+    ({"api_keys": [{"api_key_id": "k"}]}, "no readable scope list"),                    # the field is omitted
+    ({"api_keys": [{"api_key_id": "k", "scopes": None}]}, "no readable scope list"),
+    ({"api_keys": [{"api_key_id": "k", "scopes": []}]}, "no readable scope list"),
+    ({"api_keys": [{"api_key_id": "k", "scopes": "read write::trade"}]}, "no readable scope list"),
+    ({"api_keys": [{"api_key_id": "k", "scopes": ["read", 7]}]}, "no readable scope list"),
+])
+def test_a_key_list_that_does_not_plainly_show_the_key_and_its_scopes_is_refused(listing, why):
+    with pytest.raises(keyscope.KeyScopeError, match=why):
+        keyscope.scopes_in_listing(listing, "k")
+
+
+def test_verify_records_fingerprints_and_scopes_and_never_a_key_id():
+    ex = MockExchange()
+    rec = keyscope.verify(ex, keyscope.EXECUTION, also_listed=[ex.data_key_id])
+    assert rec == dict(key_role="execution", key_fingerprint=keyscope.fingerprint("mock-exec-key"), key_scopes=EXEC,
+                       key_subaccount_lock=None, same_account_as=[keyscope.fingerprint("mock-data-key")])
+    assert "mock-exec-key" not in json.dumps(rec) and "mock-data-key" not in json.dumps(rec) and ex.api_key_reads == 1
+
+
+def test_verify_refuses_the_wrong_key_for_the_role_and_two_keys_from_two_accounts():
+    ex = MockExchange()
+    with pytest.raises(keyscope.KeyScopeError, match="holds the execution key; the data key is needed"):
+        keyscope.verify(ex, keyscope.DATA)
+    ex.key_role = "data"
+    with pytest.raises(keyscope.KeyScopeError, match="holds the data key; the execution key is needed"):
+        keyscope.verify(ex, keyscope.EXECUTION)
+    assert ex.api_key_reads == 0                                                    # refused before anything was read
+    ex.key_role = "execution"
+    ex.api_keys = [k for k in ex.api_keys if k["api_key_id"] != "mock-data-key"]    # the data key was made on another login
+    with pytest.raises(keyscope.KeyScopeError, match="different Kalshi accounts"):
+        keyscope.verify(ex, keyscope.EXECUTION, also_listed=["mock-data-key"])
+    with pytest.raises(keyscope.KeyScopeError, match="the same key"):
+        keyscope.verify(ex, keyscope.EXECUTION, also_listed=["mock-exec-key"])
+    ex.key_id = ""
+    with pytest.raises(keyscope.KeyScopeError, match="own key id"):
+        keyscope.verify(ex, keyscope.EXECUTION)
+    with pytest.raises(keyscope.KeyScopeError, match="unknown key role"):
+        keyscope.verify(ex, "admin")
+
+
+@pytest.mark.parametrize("lock, configured, ok", [(None, 0, True), (0, 0, True), (3, 3, True), (3, 0, False), (0, 2, False),
+                                                  ("0", 0, False), (True, 1, False), (-1, 0, False), (0.0, 0, False)])
+def test_a_key_locked_to_another_subaccount_is_refused(lock, configured, ok):
+    ex = MockExchange()
+    ex.subaccount = configured
+    ex.api_keys[0]["subaccount"] = lock
+    if ok:
+        assert keyscope.verify(ex, keyscope.EXECUTION, also_listed=["mock-data-key"])["key_subaccount_lock"] == lock
+    else:
+        with pytest.raises(keyscope.KeyScopeError, match="subaccount"):
+            keyscope.verify(ex, keyscope.EXECUTION, also_listed=["mock-data-key"])
+
+
+@pytest.mark.parametrize("fault", [ExchangeError("read /api_keys returned HTTP 500"), RateLimited("rate limited on read"),
+                                   OSError("connection reset"), TimeoutError(), ValueError("Expecting value")])
+def test_a_key_list_that_cannot_be_read_refuses_after_one_attempt(fault):
+    ex = MockExchange()
+    ex.api_keys_fault = fault
+    with pytest.raises(keyscope.KeyScopeError, match="permissions unproven, nothing is sent"):
+        keyscope.verify(ex, keyscope.EXECUTION, also_listed=["mock-data-key"])
+    assert ex.api_key_reads == 1                                                    # never retried
+
+
+# ------------------------------------------------------------------------------------------------ the real client
+def real(transport):
+    return kc.KalshiClient("prod", "acct", "kid", lambda m: "sig", transport=transport, clock=lambda: 1.0,
+                           key_role="execution", data_key_id="data-kid")
+
+
+@pytest.mark.parametrize("status, body", [(404, b"{}"), (500, b"oops"), (429, b""), (200, b"<html>not json</html>"),
+                                          (200, json.dumps({"api_keys": [{"api_key_id": "kid", "scopes": ["read", "write"]},
+                                                                         {"api_key_id": "data-kid", "scopes": ["read"]}]}).encode())])
+def test_the_real_client_reads_the_key_list_with_one_signed_get_and_accepts_only_the_exact_answer(status, body):
+    calls = []
+
+    def tr(method, host, path, headers, raw):
+        calls.append((method, host, path, raw, "KALSHI-ACCESS-SIGNATURE" in headers))
+        return status, body
+    with pytest.raises(keyscope.KeyScopeError):
+        keyscope.verify(real(tr), keyscope.EXECUTION, also_listed=["data-kid"])
+    assert calls == [("GET", "external-api.kalshi.com", "/trade-api/v2/api_keys", None, True)]
+
+
+def test_no_client_can_create_change_or_delete_a_key():
+    """The engine's client allows GETs and one POST, the order. Key administration is not in it, on either key."""
+    for role in keyscope.ROLES:
+        c = kc.KalshiClient("prod", "acct", "kid", lambda m: "sig", transport=lambda *a: pytest.fail("a request was attempted"),
+                            key_role=role, data_key_id="data-kid")
+        for method, path in (("POST", "/trade-api/v2/api_keys"), ("POST", "/trade-api/v2/api_keys/generate"),
+                             ("DELETE", "/trade-api/v2/api_keys/kid"), ("PUT", "/trade-api/v2/api_keys/kid")):
+            with pytest.raises(PermitError):
+                c._call(method, path, body={"name": "x", "scopes": ["write"]})
+
+
+def test_the_data_key_client_never_writes_whatever_is_on_record():
+    c = kc.KalshiClient("prod", "acct", "kid", lambda m: "sig", transport=lambda *a: pytest.fail("a request was attempted"))
+    assert c.key_role == "data"
+    good = dict(env="prod", account="acct", ts=1000, passed=True, key_role="execution", key_scopes=EXEC,
+                key_fingerprint=keyscope.fingerprint("kid"))
+    with pytest.raises(PermitError, match="data key"):
+        c.open_write_gate(good)
+    with pytest.raises(PermitError, match="data key"):
+        c.create_order(None)
+    with pytest.raises(PermitError, match="unknown key role"):
+        kc.KalshiClient("prod", "acct", "kid", lambda m: "sig", key_role="admin")
+
+
+# ------------------------------------------------------------------------------------------------ credentials
+@pytest.fixture
+def no_keys(monkeypatch):
+    for v in KEY_VARS:
+        monkeypatch.delenv(v, raising=False)
+    return monkeypatch
+
+
+def keyfile(tmp_path, name, mode=0o600):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+    p = tmp_path / name
+    p.write_bytes(ed25519.Ed25519PrivateKey.generate().private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    os.chmod(p, mode)
+    return str(p)
+
+
+def test_the_execution_key_comes_only_from_its_own_file_and_is_never_the_data_key(tmp_path, no_keys):
+    mp = no_keys
+    with pytest.raises(PermitError, match="no execution key is installed"):
+        kc.Credentials.from_environment("prod", role="execution")
+    mp.setenv("KALSHI_PROD_EXEC_KEY_ID", "exec-kid")
+    mp.setenv("KALSHI_PROD_PRIVATE_KEY_PEM", "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----")
+    with pytest.raises(PermitError, match="no execution key is installed"):           # key text in a variable is never the execution key
+        kc.Credentials.from_environment("prod", role="execution")
+    with pytest.raises(PermitError, match="production only"):
+        kc.Credentials.from_environment("demo", role="execution")
+    mp.setenv("KALSHI_PROD_EXEC_PRIVATE_KEY_FILE", keyfile(tmp_path, "loose.key", 0o644))
+    with pytest.raises(PermitError, match="chmod 600"):
+        kc.Credentials.from_environment("prod", role="execution")
+    exec_file, data_file = keyfile(tmp_path, "exec.key"), keyfile(tmp_path, "data.key")
+    mp.setenv("KALSHI_PROD_EXEC_PRIVATE_KEY_FILE", exec_file)
+    mp.setenv("KALSHI_PROD_KEY_ID", "exec-kid")                                         # one id under both names
+    with pytest.raises(PermitError, match="the data key's id"):
+        kc.Credentials.from_environment("prod", role="execution")
+    mp.setenv("KALSHI_PROD_KEY_ID", "data-kid")
+    mp.setenv("KALSHI_PROD_PRIVATE_KEY_FILE", exec_file)                                # one file under both names
+    with pytest.raises(PermitError, match="the data key's file"):
+        kc.Credentials.from_environment("prod", role="execution")
+    mp.setenv("KALSHI_PROD_PRIVATE_KEY_FILE", data_file)
+    mp.delenv("KALSHI_PROD_PRIVATE_KEY_PEM")
+    c = kc.connect("prod", role="execution")
+    assert (c.key_role, c.key_id, c.data_key_id) == ("execution", "exec-kid", "data-kid")
+    assert c.account == f"prod-key-{keyscope.fingerprint('exec-kid')}-sub0"           # its own binding: a different key, a different account string
+    d = kc.connect("prod")
+    assert (d.key_role, d.key_id, d.data_key_id) == ("data", "data-kid", None) and d.account != c.account
+    with pytest.raises(PermitError, match="unknown key role"):
+        kc.Credentials.from_environment("prod", role="admin")
+
+
+# ------------------------------------------------------------------------------------------------ Stage A, per key
+def test_each_key_has_its_own_stage_a_and_the_data_keys_opens_no_write(tmp_path):
+    ex, led, book, _ = rig(tmp_path)
+    as_data_key(ex)
+    r = stage_a(ex, led, book)
+    assert r["passed"] and r["key_role"] == "data" and r["key_scopes"] == ["read"] and r["same_account_as"] == []
+    assert prodread.latest(led, "data")["passed"] and prodread.latest(led, "execution") is None
+    with pytest.raises(prodread.StageARequired, match="of the execution key has not passed"):
+        prodread.require_stage_a(led, env="prod", account="acct")
+    with pytest.raises(prodcheck.CheckRefused, match="execution key only"):
+        preview(ex, led, book)                                                      # a client holding the data key
+    ex.key_role, ex.key_id, ex.data_key_id = "execution", "mock-exec-key", "mock-data-key"
+    with pytest.raises(prodcheck.CheckRefused, match="of the execution key has not passed"):
+        preview(ex, led, book)                                                      # the execution key, never checked yet
+    r = stage_a(ex, led, book)
+    assert r["passed"] and r["key_scopes"] == EXEC and r["same_account_as"] == [keyscope.fingerprint("mock-data-key")]
+    p = preview(ex, led, book)
+    assert p["key_fingerprint"] == keyscope.fingerprint("mock-exec-key") and p["key_scopes"] == EXEC and p["subaccount"] == 0
+    assert ex.create_calls == 0 and "mock-exec-key" not in json.dumps(p)
+
+
+@pytest.mark.parametrize("scopes", [["read", "write"], ["read", "write::trade"], ["write"]])
+def test_a_data_key_that_can_write_fails_its_stage_a(tmp_path, scopes):
+    ex, led, book, _ = rig(tmp_path)
+    as_data_key(ex)
+    ex.api_keys[1]["scopes"] = scopes
+    r = stage_a(ex, led, book)
+    assert not r["passed"] and "read scopes only" in detail(r)
+
+
+@pytest.mark.parametrize("change, why", [
+    (lambda ex: ex.api_keys[0].update(scopes=["read"]), r"missing \['write::trade'\]"),
+    (lambda ex: ex.api_keys[0].pop("scopes"), "no readable scope list"),
+    (lambda ex: ex.api_keys[0].update(scopes=["read", "write"]), r"not allowed \['write'\]"),
+    (lambda ex: ex.api_keys[0].update(scopes=["read", "write::trade", "write"]), r"not allowed \['write'\]"),
+    (lambda ex: ex.api_keys[0].update(scopes=["read", "write::trade", "write::new_thing"]), "not allowed"),
+    (lambda ex: ex.api_keys.pop(1), "different Kalshi accounts"),
+    (lambda ex: setattr(ex, "data_key_id", None), "not configured"),
+    (lambda ex: setattr(ex, "api_keys_fault", ExchangeError("read /api_keys returned HTTP 503")), "permissions unproven"),
+])
+def test_stage_a_and_stage_b_refuse_an_execution_key_that_is_not_exactly_right(tmp_path, change, why):
+    ex, led, book, _ = rig(tmp_path)
+    change(ex)
+    r = stage_a(ex, led, book)
+    assert not r["passed"]
+    import re
+    assert re.search(why, detail(r)), detail(r)
+    with pytest.raises(prodcheck.CheckRefused, match=why):
+        preview(ex, led, book)
+    assert ex.create_calls == 0 and led.intents() == []
+
+
+# ------------------------------------------------------------------------------------------------ Stage B
+def test_the_record_the_server_holds_from_before_key_roles_opens_no_write(tmp_path):
+    """The server's Stage A passed on the read-only key before keys had roles. That record stays, and counts for
+    nothing that writes."""
+    ex, led, book, clock = rig(tmp_path)
+    old = dict(env="prod", account="acct", ts=clock.t, passed=True, ticker=PC)
+    led.set_meta(prodread.META_KEY, json.dumps(old))
+    with pytest.raises(prodcheck.CheckRefused, match="of the execution key has not passed"):
+        preview(ex, led, book)
+    led.set_meta(prodread.META_KEY + ":execution", json.dumps(old))                    # even filed under the role's name
+    with pytest.raises(prodcheck.CheckRefused, match="does not say which key"):
+        preview(ex, led, book)
+    assert ex.create_calls == 0
+
+
+def test_a_stale_stage_a_refuses_at_the_preview_and_again_at_the_order(tmp_path):
+    ex, led, book, clock = rig(tmp_path)
+    stage_a(ex, led, book)
+    clock.t += prodread.MAX_AGE_MS + 1
+    with pytest.raises(prodcheck.CheckRefused, match="older than 24 hours"):
+        preview(ex, led, book)
+    stage_a(ex, led, book)
+    clock.t += prodread.MAX_AGE_MS - 60_000                     # 23 h 59 min: the preview is still allowed
+    p = preview(ex, led, book)
+    clock.t += 120_000                                          # two minutes on, inside the preview's five: the check is now 24 h 1 min old
+    with pytest.raises(prodcheck.CheckRefused, match="older than 24 hours"):
+        execute(ex, led, book, p, tmp_path)
+    assert ex.create_calls == 0 and led.intents() == []
+
+
+def test_a_stage_a_of_another_execution_key_does_not_count(tmp_path):
+    ex, led, book, _ = rig(tmp_path)
+    stage_a(ex, led, book)
+    ex.key_id = "mock-exec-key-2"                               # a second key with the same two scopes, on the same account
+    ex.api_keys.append({"api_key_id": "mock-exec-key-2", "scopes": EXEC})
+    with pytest.raises(prodcheck.CheckRefused, match="checked another execution key"):
+        preview(ex, led, book)
+    assert ex.create_calls == 0
+
+
+@pytest.mark.parametrize("name, change, why", [
+    ("broadened", lambda ex: ex.api_keys[0].update(scopes=["read", "write"]), "execution key refused"),
+    ("narrowed", lambda ex: ex.api_keys[0].update(scopes=["read"]), "execution key refused"),
+    ("unknown", lambda ex: ex.api_keys[0].update(scopes=["read", "write::trade", "write::new_thing"]), "execution key refused"),
+    ("list-fails", lambda ex: setattr(ex, "api_keys_fault", OSError("connection reset")), "permissions unproven"),
+    ("data-key-gone", lambda ex: ex.api_keys.pop(1), "different Kalshi accounts"),
+    ("rotated", lambda ex: (setattr(ex, "key_id", "mock-exec-key-2"), ex.api_keys.append({"api_key_id": "mock-exec-key-2", "scopes": EXEC})),
+     "differ from the preview"),
+    ("subaccount", lambda ex: setattr(ex, "subaccount", 3), "locked to subaccount 0, and this configuration uses subaccount 3"),
+    ("subaccount-unlocked", lambda ex: (ex.api_keys[0].update(subaccount=None), setattr(ex, "subaccount", 3)), "differ from the preview"),
+    ("lock-removed", lambda ex: ex.api_keys[0].update(subaccount=None), "differ from the preview"),
+])
+def test_the_key_is_read_again_just_before_the_one_order_and_any_change_refuses(tmp_path, name, change, why):
+    ex, led, book, _ = rig(tmp_path)
+    ex.api_keys[0]["subaccount"] = 0                            # locked to the configured subaccount
+    stage_a(ex, led, book)
+    p = preview(ex, led, book)
+    change(ex)
+    reads = ex.api_key_reads
+    with pytest.raises(prodcheck.CheckRefused, match=why):
+        execute(ex, led, book, p, tmp_path)
+    assert ex.create_calls == 0 and led.intents() == [] and ex.api_key_reads == reads + 1     # read once, not retried
+
+
+def test_an_uncertain_outcome_on_the_execution_key_is_never_resent_and_its_budget_stays_spent(tmp_path):
+    ex, led, book, _ = rig(tmp_path)
+    stage_a(ex, led, book)
+    p = preview(ex, led, book, count="2")
+    ex.inject.append("lost_ack")                                # the order filled; its answer never arrived
+    r = execute(ex, led, book, p, tmp_path)
+    assert ex.create_calls == 1 and r["status"] == L.UNKNOWN and r["submitted"] is False and r["fill_confirmed"] is False
+    assert "never resend" in r["note"] and led.halted() and len(led.unresolved()) == 1
+    held = led.charged(prodcheck.SCOPE)
+    assert held > 0 and held <= prodcheck.HARD_CEILING           # the reservation stays charged until the owner resolves it
+    with pytest.raises(prodcheck.CheckRefused):
+        execute(ex, led, book, p, tmp_path)                      # the single-use approval was spent with the attempt
+    with pytest.raises(prodcheck.CheckRefused, match="already contains an order"):
+        preview(ex, led, book)                                   # and this ledger never holds a second check
+    assert ex.create_calls == 1 and led.charged(prodcheck.SCOPE) == held
+
+
+def test_stop_refuses_the_one_order_and_nothing_rearms(tmp_path):
+    ex, led, book, _ = rig(tmp_path)
+    stage_a(ex, led, book)
+    p = preview(ex, led, book)
+    (tmp_path / "STOP").write_text("owner\n")
+    r = execute(ex, led, book, p, tmp_path)
+    assert ex.create_calls == 0 and not r["submitted"]
+    with pytest.raises(prodcheck.CheckRefused):
+        execute(ex, led, book, p, tmp_path)
+    assert ex.create_calls == 0
+
+
+# ------------------------------------------------------------------------------------------------ the commands
+def test_commands_read_with_the_data_key_and_load_the_execution_key_only_for_stage_b(tmp_path, capsys, no_keys, monkeypatch):
+    cfg = tmp_path / "c.toml"
+    cfg.write_text(f'state_dir = "{tmp_path / "state"}"\nartifacts_dir = "{tmp_path / "art"}"\n'
+                   "[production]\nread_enabled = true\n[prodcheck]\nenabled = true\n")
+    seen = []
+
+    def fake_connect(env, repo_root=None, subaccount=0, role="data"):
+        seen.append((env, role))
+        raise PermitError(f"stopped here ({role})")
+    monkeypatch.setattr(kc, "connect", fake_connect)
+    base = ["--config", str(cfg)]
+    bound = L.Ledger(str(tmp_path / "bound.db"), writer=True)
+    bound.set_meta("binding", "prod|prod-key-aaaaaaaaaaaa-sub0")
+    bound.close()
+    for argv in (["prod", "read-check", "--ticker", PC],
+                 ["prod", "read-check", "--ticker", PC, "--key", "execution"],
+                 ["prodcheck", "preview", "--ticker", PC, "--side", "yes", "--count", "1", "--limit", "0.1"],
+                 ["prodcheck", "execute", "--run-id", "pc-x", "--approve", "APPROVE pc-x 0"],
+                 ["prodcheck", "status", "--order-id", "x"],
+                 ["rebind", "--db", str(tmp_path / "bound.db"), "--env", "prod", "--by", "owner", "--confirm", "REBIND", "--key", "execution"],
+                 ["resolve-unknown", "--db", str(tmp_path / "bound.db"), "--intent", "i", "--evidence", "e", "--by", "owner"]):
+        assert cli.main(base + argv) == 2
+    assert seen == [("prod", "data"), ("prod", "execution"), ("prod", "execution"), ("prod", "execution"), ("prod", "data"),
+                    ("prod", "execution"), ("prod", "data")]
+    with pytest.raises(SystemExit):
+        cli.main(base + ["prod", "read-check", "--ticker", PC, "--key", "admin"])
+
+
+def test_status_shows_each_keys_stage_a_and_the_older_record_apart(tmp_path, capsys):
+    cfg = tmp_path / "c.toml"
+    cfg.write_text(f'state_dir = "{tmp_path / "state"}"\nartifacts_dir = "{tmp_path / "art"}"\n')
+    (tmp_path / "state").mkdir()
+    led = L.Ledger(str(tmp_path / "state" / "prodcheck.db"), writer=True)
+    led.set_meta(prodread.META_KEY, json.dumps(dict(env="prod", account="prod-key-aaaaaaaaaaaa-sub0", ts=1, passed=True)))
+    led.close()
+    assert cli.main(["--config", str(cfg), "status"]) == 0
+    out = capsys.readouterr().out
+    got = json.loads(out[out.index("{"):])["stage_a_last_result"]
+    assert got["data"] is None and got["execution"] is None
+    assert got["before_key_roles"]["passed"] is True and "opens no write" in got["before_key_roles"]["note"]

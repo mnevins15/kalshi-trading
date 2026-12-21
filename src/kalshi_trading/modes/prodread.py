@@ -7,13 +7,19 @@ feeds, crypto markets or research data (same import rule as prodcheck).
 
 A passing result is recorded in the check ledger; Stage B (the one-shot real
 order) refuses to start without a recent pass for the same account.
+
+Each key is checked on its own (`keyscope.py`), and each passing check is kept under its own role:
+  data key       its scopes must be read scopes only;
+  execution key  its scopes must be exactly read and write::trade, and its account's key list must also show the
+                 data key (one Kalshi account, not two). Stage B and every other write need THIS record, of this
+                 execution key and this subaccount, made within 24 hours.
 """
 from __future__ import annotations
 
 import json
 import time
 
-from .. import guards
+from .. import guards, keyscope
 from .. import ledger as L
 from ..fees import FeeBook, FeeScheduleMissing
 from ..money import ZERO
@@ -93,6 +99,18 @@ def read_check(api, ledger: L.Ledger, fees: FeeBook, *, account: str, ticker: st
         info.update(flat=(pos == ZERO and not resting), fills_parsed=len(fills))
         return f"position={pos} resting_orders={len(resting)} fills_parsed={len(fills)}"
 
+    def key_scopes():
+        role = getattr(api, "key_role", keyscope.DATA)
+        also = [api.data_key_id] if role == keyscope.EXECUTION and getattr(api, "data_key_id", None) else []
+        if role == keyscope.EXECUTION and not also:
+            raise keyscope.KeyScopeError("the data key's id is not configured, so this key cannot be shown to be on the same account")
+        rec = keyscope.verify(api, role, also_listed=also)
+        info.update(rec)
+        lock = rec["key_subaccount_lock"]
+        return (f"{role} key {rec['key_fingerprint']}: the exchange reports scopes {rec['key_scopes']}, "
+                + (f"locked to subaccount {lock}" if lock is not None else "not locked to one subaccount")
+                + (f"; the account also lists data key {rec['same_account_as'][0]}" if also else ""))
+
     def latency():
         ping = getattr(api, "ping_market", None) or api.get_market
         ms = []
@@ -106,30 +124,41 @@ def read_check(api, ledger: L.Ledger, fees: FeeBook, *, account: str, ticker: st
         info["latency_ms"] = dict(min=ms[0], median=ms[len(ms) // 2], max=ms[-1], samples=len(ms))
         return f"GET round-trip ms min/median/max = {ms[0]}/{ms[len(ms) // 2]}/{ms[-1]} over {len(ms)} requests"
 
-    for name, fn in (("balance", balance), ("identity", identity), ("limits", limits), ("market_metadata", market),
-                     ("fee_rule", fee_rule), ("account_state", account_state), ("latency", latency)):
+    for name, fn in (("key_scopes", key_scopes), ("balance", balance), ("identity", identity), ("limits", limits),
+                     ("market_metadata", market), ("fee_rule", fee_rule), ("account_state", account_state), ("latency", latency)):
         check(name, fn)
-    required = {"balance", "identity", "market_metadata", "account_state", "latency"}
+    required = {"key_scopes", "balance", "identity", "market_metadata", "account_state", "latency"}
     passed = all(c["ok"] for c in checks if c["check"] in required)
+    role = getattr(api, "key_role", keyscope.DATA)
     record = dict(env=api.env, account=account, ts=ledger.now(), passed=passed, ticker=ticker,
                   checks=[dict(check=c["check"], ok=c["ok"]) for c in checks], latency_ms=info.get("latency_ms"),
-                  writes_attempted=0)
-    ledger.set_meta(META_KEY, json.dumps(record))           # the balance itself is not stored
+                  writes_attempted=0, key_role=role, key_fingerprint=info.get("key_fingerprint"),
+                  key_scopes=info.get("key_scopes"), key_subaccount_lock=info.get("key_subaccount_lock"),
+                  same_account_as=info.get("same_account_as"))
+    ledger.set_meta(META_KEY, json.dumps(record))           # the latest of either key, for `kt status`; no balance
+    ledger.set_meta(f"{META_KEY}:{role}", json.dumps(record))
     with ledger.tx():
         ledger.journal("stage_a", record)
     return dict(record, checks=checks, info=info,
                 note="clock: authentication succeeded, so this machine is within Kalshi's 30-second signature window")
 
 
-def latest(ledger: L.Ledger) -> dict | None:
-    raw = ledger.get_meta(META_KEY)
+def latest(ledger: L.Ledger, role: str | None = None) -> dict | None:
+    """The latest Stage A of either key, or of the key of `role`. A record written before keys had roles has none:
+    it is never a check of the execution key."""
+    raw = ledger.get_meta(META_KEY if role is None else f"{META_KEY}:{role}")
     return json.loads(raw) if raw else None
 
 
-def require_stage_a(ledger: L.Ledger, *, env: str, account: str) -> dict:
-    rec = latest(ledger)
+def require_stage_a(ledger: L.Ledger, *, env: str, account: str, role: str = keyscope.EXECUTION) -> dict:
+    """A passing Stage A of the key of `role`, for this environment and account (key and subaccount), within 24 hours.
+    Writes always ask for the execution key's."""
+    rec = latest(ledger, role)
     if not rec or not rec.get("passed") or rec.get("env") != env or rec.get("account") != account:
-        raise StageARequired("Stage A (read-only production check) has not passed for this environment and account")
+        raise StageARequired(f"Stage A (read-only production check) of the {role} key has not passed for this environment, "
+                             f"key and subaccount: run `kt prod read-check --key {role} --ticker <market>`")
+    if rec.get("key_role") != role:
+        raise StageARequired(f"the Stage A on record does not say which key it checked; run it again with --key {role}")
     if not (0 <= ledger.now() - rec["ts"] <= MAX_AGE_MS):
         raise StageARequired("Stage A result is older than 24 hours; run the read-only check again")
     return rec

@@ -16,6 +16,12 @@ Schema verification before any write (there is no demo prerequisite):
      this exact account's live responses parse with these parsers.
 The first production order (Stage B, <= $5) is itself the first live test
 of the request body; nothing here claims otherwise.
+
+Two keys (`keyscope.py`). A client holds one of them and knows which: the DATA key (read scopes only; every read,
+market data, Stage A of the data key) or the EXECUTION key (exactly read and write::trade; Stage B's one order).
+Only an execution-key client can write, and only once a Stage A of that same key and subaccount, whose scope check
+passed, has opened its gate. The execution key is read from its own two variables and only from a file: never from
+key text in the environment.
 """
 from __future__ import annotations
 
@@ -30,7 +36,7 @@ import urllib.parse
 from datetime import datetime
 from decimal import Decimal
 
-from . import CODE_ROOT, guards
+from . import CODE_ROOT, guards, keyscope
 from .engine import PermitError, WritePermit
 from .exchange import (AmbiguousSubmit, ExchangeError, Fill, MarketInfo, OfflineError, OrderAck, OrderRequest, OrderState,
                        RateLimited, Rejected)
@@ -72,12 +78,16 @@ class Credentials:
 
     ENV_VARS = {"demo": ("KALSHI_DEMO_KEY_ID", "KALSHI_DEMO_PRIVATE_KEY_FILE"),
                 "prod": ("KALSHI_PROD_KEY_ID", "KALSHI_PROD_PRIVATE_KEY_FILE")}
-    # Alternative for hosts with no private filesystem (e.g. a cloud session): the PEM text in a variable.
+    # Alternative for hosts with no private filesystem (e.g. a cloud session): the PEM text in a variable. DATA KEY ONLY.
     PEM_VARS = {"demo": "KALSHI_DEMO_PRIVATE_KEY_PEM", "prod": "KALSHI_PROD_PRIVATE_KEY_PEM"}
+    # The execution key (read + write::trade), production only, from a file only (deploy/bin/kt-exec-key installs it).
+    EXEC_VARS = ("KALSHI_PROD_EXEC_KEY_ID", "KALSHI_PROD_EXEC_PRIVATE_KEY_FILE")
 
-    def __init__(self, env: str, key_id: str, key_file: str | None, subaccount: int = 0, pem: bytes | None = None):
+    def __init__(self, env: str, key_id: str, key_file: str | None, subaccount: int = 0, pem: bytes | None = None,
+                 role: str = keyscope.DATA):
         self.env, self.key_id, self.key_file, self.subaccount = env, key_id, key_file, int(subaccount)
         self._pem = pem
+        self.role = role
 
     @staticmethod
     def normalize_pem(text: str) -> bytes:
@@ -90,19 +100,45 @@ class Credentials:
         return f"-----BEGIN {m.group(1)}-----\n{lines}\n-----END {m.group(1)}-----\n".encode()
 
     @classmethod
-    def from_environment(cls, env: str, repo_root: str | None = None, subaccount: int = 0) -> "Credentials":
+    def from_environment(cls, env: str, repo_root: str | None = None, subaccount: int = 0,
+                         role: str = keyscope.DATA) -> "Credentials":
+        if role == keyscope.EXECUTION:
+            return cls._execution(env, repo_root, subaccount)
+        if role != keyscope.DATA:
+            raise PermitError(f"unknown key role {role!r}")
         kid_var, file_var = cls.ENV_VARS[env]
         kid, path, pem = os.environ.get(kid_var), os.environ.get(file_var), os.environ.get(cls.PEM_VARS[env])
         if kid and pem and not path:
             return cls(env, kid, None, subaccount, cls.normalize_pem(pem))      # held in memory only, never written
         if not kid or not path:
             raise PermitError(f"{env} credentials not configured ({kid_var} plus {file_var} or {cls.PEM_VARS[env]})")
+        return cls(env, kid, cls._private_file(path, repo_root), subaccount)
+
+    @staticmethod
+    def _private_file(path: str, repo_root: str | None) -> str:
         real, root = os.path.realpath(path), os.path.realpath(repo_root or CODE_ROOT)
         if real == root or real.startswith(root + os.sep):
             raise PermitError("private key file must live outside the repository")
         if os.stat(real).st_mode & 0o077:
             raise PermitError("private key file must not be readable by group/others (chmod 600)")
-        return cls(env, kid, real, subaccount)
+        return real
+
+    @classmethod
+    def _execution(cls, env: str, repo_root: str | None, subaccount: int) -> "Credentials":
+        """The execution key: production only, a file only, and never the data key under another name."""
+        if env != "prod":
+            raise PermitError("the execution key exists for production only")
+        kid_var, file_var = cls.EXEC_VARS
+        kid, path = os.environ.get(kid_var), os.environ.get(file_var)
+        if not kid or not path:
+            raise PermitError(f"no execution key is installed ({kid_var} and {file_var}; sudo kt-exec-key, docs/EXECUTION_KEY.md)")
+        real = cls._private_file(path, repo_root)
+        data_kid, data_path = os.environ.get(cls.ENV_VARS["prod"][0]), os.environ.get(cls.ENV_VARS["prod"][1])
+        if data_kid and data_kid == kid:
+            raise PermitError("the execution key id is the data key's id: the two roles need two different keys")
+        if data_path and os.path.exists(data_path) and os.path.realpath(data_path) == real:
+            raise PermitError("the execution key file is the data key's file: the two roles need two different keys")
+        return cls(env, kid, real, subaccount, role=keyscope.EXECUTION)
 
     @property
     def account(self) -> str:
@@ -181,10 +217,14 @@ def _first(d: dict, *names):
 
 class KalshiClient:
     def __init__(self, env: str, account: str, key_id: str, sign, *, transport=https_transport, clock=time.time,
-                 subaccount: int = 0):
+                 subaccount: int = 0, key_role: str = keyscope.DATA, data_key_id: str | None = None):
         if env not in HOSTS:
             raise PermitError(f"unknown environment {env!r}")
+        if key_role not in keyscope.ROLES:
+            raise PermitError(f"unknown key role {key_role!r}")
         self.env, self.account, self._key_id, self._sign = env, account, key_id, sign
+        self.key_role = key_role                    # which of the two keys this client holds (keyscope.py)
+        self.data_key_id = data_key_id              # execution clients: the data key that must share their account
         self.host = HOSTS[env]
         self._transport, self._clock = transport, clock
         self._permit: WritePermit | None = None
@@ -192,12 +232,24 @@ class KalshiClient:
         self.requests_made = 0
         self._write_gate: dict | None = None        # a passing Stage A record; None = writes refused
 
+    @property
+    def key_id(self) -> str:
+        """Not a secret (it names the key; the private key signs), but only its fingerprint is ever recorded."""
+        return self._key_id
+
     def open_write_gate(self, stage_a: dict | None, now_ms: int | None = None):
-        """Allow writes only on a recent, passing read-only verification of this same environment and account."""
+        """Allow writes only on a recent, passing read-only verification of this same environment, account and
+        EXECUTION key, whose exchange-reported scopes were exactly read and write::trade."""
         now_ms = int(self._clock() * 1000) if now_ms is None else now_ms
+        if self.key_role != keyscope.EXECUTION:
+            raise PermitError("this client holds the data key, which never writes; orders need the execution key")
         if (not stage_a or not stage_a.get("passed") or stage_a.get("env") != self.env
                 or stage_a.get("account") != self.account):
             raise PermitError("no passing Stage A read-only verification for this environment and account")
+        if (stage_a.get("key_role") != keyscope.EXECUTION or sorted(stage_a.get("key_scopes") or []) != sorted(keyscope.EXECUTION_SCOPES)
+                or stage_a.get("key_fingerprint") != keyscope.fingerprint(self._key_id)):
+            raise PermitError("the Stage A on record is not a passing check of THIS execution key's scopes; run "
+                              "`kt prod read-check --key execution` again")
         if not (0 <= now_ms - stage_a.get("ts", 0) <= STAGE_A_MAX_AGE_MS):
             raise PermitError("Stage A read-only verification is older than 24 hours; run it again")
         self._write_gate = dict(stage_a)
@@ -313,6 +365,8 @@ class KalshiClient:
 
     # ---- the single write ------------------------------------------------------
     def create_order(self, req: OrderRequest) -> OrderAck:
+        if self.key_role != keyscope.EXECUTION:
+            raise PermitError("this client holds the data key, which never writes")
         if self._permit is None:
             raise PermitError("no write permit bound to this client")
         self._permit.check(self.env, self.account, req.ticker, count_use=False)
@@ -367,6 +421,19 @@ class KalshiClient:
     def get_limits(self) -> dict:
         d = self._get("/account/limits")
         return {k: d.get(k) for k in ("usage_tier", "read", "write")}
+
+    def list_api_keys(self) -> dict:
+        """`GET /api_keys`: the account's keys and the scopes the exchange reports for each (`keyscope.verify`). A read.
+        Unlike other reads, a 404 is not an empty answer here: the list must exist for any key to be trusted."""
+        try:
+            status, data = self._call("GET", API_PREFIX + "/api_keys")
+        except (OSError, http.client.HTTPException) as e:
+            raise ExchangeError(f"read failed: {type(e).__name__}") from e
+        if status == 429:
+            raise RateLimited("rate limited on read")
+        if status != 200:
+            raise ExchangeError(f"read /api_keys returned HTTP {status}")
+        return json.loads(data)
 
     def _orders(self, ticker: str, status: str | None = None) -> list[OrderState]:
         out, cursor = [], None
@@ -437,6 +504,10 @@ class KalshiClient:
         return None
 
 
-def connect(env: str, repo_root: str | None = None, subaccount: int = 0) -> KalshiClient:
-    creds = Credentials.from_environment(env, repo_root, subaccount)
-    return KalshiClient(env, creds.account, creds.key_id, creds.signer(), subaccount=creds.subaccount)
+def connect(env: str, repo_root: str | None = None, subaccount: int = 0, role: str = keyscope.DATA) -> KalshiClient:
+    """A client holding one key. `role` "execution" loads the execution key, and remembers the data key's id (not a
+    secret) so that `keyscope.verify` can require both keys to be on one account."""
+    creds = Credentials.from_environment(env, repo_root, subaccount, role=role)
+    data_kid = os.environ.get(Credentials.ENV_VARS["prod"][0]) if role == keyscope.EXECUTION else None
+    return KalshiClient(env, creds.account, creds.key_id, creds.signer(), subaccount=creds.subaccount, key_role=creds.role,
+                        data_key_id=data_kid)

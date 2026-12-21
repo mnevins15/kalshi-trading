@@ -6,8 +6,8 @@
 #     sudo bash /opt/kalshi-trading/deploy/bootstrap.sh
 #
 # Run it again whenever you like: every step looks first and changes only what differs. It never touches
-# /etc/kt/kalshi.key or /etc/kt/env, never overwrites an existing /etc/kt/local.toml, never deletes a ledger and arms
-# nothing. The engine service it installs starts DISARMED, and on a first install the STOP switch is set as well.
+# /etc/kt/kalshi.key, /etc/kt/env or what is inside /etc/kt/exec (the execution key, `sudo kt-exec-key`), never
+# overwrites an existing /etc/kt/local.toml, never deletes a ledger and arms nothing. The engine service it installs starts DISARMED, and on a first install the STOP switch is set as well.
 #
 # What it does NOT do: create or pay for anything at AWS, install credentials, contact Kalshi or any market-data
 # source, enable production, or acknowledge the release of the protected window.
@@ -29,6 +29,10 @@ PYTHON_VERSION=3.13.14                   # the build the pinned uv installs (che
 PY="$PYTHONS/cpython-$PYTHON_VERSION-linux-x86_64-gnu/bin/python3.13"
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"      # the checkout this script was started from
 ROOT="${KT_BOOTSTRAP_DRYROOT:-}"                             # empty on a real server
+case "$ROOT" in "" | /*) ;; *) ROOT="$PWD/$ROOT" ;; esac      # made absolute before the next line
+cd /                    # Everything below runs from a folder every user may read. Started from a home folder (0750 on
+                        # Ubuntu), `uv` running as kt-deploy could not open ./uv.toml there and stopped: "failed to
+                        # open file `/home/ubuntu/uv.toml`: Permission denied (os error 13)"
 CHANGED=()
 FIREWALL=yes
 SSH_HARDENING=yes
@@ -112,7 +116,8 @@ packages() {
     step "system packages"
     export DEBIAN_FRONTEND=noninteractive
     patiently apt-get update -q
-    patiently apt-get install -y -q --no-install-recommends git make ca-certificates openssh-client python3-venv chrony ufw unattended-upgrades sudo
+    # python3-cryptography: the distribution's own, for root's key tool (kt-exec-key), which never runs the engine's code
+    patiently apt-get install -y -q --no-install-recommends git make ca-certificates openssh-client python3-venv python3-cryptography chrony ufw unattended-upgrades sudo
 }
 
 users() {
@@ -142,6 +147,8 @@ folders() {
     put 0600 kt-deploy:kt-deploy "$SRC/deploy/etc/github_known_hosts" /var/lib/kt-deploy/.ssh/known_hosts
     put 0600 kt-deploy:kt-deploy "$SRC/deploy/etc/ssh_config" /var/lib/kt-deploy/.ssh/config
     mkd 0750 root:kt /etc/kt                             # configuration, and later the API key
+    # The execution key's folder exists before the services start, so their InaccessiblePaths= hides it from them.
+    mkd 0750 root:kt /etc/kt/exec
     mkd 0755 kt-deploy:kt-deploy "$REPO"
     mkd 0755 kt-deploy:kt-deploy "$TOOLS"
     mkd 0755 kt-deploy:kt-deploy "$PYTHONS"
@@ -233,7 +240,7 @@ environments() {
         as kt-deploy sh -c "printf '%s\n' '$want' > '$TOOLS/.kt-stamp'"
     fi
     if [ -n "$ROOT" ] || [ ! -x "$PY" ]; then
-        as kt-deploy env UV_PYTHON_INSTALL_DIR="$PYTHONS" "$TOOLS/bin/uv" python install --no-bin "$PYTHON_VERSION"
+        as kt-deploy env UV_NO_CONFIG=1 UV_PYTHON_INSTALL_DIR="$PYTHONS" "$TOOLS/bin/uv" python install --no-bin "$PYTHON_VERSION"
     fi
     want=$(stamp "$SRC/requirements/dev.lock" "$SRC/requirements/live.lock" "$SRC/pyproject.toml" "$SRC/Makefile")-$PYTHON_VERSION
     if stale "$REPO/.venv/.kt-stamp" "$want"; then
@@ -243,7 +250,7 @@ environments() {
     fi
     want=$(stamp "$SRC/requirements/strategy.lock" "$SRC/Makefile")-$PYTHON_VERSION
     if stale "$REPO/.venv-strategy/.kt-stamp" "$want"; then
-        as kt-deploy env PATH="$TOOLS/bin:/usr/bin:/bin" UV_PYTHON_INSTALL_DIR="$PYTHONS" UV_PYTHON_PREFERENCE=only-managed make -C "$REPO" install-strategy
+        as kt-deploy env UV_NO_CONFIG=1 PATH="$TOOLS/bin:/usr/bin:/bin" UV_PYTHON_INSTALL_DIR="$PYTHONS" UV_PYTHON_PREFERENCE=only-managed make -C "$REPO" install-strategy
         as kt-deploy sh -c "printf '%s\n' '$want' > '$REPO/.venv-strategy/.kt-stamp'"
     fi
     as kt-deploy "$REPO/.venv/bin/python" -m compileall -q "$REPO/src"
@@ -260,9 +267,11 @@ configuration() {
     fi
     put 0755 root:root "$SRC/deploy/bin/kt" /usr/local/bin/kt
     local name
-    for name in kt-offline kt-emergency-stop kt-update kt-set-key kt-server-check kt-scan-keys; do
+    for name in kt-offline kt-emergency-stop kt-update kt-set-key kt-exec-key kt-server-check kt-scan-keys; do
         put 0755 root:root "$SRC/deploy/bin/$name" "/usr/local/sbin/$name"
     done
+    # root's key tool runs from root's own copy (never from the code folder, which another user owns)
+    put 0644 root:root "$SRC/deploy/admin/kt_exec_key.py" /usr/local/lib/kt-admin/kt_exec_key.py
 }
 
 services() {

@@ -61,6 +61,7 @@ iPad ── Lightsail browser terminal (user ubuntu, sudo) ──▶  Lightsail 
      /var/lib/kt/incoming     (0700)      where you put the private handoff zip
      /var/lib/kt/artifacts    (2750)      the verified handoff and its records; readable by kt-strategy
      /etc/kt                  (root:kt)   local.toml; after `sudo kt-set-key`: kalshi.key (0600 kt), env
+     /etc/kt/exec             (0750)      after `sudo kt-exec-key`: the execution key; hidden from both services
 
   user kt-strategy runs the frozen strategy code                            no login, no sudo
      kt-strategy.socket  ->  kt-strategy@.service   one sandboxed process per connection:
@@ -115,7 +116,7 @@ set-up and updates:  github.com (deploy key), Ubuntu's package mirrors, PyPI, th
 | Repository access | a deploy key made on the server, added on GitHub **without** write access; GitHub's host key is pinned. `kt-server-check` proves the key cannot push |
 | Supply chain | every package is installed with `--require-hashes` from the lock files in the repo, as `kt-deploy`; Python itself comes from a pinned, hash-locked installer |
 | Key file | `/etc/kt/kalshi.key`, mode 0600, owner `kt`, installed with `sudo kt-set-key` (nothing is echoed; only the public fingerprint is shown); never in the repo, shell history or a chat |
-| Key scope | read-only key for Stage A; a second read + trade key only for Stage B / the pilot; delete at Kalshi when unused |
+| Key scope | a read-only data key (Stage A; market data); a separate execution key with exactly read + write::trade only for Stage B, made and revoked with `sudo kt-exec-key` (docs/EXECUTION_KEY.md), checked against Kalshi's own key list before any order; the services cannot read it |
 | Stop | `sudo kt-emergency-stop`: STOP switch, stop the units, revoke every authorization. `kt stop` sets the switch alone. Stopping the instance in the console also works: it comes back disarmed |
 | Money at risk | bounded by the cash in the Kalshi account as well as by the engine's caps: fund it with small amounts |
 

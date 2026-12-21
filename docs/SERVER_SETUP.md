@@ -170,6 +170,10 @@ If something else happens:
 * `Permission denied (publickey)` at the clone: the key of step 4 was not saved. Repeat steps 3 and 4 (step 3
   prints the same key again), then paste this block again.
 * `Host key verification failed`: stop and say so. Do not work around it.
+* `failed to open file `/home/ubuntu/uv.toml`: Permission denied (os error 13)`: the set-up was started from
+  your home folder, which the deploy user may not read. Fixed in the set-up script since the commit after
+  62f43d5 (it now moves to `/` first, and `uv` reads no configuration file). With an older commit, type `cd /`
+  and paste the last line of the block again.
 * `destination path '/opt/kalshi-trading' already exists`: only means the block ran before. Harmless.
 * `the package system is busy or could not be reached; trying again in 20 s`: the server is installing its
   own updates. The script waits by itself, for up to four minutes. If it then gives up, nothing is half-done:
@@ -283,8 +287,14 @@ activity it has no record of, but do not rely on that alone.
    sudo sed -i '/^\[prodcheck\]/,/^enabled/ s/^enabled = false/enabled = true /' /etc/kt/local.toml
    ```
 
-2. Create a second Kalshi key with read **and** trade access, install it with `sudo kt-set-key`, and run
-   the read check of step 7 again with the same ticker (a changed key is a new account binding).
+2. Make the execution key: a second key with exactly `read` and `write::trade`, kept apart from the read-only
+   key, which stays installed (docs/EXECUTION_KEY.md explains this and the website route). Then check it, read-only,
+   with the same ticker:
+
+   ```sh
+   sudo kt-exec-key register
+   kt prod read-check --key execution --ticker PUT-THE-TICKER-HERE
+   ```
 3. Preview, read-only. It shows the terms, the wire price, the maximum cost, the fee bound and the possible
    loss, all under $5:
 
@@ -307,7 +317,11 @@ activity it has no record of, but do not rely on that alone.
    sudo sed -i '/^\[prodcheck\]/,/^enabled/ s/^enabled = true /enabled = false/' /etc/kt/local.toml
    ```
 
-   Delete the trade key at Kalshi and install the read-only key again (`sudo kt-set-key`).
+   Then delete the execution key at Kalshi and on this server (the read-only key stays):
+
+   ```sh
+   sudo kt-exec-key revoke
+   ```
 6. After the market settles: `kt prodcheck status --order-id PUT-THE-ORDER-ID-HERE`.
 
 `PRODUCTION_SETUP.md` explains what each stage checks and refuses.

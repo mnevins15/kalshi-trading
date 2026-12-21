@@ -940,3 +940,49 @@ def test_private_strategy_a_through_the_pump_matches_the_handoff_ledger(tmp_path
         assert rep["connections"]["kalshi"] >= 1 and set(rep["connections"]) == {"kalshi", "kalshi_rest", "coinbase", "kraken", "bitstamp"}
     finally:
         r.close()
+
+
+def test_a_confirmed_empty_side_is_a_quote_and_a_book_never_seen_or_gone_stale_is_not():
+    """Three states that must never be confused. A book whose snapshot arrived on the connection still believed, with
+    one side or both sides empty, is a QUOTE: the empty side is written the way the exchange's candles show it (bid
+    0.0000, ask 1.0000) and the row is handed over. A book never snapshotted on the present connection, or one whose
+    connection broke its numbering, is NOT a quote and gives no row at all: never an empty side, never the last value."""
+    p, run, clock = rig()
+    quotes = live.HourlyQuotes()
+    feed = pump.LadderFeed(p, "kalshi_hourly", quotes)
+    p.add_reader("kalshi_hourly", None, handler=feed)
+    snap = lambda seq, ticker, yes, no: kmsg(seq, "orderbook_snapshot", sid=3, ticker=ticker, yes_dollars_fp=yes, no_dollars_fp=no)  # noqa: E731
+    put(p, "kalshi_hourly", BASE + 1, "connected")
+    put(p, "kalshi_hourly", BASE + 2, payload=snap(1, "H11-NOBID", [], [["0.3500", "10.00"]]))                  # fresh, YES side empty
+    put(p, "kalshi_hourly", BASE + 3, payload=snap(2, "H11-EMPTY", [], []))                                      # fresh, both sides empty
+    put(p, "kalshi_hourly", BASE + 4, payload=snap(3, "H11-TWO", [["0.4000", "5.00"]], [["0.5000", "5.00"]]))
+    put(p, "kalshi_hourly", BASE + 5, payload=kmsg(4, sid=3, ticker="H11-TWO", side="yes", price_dollars="0.4000", delta_fp="-5.00"))  # its only bid leaves
+    put(p, "kalshi_hourly", BASE + 6, payload=kmsg(5, sid=3, ticker="H11-NEVER", side="yes", price_dollars="0.2000", delta_fp="3.00"))  # no snapshot of it
+    clock.at(T0 + 1, 10)
+    p.round()
+    quotes.advance((T0 + 1) * NS)
+    assert quotes.quote("H11-NOBID") == ("0.0000", "0.6500", "no bid")
+    assert quotes.quote("H11-EMPTY") == ("0.0000", "1.0000", "empty")
+    assert quotes.quote("H11-TWO") == ("0.0000", "0.5000", "no bid")              # emptied by a change on a believed connection: still known
+    assert quotes.quote("H11-NEVER") is None                                     # a change to a book never seen builds nothing
+    rows = {r["ticker"]: (r["yes_bid"]["close_dollars"], r["yes_ask"]["close_dollars"]) for r in quotes.minute_rows(T0 + 1)}
+    assert rows == {"H11-NOBID": ("0.0000", "0.6500"), "H11-EMPTY": ("0.0000", "1.0000"), "H11-TWO": ("0.0000", "0.5000")}
+    # the numbering breaks: every book of that connection is stale, so none is a quote, not even the empty ones
+    put(p, "kalshi_hourly", (T0 + 1) * NS + 1, payload=kmsg(7, sid=3, ticker="H11-TWO", side="yes", price_dollars="0.4100", delta_fp="1.00"))
+    clock.at(T0 + 2, 10)
+    p.round()
+    quotes.advance((T0 + 2) * NS)
+    assert feed.breaks == 1 and quotes.minute_rows(T0 + 2) == []
+    assert [quotes.quote(t) for t in ("H11-NOBID", "H11-EMPTY", "H11-TWO", "H11-NEVER")] == [None] * 4
+    # the next connection: a book is a quote again only from its own snapshot, and only that book
+    put(p, "kalshi_hourly", (T0 + 2) * NS + 1, "connected", gen=2)
+    put(p, "kalshi_hourly", (T0 + 2) * NS + 2, payload=snap(1, "H11-EMPTY", [], []), gen=2)
+    clock.at(T0 + 3, 10)
+    p.round()
+    quotes.advance((T0 + 3) * NS)
+    assert [r["ticker"] for r in quotes.minute_rows(T0 + 3)] == ["H11-EMPTY"] and quotes.quote("H11-NOBID") is None
+    # the 15-minute market's own book, read for the paper fills: an empty side offers nothing to buy; an unknown book is no book
+    book = live.BookMirror()
+    assert book.asks("SYN-A") is None
+    book.on_raw(snap(1, "SYN-A", [["0.4000", "5.00"]], []))
+    assert book.asks("SYN-A") == ([], [(Decimal("0.6000"), Decimal("5.00"))])     # no NO bid: nothing to buy YES from; NO at 0.60

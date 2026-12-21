@@ -1,9 +1,11 @@
 """Operator CLI. `kt --help`.
 
 Nothing here trades by default. Production is reached in stages:
-  Stage A  `prod read-check`      authenticated, READ-ONLY (needs production.read_enabled)
-  Stage B  `prodcheck execute`    the only command that can move real money: needs prodcheck.enabled,
-                                  a passing Stage A within 24h, a fresh preview and the exact approval phrase
+  Stage A  `prod read-check`      authenticated, READ-ONLY (needs production.read_enabled), once per key:
+                                  `--key data` (read scopes only) and `--key execution` (exactly read + write::trade)
+  Stage B  `prodcheck execute`    the only command that can move real money: needs prodcheck.enabled, the
+                                  execution key, its passing Stage A within 24h, a fresh preview and the exact
+                                  approval phrase
   Stage C  the BTC pilot          blocked until release, import, parity, shadow and a reconciled Stage B
 """
 from __future__ import annotations
@@ -73,9 +75,11 @@ def _fees(cfg):
     return FeeBook.from_config(cfg["fees"], cfg["fee_schedule"])
 
 
-def _connect(cfg, env):
+def _connect(cfg, env, role="data"):
+    """A client holding ONE key. Everything reads with the data key (read scopes only); only Stage B's preview and
+    execute, and an owner's explicit `--key execution`, load the execution key (`keyscope.py`)."""
     from . import kalshi_client
-    return kalshi_client.connect(env, subaccount=int(cfg["account"].get("subaccount", 0)))
+    return kalshi_client.connect(env, subaccount=int(cfg["account"].get("subaccount", 0)), role=role)
 
 
 def _stop_file(cfg):
@@ -436,7 +440,7 @@ def cmd_rebind(a, cfg):
     if a.confirm != "REBIND":
         print("refused: pass --confirm REBIND. This revokes every outstanding authorization on the ledger.")
         return 2
-    api = _connect(cfg, a.env)
+    api = _connect(cfg, a.env, role=a.key)
     led = Ledger(a.db, writer=True)
     old = led.rebind(f"{a.env}|{api.account}", a.by)
     print(f"ledger re-bound from {old} to {a.env}|{api.account}; all authorizations revoked; nothing is armed")
@@ -450,7 +454,7 @@ def cmd_resolve_unknown(a, cfg):
     if env not in ("demo", "prod"):
         print(f"refused: ledger is bound to {env!r}; only demo/production ledgers can be resolved against an exchange")
         return 2
-    api = _connect(cfg, env)            # read-only use: no permit is bound, so no write is possible
+    api = _connect(cfg, env, role=a.key)    # read-only use: no permit is bound, so no write is possible
     _p(resolution.resolve_unknown_absent(led, api, a.intent, evidence=a.evidence, by=a.by, account=api.account))
     print("reservation released. The halt is still in place; clear it separately with `kt clear-halt`.")
     return 0
@@ -510,13 +514,23 @@ def _check_ledger(cfg):
 
 
 def _stage_a(cfg):
+    """The last Stage A of each key. A record made before keys had roles is shown apart: it opens no write."""
+    from . import keyscope
     from .modes import prodread
     led = _check_ledger(cfg)
     if led is None:
         return None
     try:
-        rec = prodread.latest(led)
-        return rec and dict(passed=rec["passed"], ts=rec["ts"], account=rec["account"], latency_ms=rec.get("latency_ms"))
+        out = {}
+        for role in keyscope.ROLES:
+            rec = prodread.latest(led, role)
+            out[role] = rec and dict(passed=rec["passed"], ts=rec["ts"], account=rec["account"], latency_ms=rec.get("latency_ms"),
+                                     key_fingerprint=rec.get("key_fingerprint"), key_scopes=rec.get("key_scopes"))
+        old = prodread.latest(led)
+        if old and not old.get("key_role"):
+            out["before_key_roles"] = dict(passed=old["passed"], ts=old["ts"], account=old["account"],
+                                           note="made before keys had roles; it opens no write")
+        return out
     finally:
         led.close()
 
@@ -562,15 +576,19 @@ def cmd_prod(a, cfg):
     if not cfg["production"].get("read_enabled"):
         print("REFUSED: production read access is disabled (production.read_enabled is false in config).")
         return 2
-    api = _connect(cfg, "prod")
+    api = _connect(cfg, "prod", role=a.key)
     led = _db(cfg, "prodcheck.db", writer=True)
     r = prodread.read_check(api, led, _fees(cfg), account=api.account, ticker=a.ticker,
                             expected_user_id=cfg["account"].get("expected_user_id"))
     for c in r["checks"]:
         print(f"[{'ok' if c['ok'] else 'FAIL'}] {c['check']}: {c['detail']}")
     print(f"balance: ${r['info'].get('balance', 'not read')}   (shown here only; not stored or logged)")
+    lock = r.get("key_subaccount_lock")
+    print(f"key: {r['key_role']} {r.get('key_fingerprint') or '(fingerprint not read)'}  scopes reported by the exchange: "
+          f"{r.get('key_scopes') or 'not read'}  subaccount lock: {'none reported' if lock is None else lock}")
     print(f"account binding: {r['account']}\n{r['note']}")
-    print("STAGE A: " + ("PASSED (read-only; 0 writes attempted; valid 24h for Stage B)" if r["passed"] else "FAILED"))
+    use = "valid 24h for Stage B" if r["key_role"] == "execution" else "the data key never writes; Stage B needs `--key execution`"
+    print("STAGE A: " + (f"PASSED (read-only; 0 writes attempted; {use})" if r["passed"] else "FAILED"))
     return 0 if r["passed"] else 1
 
 
@@ -580,12 +598,13 @@ def cmd_prodcheck(a, cfg):
         if not cfg["production"].get("read_enabled") and not cfg["prodcheck"].get("enabled"):
             print("REFUSED: production access is disabled in config.")
             return 2
-        _p(prodcheck.follow_up_exchange_only(_connect(cfg, "prod"), a.order_id))     # read-only
+        _p(prodcheck.follow_up_exchange_only(_connect(cfg, "prod"), a.order_id))     # read-only, on the data key
         return 0
     if not cfg["prodcheck"].get("enabled"):
         print("REFUSED: the Stage B production order test is disabled (prodcheck.enabled is false in config).")
         return 2
-    api = _connect(cfg, "prod")
+    # status only reads, on the data key; the preview and the one order need the execution key
+    api = _connect(cfg, "prod", role="data" if a.pc_cmd == "status" else "execution")
     fees = _fees(cfg)
     if a.pc_cmd == "preview":
         led = _db(cfg, "prodcheck.db", writer=True)
@@ -940,6 +959,8 @@ def parser() -> argparse.ArgumentParser:
     s = sub.add_parser("rebind", help="deliberately re-authorize a ledger after rotating credentials")
     s.add_argument("--db", required=True)
     s.add_argument("--env", required=True, choices=["demo", "prod"])
+    s.add_argument("--key", choices=("data", "execution"), default="data",
+                   help="the key whose account the ledger is bound to: execution for prodcheck.db (Stage B), data otherwise")
     s.add_argument("--by", required=True)
     s.add_argument("--confirm", default="")
     s.set_defaults(fn=cmd_rebind)
@@ -948,6 +969,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--intent", required=True)
     s.add_argument("--evidence", required=True, help="what you checked on the exchange, where and when")
     s.add_argument("--by", required=True)
+    s.add_argument("--key", choices=("data", "execution"), default="data",
+                   help="read with the key the ledger is bound to: execution for prodcheck.db (Stage B); reads only either way")
     s.set_defaults(fn=cmd_resolve_unknown)
     s = sub.add_parser("fees", help="show expected fee vs worst case vs reservation for an order (offline)")
     for n in ("ticker", "count", "limit"):
@@ -971,15 +994,17 @@ def parser() -> argparse.ArgumentParser:
     s.set_defaults(fn=cmd_demo)
     s = sub.add_parser("prod", help="Stage A: authenticated READ-ONLY production connectivity check")
     d = s.add_subparsers(dest="prod_cmd", required=True)
-    o = d.add_parser("read-check", help="READ-ONLY: auth, balance, one unrelated market's metadata, latency")
+    o = d.add_parser("read-check", help="READ-ONLY: the key's scopes, auth, balance, one unrelated market's metadata, latency")
     o.add_argument("--ticker", required=True, help="one unrelated, non-crypto market you chose")
+    o.add_argument("--key", choices=("data", "execution"), default="data",
+                   help="data: the read-only key (the default); execution: the read + write::trade key Stage B needs")
     s.set_defaults(fn=cmd_prod)
     s = sub.add_parser("prodcheck", help="Stage B: one real IOC on an unrelated market, $5 ceiling incl. fees")
     d = s.add_subparsers(dest="pc_cmd", required=True)
-    o = d.add_parser("preview", help="READ-ONLY preview of the exact order")
+    o = d.add_parser("preview", help="READ-ONLY preview of the exact order (loads the execution key; sends nothing)")
     for n in ("ticker", "side", "count", "limit"):
         o.add_argument("--" + n, required=True)
-    o = d.add_parser("execute", help="REAL MONEY: send the previewed order once")
+    o = d.add_parser("execute", help="REAL MONEY: send the previewed order once, on the execution key")
     o.add_argument("--run-id", required=True)
     o.add_argument("--approve", required=True)
     o = d.add_parser("status", help="READ-ONLY follow-up by order id")

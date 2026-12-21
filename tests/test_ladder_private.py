@@ -275,10 +275,16 @@ def test_books_read_at_each_minutes_end_reach_the_handoffs_own_decisions_and_led
     assert rep["market_minutes_where_the_listing_as_last_seen_gives_other_strikes"] == 0 and rep["market_minutes_with_a_strike_in_its_first_minute"] == 0
     assert {x["minute_end"] for x in rep["examples"]} == {t0 + 720} and {x["ticker"] for x in rep["examples"]} == {t for t, _ in changed}
     assert sum(rep["difference_of_the_bid"].values()) == 3 == sum(rep["difference_of_the_ask"].values()) and rep["candles_that_changed_between_fetches"] == 0
-    # the pilot's gate reads the same record: a strike handed to the rule without a published quote would block; a quote that differs is shown and left to the owner
+    # the pilot's gate reads the same record: a strike handed to the rule without a published quote would block, and so
+    # do quotes that differ: a completed comparison does not qualify them; how many to accept is the owner's setting (0)
     store.flush()
     blockers, shown = pilot_live.ladder_evidence(str(state), out["markets"])
-    assert blockers == [] and shown["strikes"] == rep["strikes"]
+    assert blockers == ["hourly ladder: 3 of the 300 strike(s) compared had a minute-end quote other than the exchange's published candle"
+                        ". 0 accepted: a completed comparison does not qualify a ladder whose quotes differ, and how much difference is "
+                         "acceptable is the owner's decision (a provisional setting)"] and shown["strikes"] == rep["strikes"]
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(pilot_live, "LADDER_DIFFERENCES_ACCEPTED", 3)
+        assert pilot_live.ladder_evidence(str(state), out["markets"])[0] == []
     assert pilot_live._market_faults(a) == ["the hourly ladder was not read whole in 60 second(s)"] and pilot_live._market_faults(b) == []
 
     # ---- and re-priced by the frozen code in the strategy environment: the rows handed against the candles published

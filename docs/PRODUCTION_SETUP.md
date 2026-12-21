@@ -99,9 +99,11 @@ private key, shows nothing you paste, checks that it is a private key, stores it
 `/etc/kt/kalshi.key` (mode 0600, owner `kt`) and prints only its public fingerprint.
 `sudo kt-set-key --remove` takes it away again. The steps are in `docs/SERVER_SETUP.md` (step 7).
 
-* Stage A: a key with **read** scope only.
-* Stage B and the pilot: a second key with read + write, created just before and deleted at Kalshi
-  when the stage ends.
+* The data key: **read** scope only, checked against Kalshi's own key list at every Stage A
+  (`kt prod read-check --key data`). It stays installed.
+* The execution key, for Stage B: **exactly** read + write::trade, made on the server with `sudo kt-exec-key`,
+  checked at its own Stage A (`--key execution`), again at the preview and again just before the order, and
+  deleted at Kalshi when the stage ends (docs/EXECUTION_KEY.md). The services cannot read it.
 * A changed key is a different account binding: Stage A must be repeated, and a ledger with history
   needs `kt rebind`.
 * `KALSHI_PROD_PRIVATE_KEY_PEM` still exists in the client for completeness; do not use it.
@@ -130,15 +132,17 @@ The exact commands, ready to paste into the server's browser terminal from an iP
 7. Read that market's series on https://kalshi.com/fee-schedule. Paste the `[[fees]]` block with the
    series, rate, multiplier and today's date filled in; it also confirms your membership type and
    switches the order stage on. A row whose date was left as the placeholder is refused.
-8. Install a read + trade key (`sudo kt-set-key`) and run the read check again.
+8. Make the execution key (exactly read + write::trade) with `sudo kt-exec-key register`, or on the website
+   with `sudo kt-exec-key new` and `install` (docs/EXECUTION_KEY.md). The read-only key stays installed. Then
+   run its own read check: `kt prod read-check --key execution --ticker <T>`.
 9. `kt prodcheck preview --ticker <T> --side <yes|no> --count <N> --limit <0.xx>`
    Read-only. Shows terms, wire price, maximum cost, fee bound and possible loss, all under $5.
 10. Remove the STOP switch (`kt resume --confirm REMOVE-STOP`), then, **which moves money**, if you agree
     with the preview and within 5 minutes:
     `kt prodcheck execute --run-id <RUN_ID> --approve "<PHRASE FROM PREVIEW>"`
 11. Save the order id. Compare fill, fee and position with the Kalshi app.
-12. `kt stop`, switch the order stage off again, delete the trade key at Kalshi and put the read-only
-    key back.
+12. `kt stop`, switch the order stage off again, and delete the execution key at Kalshi and on the server
+    (`sudo kt-exec-key revoke`). The read-only key was never removed.
 13. After the market settles: `kt prodcheck status --order-id <ORDER_ID>`
 
 Stop at any time: `sudo kt-emergency-stop` (or `kt stop` for the switch alone).

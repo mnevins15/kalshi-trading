@@ -13,6 +13,7 @@ if [ "$(id -u)" != 0 ]; then
     echo "kt-update: run it with sudo" >&2
     exit 1
 fi
+cd /        # run everything from a folder every user may read (from a home folder, uv as kt-deploy failed on ./uv.toml)
 ref=${1:-}
 force=${2:-}
 case "$ref" in
