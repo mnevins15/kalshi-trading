@@ -410,17 +410,17 @@ means the bytes equal a file of the approved model package.
 | 23 | `source/src/kalshi_research/e017/pull_hourly.py` ¹ | the minute-candle backfill (date-locked) | Masked, not opened | P6: §4.3 (open) and the call it makes (`coinbase.py`, open) cover it |
 | 24 | `source/src/kalshi_research/e018/__init__.py` ¹ | package file | Same bytes as `strategy-a-v1` (reviewed at the model import) | N/A |
 | 25 | `source/src/kalshi_research/e018/dates.py` ¹ | research's date lock | Same bytes as `strategy-a-v1` (reviewed at the model import) | N/A |
-| 26 | `source/src/kalshi_research/e018/deribit.py` ¹ | the Deribit history reader | **Opened**: 68 of 301 lines kept masked (module header, the request guard with its date lock, the whole-day reader `day()`) | P7: O1 closed, O2 answered as far as the code shows (D11) |
+| 26 | `source/src/kalshi_research/e018/deribit.py` ¹ | the Deribit history reader | **Opened**: 68 of 301 lines kept masked (module header, the request guard with its date lock, the whole-day reader `day()`) | P7: O1 closed (D10), O2 answered as far as the code shows |
 | 27 | `source/src/kalshi_research/e018/tardis.py` ¹ | Tardis sample reader (never succeeded) | Masked, not opened | N/A |
 | 28 | `source/src/kalshi_research/kalshi/__init__.py` | package file | Same bytes as `strategy-a-v1` (reviewed at the model import) | N/A |
 | 29 | `source/src/kalshi_research/kalshi/allowlist.py` | research's allowlist of read operations | Same bytes as `strategy-a-v1` (reviewed at the model import) | N/A: this engine has its own |
-| 30 | `source/src/kalshi_research/kalshi/client.py` | research's read-only REST client (`strategy-a-v1` had a stand-in) | Masked, not opened | D12: the listing request is stated in §3.3 (open) |
+| 30 | `source/src/kalshi_research/kalshi/client.py` | research's read-only REST client (`strategy-a-v1` had a stand-in) | Masked, not opened | D11: the listing request is stated in §3.3 (open) |
 | 31 | `source/src/kalshi_research/kalshi/signing.py` | request signing and the read-only key check | Masked copy, words read (only numerals hidden) | Task B: same signature and same `GET /api_keys` shape as this engine (section 7) |
 | 32 | `source/src/kalshi_research/live/__init__.py` | package file | Same bytes as `strategy-a-v1` (reviewed at the model import) | N/A |
 | 33 | `source/src/kalshi_research/live/archive.py` ¹ | seals recorded files | Same bytes as `strategy-a-v1` (reviewed at the model import) | N/A: this engine records no market data files |
 | 34 | `source/src/kalshi_research/live/backup.py` | the collector's off-host copy | Masked, not opened | N/A |
 | 35 | `source/src/kalshi_research/live/dataset.py` | research's reader of recorded files | Masked, not opened | N/A |
-| 36 | `source/src/kalshi_research/live/extra.py` ¹ | the hourly-threshold connection | Masked, not opened | P5: §3.4 (open): not a drop-in; D14 |
+| 36 | `source/src/kalshi_research/live/extra.py` ¹ | the hourly-threshold connection | Masked, not opened | P5: §3.4 (open): not a drop-in (D9); its per-market subscription, D13 |
 | 37 | `source/src/kalshi_research/live/feeds.py` ¹ | the connection manager and the venue table | Same bytes as `strategy-a-v1` (reviewed at the model import); also **opened**: 8 of 600 lines kept masked (the reconnect pause, whose schedule §3.1 states) | P1 (`VENUES`), P2, D5 to D8 |
 | 38 | `source/src/kalshi_research/live/httpd.py` ¹ | the collector's status page | Masked, not opened | N/A |
 | 39 | `source/src/kalshi_research/live/keys.py` | the host-made Ed25519 key | Masked, not opened | Task B: §2.2 (open) describes it; this engine's helper also makes Ed25519 keys on the host |
