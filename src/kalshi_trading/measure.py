@@ -124,6 +124,54 @@ def compare(frozen: dict, pilot: dict, actual: dict | None, results: dict, *, im
                 by_market=by_market, by_day=by_day, rows=rows)
 
 
+def by_cause(rows: list[dict], safeguard_kinds: dict | None = None, *, has_frozen: bool = True) -> dict:
+    """The frozen ledger beside the capped pilot, decision by decision, by WHY the two differ. Every row of `compare`
+    falls under exactly one cause, and the causes' dollars add up to the frozen total, the pilot total and so to the
+    difference between them (which `compare` calls the cap effect):
+
+      safeguard: <kind>              blocked by an additional execution safeguard (a preliminary engineering setting);
+                                     `safeguard_kinds` maps (ticker, decision ms, side) to the kind that was recorded
+      blocked: <reason>              blocked by the pilot's own rules or by the engine: the caps, a stop, the margin check
+      sent by the pilot              the pilot sent the order; what differs, if anything, is the fill or the price
+      not in the pilot's ledger      the pilot has no row for the decision
+
+    `frozen_pnl` is what the frozen one-second simulation gives the decisions of a cause: for a blocked decision, what
+    the block kept the pilot from, win or loss. None where there is no frozen ledger. Operational fact only."""
+    out: dict = {}
+    for r in rows:
+        if r["pilot_status"] == "blocked":
+            reason = r.get("pilot_reason") or "reason not recorded"
+            cause = (f"safeguard: {(safeguard_kinds or {}).get((r['ticker'], r['decision_ts'], r['side']), 'kind not recorded')}" if reason == "safeguard"
+                     else f"blocked: {reason}")
+        else:
+            cause = "not in the pilot's ledger" if r["pilot_status"] is None else "sent by the pilot"
+        c = out.setdefault(cause, {"decisions": 0, "in_the_frozen_ledger": 0, "filled_in_the_frozen_ledger": 0, "frozen_pnl": ZERO, "pilot_pnl": ZERO})
+        c["decisions"] += 1
+        c["in_the_frozen_ledger"] += r["frozen_status"] is not None
+        c["filled_in_the_frozen_ledger"] += r["frozen_status"] in ("filled", "partial")
+        for name in ("frozen_pnl", "pilot_pnl"):
+            if r[name] is not None:
+                c[name] += r[name]
+    for c in out.values():
+        c["frozen_minus_pilot"] = c["frozen_pnl"] - c["pilot_pnl"]
+        if not has_frozen:
+            c["frozen_pnl"] = c["frozen_minus_pilot"] = None
+    return dict(sorted(out.items()))
+
+
+def add_causes(total: dict, causes: dict | None) -> dict:
+    """Sum `by_cause` tables (their numbers as Decimals or as text) into `total`. A missing frozen figure stays out of the sum."""
+    for cause, row in (causes or {}).items():
+        t = total.setdefault(cause, {"decisions": 0, "in_the_frozen_ledger": 0, "filled_in_the_frozen_ledger": 0, "frozen_pnl": ZERO, "pilot_pnl": ZERO,
+                                     "frozen_minus_pilot": ZERO})
+        for k in ("decisions", "in_the_frozen_ledger", "filled_in_the_frozen_ledger"):
+            t[k] += row[k]
+        for k in ("frozen_pnl", "pilot_pnl", "frozen_minus_pilot"):
+            if row.get(k) is not None:
+                t[k] += dec(row[k])
+    return total
+
+
 def render(m: dict) -> str:
     s = lambda v: "-" if v is None else (format(v, "f") if isinstance(v, Decimal) else str(v))  # noqa: E731
     out = ["MEASUREMENT (three ledgers on identical timestamps)"]
@@ -137,6 +185,9 @@ def render(m: dict) -> str:
     out.append(f"  execution drag (pilot - actual): {s(m['execution_drag_total'])}")
     out.append(f"  missed wins: {m['missed_wins']['n']} (${s(m['missed_wins']['dollars'])})  "
                f"avoided losses: {m['avoided_losses']['n']} (${s(m['avoided_losses']['dollars'])})")
+    for cause, c in (m.get("frozen_minus_pilot_by_cause") or {}).items():
+        out.append(f"  frozen - pilot, {cause}: {c['decisions']} decision(s), {c['filled_in_the_frozen_ledger']} filled in the frozen ledger, "
+                   f"frozen={s(c['frozen_pnl'])} pilot={s(c['pilot_pnl'])} difference={s(c['frozen_minus_pilot'])}")
     for name in ("by_market", "by_day"):
         for k, v in m[name].items():
             out.append(f"  {name[3:]} {k}: frozen={s(v['frozen'])} pilot={s(v['pilot'])} actual={s(v['actual'])} "

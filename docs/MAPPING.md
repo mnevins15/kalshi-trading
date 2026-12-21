@@ -40,7 +40,7 @@ The engine's pilot caps and safeguards sit on top and can only block (section 6)
 | 6 | Spot one-minute closes | 7-day, 24-hour and 4-hour trailing means; seasonal factor from up to 56 earlier days | `e018/clock.py: load_minutes`, `build`, `seasonal`, `trailing_means` | the venue's own candle history for every finished minute (`store.Backfill`, kept in `store.MinuteStore`), and `live.MinuteBuilder` from Coinbase trades for the minute just ended (**replacement**, R1 + L1) | `trailing_means[2..4]`, `seasonal_factor` | arithmetic verified; **the newest minutes differ from research's by construction** (handoff §12); 7 unbroken days before S3 exists, 63 whole days before the history is what research had (section 4a); the candle request is unverified against research's fetcher and has never been sent |
 | 7 | Index on a 60-second grid | 15-minute and 1-hour trailing means | `e018/struct.py: index_seconds`, `level_features` | from the index rows of this process (R4) | `trailing_means[0..1]`, `short_windows_from_the_index` | wrapper verified; needs 1 hour of index before it replaces the candle value |
 | 8 | Deribit option trades | implied variance to the two nearest expiries, on a 5-minute grid, trades at least 60 s old, block and RFQ excluded | `e018/options.py: load_trades`, `Book.listed`, `Book.fit`, `implied_u` | `sources.deribit_trade_row` → `LiveChain.add_option_trades` (R2, R3) | `u_iv1`, `u_iv2`, `sigma1`, `option_trades_in_fit`, `f_rviv`, `p_rviv` | arithmetic verified; **BLOCKED on access rights**; no connection code is enabled |
-| 9 | Hourly ladder (KXBTCD) | bid and ask of the ten strikes around the market's strike at the end of the last whole minute | `e021/ladder.py: listing_table`, `by_close`, `window`, `frame_keys`, `features`; `e018/ladder.py: minute_curve`, `prob_at` | `live.HourlyQuotes` reads the hourly books at each minute end (**replacement**, R6 + L2) | `has_ladder`, `ladder_value`, `ladder_gap`, `hourly_close_s`, `minute_read_end_s`, later-change 2, late-hourly tests | arithmetic verified; **equivalence of a live book read to the exchange's candle is unverified** (handoff §12) |
+| 9 | Hourly ladder (KXBTCD) | bid and ask of the ten strikes around the market's strike at the end of the last whole minute | `e021/ladder.py: listing_table`, `by_close`, `window`, `frame_keys`, `features`; `e018/ladder.py: minute_curve`, `prob_at` | `live.HourlyQuotes` reads the hourly books at each minute end (**replacement**, R6 + L2) | `has_ladder`, `ladder_value`, `ladder_gap`, `hourly_close_s`, `minute_read_end_s`, later-change 2, late-hourly tests; section 4b | arithmetic verified, and played as order books the handoff's scenario gives the handoff's own decisions and ledger (section 4b); **equivalence of a live book read to the exchange's candle is unverified** (handoff §12) and is measured after release |
 | 10 | Fitted model | coefficients and empirical shape per horizon | `frozen/reports/e021/model.json` via `strategy_a_reference/value.py: load_model`, `s3` | loaded unchanged in the isolated process; digest recomputed at load | `horizon`, `span`, `f_rv`, `p_rv`, `S3`, `S3_took_the_realized_value` | verified |
 
 Not read by the rule and not built: Kraken futures (`kraken_futures` stream), Kalshi's 5 Hz index channel,
@@ -97,7 +97,7 @@ changes. (Earlier versions of this file called them R9 and R10.)
 | ID | Stands in for | What the engine does | Checked by |
 |---|---|---|---|
 | L1 | spot minutes from the venue's candle history, fetched afterwards | section 4a | `tests/test_minutes.py`; **the newest minutes cannot match research exactly** (handoff §12) |
-| L2 | ladder quotes from candles fetched later | read from the hourly books at the minute's end; first copy of a (strike, minute) wins, later copies are counted and ignored | late-hourly tests; **equivalence to candles unverified** |
+| L2 | ladder quotes from candles fetched later | section 4b: read from the hourly books at the minute's end, from what had been received by then; first copy of a (strike, minute) wins, later copies are counted and ignored | `tests/test_ladder.py`, `test_ladder_hour.py`, `test_ladder_private.py`, late-hourly tests; **equivalence to candles unverified**, measured after release (`kt ladder report`, `kt ladder revalue`) |
 
 ### 4a. Spot minutes (L1) and how much history the rule needs
 
@@ -138,6 +138,78 @@ Unverified: the handoff ships the candle files of the development days, not the 
 the request used here (`GET /products/BTC-USD/candles`, one-minute granularity) is this engine's reading of
 the venue's public documentation. The supplemental handoff from research should confirm it.
 
+### 4b. The hourly ladder (L2): ten strikes read from books at each minute's end
+
+What the frozen code reads (`e021/ladder.py`, STRATEGY.md 4.4): for a 15-minute market with strike K, the event of
+the hourly series that closes at the next whole hour at or after the market's close (of two closing together, the
+one whose strikes were listed last; a tie is refused); among that event's strikes already open at the minute read,
+the five at or below K and the five above it; each strike's YES bid and ask at the close of the last whole minute
+that had ended by the decision. A strike counts when both quotes exist and the ask is above the bid; fewer than
+two such strikes give no ladder value, and without a ladder value the rule gives no order. Research had the
+exchange's public one-minute candles for every strike, fetched a day or more later. A live engine has only the
+books it subscribed to. Everything below is the engine's side of that difference; the value, the gap and the
+decision are always computed by the frozen code from the rows it is handed.
+
+| Step | What the engine does | Where |
+|---|---|---|
+| Which strikes are held | eight strikes each side of every level that matters (the strike of each coming 15-minute market as its listing gives it, the strike the strategy process itself used in the last second, and the index, near which the next market's strike will fall), in every event closing at the hours in question, from 120 s before a strike opens. Never the whole ladder. Which of two events closing together is the hour's ladder stays the frozen code's decision, made from the listing handed to it unfiltered | `roll.Ladder`, `series.assemble: follow` |
+| The read | once a second the books are advanced to that second's boundary by RECEIPT stamp (a message stamped at the boundary is in, one stamped a nanosecond later is not). At a minute's end every listed, open strike whose book is known gives one row in the exchange's candle shape: bid = best YES bid, ask = one dollar less the best NO bid. The rows go to the frozen code grouped by event. Nothing received later is ever handed over for that minute | `live.HourlyQuotes`, `ladder.Reader` |
+| Whole or not | a read is WHOLE only when the listing defines the hour's ladder and every strike of the rule's window that had been open for the whole minute had a book known at the minute's end on a connection still trusted. An empty or one-sided book IS known (a fact about the market). A read that is not whole is never repaired, padded or guessed: the rule gets exactly the books that were known, its numbers are left as they are, and **an order decided on such a read is blocked and recorded** (safeguard "hourly ladder not read whole"). A read is judged again when the listing changes inside a minute | `ladder.Coverage`, `series.SeriesRun.ladder_block` |
+| A connection that ends | leaves no book behind: what it had sent up to its end is applied, then every book is unknown until the next connection's snapshot, and nothing that turns up from the ended connection afterwards is believed. So an outage across a minute's end gives the rule no row (as a missing candle gave research none), never a stale one | `pump.LadderFeed` |
+| The record | `<state>/shadow/ladder.db` (a measurement record, not a ledger): every quote read at each minute's end, the changes of each read strike's best bid and ask 30 s either side of it with this engine's receipt stamp and the exchange's own, the rule's window per market and minute with the listing as it stood, each second's inputs, and later the published candles. Nothing stamped inside the protected window is stored or asked for. About 30 MB a day; 21 days kept | `ladder.QuoteStore` |
+| Published candles | after release only, behind the same guard as every Kalshi read: 120 s after a market's close, and once more an hour later (is a candle ever revised?), the batch candle endpoint is asked for the strikes the rule read and the strikes the listing as last seen says it should have read. **For comparison only: a published candle is never handed to the rule** | `ladder.Backcheck`, `live.ladder_candle_fetch` |
+| The comparison | `kt ladder report` (files only): how often the live quote equals the published candle, by state of the live book and by the strike's position from K; by how much they differ; when, by this engine's stamps, the live book showed what the candle shows (late by 400 ms? stale by 3 s? never?); whether a read made "as of the minute's end by the exchange's own stamps" would have agreed and how long that change took to arrive; candles that changed between the two fetches | `ladder.reconcile` |
+| What the difference does to the rule | `kt ladder revalue` (strategy environment, no network): the frozen `features` and the frozen policy run twice on the seconds on record, once on the rows the rule was handed and once on the published candles with the listing as last seen. The first run must reproduce the numbers on record (else the report says FAIL and is not to be relied on). Reported: seconds whose ladder value differs and by how much, gates that changed, decisions lost, gained and changed, their modelled edge, and their settlement P&L IF filled in full at the limit (a bound: the 15-minute book is not in this record, so it is not a fill simulation) | `ladder.export`, `ladder_study.py revalue` |
+
+Two conventions of this engine are **not verified against the exchange** (its documentation, read 2026-12-21, says
+nothing on either). The comparison with published candles is what settles them, and both are yours to change:
+
+* **An empty side.** A book side with no order is written as the handoff's candle fixtures write it: no bid is
+  0.0000, no ask is 1.0000, and such a strike counts in the rule's curve (STRATEGY.md 4.4: "a bid of 0 and an ask
+  of one dollar counts, with a mid of 50 cents").
+* **A strike's first minute.** A strike's row is handed to the rule for a minute end only when the strike had been
+  open for that whole minute. Whether the exchange publishes a candle for the minute in which a strike opened is
+  not known. Where every strike of the window is that young (an event that has just opened at the top of the
+  hour) the rule has no ladder value and gives no order. Where only some are, the value would be interpolated over
+  other strikes than research may have had, so **an order decided on such a read is blocked and recorded**
+  (safeguard "hourly ladder held a strike in its first minute"). The quote is kept on record either way, and the
+  comparison counts what the exchange published for it.
+
+Known limits, measured and not removed. A change the exchange made just before a minute's end and this engine
+received just after it is not in the read (research's candle has it); the report counts these and says how long
+each took to arrive. A read made a few seconds later "as of the minute's end by the exchange's stamps" would
+remove most of them and would cost the rule those seconds of every minute; it is measured, deliberately not
+built, and is an owner decision for after release. A connection that dies without a word is noticed only when the
+transport gives it up (30 s without a byte); until then its books are still believed. The report counts how long
+before each minute's end the ladder's connection was last heard, so that this can be seen.
+
+Delay study, DEVELOPMENT ONLY (`kt ladder sensitivity`; the handoff's SYNTHETIC scenario with made-up delays; it
+shows the mechanism and says nothing about any market). LATE: every minute row reaches the rule d seconds after
+its minute's end (a deliberate wait, or a published candle used in place of a book). STALE: the row is on time
+but shows the quote of d seconds earlier, on a made-up straight path between two minute closes. Without a delay:
+1,726 of 1,796 seconds have a ladder value, 326 orders, the handoff's own ledger (94.7382).
+
+| Delay | LATE: seconds with a value | orders | net − base | STALE: seconds whose value changed | orders | net − base |
+|---|---|---|---|---|---|---|
+| 1 s | 1,698 | 321 | −1.0649 | 0 | 326 | 0 |
+| 2 s | 1,670 | 316 | −2.1298 | 168 | 326 | 0 |
+| 5 s | 1,586 | 298 | −7.1959 | 706 | 326 | 0 |
+| 10 s | 1,446 | 271 | −14.0221 | 886 | 326 | 0 |
+| 20 s | 1,156 | 203 | −32.4640 | 1,306 | 254 | +7.1936 |
+| 30 s | 866 | 138 | −48.7345 | 1,426 | 186 | −14.9709 |
+
+The study checks itself: the run without a delay must equal the handoff's ledger, a waiting second may have no
+ladder value and no order, a second that was not waiting may not differ, and `revalue` must agree second by second
+with complete reruns of the chain (all PASS). A late row costs exactly the seconds it is late in every minute;
+a stale row changes the value everywhere and the decisions only once the quotes have moved far enough. Neither
+number is evidence about a real market: real delays are for shadow to measure.
+
+| Test (all on made-up messages; no host) | What it shows |
+|---|---|
+| `tests/test_ladder.py` (CI) | the window, the tie rule, whole and not whole, the reasons, empty sides, the boundary nanosecond, the first minute, reconnection, the record's refusal of the protected window, the candle requests and their guard, every count of the comparison, `kt ladder report` and `export` |
+| `tests/test_ladder_hour.py` (CI) | a whole hour through the connection runner with the stand-in: five markets, each with its own strike, across the hour's rollover; an outage across a minute's end, a lost message, a strike listed late, a strike opening inside the hour, an event opening at the minute it is first read, a change stamped before the minute's end and received after it. 75 reads, each equal to the ten worked out independently; never more than part of the 82 listed strikes held; the blocked orders by kind; the published candles and every count of the comparison |
+| `tests/test_ladder_private.py` (needs the handoff) | the engine's restatement of the window against the frozen functions on 400 made-up listings; **the handoff's scenario with its ladder played as order books: 900 of 900 seconds and 192 + 134 orders identical to the handoff's expected output, ledger 94.7382**; the handoff's own changed-candle fixture "published" afterwards: 3 strikes differ in the comparison, the re-pricing finds 60 seconds with another ladder value and no decision changed, which is what the handoff says of that fixture; the delay study's checks at one delay |
+
 ## 5. Parity result (`kt parity`, run 2026-12-20, no network)
 
 Wrapper `strategy-a-wrapper-3` (SHA-256 of the four wrapper files `7273a210…8147`), complete run, 267 s, in
@@ -160,7 +232,8 @@ Synthetic scenario of the handoff: two adjacent made-up markets, 1,796 seconds, 
 | Fills, a quarter second / three seconds | identical (291 / 285 orders with fills) |
 | Later change: Coinbase trade, ladder candle, index tick, late book delta | every earlier second identical; rows that differ match the reference's counts |
 | Late hourly: a revised copy received 25 s later | ignored; no second changes |
-| Late hourly: every candle 20 s late | no ladder value before arrival, nothing earlier changes; **203 orders instead of 326** on this synthetic scenario |
+| Late hourly: every candle 20 s late | no ladder value before arrival, nothing earlier changes; **203 orders instead of 326** on this synthetic scenario (section 4b has the whole table, 1 to 30 s) |
+| Ladder read from order books through the connection runner (`tests/test_ladder_private.py`) | both markets: every second's decision and every order of the primary ledger identical to the handoff's expected output |
 | Engine arithmetic | 67 limits as wire prices and 12 research fee cases identical |
 | Engine loop end to end (`tests/test_strategy_a.py`) | hub → `LiveLoop` → isolated process: side, limit, quantity and reason identical at every second of both markets |
 
@@ -220,8 +293,9 @@ itself a moment before, with no network). The chain was run straight through.
 What this does not show: a real day. The frozen loaders admit only the handoff's day label, so the chain
 cannot be compared with the frozen batch code on real days; the fixture runs the frozen passes directly.
 
-What parity does **not** show: that live inputs arrive as research assumed. The 20-second test above shows how
-much the ladder's delivery time can matter. Shadow mode has to measure the real delays.
+What parity does **not** show: that live inputs arrive as research assumed. The delay table in section 4b shows
+how much the ladder's delivery time can matter on made-up input. Shadow mode has to measure the real delays, and
+`kt ladder report` and `kt ladder revalue` are how it does.
 
 ## 6. Execution assumptions and engine safeguards
 
@@ -231,7 +305,7 @@ much the ladder's delivery time can matter. Shadow mode has to measure the real 
 | Fee | 0.07·p·(1 − p), rounded up per order at $0.0001 (direct member) | reference ledger: `client.reference_order_fee`; actual: `fees.py` from the exchange's records. Kept apart |
 | Margin | 2 cents after the modelled fee | preserved; the engine's reservation slack never enters the edge |
 | Size | 1 contract, uncapped count | pilot caps of $5 per market and $5 total; cap effects reported separately |
-| Blocks added by the engine (recorded, never altering a signal) | | unhealthy feed, options input not current, decision more than 300 ms after its second, market not seen from open, plus every existing engine gate |
+| Blocks added by the engine (recorded, never altering a signal) | | section 6a: unhealthy feed (which includes an options input that is not current), decision more than 300 ms after its second, market not seen from its open, a hole in Kalshi's stream, hourly ladder not read whole, hourly ladder holding a strike in its first minute; plus every existing engine gate |
 | Silence | a venue silent for 5,000 ms leaves the flow; the rule goes on with two fresh venues | pilot: **any** stream silent for 5 s is a fault and ends the run (`live.PILOT_SILENCE_MS`). Stricter than the rule; an execution safeguard the owner can change, not part of the strategy. The index channel inside Kalshi's stream has its own 5 s clock, because books can go on arriving while the index has stopped or was never granted (research: such a second is only ineligible) |
 | An error message from the exchange | not a concept in research (the collector logs it) | a command was refused, so the connection is not what was asked for: feed unhealthy for as long as that connection is the current one (`RawHub.errors`); on the hourly ladder's connection its quotes are discarded (`pump.LadderFeed`) |
 | Subscriptions | the collector's fixed texts (handoff, `live/feeds.py`, shipped as reference, never run here) | `sources.subscriptions`. The three venues: the collector's own texts less Coinbase's `ticker`, which the frozen pass ignores (compared by a private test that parses the collector's file as text). Kalshi: as its documentation gives them, one command per channel, only the channels the rule reads, with `use_yes_price` stated as `false` (today's default, announced to change). None has been sent to a host by this engine |
@@ -243,6 +317,34 @@ much the ladder's delivery time can matter. Shadow mode has to measure the real 
 | What a second sees | "a message stamped exactly T is included; one stamped a nanosecond later is not" | `pump.Pump` decides T only after the timeline has passed T by 10 ms and every message stamped at or before T has been handed over, in stamp order across all sources. A message handed over later than that is moved to just after T, counted, and its delay kept (`late_handoffs`): research, reading the record afterwards, would have used it a second earlier. This cannot be removed, only measured |
 | A second the process missed | every second has a row | every second is still decided, in order, so the rolling windows are whole; the 300 ms safeguard blocks what was decided late |
 | Reconnection | the collector's own (its module is shipped as reference; not part of the rule): a connection that had lived 60 s is replaced at once, one that failed sooner after a doubling wait of up to 30 s, without a bound; after a break in Kalshi's numbering it asks for a snapshot on the same connection | a connection that had lasted 30 s is replaced at once; otherwise wait 0.5 s doubling to 60 s; give up for good after 30 attempts without a connection that lasted 30 s (about 23 minutes), after which the feed stays unhealthy until an operator restarts the process. Never asked again: a sealed window, a blocked host, an ended authorization, `KT_OFFLINE`, an HTTP 4xx answer (bad key, forbidden, rate limit). A break in Kalshi's numbering ends that connection; health returns with a book snapshot on the next. The hourly ladder's connection is checked the same way by `pump.LadderFeed` |
+
+### 6a. Preliminary engineering settings (owner's instruction of 21 December 2026)
+
+These are settings of this engine, kept as PRELIMINARY ENGINEERING SAFEGUARDS. They are not part of Strategy A,
+they are not registered anywhere, and they cannot change the registered evaluation: the frozen ledger is computed
+on the rule's own orders before any of them is applied, no trading result reaches either registered test, and the
+research repository is never written to. Each can only block an order of the capped pilot and of its paper twin,
+or hold back the pilot's preview. All of them are yours to change.
+
+| Setting | Value | Where | What it blocks |
+|---|---|---|---|
+| Late decision | more than 300 ms after its second | `live.safeguards(max_decision_lag_ms=300)` | that second's order |
+| Unhealthy feed | any stream silent for 5 s, a break in numbering, an exchange error, a clock step over 250 ms, an options input not current for 10 minutes | `live.RawHub`, `live.PILOT_SILENCE_MS` | every order while it lasts; in the pilot a fault ends the run |
+| Market not seen from its open | | `live.safeguards` | every order of that market |
+| Hole in Kalshi's stream | silent for more than an hour inside the market's life | `live.safeguards` | every order of that market |
+| Hourly ladder not read whole | section 4b | `ladder.Coverage.block` | the orders decided on that minute's read |
+| Hourly ladder holding a strike in its first minute | section 4b | `ladder.Coverage.block` | the orders decided on that minute's read |
+| Healthy shadow before a pilot | the last 8 markets of the paper-phase shadow run, the latest closed within an hour, each clean (a result, seen from its open, every second on a healthy feed, a frozen ledger, the ladder read whole in every second judged) | `pilot_live.HEALTHY_MARKETS`, `HEALTHY_WITHIN_S` | the pilot's preview |
+| Ladder compared before a pilot | the comparison with published candles exists for each of those 8 markets, and no strike handed to the rule lacks a published candle or a published quote. How often quotes differ is shown and left to you: the engine sets no tolerance | `pilot_live.ladder_evidence` | the pilot's preview |
+
+Every block is recorded with its kind (`live.SAFEGUARD_KINDS`), and its effect is measured apart from the caps':
+each market's report, the shadow report's sums and the pilot's report carry `safeguard_blocks_by_kind` and
+`frozen_minus_pilot_by_cause`, which splits the difference between the uncapped frozen ledger and the capped pilot
+into "safeguard: <kind>", "blocked: <engine gate>", "sent by the pilot" and "not in the pilot's ledger", each with
+the number of decisions, how many of them the frozen ledger filled, and the frozen and pilot P&L. The causes add up
+to the cap effect exactly (`measure.by_cause`, tested in `tests/test_ladder.py` and `tests/test_ladder_hour.py`).
+Seconds are counted too, whether or not an order was decided in them: seconds the ladder read was judged, was
+whole, held a strike in its first minute, and seconds with a ladder value from a read that was not whole.
 
 The whole path (raw messages, strategy process, safeguards, order engine, mock exchange, settlement,
 three-ledger report) is exercised by `kt pilot rehearse` and `tests/test_pipeline.py` on the handoff's

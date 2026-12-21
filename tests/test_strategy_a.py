@@ -119,10 +119,19 @@ def test_hourly_quotes_read_the_book_at_the_minute_end_and_forget_it_on_reconnec
     hq.on_raw(json.dumps({"type": "orderbook_delta", "msg": {"market_ticker": "SYNH-T1", "price_dollars": "0.5200", "delta_fp": "-10.00", "side": "yes"}}))
     hq.on_raw(json.dumps({"type": "orderbook_delta", "msg": {"market_ticker": "UNKNOWN", "price_dollars": "0.5", "delta_fp": "1.00", "side": "yes"}}))
     hq.on_raw(json.dumps({"type": "orderbook_snapshot", "msg": {"market_ticker": "SYNH-T2", "yes_dollars_fp": [["0.1000", "1.00"]], "no_dollars_fp": []}}))
+    hq.on_raw(json.dumps({"type": "orderbook_snapshot", "msg": {"market_ticker": "SYNH-T3"}}))                  # a book with no order on either side
+    hq.on_raw(json.dumps({"type": "orderbook_snapshot", "msg": {"market_ticker": "SYNH-T4", "no_dollars_fp": [["0.9900", "3.00"]]}}))
     rows = hq.minute_rows(1_795_000_080)
-    assert rows == [{"ticker": "SYNH-T1", "end_period_ts": 1_795_000_080, "volume_fp": "0.00", "yes_bid": {"close_dollars": "0.5000"}, "yes_ask": {"close_dollars": "0.5400"}}]
+    row = lambda t, bid, ask: {"ticker": t, "end_period_ts": 1_795_000_080, "volume_fp": "0.00", "yes_bid": {"close_dollars": bid}, "yes_ask": {"close_dollars": ask}}  # noqa: E731
+    # A side without an order is written as research's candles showed it: no bid 0.0000, no ask 1.0000. A book that is known is always a row.
+    assert rows == [row("SYNH-T1", "0.5000", "0.5400"), row("SYNH-T2", "0.1000", "1.0000"), row("SYNH-T3", "0.0000", "1.0000"), row("SYNH-T4", "0.0000", "0.0100")]
+    assert [hq.quote(t)[2] for t in ("SYNH-T1", "SYNH-T2", "SYNH-T3", "SYNH-T4")] == ["two-sided", "no ask", "empty", "no bid"]
+    assert hq.quote("UNKNOWN") is None                                   # a book that is not known is not a quote, and gives no row
+    assert [(t, b, a) for _, t, b, a, _ in hq.changes] == [("SYNH-T1", "0.5200", "0.5400"), ("SYNH-T1", "0.5000", "0.5400"), ("SYNH-T2", "0.1000", "1.0000"),
+                                                           ("SYNH-T3", "0.0000", "1.0000"), ("SYNH-T4", "0.0000", "0.0100")]
     hq.reconnected()
-    assert hq.minute_rows(1_795_000_140) == []
+    assert hq.minute_rows(1_795_000_140) == [] and hq.quote("SYNH-T1") is None
+    assert [(t, b, a) for _, t, b, a, _ in hq.changes][-4:] == [(t, None, None) for t in ("SYNH-T1", "SYNH-T2", "SYNH-T3", "SYNH-T4")]   # each trail says so
 
 
 def test_deribit_and_coinbase_rows_take_the_shape_the_frozen_loaders_read():

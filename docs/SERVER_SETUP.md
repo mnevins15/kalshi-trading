@@ -466,6 +466,7 @@ build session, and nothing can be.
 | `kt-server-check`, every line | parts taken out and run with stand-ins | **run for real**; this is where the clock line was found wrong (it passed with no time source) and corrected | not run |
 | The clock following the Amazon time service | not possible | **not possible** there (no time source can be reached): the corrected check failed, as it must | not run: `kt-server-check` checks it |
 | Deploy key against GitHub: accepted, and refused for writing | not possible | **not possible** there (a local stand-in was used) | not run: `kt-server-check` checks both |
-| Memory and task limits of the units, a reboot of the machine | read from the units | not run | not run |
+| A reboot | restart rule read from the units | **run for real** as a power-off of the rig and a new start on the same disk: the service stopped cleanly, came back by itself with recovery first, disarmed, STOP switch as it was; the strategy socket listening; the shadow unit not started | not run |
+| Memory and task limits of the units | read from the units | not run | not run |
 | Lightsail console steps, browser terminal, snapshots | from AWS's public pages | not possible | not run |
 | `--restrict-outbound` (filter outgoing traffic by port) | command list only | not run | not run: leave it off until the server has run for a while |

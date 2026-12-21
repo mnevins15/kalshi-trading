@@ -684,6 +684,7 @@ def test_the_execution_safeguards_only_ever_block(tmp_path):
         out, blocked = live.safeguards(dd, **{"health": Health(True), **kw})
         assert out.side is None and out.count is None and out.limit is None and out.skip.startswith("safeguard: ") and why in blocked["why"]
         assert (out.fair_value, out.ts, out.ticker) == (dd.fair_value, dd.ts, dd.ticker)       # the rule's own numbers are untouched
-        assert blocked == {"ts": 1000, "ticker": "SYN-1", "side": "yes", "limit": "0.55", "count": "1", "why": blocked["why"]}
+        assert blocked == {"ts": 1000, "ticker": "SYN-1", "side": "yes", "limit": "0.55", "count": "1", "why": blocked["why"], "kind": blocked["kind"]}
+        assert blocked["kind"] in live.SAFEGUARD_KINDS.values()                         # every block is recorded with its kind, for the measurement
     skip = Decision(1000, "SYN-1", {}, "no_edge")
     assert live.safeguards(skip, now_ms=99_999, health=Health(False, "x")) == (skip, None)      # nothing to block

@@ -21,7 +21,13 @@ are therefore built in one process from one set of received inputs.
 What the gates read. These are defaults chosen here; the owner may change them (docs/RUNBOOK.md):
   inputs ready, healthy shadow   the paper-phase shadow run's own record: its last HEALTHY_MARKETS reported markets,
                                  the latest closed within HEALTHY_WITHIN_S, each with a result, seen from its open,
-                                 every second on a healthy feed, eligible seconds, a frozen ledger and no fault
+                                 every second on a healthy feed, eligible seconds, a frozen ledger, no fault, and the
+                                 hourly ladder read whole in every second that was judged
+  the hourly ladder compared     the same markets' ladder reads against the candles the exchange published afterwards
+                                 (`<state>/shadow/ladder.db`): the comparison must EXIST for each of them, and no
+                                 strike handed to the rule may lack a published candle or a published quote (the
+                                 live rows would then not be what research had). How often the quotes differ is shown
+                                 in the preview and left to the owner: this engine sets no tolerance for it
   safety tests                   `kt safety-check` for the code as it is on disk (`safety.py`)
   account reconciled             no ledger of the state folder unresolved or halted, the balance readable, the market
                                  flat with no resting order
@@ -47,6 +53,7 @@ from .. import guards, measure, reconcile
 from .. import ledger as L
 from ..fees import FeeScheduleMissing
 from ..importer import REAL_MONEY
+from ..strategy_a import ladder
 from . import pilot, pilot_run, prodcheck, prodread, series, shadow, shadow_run
 
 HEALTHY_MARKETS = 8                         # the paper-phase shadow run's last eight reported markets (two hours) must all be clean
@@ -107,7 +114,7 @@ class PilotSeriesRun(series.SeriesRun):
         self.actual = self.actual_for(strategy)                  # refuses by raising: the run then ends, and the pilot with it
         return pilot_run.MarketRun(strategy=strategy, market=market, paper=paper, actual=self.actual, clock=self.clock, hub=self.hub,
                                    control_ledger=self.control_ledger, parity_verified=self.parity_verified, shadow_permit=self.permit,
-                                   frozen_sim=None)
+                                   frozen_sim=None, extra_safeguard=self.ladder_block)
 
     def _report(self, ticker: str, e: dict, frozen) -> None:
         super()._report(ticker, e, frozen)
@@ -126,6 +133,9 @@ def _market_faults(m: dict) -> list[str]:
         out.append(f"{inputs.get('seconds_the_feed_was_unhealthy', 'an unknown number of')} second(s) on an unhealthy feed")
     if not inputs.get("eligible_seconds"):
         out.append("no eligible second (the rule did not have complete inputs)")
+    judged, whole = inputs.get("seconds_the_ladder_read_was_judged") or 0, inputs.get("seconds_the_ladder_read_was_whole") or 0
+    if whole < judged:                             # a record made before the ladder was judged has neither count: no fault from this line
+        out.append(f"the hourly ladder was not read whole in {judged - whole} second(s)")
     if m.get("note"):
         out.append(str(m["note"]))
     if m.get("paper_stopped") not in (None, "cap", "expiry"):
@@ -133,6 +143,45 @@ def _market_faults(m: dict) -> list[str]:
     if str(m.get("frozen_ledger", "unavailable")).startswith("unavailable"):
         out.append("no frozen ledger")
     return out
+
+
+NOT_WHAT_RESEARCH_HAD = {"no candle published": "no candle published by the exchange",
+                         "candle published without a quote": "a candle published without a quote"}
+
+
+def ladder_evidence(state_dir: str, markets: list[dict]) -> tuple[list[str], dict | None]:
+    """(blockers, summary) for the hourly ladder of the markets the gate reads, from the shadow run's own record of it
+    (`<state>/shadow/ladder.db`), files only. Asked for: the comparison with the exchange's published candles exists
+    for every one of these markets, and every strike handed to the rule had a published candle with a quote. A strike
+    with a live row and no published quote is a difference of KIND (the rule here read a row research's data did not
+    hold), not of timing, and is not tolerated. How often quotes differ is reported and not judged here."""
+    path = os.path.join(state_dir, "shadow", "ladder.db")
+    if not os.path.exists(path):
+        return ["the hourly ladder has no record to compare with the exchange's published candles (shadow/ladder.db is not there)"], None
+    try:
+        store = ladder.QuoteStore(path, readonly=True)
+    except Exception as e:  # noqa: BLE001 - a record that cannot be read is not evidence
+        return [f"the hourly ladder's record could not be read ({type(e).__name__})"], None
+    try:
+        known, why = store.markets(), []
+        for m in markets:
+            row = known.get(m["ticker"])
+            if row is None or not row["answered"] or row["last_answered_s"] is None:
+                note = f" ({row['note']})" if row is not None and row["note"] else ""
+                why.append(f"{m['ticker']}: its hourly ladder has not been compared with the exchange's published candles{note}")
+        rep = ladder.reconcile(store, from_s=min(m["open_ts"] for m in markets) // 1000, to_s=max(m["close_ts"] for m in markets) // 1000, examples=0)
+    except Exception as e:  # noqa: BLE001
+        return [f"the hourly ladder's record could not be compared ({type(e).__name__})"], None
+    finally:
+        store.close()
+    for kind, said in NOT_WHAT_RESEARCH_HAD.items():
+        if rep["strikes"].get(kind):
+            why.append(f"hourly ladder: {rep['strikes'][kind]} strike(s) handed to the rule had {said}: the live rows are not what research had")
+    keys = ("market_minutes", "market_minutes_read_whole", "market_minutes_compared", "market_minutes_with_every_strike_equal",
+            "market_minutes_with_the_two_strikes_around_K_equal", "market_minutes_where_the_listing_as_last_seen_gives_other_strikes", "strikes_compared",
+            "strikes", "share_of_strikes_equal", "share_of_market_minutes_with_every_strike_equal", "by_state_of_the_live_book",
+            "strikes_in_their_first_minute_whose_row_was_kept_back", "when_the_live_book_showed_the_candle", "candles_that_changed_between_fetches")
+    return why, {k: rep[k] for k in keys}
 
 
 def shadow_evidence(state_dir: str, now_s: int) -> dict:
@@ -156,11 +205,14 @@ def shadow_evidence(state_dir: str, now_s: int) -> dict:
         bad = _market_faults(m)
         if bad:
             why.append(f"{m['ticker']}: " + "; ".join(bad))
+    ladder_why, ladder_rep = ladder_evidence(state_dir, last)
+    why += ladder_why
     feed = None
     if not why:
         detail = f"current through the last {HEALTHY_MARKETS} markets of the paper-phase shadow run {rep['run_id']}"
         feed = {name: (True, detail) for name in shadow.INPUTS}
-    return dict(healthy=not why, blockers=why, feed_status=feed, run_id=rep["run_id"], markets_read=len(last), last_market=last[-1]["ticker"])
+    return dict(healthy=not why, blockers=why, feed_status=feed, run_id=rep["run_id"], markets_read=len(last), last_market=last[-1]["ticker"],
+                hourly_ladder_against_published_candles=ladder_rep)
 
 
 def evidence(state_dir: str, now_s: int) -> dict:
@@ -287,7 +339,9 @@ def preview(*, state_dir: str, artifacts_dir: str, connect_api, fees, ticker: st
                         "market is reported",
             fee_rule=f"{rule.series} taker {rule.taker_rate} x{rule.multiplier} ({rule.source})",
             fee_schedule_version=fees.version, exchange_fee_model=f"{m.fee_type or 'not reported'} x{m.fee_multiplier or '?'}",
-            stage_a_ts=stage_a["ts"], shadow_evidence=f"{ev['shadow']['markets_read']} markets of {ev['shadow']['run_id']}, to {ev['shadow'].get('last_market')}")
+            stage_a_ts=stage_a["ts"], shadow_evidence=f"{ev['shadow']['markets_read']} markets of {ev['shadow']['run_id']}, to {ev['shadow'].get('last_market')}",
+            # for the owner to judge: this engine sets no tolerance for how often live quotes and published candles differ
+            hourly_ladder_against_published_candles=ev["shadow"].get("hourly_ladder_against_published_candles"))
         p = pilot.preview(api, control, led, artifacts_dir, ticker=ticker, account=api.account, end_ts=m.close_ts, account_reconciled=True,
                           extra=extra, **ev["gate_kw"])
         return p

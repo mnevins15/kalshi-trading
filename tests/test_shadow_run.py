@@ -278,8 +278,8 @@ def test_nothing_starts_without_an_armed_run_the_gates_the_lock_and_the_same_cre
 def test_offline_the_run_can_be_started_and_every_source_refuses(tmp_path, monkeypatch):
     w, fw, state = armed(tmp_path)                                                # KT_OFFLINE=1, as in every test and in CI
     monkeypatch.setattr(shadow_run, "WATCH_EVERY_S", 1)
-    st = go(w, fw, state, lambda a: len(a.pump.ended) == 8)
-    assert len(st["pump"]["ended"]) == 8 and all("KT_OFFLINE=1" in why for why in st["pump"]["ended"].values())
+    st = go(w, fw, state, lambda a: len(a.pump.ended) == 9)
+    assert len(st["pump"]["ended"]) == 9 and all("KT_OFFLINE=1" in why for why in st["pump"]["ended"].values())
     assert fw.sockets == [] and fw.listings == [] and fw.gets == [] and st["feed"]["ok"] is False
 
 

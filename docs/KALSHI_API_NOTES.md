@@ -44,6 +44,7 @@ own words.
 | Index message | `index_id`, `received_at`, `data` (the provider's frame as text), `avg_60s_data` (the ticks in `[t - 60 s, t)`), and in the last minute before a quarter-hour `last_60s_windowed_average_15min` (`(close - 60 s, close]`) | the frozen code sums the sixty values itself. The handoff says settlement is the average over `[close - 60 s, close)` and that the feed's own "last 60 s" field is **not** the settlement value; the two documented windows agree with that distinction |
 | Listing | `GET /trade-api/v2/markets` with `series_ticker`, `event_ticker`, `status`, `tickers`, `limit` (up to 1000), `cursor`; market fields `open_time`, `close_time`, `floor_strike`, `status`, `result`, `expiration_value` | the raw answer goes to the frozen `on_rest` |
 | Candles | `GET /trade-api/v2/series/{series}/markets/{ticker}/candlesticks` with `start_ts`, `end_ts`, `period_interval` (1, 60 or 1440 minutes) | what research used for the hourly ladder a day later; the live engine reads the hourly books instead (replacement L2 in `MAPPING.md`) |
+| Candles, many markets (read 2026-12-21) | `GET /trade-api/v2/markets/candlesticks` with `market_tickers` (comma-separated, at most 100), `start_ts`, `end_ts`, `period_interval`; at most 10,000 candle periods a request, and a larger one "is rejected ... the response is never truncated"; answer `{"markets": [{"market_ticker", "candlesticks": [...]}]}`; a candle has `end_period_ts` (the period's inclusive end), `yes_bid` and `yes_ask` with `close_dollars`, `price` (may be null), `volume_fp` | `KalshiClient.candles_text`, asked only by `live.ladder_candle_fetch` after release, for the strikes the rule read, to COMPARE with the books it read (`MAPPING.md` 4b). Never handed to the rule. Limits, the protected window and the release acknowledgment are checked before anything is sent. Never sent to the host by this engine |
 | Read budget | token buckets per second by access tier; on a 429 "apply exponential backoff"; no `Retry-After`, no cooldown | the engine's own rule is stricter: a 429 halts, on a read as on a write |
 
 Not stated in the documentation (so measured in shadow, or asked in `KALSHI_SUPPORT_QUESTION.md`):
@@ -53,7 +54,11 @@ Not stated in the documentation (so measured in shadow, or asked in `KALSHI_SUPP
 * whether the index channel sends BRTI exactly once a second without gaps, and whether anything is re-sent after
   a reconnection;
 * which of the two documented 60-second averages, if either, is the official KXBTC15M settlement value and strike;
-* when the default of `use_yes_price` will change.
+* when the default of `use_yes_price` will change;
+* for candles (asked 2026-12-21): whether a minute without any change still has a candle; how a candle shows a
+  book side with no order (this engine writes it as the handoff's fixtures do, 0.0000 and 1.0000); whether a
+  candle exists for the minute in which a market opened; whether a published candle is ever revised. `kt ladder
+  report` counts each of these after release (`MAPPING.md` 4b).
 
 ## Not verified
 

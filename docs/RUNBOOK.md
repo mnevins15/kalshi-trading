@@ -217,7 +217,9 @@ run holds the exchange client through a facade that passes reads on and refuses 
 On disk, under the state folder: `shadow/status.json` (rewritten each minute),
 `shadow/<run id>.markets.jsonl` (one line per market, written when the market's result is known or
 fifteen minutes after its close without one), `spot-minutes.db` (the one-minute spot record, kept
-across processes) and, in the paper phase, one paper ledger per market under `shadow/paper/`.
+across processes), `shadow/ladder.db` (the hourly ladder's reads and, later, the candles the exchange
+published for them; a measurement record, about 30 MB a day, 21 days kept) and, in the paper phase, one
+paper ledger per market under `shadow/paper/`.
 
 **The spot record and warm-up.** A new start is never assumed to be warm. The record is filled from
 the Coinbase trade stream (only minutes this process received whole) and from the venue's public
@@ -243,6 +245,45 @@ wrong assumption shows (a stream that never speaks, an error reply, a numbering 
 that was running when a process stopped is not reported by the next process. With a full spot
 record the strategy process takes about a quarter of a second at the first second of each minute,
 close to the 300 ms decision-lag safeguard; the observe run measures it on the server.
+
+### The hourly ladder: what was read, and what the exchange published afterwards
+
+The rule reads ten strikes of the hourly series around each 15-minute market's own strike, at the end of every
+minute. Research had the exchange's published candles; a live run has only the books it holds, read from what it
+had received by the minute's last instant (`MAPPING.md`, section 4b). Three commands show how well that works.
+None of them connects to anything; the candles themselves are fetched by the shadow run, two minutes after each
+market's close and once more an hour later, and are never handed to the rule.
+
+```
+kt --config $CFG ladder report [--since 2027-01-15T00:00] [--until ...] [--json]   # files only
+sudo kt-offline ladder revalue                    # the frozen code, no network: what the differences do to the rule
+sudo kt-offline ladder sensitivity                # DEVELOPMENT ONLY: the handoff's synthetic scenario, made-up delays
+```
+
+(Away from the server, where `unshare -n` works: `kt --config $CFG ladder revalue` and `... ladder sensitivity`.)
+
+How to read `ladder report`:
+
+| Line | Meaning | Worth a look when |
+|---|---|---|
+| market-minutes read / read whole | one per market and minute; whole = every strike the rule was about to read had a known book | not whole more than rarely: the reasons are in `shadow report --markets` (`why_the_ladder_read_was_not_whole`) |
+| strikes compared: equal, bid differs, ask differs, both differ | the live quote at the minute's end against the published candle's close | this is the disagreement rate; by position from K says whether it is the two strikes next to the strike (which matter most) |
+| no live quote, candle published | the exchange had a quote and this engine had no book | subscriptions or reconnection: the state line beside it says which |
+| no candle published / candle published without a quote | the rule was handed a row research would not have had | **either one blocks the pilot's preview**; it would mean one of the two unverified conventions is wrong |
+| when the live book showed the candle's quote | "after the minute's end": this engine heard of the change late; "before": the candle closes on an older quote; "never": something else | which way the timing error runs, and how large |
+| equal when read by the exchange's own stamps | how many differences a read made a few seconds later, as of the exchange's clock, would remove, and how long those changes took to arrive | the case for (or against) that alternative, which is not built |
+| strikes in their first minute | what the exchange published for the minute in which a strike opened | settles the first-minute convention |
+| candles changed between fetches | a published candle was revised within the hour | research's candles, fetched a day later, may then differ from both |
+
+`ladder revalue` then says what those differences did: seconds whose ladder value differs, gates and decisions
+that changed, the modelled edge of those decisions, and their settlement P&L if filled in full at the limit (a
+bound, not a fill simulation). Its first line must say that the record reproduced the run's own numbers; if it
+says FAIL, do not rely on the rest and tell the engineer. None of these numbers is evidence about profitability,
+none may be used to tune the rule, and none goes to the research repository.
+
+An order decided on a read that was not whole, or on a read whose window held a strike in its first minute, is
+blocked in the paper pilot (and would be in the real one) and recorded with its kind. `shadow report` sums these
+blocks by kind and shows what they cost against the frozen ledger (`frozen_minus_pilot_by_cause`).
 
 ### Rehearsal (offline, made-up input)
 
@@ -360,11 +401,14 @@ kt --config $CFG pilot report                 # files only
   recorded. That is an execution effect of this pilot; the report shows it against the frozen and paper ledgers.
 * Run it where a dropped connection does not end it by accident: `tmux new -s pilot` first, then the command.
 
-What the gates read. These are defaults chosen in the code; change them only deliberately (`modes/pilot_live.py`):
+What the gates read. These are defaults chosen in the code, kept as PRELIMINARY ENGINEERING SETTINGS on the owner's
+instruction of 21 December 2026 (`MAPPING.md`, section 6a): they hold back a preview, they never change the rule or
+the registered evaluation, and they are yours to change (`modes/pilot_live.py`):
 
 | Gate | What it reads | Default |
 |---|---|---|
-| inputs ready, healthy shadow | the paper-phase shadow run's own market reports | its last 8 markets (two hours), the latest closed within the last hour, each with a result, seen from its open, every second on a healthy feed, eligible seconds, a frozen ledger, no fault |
+| inputs ready, healthy shadow | the paper-phase shadow run's own market reports | its last 8 markets (two hours), the latest closed within the last hour, each with a result, seen from its open, every second on a healthy feed, eligible seconds, a frozen ledger, no fault, and the hourly ladder read whole in every second that was judged |
+| hourly ladder compared | `shadow/ladder.db`: the same 8 markets' ladder reads against the candles the exchange published afterwards | the comparison exists for each of them, and no strike handed to the rule lacks a published candle or a published quote. How often quotes differ is shown in the preview and left to you: no tolerance is set |
 | safety tests | the record `kt safety-check` leaves | passing, for the engine source and test files exactly as they are on disk |
 | account reconciled | every ledger of the state folder, then the exchange | none unresolved or halted; the balance readable; the market flat with no resting order |
 | Stage A | `kt prod read-check` | passing, same key and subaccount, within 24 hours |
@@ -405,6 +449,8 @@ ends the pilot, `STATUS: RECONCILED`, and the paper pilot identical to the mock 
 | options input older than 10 minutes | every signal blocked; the pilot ends. There is no fallback to the realized-variance value |
 | clock drift beyond the monitor's limit | the pilot ends |
 | a decision made more than 300 ms after its second | that signal is blocked and recorded; **not** a fault |
+| the hourly ladder was not read whole at the minute's end (a strike of the rule's ten had no known book: no connection, no snapshot yet, not among the strikes held) | the signals decided on that minute's read are blocked and recorded; **not** a fault. The rule's own numbers are not touched |
+| the rule's ten held a strike that had opened within the minute read | the same: blocked and recorded, **not** a fault (the first-minute convention, `MAPPING.md` 4b) |
 | rate limit, exchange pause, outage, unreadable account, foreign activity in the market, lost storage | the engine halts durably and the pilot ends |
 | ambiguous send | the order stays `UNKNOWN` with its money reserved; never resent; owner resolution only |
 | partial fill | booked at its actual cost; the rest is never chased |

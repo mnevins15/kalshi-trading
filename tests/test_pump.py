@@ -23,7 +23,7 @@ from kalshi_trading.exchange import ExchangeError, OfflineError, RateLimited
 from kalshi_trading.feeds import Backoff
 from kalshi_trading.modes import pilot_run, standin
 from kalshi_trading.modes.pilot_run import Rehearsal
-from kalshi_trading.strategy_a import live, pump
+from kalshi_trading.strategy_a import ladder, live, pump, roll
 from kalshi_trading.strategy_a.wsclient import GUID, WsClient, WsClosed, WsRefused
 
 D = Decimal
@@ -688,9 +688,12 @@ def test_minutes_and_ladder_quotes_are_handed_over_at_the_second_they_are_comple
     builder, quotes = live.MinuteBuilder(), live.HourlyQuotes()
     p.routes["coinbase"] = ("coinbase", builder.on_raw)
     p.add_reader("kalshi_hourly", None, handler=pump.LadderFeed(p, "kalshi_hourly", quotes))
-    events = {"H11-T100": "H11", "H11-T200": "H11", "H12-T100": "H12"}
-    p.before_tick += [pump.minutes_from(run.hub, builder), pump.ladder_from(run.hub, quotes, events.get)]
     iso = lambda s: datetime.fromtimestamp(s, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000000Z")      # noqa: E731
+    hour = (minute // 3600 + 2) * 3600
+    listing = roll.Ladder("H")                                   # the ladder's listing: two events, three strikes
+    listing.on_listing(json.dumps({"markets": [{"ticker": t, "event_ticker": t.rsplit("-", 1)[0], "floor_strike": k, "open_time": iso(hour - 7200), "close_time": iso(c)}
+                                               for t, k, c in (("H-11-T100", 100, hour), ("H-11-T200", 200, hour), ("H-12-T100", 100, hour + 3600))]}), T0 * NS)
+    p.before_tick += [pump.minutes_from(run.hub, builder), ladder.Reader(run.hub, quotes, listing)]
     put(p, "coinbase", (minute - 20) * NS, "connected")
     # the trade before the subscription anchors the run of trade numbers; a minute is handed over only if none is missing
     put(p, "coinbase", (minute - 20) * NS + MS, payload=json.dumps({"type": "last_match", "trade_id": 40, "price": "49999.0", "time": iso(minute - 25)}))
@@ -698,11 +701,11 @@ def test_minutes_and_ladder_quotes_are_handed_over_at_the_second_they_are_comple
         put(p, "coinbase", (minute + s) * NS + MS, payload=json.dumps({"type": "match", "trade_id": number, "price": px, "time": iso(minute + s)}))
     put(p, "coinbase", (minute + 119) * NS, payload='{"type":"heartbeat"}')                 # still being heard when the second minute ends
     put(p, "kalshi_hourly", (minute + 1) * NS, "connected")
-    for n, (ticker, yes, no) in enumerate((("H11-T100", "0.6000", "0.3500"), ("H11-T200", "0.3000", "0.6500"), ("H12-T100", "0.5500", "0.4000"),
+    for n, (ticker, yes, no) in enumerate((("H-11-T100", "0.6000", "0.3500"), ("H-11-T200", "0.3000", "0.6500"), ("H-12-T100", "0.5500", "0.4000"),
                                            ("OTHER-T1", "0.5000", "0.4500")), start=1):
         put(p, "kalshi_hourly", (minute + 2) * NS + n, payload=kmsg(n, "orderbook_snapshot", sid=3, ticker=ticker,
                                                                     yes_dollars_fp=[[yes, "10.00"]], no_dollars_fp=[[no, "10.00"]]))
-    put(p, "kalshi_hourly", (minute + 61) * NS, payload=kmsg(5, sid=3, ticker="H11-T100", side="yes", price_dollars="0.6100", delta_fp="5.00"))
+    put(p, "kalshi_hourly", (minute + 61) * NS, payload=kmsg(5, sid=3, ticker="H-11-T100", side="yes", price_dollars="0.6100", delta_fp="5.00"))
     slow = []
     for s in range(T0 + 1, minute + 121):
         clock.at(s, 10)
@@ -714,10 +717,10 @@ def test_minutes_and_ladder_quotes_are_handed_over_at_the_second_they_are_comple
     assert first["rows"] == [[minute, 50000.5, 50010.0, 50000.5, 50004.25]] and first["received_s"] == minute + 60
     assert slow[3][1]["rows"] == [[minute + 60, 50007.0, 50007.0, 50007.0, 50007.0]]
     h11, h12 = slow[1][1], slow[2][1]
-    assert (h11["event"], h12["event"]) == ("H11", "H12") and h11["received_s"] == minute + 60
+    assert (h11["event"], h12["event"]) == ("H-11", "H-12") and h11["received_s"] == minute + 60
     assert [(r["ticker"], r["end_period_ts"], r["yes_bid"]["close_dollars"], r["yes_ask"]["close_dollars"]) for r in h11["rows"]] == [
-        ("H11-T100", minute + 60, "0.6000", "0.6500"), ("H11-T200", minute + 60, "0.3000", "0.3500")]
-    assert [r["ticker"] for r in h12["rows"]] == ["H12-T100"]                       # a strike of no known event is left out
+        ("H-11-T100", minute + 60, "0.6000", "0.6500"), ("H-11-T200", minute + 60, "0.3000", "0.3500")]
+    assert [r["ticker"] for r in h12["rows"]] == ["H-12-T100"]                      # a strike of no listed event is left out
     assert slow[4][1]["rows"][0]["yes_bid"]["close_dollars"] == "0.6100"            # the change of the second minute is in its close only
 
 
@@ -759,6 +762,53 @@ def test_a_break_in_the_ladder_numbering_discards_that_connection_and_asks_for_a
     quotes.advance((T0 + 4) * NS)
     assert quotes.minute_rows(T0 + 4) == [] and len(dropped) == 1 and feed.errors[0]["code"] == 26
     assert p.log[-1]["what"] == "error from the exchange" and p.log[-1]["detail"] == "code 26: Too many markets"
+
+
+def test_a_ladder_connection_that_has_ended_leaves_no_book_behind_it():
+    """A book last heard of on a dead connection is not a quote at a later minute's end: what the connection had sent
+    is applied up to the moment it ended, and from then on every book is unknown until the next connection's snapshot."""
+    p, run, clock = rig()
+    quotes = live.HourlyQuotes()
+    feed = pump.LadderFeed(p, "kalshi_hourly", quotes)
+    p.add_reader("kalshi_hourly", None, handler=feed)
+    snap = lambda seq, bid="0.6000": kmsg(seq, "orderbook_snapshot", sid=3, ticker="H11-T100", yes_dollars_fp=[[bid, "10.00"]],     # noqa: E731
+                                          no_dollars_fp=[["0.3500", "10.00"]])
+    assert feed.heard_ns is None
+    put(p, "kalshi_hourly", BASE + 1, "connected")
+    put(p, "kalshi_hourly", BASE + 2, payload=snap(1))
+    put(p, "kalshi_hourly", (T0 + 1) * NS - 400 * MS, payload=kmsg(2, sid=3, ticker="H11-T100", side="yes", price_dollars="0.6100", delta_fp="5.00"))
+    put(p, "kalshi_hourly", (T0 + 1) * NS - 300 * MS, "closed", payload="closed by the server")
+    clock.at(T0 + 1, 10)
+    p.round()
+    quotes.advance((T0 + 1) * NS)
+    assert quotes.minute_rows(T0 + 1) == [] and quotes.held == [] and feed.ended == 1 and feed.heard_ns is None
+    # the trail says what happened and when: the snapshot, the change received before the end, then unknown from the end on
+    assert [(at - T0 * NS, bid, ask) for at, _, bid, ask, _ in quotes.changes] == [
+        (BASE + 2 - T0 * NS, "0.6000", "0.6500"), (NS - 400 * MS, "0.6100", "0.6500"), (NS - 300 * MS, None, None)]
+    # a message of the dead connection that turns up afterwards builds nothing
+    put(p, "kalshi_hourly", (T0 + 1) * NS + 1, payload=kmsg(3, sid=3, ticker="H11-T100", side="yes", price_dollars="0.6200", delta_fp="5.00"))
+    clock.at(T0 + 2, 10)
+    p.round()
+    quotes.advance((T0 + 2) * NS)
+    assert quotes.minute_rows(T0 + 2) == []
+    # the next connection: unknown until its snapshot, then known again
+    put(p, "kalshi_hourly", (T0 + 2) * NS + 1, "connected", gen=2)
+    clock.at(T0 + 3, 10)
+    p.round()
+    quotes.advance((T0 + 3) * NS)
+    assert quotes.minute_rows(T0 + 3) == [] and feed.heard_ns is None
+    put(p, "kalshi_hourly", (T0 + 3) * NS + 5, payload=snap(1, "0.5900"), gen=2)
+    clock.at(T0 + 4, 10)
+    p.round()
+    quotes.advance((T0 + 4) * NS)
+    assert [r["yes_bid"]["close_dollars"] for r in quotes.minute_rows(T0 + 4)] == ["0.5900"] and feed.heard_ns == (T0 + 3) * NS + 5
+    # a connection that ends with nothing held is not counted, and ends nothing
+    put(p, "kalshi_hourly", (T0 + 4) * NS + 1, "closed", payload="closed", gen=2)
+    put(p, "kalshi_hourly", (T0 + 4) * NS + 2, "connected", gen=3)
+    put(p, "kalshi_hourly", (T0 + 4) * NS + 3, "closed", payload="closed", gen=3)
+    clock.at(T0 + 5, 10)
+    p.round()
+    assert feed.ended == 2 and feed.breaks == 0 and quotes.books == {}
 
 
 # ------------------------------------------------------------------------------------------ the whole path, through the pump

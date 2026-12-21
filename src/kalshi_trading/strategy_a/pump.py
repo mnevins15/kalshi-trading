@@ -445,23 +445,6 @@ def minutes_from(hub, builder, store=None):
     return hook
 
 
-def ladder_from(hub, quotes, event_of):
-    """Minute-end quotes of the hourly ladder (`live.HourlyQuotes`), read at each minute's last instant and grouped by
-    hourly event. `event_of(ticker)` gives a strike's event, or None to leave it out."""
-    def hook(second: int) -> None:
-        if second % 60:
-            return
-        quotes.advance(second * NS)
-        by_event: dict = {}
-        for row in quotes.minute_rows(second):
-            event = event_of(row["ticker"])
-            if event is not None:
-                by_event.setdefault(event, []).append(row)
-        for event in sorted(by_event):
-            hub.on_slow("ladder_candles", second * 1000, event=event, rows=by_event[event])
-    return hook
-
-
 class LadderFeed:
     """The handler of the hourly ladder's own connection. Its books are not the hub's concern, so the numbering of its
     messages is checked here: after a break nothing more from that connection is believed, what it had built is
@@ -469,23 +452,50 @@ class LadderFeed:
     itself then gives no order ("no ladder value: no order"). An error message from the exchange discards the
     connection's quotes in the same way. A new connection is asked for only where the error says the connection or a
     subscription broke (`PASSING_ERRORS`); after any other error the same request would be refused again, so the
-    ladder stays without quotes until an operator acts."""
+    ladder stays without quotes until an operator acts.
+
+    A connection that has ENDED tells nothing more either: what it had sent by then is applied, and from the moment
+    it ended every book is unknown until a snapshot arrives on the next connection. A book last heard of on a dead
+    connection is not a quote at a later minute's end, and is never handed to the rule as one.
+
+    `heard_ns` is the stamp of the last message of a connection still believed: how fresh the ladder's connection was
+    at a minute's end is counted from it (`ladder.Coverage`). A connection that dies without saying so is noticed only
+    when the transport gives it up (`wsclient`: 30 s without a byte); a minute's end inside that silence is read from
+    books that may have missed a change, and the comparison with published candles is what shows it."""
 
     def __init__(self, pump: Pump, name: str, quotes):
         self.pump, self.name, self.quotes = pump, name, quotes
         self.seq: dict[tuple[int, int], int] = {}
         self.bad: set[int] = set()
         self.breaks = 0
+        self.ended = 0                                           # connections that ended with books still held
         self.errors: list[dict] = []
+        self.heard_ns: int | None = None
+        pump.watch(name, self.on_event)
 
-    def _distrust(self, conn: int) -> None:
+    def on_event(self, kind: str, gen: int, payload, stamp: int | None = None) -> None:
+        if kind != "closed":
+            return
+        number = self.pump.conn.get((self.name, gen), gen)
+        if stamp is not None:
+            self.quotes.advance(stamp)                           # what it had sent before it ended was received
+        if self.quotes.conn in (None, number):
+            self.ended += bool(self.quotes.books)
+            self.quotes.held = [h for h in self.quotes.held if h[1] != number]
+            self.quotes.reconnected(at_ns=stamp)
+        self.bad.add(number)                                     # nothing that turns up from it afterwards is believed
+        self.heard_ns = None
+
+    def _distrust(self, conn: int, stamp: int) -> None:
         self.bad.add(conn)
+        self.heard_ns = None
         self.quotes.held = [h for h in self.quotes.held if h[1] != conn]
-        self.quotes.reconnected()
+        self.quotes.reconnected(at_ns=stamp)
 
     def __call__(self, raw: str, stamp: int, conn: int) -> None:
         if conn in self.bad:
             return
+        self.heard_ns = stamp
         try:
             d = json.loads(raw)
         except ValueError:
@@ -497,7 +507,7 @@ class LadderFeed:
             self.errors.append({"ts": stamp // MS, "connection": conn, "code": m.get("code"), "msg": str(m.get("msg"))[:200]})
             self.pump.log.append({"ts": stamp // MS, "source": self.name, "what": "error from the exchange", "connection": conn,
                                   "detail": f"code {m.get('code')}: {str(m.get('msg'))[:200]}"})
-            self._distrust(conn)
+            self._distrust(conn, stamp)
             if m.get("code") in PASSING_ERRORS:
                 self.pump.reconnect(self.name, conn, f"error {m.get('code')} from the exchange on the hourly ladder: reconnecting")
             return
@@ -507,7 +517,7 @@ class LadderFeed:
             self.seq[(conn, sid)] = seq
             if last is not None and seq != last + 1:
                 self.breaks += 1
-                self._distrust(conn)
+                self._distrust(conn, stamp)
                 self.pump.reconnect(self.name, conn, "numbering broke on the hourly ladder: reconnecting for fresh snapshots")
                 return
         self.quotes.hold(stamp, conn, raw)

@@ -395,7 +395,12 @@ def test_the_assembly_also_feeds_the_spot_record_the_candle_history_and_the_hour
     kinds = Counter(k for k, _ in core.slow)
     # The hourly ladder: its listing handed to the rule once (it did not change), its strikes subscribed, a row of quotes per strike each minute.
     assert kinds["ladder_listing"] == 1 and len(next(p for k, p in core.slow if k == "ladder_listing")["markets"]) == 9
-    assert out["hourly_ladder"] == {"listings": 1, "strikes_listed": 9, "numbering_breaks": 0, "errors": []}
+    lad_out = out["hourly_ladder"]
+    assert {k: lad_out[k] for k in ("listings", "strikes_listed", "numbering_breaks", "errors")} == {"listings": 1, "strikes_listed": 9, "numbering_breaks": 0, "errors": []}
+    # The stand-in rule names no hour, so no read is judged; what was known at each minute's end is counted all the same.
+    cov = lad_out["coverage"]
+    assert cov["market_minutes_judged"] == 0 and cov["minute_ends_read"] == len([s for s in range(r.first_s + 1, out["last_second"] + 1) if s % 60 == 0])
+    assert cov["books_known_at_a_minute_end"] == 9 * cov["minute_ends_read"] and lad_out["record"] is None and lad_out["published_candles"] is None
     hourly = out["subscriptions"]["kalshi_hourly"]
     assert hourly["confirmed"]["orderbook_delta"] == sorted(lad) and hourly["faults"] == [] and hourly["book_snapshots"]["markets_with_one"] == 9
     minutes_ended = [s for s in range(r.first_s + 1, out["last_second"] + 1) if s % 60 == 0]
@@ -496,7 +501,7 @@ class FakeWorld:
         self.shadow = L.Ledger(str(tmp_path / "shadow.db"), clock=self.clock)
         self.shadow.set_meta("candle_history_from_s", jan(14, 50))
         self.state = str(tmp_path / "state")
-        self.sockets, self.listings, self.gets, self.headers = [], [], [], 0
+        self.sockets, self.listings, self.gets, self.headers, self.candles = [], [], [], 0, []
         self.more = {"floor_strike": 97000.5, **({"price_ranges": [{"start": "0.0000", "end": "1.0000", "step": "0.0100"}]} if price_grid else {})}
         self.assembly = self.error = None
 
@@ -512,6 +517,13 @@ class FakeWorld:
             return listing((BTC, jan(15), jan(15, 15), self.more))
         return json.dumps({"markets": [{"ticker": f"KXBTCD-27JAN0516-T{k}", "event_ticker": "KXBTCD-27JAN0516", "floor_strike": k,
                                         "open_time": iso(jan(15)), "close_time": iso(jan(16))} for k in range(96000, 98001, 250)], "cursor": ""})
+
+    def candles_text(self, tickers, start_ts, end_ts, *, control_ledger=None):
+        guards.require_release(control_ledger)
+        self.candles.append((list(tickers), start_ts, end_ts))
+        return json.dumps({"markets": [{"market_ticker": t, "candlesticks": [
+            {"end_period_ts": e, "yes_bid": {"close_dollars": "0.4000"}, "yes_ask": {"close_dollars": "0.5000"}, "price": {"close_dollars": None}, "volume_fp": "0.00"}
+            for e in range(-(-start_ts // 60) * 60, end_ts + 1, 60)]} for t in tickers]})
 
     # the transports
     def connect(self, host, path, headers=None):
@@ -647,12 +659,13 @@ def test_the_live_assembly_refuses_before_any_transport_while_sealed_offline_or_
         w.run(permit_for(), lambda a: True, artifacts=art, core=standin.ScriptedCore())
     with pytest.raises(ValueError, match="the paper phase needs"):                # a paper authorization without a fee book: nothing is built
         w.run(permit_for("paper"), lambda a: True, artifacts=art, sim=series.InlineSim(None))
-    # KT_OFFLINE=1 (as in every test and in CI): the run can be built, and every one of its eight sources refuses.
-    status = w.run(permit_for(), lambda a: len(a.pump.ended) == 8, artifacts=art)
-    assert sorted(status["pump"]["ended"]) == ["bitstamp", "coinbase", "coinbase_candles", "kalshi", "kalshi_hourly", "kalshi_hourly_rest", "kalshi_rest", "kraken"]
+    # KT_OFFLINE=1 (as in every test and in CI): the run can be built, and every one of its nine sources refuses.
+    status = w.run(permit_for(), lambda a: len(a.pump.ended) == 9, artifacts=art)
+    assert sorted(status["pump"]["ended"]) == ["bitstamp", "coinbase", "coinbase_candles", "kalshi", "kalshi_hourly", "kalshi_hourly_candles", "kalshi_hourly_rest",
+                                               "kalshi_rest", "kraken"]
     assert all("KT_OFFLINE=1" in why for why in status["pump"]["ended"].values()) and status["feed"]["ok"] is False
     for world in (sealed, w):
-        assert world.sockets == [] and world.listings == [] and world.gets == []  # nothing was opened, asked or fetched
+        assert world.sockets == [] and world.listings == [] and world.gets == [] and world.candles == []     # nothing was opened, asked or fetched
         world.shadow.close()
 
 

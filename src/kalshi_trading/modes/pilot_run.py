@@ -95,7 +95,7 @@ def same_orders(frozen: dict, paper: dict) -> dict:
 class MarketRun:
     def __init__(self, *, strategy, market: dict, paper: PilotSession, clock, actual: PilotSession | None = None, hub=None,
                  control_ledger=None, parity_verified: bool = False, shadow_permit=None, frozen_sim=frozen_simulation,
-                 max_decision_lag_ms: int = 300):
+                 max_decision_lag_ms: int = 300, extra_safeguard=None):
         self.strategy, self.market, self.ticker = strategy, market, market["ticker"]
         self.paper, self.actual, self.clock = paper, actual, clock
         if guards.is_crypto_ticker(self.ticker) and actual is None:
@@ -114,6 +114,9 @@ class MarketRun:
         self.unhealthy_seconds = 0                # seconds of the market's life decided on an unhealthy feed
         self._gaps_seen = 0
         self.frozen_sim, self.max_decision_lag_ms = frozen_sim, max_decision_lag_ms
+        # `decision -> (kind, why) or None`: a safeguard that needs more than the decision itself (the hourly ladder's
+        # coverage, kept by the series run). Like every safeguard it can only block, and what it blocks is recorded.
+        self.extra_safeguard = extra_safeguard
         # LiveLoop keeps its own gates: a BTC ticker needs the release acknowledgment, the real strategy and verified parity.
         self.loop = LiveLoop(strategy=strategy, sync=self.hub, ticker=self.ticker, sink=self._sink, control_ledger=control_ledger,
                              parity_verified=parity_verified)
@@ -178,6 +181,10 @@ class MarketRun:
             self.orders.append(d)
         self.paper.ledger.put_opportunity("decision", self.paper.engine.run_id, d.ticker, d.ts, d.side, None, d.as_dict())
         _, blocked = live.safeguards(d, now_ms=now, health=Health(True), max_decision_lag_ms=self.max_decision_lag_ms)
+        if blocked is None and self.extra_safeguard is not None:
+            got = self.extra_safeguard(d)
+            if got:
+                blocked = {"ts": d.ts, "ticker": d.ticker, "side": d.side, "limit": str(d.limit), "count": str(d.count), "why": got[1], "kind": got[0]}
         if blocked is not None:                    # recorded in every ledger; a late or unusable signal is not a fault
             self.safeguard_blocks.append(blocked)
             for s in self._sessions():
@@ -225,6 +232,9 @@ class MarketRun:
         led.put_opportunities("frozen_sim", run_id, [(k[0], k[1], k[2], None, o) for k, o in (frozen or {}).items()])
         led.put_opportunities("sim_pilot", run_id, [(k[0], k[1], k[2], o.get("intent_id"), o) for k, o in paper.items()])
         m = measure.compare(frozen or {}, paper, actual, {self.ticker: result}, actual_label=actual_label)
+        # Why the frozen ledger and the pilot differ, cause by cause: the safeguards apart from the caps.
+        m["frozen_minus_pilot_by_cause"] = measure.by_cause(m["rows"], {(b["ticker"], b["ts"], b["side"]): b["kind"] for b in self.safeguard_blocks},
+                                                            has_frozen=frozen is not None)
         if frozen is None:                         # no frozen ledger: a cap effect cannot be stated
             m["cap_effect_total"] = None
             for bucket in (m["by_market"], m["by_day"]):

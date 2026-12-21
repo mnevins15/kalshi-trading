@@ -15,6 +15,7 @@
   opener          `open_source` as a call for the thread that owns one source's connections (`pump.Reader`).
   candle_fetch    the only place the venue's candle history could be asked: one guarded GET per call, for a poller.
   listing_fetch   the only place a BTC listing could be asked of Kalshi: one guarded, read-only call, for a poller.
+  ladder_candle_fetch  the only place the hourly ladder's published candles could be asked of Kalshi, for comparison.
 """
 from __future__ import annotations
 
@@ -185,6 +186,30 @@ def listing_fetch(control_path: str, api, query, *, check=None, pages: bool = Fa
         if pages:
             return roll.paged(lambda one: api.markets_text(one, control_ledger=shown), q)
         return api.markets_text(q, control_ledger=shown)
+    return fetch
+
+
+def ladder_candle_fetch(control_path: str, api, want, *, check=None):
+    """`fetch()` for the poller of the hourly ladder's PUBLISHED candles (`pump.Poller`). `want()` gives what is due,
+    {"market", "tickers", "start_ts", "end_ts", "round"} (`ladder.Backcheck.request`), or None. The answer is the text
+    `{"asked": {...}, "answer": <the exchange's own JSON>}`, or `{}` when nothing was due. The gates of `_released`
+    are passed at every call and the acknowledgment read there is shown to the client, which refuses the request
+    without it, refuses a ticker or a minute of the protected window, and refuses a request beyond the documented
+    limits. These candles are for comparison with what this engine read from the books; they never reach the rule.
+    NEVER SENT TO THE HOST by this engine."""
+    def fetch() -> str:
+        shown = _Ack(_released(control_path, check))
+        asked = want()
+        if asked is None:
+            return "{}"
+        text = api.candles_text(asked["tickers"], asked["start_ts"], asked["end_ts"], control_ledger=shown)
+        try:
+            answer = json.loads(text)
+        except ValueError as e:
+            raise ExchangeError("ladder candles: the answer is not JSON") from e
+        if not isinstance(answer, dict):
+            raise ExchangeError("ladder candles: the answer is not an object")
+        return json.dumps({"asked": asked, "answer": answer}, separators=(",", ":"))
     return fetch
 
 
@@ -477,6 +502,7 @@ class BookMirror:
         self.books: dict[str, dict] = {}
         self.held: list[tuple[int, int, str]] = []
         self.conn: int | None = None
+        self.now_ns = 0                                          # the receipt stamp of the message being applied
 
     def reconnected(self) -> None:
         self.books.clear()
@@ -490,6 +516,7 @@ class BookMirror:
         for recv_ns, conn, raw in self.held:
             if recv_ns > until_ns:
                 break
+            self.now_ns = recv_ns
             if self.conn is not None and conn != self.conn:
                 self.reconnected()                               # a new connection knows no book until its snapshot
             self.conn = conn
@@ -497,16 +524,19 @@ class BookMirror:
             n += 1
         del self.held[:n]
 
-    def on_raw(self, raw: str) -> None:
+    def on_raw(self, raw: str):
+        """Apply one snapshot or delta. Returns the message's `msg` when it set or changed a book that is followed,
+        None otherwise (another kind of message, a market not followed, a delta for a book not known, a bad text)."""
         try:
             d = json.loads(raw, parse_float=str)
             m = d.get("msg") or {}
             ticker = m.get("market_ticker")
             if self.tickers is not None and ticker not in self.tickers:
-                return
+                return None
             if d.get("type") == "orderbook_snapshot":
                 self.books[ticker] = {side: {Decimal(str(p)): Decimal(str(q)) for p, q in (m.get(f"{side}_dollars_fp") or []) if Decimal(str(q)) > 0} for side in ("yes", "no")}
-            elif d.get("type") == "orderbook_delta" and ticker in self.books:
+                return m
+            if d.get("type") == "orderbook_delta" and ticker in self.books:
                 level = self.books[ticker][m["side"]]
                 p = Decimal(str(m["price_dollars"]))
                 q = level.get(p, Decimal(0)) + Decimal(str(m["delta_fp"]))
@@ -514,8 +544,10 @@ class BookMirror:
                     level[p] = q
                 else:
                     level.pop(p, None)
+                return m
         except (ValueError, KeyError, TypeError, ArithmeticError):
-            return
+            return None
+        return None
 
     def asks(self, ticker: str, taken: dict | None = None):
         """([(price to buy YES, size)], [(price to buy NO, size)]) or None when the book is not known on this
@@ -535,22 +567,86 @@ class BookMirror:
         return out[0], out[1]
 
 
+NO_BID, NO_ASK = "0.0000", "1.0000"      # how a side without a resting order is written: the way the exchange's candles show it
+QUOTE_STATES = ("two-sided", "no bid", "no ask", "empty", "crossed")
+
+
+def candle_row(ticker: str, end_s: int, bid: str, ask: str) -> dict:
+    """A minute-end quote in the shape of the exchange's candle rows that the frozen `e016.relval.load_candles` reads."""
+    return {"ticker": ticker, "end_period_ts": int(end_s), "volume_fp": "0.00", "yes_bid": {"close_dollars": bid}, "yes_ask": {"close_dollars": ask}}
+
+
 class HourlyQuotes(BookMirror):
     """Best YES bid and ask (one dollar less the best NO bid) of each hourly strike at a minute's end, in the shape of
-    the exchange's candle rows that `e021.ladder` reads. A strike whose book is not known on the present connection
-    gives no row. REPLACEMENT of the research input (public candles fetched later); equivalence is not verified."""
+    the exchange's candle rows that `e021.ladder` reads. REPLACEMENT of the research input (public candles fetched
+    later); equivalence is not verified, and `strategy_a/ladder.py` keeps what is needed to measure it.
+
+    A side with no resting order is written the way research's candles showed it: a bid of 0.0000, an ask of 1.0000
+    (STRATEGY.md 4.4: "A strike showing a bid of 0 and an ask of one dollar counts, with a mid of 50 cents"; the
+    handoff's ladder fixture has both cases, and a strike at "0 bid, 1 cent ask" is read at half a cent). Kalshi's
+    documentation does not say how a candle shows an empty side (asked 2026-12-21), so this is the handoff's word, and
+    the first thing the comparison with published candles has to confirm. A strike whose book is NOT KNOWN on the
+    present connection gives no row at all: that is not a quote, and it is never dressed up as one.
+
+    Every change of a strike's best bid or ask is remembered for `TRAIL_KEEP_S` with the stamp of the message that
+    made it, so that a later comparison can say when the book showed what a published candle shows."""
+
+    TRAIL_KEEP_S = 150
+
+    def __init__(self, tickers=None):
+        super().__init__(tickers)
+        self.tops: dict[str, tuple] = {}                         # ticker -> (bid, ask) as last noted
+        self.changes: deque = deque()                            # (stamp ns, ticker, bid or None, ask or None, the exchange's ms or None)
+
+    def reconnected(self, at_ns: int | None = None) -> None:
+        """Every book is unknown from here on; each strike's trail says so."""
+        if at_ns is not None:
+            self.now_ns = max(self.now_ns, at_ns)
+        for ticker in self.tops:
+            self.changes.append((self.now_ns, ticker, None, None, None))
+        self.tops.clear()
+        super().reconnected()
+
+    def on_raw(self, raw: str):
+        m = super().on_raw(raw)
+        if m is None:
+            return None
+        ticker = m["market_ticker"]
+        q = self.quote(ticker)
+        if q is not None and self.tops.get(ticker) != q[:2]:
+            self.tops[ticker] = q[:2]
+            sent = m.get("ts_ms")
+            self.changes.append((self.now_ns, ticker, q[0], q[1], int(sent) if isinstance(sent, (int, str)) and str(sent).isdigit() else None))
+            floor = self.now_ns - self.TRAIL_KEEP_S * NS
+            while self.changes and self.changes[0][0] < floor:
+                self.changes.popleft()
+        return m
+
+    def quote(self, ticker: str) -> tuple[str, str, str] | None:
+        """(bid, ask, state) of a strike whose book is known on the present connection; None when it is not known.
+        `state` is one of `QUOTE_STATES`: "crossed" when the bid is not below the ask (the rule does not count it)."""
+        b = self.books.get(ticker)
+        if b is None:
+            return None
+        bid = max(b["yes"]) if b["yes"] else None
+        ask = ONE - max(b["no"]) if b["no"] else None
+        if bid is None or ask is None:
+            state = "empty" if bid is None and ask is None else ("no bid" if bid is None else "no ask")
+        else:
+            state = "two-sided" if ask > bid else "crossed"
+        return NO_BID if bid is None else f"{bid:.4f}", NO_ASK if ask is None else f"{ask:.4f}", state
 
     def minute_rows(self, end_s: int) -> list[dict]:
-        rows = []
-        for ticker, b in sorted(self.books.items()):
-            row = {"ticker": ticker, "end_period_ts": int(end_s), "volume_fp": "0.00"}
-            if b["yes"]:
-                row["yes_bid"] = {"close_dollars": f"{max(b['yes']):.4f}"}
-            if b["no"]:
-                row["yes_ask"] = {"close_dollars": f"{1 - max(b['no']):.4f}"}
-            if "yes_bid" in row and "yes_ask" in row:
-                rows.append(row)
-        return rows
+        return [candle_row(ticker, end_s, *self.quote(ticker)[:2]) for ticker in sorted(self.books)]
+
+
+# The additional execution safeguards, by kind. PRELIMINARY ENGINEERING SETTINGS of this engine, not part of the rule:
+# each can only block an order of the capped pilot and of its paper twin; every block is recorded with its kind, and
+# its effect is reported apart from the caps' (`measure.by_cause`). None of them reaches the frozen ledger, which is
+# computed on the rule's own orders before any safeguard, and none of them reaches a registered test.
+SAFEGUARD_KINDS = {"feed": "unhealthy feed", "late": "decided too long after its second", "open": "market not seen from its open",
+                   "hole": "hole in Kalshi's stream", "ladder": "hourly ladder not read whole",
+                   "young": "hourly ladder held a strike in its first minute"}
 
 
 def safeguards(d, *, now_ms: int, health: Health, max_decision_lag_ms: int = 300):
@@ -560,16 +656,16 @@ def safeguards(d, *, now_ms: int, health: Health, max_decision_lag_ms: int = 300
     if d.skip is not None:
         return d, None
     f = d.features
-    why = None
+    kind = why = None
     if not health.ok:
-        why = health.reason
+        kind, why = "feed", health.reason
     elif now_ms - d.ts > max_decision_lag_ms:
-        why = f"decided {now_ms - d.ts} ms after its second"
+        kind, why = "late", f"decided {now_ms - d.ts} ms after its second"
     elif f.get("seen_from_open") is False:
-        why = "the market was not observed from its open (research took only markets seen whole)"
+        kind, why = "open", "the market was not observed from its open (research took only markets seen whole)"
     elif f.get("kalshi_hole_in_market"):
-        why = "Kalshi's stream was silent for more than an hour inside this market's life (research wrote no rows across such a hole)"
+        kind, why = "hole", "Kalshi's stream was silent for more than an hour inside this market's life (research wrote no rows across such a hole)"
     if why is None:
         return d, None
-    blocked = {"ts": d.ts, "ticker": d.ticker, "side": d.side, "limit": str(d.limit), "count": str(d.count), "why": why}
+    blocked = {"ts": d.ts, "ticker": d.ticker, "side": d.side, "limit": str(d.limit), "count": str(d.count), "why": why, "kind": SAFEGUARD_KINDS[kind]}
     return replace(d, skip=f"safeguard: {why}", side=None, count=None, limit=None), blocked

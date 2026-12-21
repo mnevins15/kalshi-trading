@@ -35,15 +35,16 @@ SERIES = "KXBTC15M"
 LADDER_SERIES = "KXBTCD"
 USE = "paper-trading"
 PHASES = {"paper": USE, "observe": "infrastructure-development"}       # phase -> what the owner's approval must cover
-OBSERVE_SOURCES = ("kalshi", "kalshi_rest", "kalshi_hourly", "coinbase", "kraken", "bitstamp", "coinbase_candles")
+OBSERVE_SOURCES = ("kalshi", "kalshi_rest", "kalshi_hourly", "kalshi_hourly_candles", "coinbase", "kraken", "bitstamp", "coinbase_candles")
 ARM_WITHIN_MS = 300_000
 MAX_WINDOW_MS = 31 * 24 * 3_600_000
 READS = frozenset({"get_market", "get_order", "find_order_by_client_id", "resting_orders", "get_fills", "get_position",
-                   "get_balance", "get_settlement", "account_identity", "ping_market", "get_limits", "ws_headers", "markets_text"})
+                   "get_balance", "get_settlement", "account_identity", "ping_market", "get_limits", "ws_headers", "markets_text",
+                   "candles_text"})
 
 # Every input the rule reads (strategy_a/sources.py) and the history it needs before its first eligible second.
 INPUTS = {
-    **{name: (spec["carries"], spec["status"]) for name, spec in sources.SOURCES.items() if name != "deribit"},
+    **{name: (spec["carries"], spec["status"]) for name, spec in sources.SOURCES.items() if name != "deribit" and spec.get("rule_input", True)},
     "options": (sources.SOURCES["deribit"]["carries"],
                 sources.SOURCES["deribit"]["rights"] + ". The rule is not allowed to fall back silently to its realized-variance value"),
     "warmup": ("one-minute spot history before the first eligible second",

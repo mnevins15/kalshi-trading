@@ -22,7 +22,7 @@ from kalshi_trading.exchange import MockExchange
 from kalshi_trading.fees import FeeBook, FeeSchedule
 from kalshi_trading.modes import pilot, pilot_live, prodcheck, prodread, series, shadow, standin
 from kalshi_trading.money import TickTable
-from kalshi_trading.strategy_a import roll
+from kalshi_trading.strategy_a import ladder, roll
 from kit import listing
 
 BTC, jan = ts.BTC, ts.jan
@@ -41,7 +41,44 @@ def clean(i: int, close_s: int, **over) -> dict:
     return m
 
 
-def shadow_record(state: str, rows: list) -> None:
+def no_ladder_record(state: str) -> str:
+    path = os.path.join(state, "shadow", "ladder.db")
+    for ext in ("", "-wal", "-shm"):
+        if os.path.exists(path + ext):
+            os.remove(path + ext)
+    return path
+
+
+def ladder_record(state: str, rows: list, *, not_fetched=(), candles=None, quotes=None) -> None:
+    """The hourly ladder's record of the same markets, as the shadow run leaves it: a read a minute for each, ten
+    strikes two-sided at 0.40 / 0.50, and the candles the exchange published for them fetched and showing the same.
+    `candles` and `quotes` map a (strike number, minute number of the market) to another quote, or to None for none."""
+    path = no_ladder_record(state)
+    st = ladder.QuoteStore(path)
+    for m in rows:
+        open_s, close_s = m["open_ts"] // 1000, m["close_ts"] // 1000
+        hour = -(-close_s // 3600) * 3600
+        event = f"KXBTCD-H{hour}"
+        strikes = {f"{event}-T{90000 + 250 * i}": {"event": event, "strike": 90000.0 + 250 * i, "open_s": hour - 7200, "close_s": hour,
+                                                    "row": {"ticker": f"{event}-T{90000 + 250 * i}", "event_ticker": event}} for i in range(10)}
+        published = []
+        for n, e in enumerate(range(open_s, close_s, 60)):
+            st.put_read({"market": m["ticker"], "minute": e, "hour": hour, "strike": 91100.0, "event": event, "read": [[t, x["strike"]] for t, x in strikes.items()],
+                         "below": 5, "whole": True, "unknown": {}, "young": [], "problem": None}, strikes=strikes, version=1)
+            live_q = {t: (quotes or {}).get((i, n), ("0.4000", "0.5000", "two-sided")) for i, t in enumerate(strikes)}
+            st.put_quotes(e, {t: q for t, q in live_q.items() if q is not None}, 1)
+            for i, t in enumerate(strikes):
+                c = (candles or {}).get((i, n), ("0.4000", "0.5000"))
+                if c is not None:
+                    published.append({"ticker": t, "end_period_ts": e, "yes_bid": {"close_dollars": c[0]}, "yes_ask": {"close_dollars": c[1]}})
+        st.put_market(m["ticker"], close_s, m.get("result"))
+        if m["ticker"] not in not_fetched:
+            st.put_candles(published, close_s + 130)
+            st.answered(m["ticker"], close_s + 130)
+    st.close()
+
+
+def shadow_record(state: str, rows: list, *, with_ladder: bool = True, **ladder_kw) -> None:
     os.makedirs(os.path.join(state, "shadow"), exist_ok=True)
     led = L.Ledger(os.path.join(state, "shadow.db"))
     permit = shadow.ShadowPermit("shadow-x", "prod", "acct-1", "KXBTC15M", jan(0) * 1000, jan(23) * 1000, "pin", True, "paper")
@@ -50,6 +87,10 @@ def shadow_record(state: str, rows: list) -> None:
     with open(os.path.join(state, "shadow", "shadow-x.markets.jsonl"), "w") as fh:
         for m in rows:
             fh.write(json.dumps(m) + "\n")
+    if with_ladder:
+        ladder_record(state, rows, **ladder_kw)
+    else:
+        no_ladder_record(state)
 
 
 def eight(now_s: int, **last) -> list:
@@ -78,6 +119,47 @@ def test_the_shadow_runs_own_record_is_what_opens_the_input_and_shadow_gates(tmp
         assert not ev["healthy"] and ev["feed_status"] is None and why in ev["blockers"][0], change
     shadow_record(state, [dict(m, phase="observe") for m in eight(now)])                              # observing is not paper trading
     assert pilot_live.shadow_evidence(state, now)["blockers"] is None
+
+
+def test_the_hourly_ladder_must_have_been_read_whole_and_compared_with_the_published_candles(tmp_path):
+    state, now = str(tmp_path), jan(15)
+    rows = eight(now)
+    # a market in which a judged second's ladder read was not whole is not a healthy market; an older record without the counts says nothing
+    part = dict(rows[-1]["inputs"], seconds_the_ladder_read_was_judged=880, seconds_the_ladder_read_was_whole=820)
+    shadow_record(state, eight(now, inputs=part))
+    assert "the hourly ladder was not read whole in 60 second(s)" in pilot_live.shadow_evidence(state, now)["blockers"][0]
+    whole = dict(part, seconds_the_ladder_read_was_whole=880)
+    shadow_record(state, eight(now, inputs=whole))
+    ev = pilot_live.shadow_evidence(state, now)
+    assert ev["healthy"] and ev["blockers"] == []
+    lad = ev["hourly_ladder_against_published_candles"]                                               # shown in the preview, for the owner to judge
+    assert lad["market_minutes"] == lad["market_minutes_compared"] == lad["market_minutes_with_every_strike_equal"] == 120
+    assert lad["strikes"] == {"equal": 1200} and lad["share_of_strikes_equal"] == 1.0 and lad["by_state_of_the_live_book"] == {"two-sided": {"equal": 1200}}
+    # no record of the ladder at all, or a market whose published candles were never fetched: the equivalence is unverified
+    shadow_record(state, rows, with_ladder=False)
+    ev = pilot_live.shadow_evidence(state, now)
+    assert not ev["healthy"] and ev["feed_status"] is None and "the hourly ladder has no record to compare" in ev["blockers"][0]
+    shadow_record(state, rows, not_fetched=(rows[3]["ticker"],))
+    ev = pilot_live.shadow_evidence(state, now)
+    assert ev["blockers"] == [f"{rows[3]['ticker']}: its hourly ladder has not been compared with the exchange's published candles"]
+    # quotes that differ are counted and left to the owner: this engine sets no tolerance for how often
+    shadow_record(state, rows, candles={(4, 7): ("0.4100", "0.5000"), (5, 7): ("0.4000", "0.5100")})
+    ev = pilot_live.shadow_evidence(state, now)
+    assert ev["healthy"] and ev["hourly_ladder_against_published_candles"]["strikes"] == {"equal": 1184, "bid differs": 8, "ask differs": 8}
+    assert ev["hourly_ladder_against_published_candles"]["market_minutes_with_the_two_strikes_around_K_equal"] == 112
+    # a strike handed to the rule for which the exchange published no candle, or a candle without a quote, is a difference
+    # of KIND: the rule here read a row research's data did not hold. Not tolerated.
+    shadow_record(state, rows, candles={(0, 0): None})
+    ev = pilot_live.shadow_evidence(state, now)
+    assert ev["blockers"] == ["hourly ladder: 8 strike(s) handed to the rule had no candle published by the exchange: the live rows are not what research had"]
+    shadow_record(state, rows, candles={(9, 14): (None, None)})
+    ev = pilot_live.shadow_evidence(state, now)
+    assert not ev["healthy"] and ev["feed_status"] is None
+    assert ev["blockers"] == ["hourly ladder: 8 strike(s) handed to the rule had a candle published without a quote: the live rows are not what research had"]
+    # a strike with no live quote (the read was not whole) is not a difference of kind; the market reports carry that fault themselves
+    shadow_record(state, rows, quotes={(2, 3): None})
+    ev = pilot_live.shadow_evidence(state, now)
+    assert ev["healthy"] and ev["hourly_ladder_against_published_candles"]["strikes"]["no live quote, candle published"] == 8
 
 
 def test_the_safety_record_counts_only_for_the_code_on_disk(tmp_path, monkeypatch):

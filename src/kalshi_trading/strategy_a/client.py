@@ -217,6 +217,40 @@ def parity_record(artifacts_dir: str) -> dict | None:
         return json.load(fh)
 
 
+# --------------------------------------------------------------------------- the hourly ladder's study
+LADDER_STUDIES = ("sensitivity", "revalue", "windows")
+
+
+def run_ladder_study(what: str, artifacts_dir: str, out_path: str, *, repo_root: str | None = None, export: str | None = None, cases: str | None = None,
+                     delays=None, timeout: int = 1800) -> dict:
+    """Run `ladder_study.py` in the strategy environment, on the artifact the owner approved for offline replay, with
+    the network taken away and the handoff's files verified before and after. `sensitivity` is development-only and
+    reads the handoff's synthetic scenario; `revalue` reads the engine's own `kt ladder export` file; `windows` answers
+    a test's cases with the frozen code. The report is written to `out_path` and carries the model pin."""
+    if what not in LADDER_STUDIES:
+        raise ValueError(f"not a ladder study: {what!r}")
+    pin = require_scope(artifacts_dir, "offline-replay")
+    payload = verify_payload(pin["path"])
+    iso, how = isolation()
+    cmd = iso + [strategy_python(repo_root), "-I", "-B", os.path.join(HERE, "ladder_study.py"), what, "--artifact", pin["path"], "--out", out_path]
+    for flag, value in (("--export", export), ("--cases", cases), ("--delays", ",".join(str(int(d)) for d in delays) if delays else None)):
+        if value:
+            cmd += [flag, value]
+    if os.path.exists(out_path):
+        os.remove(out_path)
+    run = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=clean_env())
+    if not os.path.exists(out_path):
+        raise ModelNotAvailable(f"the ladder study did not finish: {run.stderr.strip()[-600:]}")
+    with open(out_path) as fh:
+        report = json.load(fh)
+    verify_payload(pin["path"])                                # nothing was written into the artifact
+    report.update(model_pin=f"{pin['version']} outer={pin['outer_sha256'][:16]}", manifest_sha256=payload["manifest_sha256"],
+                  network_removed_for_the_run=True, network_removed_how=how, at=int(time.time()))
+    with open(out_path, "w") as fh:
+        json.dump(report, fh, indent=1)
+    return report
+
+
 # --------------------------------------------------------------------------- the process
 class WorkerFault(RuntimeError):
     pass

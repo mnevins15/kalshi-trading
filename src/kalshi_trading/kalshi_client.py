@@ -280,6 +280,37 @@ class KalshiClient:
             raise ExchangeError(f"read /markets returned HTTP {status}")
         return data.decode("utf-8")
 
+    def candles_text(self, tickers, start_ts: int, end_ts: int, *, control_ledger=None) -> str:
+        """`GET /markets/candlesticks`: the published one-minute candles of up to 100 named markets that END from
+        `start_ts` to `end_ts` (seconds), exactly as the exchange sent them. A read; no permit is involved. Refused
+        before anything is sent: no ticker, more than 100 of them, or more than 10,000 candle periods in all (the
+        documented limits, read 2026-12-21: a larger request "is rejected ... the response is never truncated"); a
+        ticker dated inside the protected window; a range any minute of which touches the protected window; and
+        anything crypto-related unless the owner's release acknowledgment is shown WITH THIS CALL. NEVER SENT TO THE
+        HOST by this engine: the request is a reading of the exchange's documentation."""
+        tickers = [str(t) for t in tickers]
+        start_ts, end_ts = int(start_ts), int(end_ts)
+        if not tickers or len(tickers) > 100 or len(set(tickers)) != len(tickers):
+            raise PermitError("candles: between 1 and 100 different market tickers must be named")
+        if end_ts < start_ts or ((end_ts - start_ts) // 60 + 1) * len(tickers) > 10_000:
+            raise PermitError("candles: the range is empty or asks for more than 10,000 candle periods")
+        for t in tickers:
+            guards.assert_ticker_allowed(t)
+        if (start_ts - 60) * 1000 < guards.PROTECTED_END_MS and end_ts * 1000 >= guards.PROTECTED_START_MS:
+            raise guards.IsolationError("candles: the range touches the protected December 2026 window; nothing is asked")
+        if any(guards.is_crypto_ticker(t) for t in tickers):
+            guards.require_release(control_ledger)           # raises NotReleased while the window is sealed
+        try:
+            status, data = self._call("GET", API_PREFIX + "/markets/candlesticks",
+                                      {"market_tickers": ",".join(tickers), "start_ts": start_ts, "end_ts": end_ts, "period_interval": 1})
+        except (OSError, http.client.HTTPException) as e:
+            raise ExchangeError(f"read failed: {type(e).__name__}") from e
+        if status == 429:
+            raise RateLimited("rate limited on read")
+        if status != 200:
+            raise ExchangeError(f"read /markets/candlesticks returned HTTP {status}")
+        return data.decode("utf-8")
+
     # ---- the single write ------------------------------------------------------
     def create_order(self, req: OrderRequest) -> OrderAck:
         if self._permit is None:

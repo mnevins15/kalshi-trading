@@ -33,4 +33,7 @@ rehearse:           ## offline: the pilot path and the read-only series run with
 	KT_OFFLINE=1 $(VENV)/bin/kt shadow rehearse
 	KT_OFFLINE=1 $(VENV)/bin/kt shadow rehearse --phase observe
 
-.PHONY: install install-live install-strategy parity verify rehearse
+ladder-study:       ## offline, DEVELOPMENT ONLY: the hourly ladder 1 to 30 s late or stale, on the handoff's SYNTHETIC scenario (needs the imported handoff; about 3 minutes)
+	KT_OFFLINE=1 $(VENV)/bin/kt ladder sensitivity
+
+.PHONY: install install-live install-strategy parity verify rehearse ladder-study

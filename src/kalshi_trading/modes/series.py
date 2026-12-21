@@ -39,7 +39,7 @@ from .. import guards, measure
 from ..engine import Health
 from ..fees import FeeScheduleMissing
 from ..money import TickTable
-from ..strategy_a import live, pump, roll, sources, store
+from ..strategy_a import ladder, live, pump, roll, sources, store
 from . import pilot_run, shadow
 
 NS, MS = 1_000_000_000, 1_000_000
@@ -134,7 +134,9 @@ class Watch:
         self.market = market
         self.c = {"seconds": 0, "seconds_with_a_row": 0, "eligible_seconds": 0, "seconds_with_a_book_mid": 0, "seconds_with_a_value": 0,
                   "seconds_the_value_fell_back_to_realized_variance": 0, "seconds_with_a_ladder_value": 0, "seconds_with_flow": 0,
-                  "seconds_the_feed_was_unhealthy": 0}
+                  "seconds_the_feed_was_unhealthy": 0, "seconds_the_ladder_read_was_judged": 0, "seconds_the_ladder_read_was_whole": 0,
+                  "seconds_with_a_ladder_value_from_a_read_that_was_not_whole": 0, "seconds_the_ladder_read_held_a_strike_in_its_first_minute": 0}
+        self.ladder_not_whole: dict = {}
         self.value_blockers: dict = {}
         self.unhealthy: dict = {}
         self.strike_sources: dict = {}
@@ -142,7 +144,8 @@ class Watch:
         self.reconnections = 0
         self.hole = False
 
-    def on_second(self, row: dict | None, health) -> None:
+    def on_second(self, row: dict | None, health, ladder_read: dict | None = None) -> None:
+        """`ladder_read` is `ladder.Coverage`'s verdict on the minute this second's row read, where there is one."""
         c = self.c
         c["seconds"] += 1
         if not health.ok:
@@ -158,6 +161,15 @@ class Watch:
         c["seconds_the_value_fell_back_to_realized_variance"] += row.get("S3") is not None and bool(row.get("S3_took_the_realized_value"))
         c["seconds_with_a_ladder_value"] += row.get("ladder_value") is not None
         c["seconds_with_flow"] += row.get("flow_30") is not None
+        if ladder_read is not None:
+            c["seconds_the_ladder_read_was_judged"] += 1
+            c["seconds_the_ladder_read_was_whole"] += ladder_read["whole"]
+            c["seconds_the_ladder_read_held_a_strike_in_its_first_minute"] += bool(ladder_read["young"])
+            if not ladder_read["whole"]:
+                c["seconds_with_a_ladder_value_from_a_read_that_was_not_whole"] += row.get("ladder_value") is not None
+                why = ladder_read["problem"] or "; ".join(sorted(set(ladder_read["unknown"].values())))
+                if len(self.ladder_not_whole) < 20 or why in self.ladder_not_whole:
+                    self.ladder_not_whole[why] = self.ladder_not_whole.get(why, 0) + 1
         if row.get("value_blocker"):
             self.value_blockers[row["value_blocker"]] = self.value_blockers.get(row["value_blocker"], 0) + 1
         src = str(row.get("strike_source"))
@@ -169,7 +181,7 @@ class Watch:
 
     def report(self) -> dict:
         return dict(self.c, seen_from_open=self.seen_from_open, strike_taken_from=self.strike_sources, why_no_value=self.value_blockers,
-                    why_unhealthy=self.unhealthy, kalshi_reconnections_in_market=self.reconnections, kalshi_hole_in_market=self.hole)
+                    why_the_ladder_read_was_not_whole=self.ladder_not_whole, why_unhealthy=self.unhealthy, kalshi_reconnections_in_market=self.reconnections, kalshi_hole_in_market=self.hole)
 
 
 # ----------------------------------------------------------------------------------- the run the pump drives
@@ -213,11 +225,13 @@ class SeriesRun:
                        "markets_listed_after_their_close": 0, "markets_first_listed_after_their_open": 0, "markets_without_a_paper_pilot": 0,
                        "listings_unused_because_they_name_the_protected_window": 0, "seconds_without_a_market": 0, "seconds_the_feed_was_unhealthy": 0}
         self.totals = {"frozen": Decimal(0), "pilot": Decimal(0), "frozen_orders": 0, "pilot_orders": 0, "orders_decided_by_the_rule": 0,
-                       "safeguard_blocks": 0, "markets_with_a_frozen_ledger": 0}
+                       "safeguard_blocks": 0, "safeguard_blocks_by_kind": {}, "markets_with_a_frozen_ledger": 0}
         self.by_day: dict = {}
         self.contract: dict | None = None                        # the frozen contract check, as of the last market reported
         self.last_health = None
         self.after: list = []                                    # each `second -> None`, once the second is decided (status, upkeep)
+        self.ladder = None                                       # `ladder.Coverage`, attached with the hourly ladder (`assemble`)
+        self.ladder_reads: dict = {}                             # market -> its verdict on the minute this second's row read
         if phase == "observe" and hub.options_required:
             raise ValueError("the observe phase records no decision and takes a hub that does not ask for the options input")
         if phase == "paper" and not hub.options_required:
@@ -255,6 +269,7 @@ class SeriesRun:
         if rows is None:
             raise SeriesFault(f"the strategy process failed: {self.core.fault}")
         health = self.last_health = self.hub.status(now_ms)
+        self.ladder_reads = {} if self.ladder is None else {t: v for t, v in ((t, self.ladder.on_row(r)) for t, r in rows.items()) if v is not None}
         self.mirror.advance(second * MS)
         self._begin_listed(s)
         self.counts["seconds"] += 1
@@ -265,7 +280,7 @@ class SeriesRun:
             if e.get("closing") or not m["open_ts"] <= second < m["close_ts"]:
                 continue
             in_life += 1
-            e["watch"].on_second(rows.get(m["ticker"]), health)
+            e["watch"].on_second(rows.get(m["ticker"]), health, self.ladder_reads.get(m["ticker"]))
             if e["run"] is not None:
                 e["run"].tick(now_ms)                            # the rule's last second is 897 and its paper order arrives at 898
         self.counts["seconds_without_a_market"] += not in_life
@@ -320,7 +335,16 @@ class SeriesRun:
     def _market_run(self, strategy, market: dict, paper):
         """The run of one market: here a paper pilot and nothing else (no engine for an exchange exists in this file)."""
         return pilot_run.MarketRun(strategy=strategy, market=market, paper=paper, clock=self.clock, hub=self.hub, control_ledger=self.control_ledger,
-                                   parity_verified=self.parity_verified, shadow_permit=self.permit, frozen_sim=None)
+                                   parity_verified=self.parity_verified, shadow_permit=self.permit, frozen_sim=None, extra_safeguard=self.ladder_block)
+
+    def ladder_block(self, d) -> tuple[str, str] | None:
+        """An execution safeguard, not the rule: an order decided on a ladder value that came from a read in which
+        some of the rule's strikes had no known book, or were in their first minute and so were not handed over, is
+        blocked and recorded, as (kind, why). Research's candles held every strike the exchange quoted; a value
+        interpolated over other strikes is not the input the rule was tested on. The rule's own numbers, and the
+        frozen ledger, are left as they are."""
+        v = self.ladder_reads.get(d.ticker)
+        return None if v is None else ladder.Coverage.block(v)
 
     # ---- a market's end ------------------------------------------------------------------------------
     def _settle(self, s: int) -> None:
@@ -378,7 +402,10 @@ class SeriesRun:
             mk = r["measurement"]["by_market"].get(ticker) or {"frozen": zero, "pilot": zero, "cap_effect": zero}
             rep.update(model_pin=r["model_pin"], seconds_decided=r["seconds_decided"], orders_decided_by_the_rule=r["orders_decided_by_the_rule"],
                        skips_by_reason=r["skips_by_reason"], safeguard_blocks=len(r["safeguard_blocks"]),
-                       safeguard_blocks_by_reason=_tally(b["why"] for b in r["safeguard_blocks"]), feed_faults=r["feed_faults"][:5],
+                       safeguard_blocks_by_reason=_tally(b["why"] for b in r["safeguard_blocks"]),
+                       safeguard_blocks_by_kind=_tally(b["kind"] for b in r["safeguard_blocks"]),
+                       frozen_minus_pilot_by_cause={cause: _per(row) for cause, row in r["measurement"]["frozen_minus_pilot_by_cause"].items()},
+                       feed_faults=r["feed_faults"][:5],
                        unhealthy_seconds_in_market=r["unhealthy_seconds_in_market"], frozen_ledger=r["frozen_ledger"],
                        paper_vs_frozen_on_the_same_orders=r["paper_vs_frozen_on_the_same_orders"], paper_stopped=r["paper_stopped"],
                        frozen=_per(r["measurement"]["frozen"]), pilot=_per(r["measurement"]["pilot"]),
@@ -406,6 +433,8 @@ class SeriesRun:
         t = self.totals
         t["orders_decided_by_the_rule"] += rep["orders_decided_by_the_rule"]
         t["safeguard_blocks"] += rep["safeguard_blocks"]
+        for kind, n in rep["safeguard_blocks_by_kind"].items():
+            t["safeguard_blocks_by_kind"][kind] = t["safeguard_blocks_by_kind"].get(kind, 0) + n
         t["pilot_orders"] += r["measurement"]["pilot"]["opportunities"]
         if has_frozen:
             t["markets_with_a_frozen_ledger"] += 1
@@ -450,6 +479,7 @@ class SeriesRun:
         else:
             t = self.totals
             out["paper"] = dict(orders_decided_by_the_rule=t["orders_decided_by_the_rule"], safeguard_blocks=t["safeguard_blocks"],
+                                safeguard_blocks_by_kind=dict(t["safeguard_blocks_by_kind"]),
                                 frozen_orders=t["frozen_orders"], pilot_orders=t["pilot_orders"], markets_with_a_frozen_ledger=t["markets_with_a_frozen_ledger"],
                                 frozen_pnl=str(t["frozen"]), pilot_pnl=str(t["pilot"]), cap_effect=str(t["frozen"] - t["pilot"]),
                                 by_day={d: {k: str(v) for k, v in row.items()} for d, row in sorted(self.by_day.items())},
@@ -489,6 +519,7 @@ class Assembly:
         self.run, self.pump = run, p
         self.subs: dict = {}
         self.builder = self.store = self.backfill = self.ladder = self.quotes = self.ladder_feed = None
+        self.coverage = self.ladder_store = self.backcheck = self.ladder_reader = None
         self.status_path: str | None = None
         self._status_s = 0
 
@@ -502,7 +533,10 @@ class Assembly:
             out["candle_history"] = self.backfill.report()
         if self.ladder_feed is not None:
             out["hourly_ladder"] = dict(listings=self.ladder.listings, strikes_listed=len(self.ladder.strikes), numbering_breaks=self.ladder_feed.breaks,
-                                        errors=self.ladder_feed.errors[-5:])
+                                        connections_that_ended_with_books_held=self.ladder_feed.ended,
+                                        errors=self.ladder_feed.errors[-5:], coverage=self.coverage.report(), reader=dict(self.ladder_reader.counts),
+                                        record=None if self.ladder_store is None else self.ladder_store.sizes(),
+                                        published_candles=None if self.backcheck is None else self.backcheck.report())
         return out
 
     def write_status(self, second: int) -> None:
@@ -517,13 +551,16 @@ class Assembly:
 
 def assemble(run: SeriesRun, clock, *, openers: dict, fetchers: dict, ladder_series: str | None = None, minute_store: store.MinuteStore | None = None,
              earliest_minute_s: int | None = None, listing_ms: int = 15_000, ladder_listing_ms: int = 60_000, candles_ms: int = 2_000,
-             status_path: str | None = None, lag_ms: int = 300, listing_silence_ms: int | None = None) -> Assembly:
+             status_path: str | None = None, lag_ms: int = 300, listing_silence_ms: int | None = None,
+             ladder_store: ladder.QuoteStore | None = None, ladder_candles_ms: int = 20_000) -> Assembly:
     """Attach the sources of a series run to a pump. `openers` maps a WebSocket source's name to its opener: for the
     three venues the opener itself, for "kalshi" and "kalshi_hourly" a function that is given the list of tickers the
     connection must name when it opens and returns the opener; None in a test that plays the source's thread
-    itself. `fetchers` maps "kalshi_rest", "kalshi_hourly_rest" and "coinbase_candles" to their `fetch` (the ones
-    given are attached). Only sources named are attached: a run without a ladder, venues or a spot record is a
-    smaller run, and the hub's own silence rules say what is missing."""
+    itself. `fetchers` maps "kalshi_rest", "kalshi_hourly_rest", "kalshi_hourly_candles" and "coinbase_candles" to their
+    `fetch` (the ones given are attached). Only sources named are attached: a run without a ladder, venues or a spot
+    record is a smaller run, and the hub's own silence rules say what is missing. With a `ladder_store` the hourly
+    ladder's reads are kept on disk, and with "kalshi_hourly_candles" as well the candles the exchange publishes for
+    them are fetched after each market's close, for comparison only."""
     p = pump.Pump(run, clock, lag_ms=lag_ms)
     a = Assembly(run, p)
     a.status_path = status_path
@@ -601,17 +638,39 @@ def assemble(run: SeriesRun, clock, *, openers: dict, fetchers: dict, ladder_ser
                 hub.on_slow("ladder_listing", stamp // MS, markets=a.ladder.listing_rows())
 
         def follow(second):
+            """The strikes to hold. Levels: the strike of each coming market as the listing gives it, the strike the
+            strategy process itself used for each market in the last second (the K the rule's window is taken
+            around, whatever the listing shows), and the index, near which the next market's strike will fall.
+            Hours: those of the coming markets as listed, and of this quarter of an hour and the next one, so that
+            the next hour's ladder is held before its first market is listed. All of this only widens what is held."""
             coming = series.coming(second)
             strikes = [float(m["floor_strike"]) for m in coming if m.get("floor_strike") is not None]
-            a.ladder.update(second, [m["close_s"] for m in coming], strikes + [levels["index"]])
+            used = [r["strike_from_the_frame"] for r in (getattr(run.core, "rows", None) or {}).values() if r.get("strike_from_the_frame") is not None]
+            quarter = -(-(second + 1) // 900) * 900
+            a.ladder.update(second, [m["close_s"] for m in coming] + [quarter, quarter + 900], strikes + used + [levels["index"]])
             sub_h.service(second * 1000)
         p.add_reader("kalshi_hourly", made("kalshi_hourly", sub_h.tickers), stream=None, handler=on_hourly)
         hub.checks.append(sub_h.check)
         if "kalshi_hourly_rest" in fetchers:
             p.add_poller("kalshi_hourly_rest", fetchers["kalshi_hourly_rest"], ladder_listing_ms, handler=on_ladder_listing)
         a.on_ladder_listing = on_ladder_listing
+        a.ladder_store = ladder_store
+        a.coverage = run.ladder = ladder.Coverage(a.ladder, sub_h, store=ladder_store)
+        a.ladder_reader = ladder.Reader(hub, a.quotes, a.ladder, coverage=a.coverage, store=ladder_store, feed=a.ladder_feed)
         p.before_tick.append(follow)
-        p.before_tick.append(pump.ladder_from(hub, a.quotes, a.ladder.event_of))
+        p.before_tick.append(a.ladder_reader)
+        if ladder_store is not None:
+            a.backcheck = ladder.Backcheck(ladder_store)
+            told = run.sink
+
+            def sink(rep):                                       # a market reported: its strikes' published candles are due
+                if told is not None:
+                    told(rep)
+                a.backcheck.closed(rep["ticker"], rep["close_ts"] // 1000, rep.get("result"))
+            run.sink = sink
+            if "kalshi_hourly_candles" in fetchers:
+                p.add_poller("kalshi_hourly_candles", fetchers["kalshi_hourly_candles"], ladder_candles_ms, handler=a.backcheck.on_answer)
+                p.before_tick.append(a.backcheck.plan)
     run.after.append(a.write_status)
     return a
 
@@ -656,6 +715,10 @@ def read_markets(path: str) -> list[dict]:
     return out
 
 
+LADDER_COUNTS = ("seconds_the_ladder_read_was_judged", "seconds_the_ladder_read_was_whole", "seconds_with_a_ladder_value_from_a_read_that_was_not_whole",
+                 "seconds_the_ladder_read_held_a_strike_in_its_first_minute")
+
+
 def summarize(markets: list[dict]) -> dict:
     """Totals of a list of market reports, by UTC day of each market's close. Observation reports give counts about
     the inputs; paper reports give the frozen ledger, the capped paper pilot and the difference between them (the cap
@@ -666,9 +729,10 @@ def summarize(markets: list[dict]) -> dict:
     phase = markets[-1].get("phase")
     days: dict = {}
     tot = {"markets": 0, "with_a_result": 0, "seconds": 0, "eligible_seconds": 0, "seconds_with_a_value": 0, "seconds_with_a_ladder_value": 0,
-           "seconds_with_flow": 0, "seconds_the_feed_was_unhealthy": 0, "first_listed_after_their_open": 0}
-    paper = {"orders_decided_by_the_rule": 0, "safeguard_blocks": 0, "markets_with_a_frozen_ledger": 0, "frozen_pnl": Decimal(0), "pilot_pnl": Decimal(0),
-             "pilot_pnl_where_there_is_a_frozen_ledger": Decimal(0), "paper_pilots_stopped": {}}
+           "seconds_with_flow": 0, "seconds_the_feed_was_unhealthy": 0, "first_listed_after_their_open": 0, **{k: 0 for k in LADDER_COUNTS}}
+    paper = {"orders_decided_by_the_rule": 0, "safeguard_blocks": 0, "safeguard_blocks_by_kind": {}, "markets_with_a_frozen_ledger": 0,
+             "frozen_pnl": Decimal(0), "pilot_pnl": Decimal(0), "pilot_pnl_where_there_is_a_frozen_ledger": Decimal(0), "paper_pilots_stopped": {}}
+    causes: dict = {}
     for m in markets:
         day = measure._day(m["close_ts"] - 1)
         d = days.setdefault(day, {"markets": 0, "with_a_result": 0, "eligible_seconds": 0, "seconds_the_feed_was_unhealthy": 0,
@@ -679,7 +743,7 @@ def summarize(markets: list[dict]) -> dict:
             bucket["with_a_result"] += bool(m.get("result_known"))
             bucket["eligible_seconds"] += inputs.get("eligible_seconds", 0)
             bucket["seconds_the_feed_was_unhealthy"] += inputs.get("seconds_the_feed_was_unhealthy", 0)
-        for k in ("seconds", "seconds_with_a_value", "seconds_with_a_ladder_value", "seconds_with_flow"):
+        for k in ("seconds", "seconds_with_a_value", "seconds_with_a_ladder_value", "seconds_with_flow", *LADDER_COUNTS):
             tot[k] += inputs.get(k, 0)
         tot["first_listed_after_their_open"] += bool(m.get("first_listed_after_its_open"))
         if phase != "paper" or "orders_decided_by_the_rule" not in m:
@@ -687,6 +751,9 @@ def summarize(markets: list[dict]) -> dict:
         paper["orders_decided_by_the_rule"] += m["orders_decided_by_the_rule"]
         d["orders_decided_by_the_rule"] += m["orders_decided_by_the_rule"]
         paper["safeguard_blocks"] += m.get("safeguard_blocks", 0)
+        for kind, n in (m.get("safeguard_blocks_by_kind") or {}).items():
+            paper["safeguard_blocks_by_kind"][kind] = paper["safeguard_blocks_by_kind"].get(kind, 0) + n
+        measure.add_causes(causes, m.get("frozen_minus_pilot_by_cause"))
         if m.get("paper_stopped"):
             paper["paper_pilots_stopped"][m["paper_stopped"]] = paper["paper_pilots_stopped"].get(m["paper_stopped"], 0) + 1
         if m.get("pilot_pnl") is not None:
@@ -704,6 +771,9 @@ def summarize(markets: list[dict]) -> dict:
     if phase == "paper":
         out["paper"] = {k: (str(v) if isinstance(v, Decimal) else v) for k, v in paper.items()}
         out["paper"]["cap_effect"] = str(paper["frozen_pnl"] - paper["pilot_pnl_where_there_is_a_frozen_ledger"])
+        # The same difference by cause, over every market reported: the preliminary safeguards apart from the caps. A
+        # market without a frozen ledger adds its decisions and its pilot figure and no frozen figure.
+        out["paper"]["frozen_minus_pilot_by_cause"] = {cause: _per(row) for cause, row in sorted(causes.items())}
         out["disclaimer"] = measure.DISCLAIMER
     else:
         out["what_this_is"] = OBSERVE_NOTE
@@ -744,7 +814,7 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
     def check():                                                 # every connection and every request asks this first
         permit.require_live(clock())
 
-    minutes = None
+    minutes = quotes = None
     try:
         if own_core:
             core = client.Core(artifacts_dir, repo_root=repo_root, use=use)
@@ -761,6 +831,7 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
                                        control_ledger=control, parity_verified=verified, sim=sim,
                                        sink=MarketLog(os.path.join(folder, f"{permit.run_id}.markets.jsonl")), **(run_kw or {}))
         minutes = store.MinuteStore(os.path.join(state_dir, "spot-minutes.db"))
+        quotes = ladder.QuoteStore(os.path.join(folder, "ladder.db"))
         earliest = earliest_minute_s if earliest_minute_s is not None or shadow_ledger is None else shadow_ledger.get_meta("candle_history_from_s")
         earliest = -(-int(ack["ts"]) // 1000) if earliest is None else int(earliest)
         handed = reload_minutes(core, minutes, clock() // 1000)
@@ -771,9 +842,10 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
                    **{name: live.opener(name, control_path, connect=connect, check=check) for name in ("coinbase", "kraken", "bitstamp")}}
         fetchers = {"kalshi_rest": live.listing_fetch(control_path, api, lambda: series.query(clock() // 1000), check=check),
                     "kalshi_hourly_rest": live.listing_fetch(control_path, api, lambda: ladder_query(clock() // 1000), check=check, pages=True),
+                    "kalshi_hourly_candles": live.ladder_candle_fetch(control_path, api, lambda: holder["a"].backcheck.request(), check=check),
                     "coinbase_candles": live.candle_fetch(control_path, lambda: holder["a"].backfill.request(), earliest_s=earliest, get=get, check=check)}
         a = holder["a"] = assemble(run, clock, openers=openers, fetchers=fetchers, ladder_series=shadow.LADDER_SERIES, minute_store=minutes,
-                                   earliest_minute_s=earliest, status_path=os.path.join(folder, "status.json"))
+                                   earliest_minute_s=earliest, status_path=os.path.join(folder, "status.json"), ladder_store=quotes)
         a.spot_minutes_handed_over_at_start = handed
         if on_ready is not None:
             on_ready(a)
@@ -794,4 +866,6 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
             core.close()
         if minutes is not None:
             minutes.close()
+        if quotes is not None:
+            quotes.close()
         control.close()

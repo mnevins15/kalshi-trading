@@ -610,6 +610,56 @@ def cmd_shadow(a, cfg):
     return 0
 
 
+def cmd_ladder(a, cfg):
+    """The hourly ladder: this engine's reads of the books against what the exchange published, and what the
+    difference does to the rule. `report` and `export` read the shadow run's own record, files only. `revalue` and
+    `sensitivity` run the frozen code in the strategy environment WITHOUT A NETWORK (on the server: `sudo kt-offline
+    ladder ...`); `sensitivity` is development-only, on the handoff's SYNTHETIC scenario. No command here connects
+    to anything, decides an order or changes the rule; none of their numbers reaches a registered test."""
+    from .strategy_a import client, ladder
+    shadow_dir = os.path.join(cfg["state_dir"], "shadow")
+    if a.ld_cmd == "sensitivity":
+        out = a.out or os.path.join(cfg["state_dir"], "rehearsal", "ladder-sensitivity.json")
+        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+        rep = client.run_ladder_study("sensitivity", cfg["artifacts_dir"], out, delays=tuple(int(x) for x in a.delays.split(",")))
+        print(ladder.render_sensitivity(rep))
+        print(f"report: {out}")
+        return 0 if rep["self_checks"] == "PASS" else 1
+    path = os.path.join(shadow_dir, "ladder.db")
+    if not os.path.exists(path):
+        print(f"NO RECORD: {path} is not there. The hourly ladder's record is written by a shadow run, after release.")
+        return 1
+    span = dict(from_s=_utc_ms(a.since) // 1000 if a.since else None, to_s=_utc_ms(a.until) // 1000 if a.until else None)
+    store = ladder.QuoteStore(path, readonly=True)
+    try:
+        if a.ld_cmd == "report":
+            rep = ladder.reconcile(store, examples=a.examples, **span)
+            if a.json:
+                _p(rep)
+            else:
+                print(ladder.render(rep))
+            return 0
+        export = a.out if a.ld_cmd == "export" else (a.export or os.path.join(shadow_dir, "ladder-export.json"))
+        if a.ld_cmd == "export" or not a.export:
+            ex = ladder.export(store, **span)
+            with open(export, "w") as fh:
+                json.dump(ex, fh)
+            print(f"export: {export}   markets with fetched candles {len(ex['markets'])}; hours {len(ex['hours'])}; "
+                  f"seconds {sum(len(m['seconds']) for m in ex['markets'].values())}")
+            if a.ld_cmd == "export":
+                return 0
+            if not ex["markets"]:
+                print("NOTHING TO RE-PRICE: no market on record has had its published candles fetched yet.")
+                return 1
+    finally:
+        store.close()
+    out = a.out or os.path.join(shadow_dir, "ladder-revalue.json")
+    rep = client.run_ladder_study("revalue", cfg["artifacts_dir"], out, export=export)
+    print(ladder.render_revalue(rep))
+    print(f"report: {out}")
+    return 0 if rep["reproduced"]["result"] == "PASS" else 1
+
+
 def _pilot_rehearsal_through_the_runner(cfg) -> int:
     from . import measure
     from .modes import pilot_live
@@ -829,6 +879,23 @@ def parser() -> argparse.ArgumentParser:
     o = d.add_parser("report", help="the report a pilot process wrote, and what its ledger says (files only)")
     o.add_argument("--run-id", default=None)
     s.set_defaults(fn=cmd_pilot)
+    s = sub.add_parser("ladder", help="the hourly ladder: live reads against published candles, re-pricing, delay study (files and offline only)")
+    d = s.add_subparsers(dest="ld_cmd", required=True)
+    o = d.add_parser("report", help="live minute-end quotes against the exchange's published candles: how often, where and when they differ (files only)")
+    o.add_argument("--json", action="store_true", help="the whole report as JSON")
+    o.add_argument("--examples", type=int, default=10)
+    e = d.add_parser("export", help="what the strategy environment needs to re-price the ladder from the published candles (files only)")
+    e.add_argument("--out", required=True)
+    v = d.add_parser("revalue", help="OFFLINE, strategy environment: ladder values, decisions and modelled edge on the handed rows against the published candles")
+    v.add_argument("--export", help="an export made earlier (default: made now from the record)")
+    v.add_argument("--out", help="default: <state>/shadow/ladder-revalue.json")
+    for x in (o, e, v):
+        x.add_argument("--since", help="UTC, e.g. 2027-01-15T00:00: only minute ends from then on")
+        x.add_argument("--until", help="UTC: only minute ends up to then")
+    o = d.add_parser("sensitivity", help="DEVELOPMENT ONLY, OFFLINE: the rule with the ladder 1 to 30 s late or stale, on the handoff's SYNTHETIC scenario")
+    o.add_argument("--delays", default="1,2,5,10,20,30", help="seconds, comma-separated")
+    o.add_argument("--out", help="default: <state>/rehearsal/ladder-sensitivity.json")
+    s.set_defaults(fn=cmd_ladder)
     sub.add_parser("safety-check", help="OFFLINE: run the failure-injection tests for the code on disk and record the outcome").set_defaults(fn=cmd_safety_check)
     sub.add_parser("recover", help="start-up recovery: leave nothing armed (no network)").set_defaults(fn=cmd_recover)
     s = sub.add_parser("service", help="long-running service: recovery, single instance, heartbeat (no feed, no order)")

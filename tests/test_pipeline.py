@@ -567,7 +567,13 @@ def test_a_decision_made_late_is_blocked_and_recorded_and_is_not_a_fault(make):
     s = statuses(out)
     assert s[(60, "yes")] == s[(62, "yes")] == "filled" and s[(61, "yes")] == "blocked:safeguard"
     assert out["safeguard_blocks"] == [{"ts": (T0 + 61) * 1000, "ticker": TK, "side": "yes", "limit": "0.55", "count": "1",
-                                        "why": "decided 900 ms after its second"}]
+                                        "why": "decided 900 ms after its second", "kind": "decided too long after its second"}]
+    # ... and its effect is measured apart from the caps': what the frozen ledger says the blocked decision made, by cause
+    causes = out["measurement"]["frozen_minus_pilot_by_cause"]
+    late = causes["safeguard: decided too long after its second"]
+    assert late["decisions"] == 1 == late["in_the_frozen_ledger"] and late["pilot_pnl"] == 0 and late["frozen_minus_pilot"] == late["frozen_pnl"]
+    assert causes["sent by the pilot"]["decisions"] == 5 and set(causes) == {"safeguard: decided too long after its second", "sent by the pilot"}
+    assert sum(c["frozen_minus_pilot"] for c in causes.values()) == out["measurement"]["cap_effect_total"]
     assert r.ex.create_calls == 5 and out["actual_stopped"] is None and r.ledger.halted() is None
     detail = [b["detail"] for b in r.ledger.blocked() if b["reason"] == "safeguard"]
     assert detail == ["decided 900 ms after its second"]

@@ -32,7 +32,15 @@ SOURCES = {
         "carries": "books of the hourly ladder (KXBTCD), ten strikes around the 15-minute strike; live.HourlyQuotes turns them into minute-end quotes",
         "rights": "as above",
         "status": "REPLACEMENT of the research input (public minute candles fetched a day later). Whether a book read at the minute's last instant "
-                  "equals the candle's close is not verified; shadow must measure it",
+                  "equals the candle's close is not verified; shadow must measure it (strategy_a/ladder.py keeps the record and makes the comparison)",
+    },
+    "kalshi_hourly_candles": {
+        "stream": None, "transport": "rest", "host": "external-api.kalshi.com", "path": "/trade-api/v2/markets/candlesticks", "auth": "Kalshi API key (read scope)",
+        "rule_input": False,
+        "carries": "the exchange's PUBLISHED one-minute candles of the hourly strikes the rule read, asked for two minutes after each 15-minute "
+                   "market closes and once more an hour later. For comparison with the quotes this engine read from the books; never handed to the rule",
+        "rights": "as above",
+        "status": "request planner, record and comparison built and tested on synthetic candles; never sent to the host",
     },
     "coinbase": {
         "stream": "coinbase", "transport": "websocket", "host": "ws-feed.exchange.coinbase.com", "path": "/", "auth": "none for these channels",
