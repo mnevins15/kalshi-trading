@@ -31,6 +31,26 @@ if [ "$(id -u)" != 0 ]; then
     exit 2
 fi
 
+clock_check() {
+    # chrony's own word for "I am following a time source" is the leap status. The offset alone proves nothing: with
+    # no source at all chrony prints "System time : 0.000000000 seconds fast of NTP time".
+    local track leap off src
+    track=$(chronyc tracking 2>/dev/null)
+    leap=$(printf '%s\n' "$track" | sed -n 's/^Leap status *: *//p')
+    off=$(printf '%s\n' "$track" | awk '/^System time/ {print $4}')
+    src=$(printf '%s\n' "$track" | sed -n 's/^Reference ID *: *//p')
+    case "$leap" in
+        Normal|"Insert second"|"Delete second")
+            if [ -n "$off" ] && awk -v o="$off" 'BEGIN { exit !(o + 0 < 0.1) }'; then
+                pass "clock follows a time server (${src:-source not named}) and is within ${off} s of it"
+            else
+                fail "clock is ${off:-an unknown distance} s away from its time server"
+            fi ;;
+        "")  fail "clock: no answer from chrony (is it running?  systemctl status chrony)" ;;
+        *)   fail "clock is NOT following any time server yet (chrony says: ${leap}); wait two minutes and run this check again" ;;
+    esac
+}
+
 echo "== machine =="
 . /etc/os-release
 [ "$ID $VERSION_ID" = "ubuntu 24.04" ] && pass "Ubuntu 24.04" || fail "expected Ubuntu 24.04, found $ID $VERSION_ID"
@@ -107,15 +127,20 @@ printf '%s' "$ufw" | grep -q "deny (incoming)" && pass "incoming connections are
 sshd=$(sshd -T 2>/dev/null)
 printf '%s' "$sshd" | grep -qx "passwordauthentication no" && pass "SSH: no password logins" || fail "SSH: password logins are possible"
 printf '%s' "$sshd" | grep -qx "permitrootlogin no" && pass "SSH: no root login" || fail "SSH: root login is possible"
-off=$(chronyc tracking 2>/dev/null | awk '/^System time/ {print $4}')
-if [ -n "$off" ] && awk -v o="$off" 'BEGIN { exit !(o < 0.1) }'; then pass "clock within ${off} s of the time servers"; else fail "clock not synchronised (chronyc tracking: ${off:-no answer})"; fi
+clock_check
 
 echo "== services =="
 check "engine service is enabled at boot" systemctl is-enabled kt.service
 check "engine service is running" systemctl is-active kt.service
 check "strategy socket is listening" systemctl is-active kt-strategy.socket
 shadow=$(systemctl is-active kt-shadow.service 2>/dev/null)
-if [ "$shadow" = active ]; then pass "shadow run (read-only) is running: kt shadow status"; else warn "shadow run (read-only) is not running (${shadow:-unknown}); it starts only when you start it, after arming one"; fi
+if [ "$shadow" = active ]; then
+    pass "shadow run (read-only) is running: kt shadow status"
+elif [ "$shadow" = failed ]; then
+    warn "shadow run (read-only) is not running: its last start was refused or ended with an error (journalctl -u kt-shadow -n 20 --no-pager; then: sudo systemctl reset-failed kt-shadow.service)"
+else
+    warn "shadow run (read-only) is not running (${shadow:-unknown}); it starts only when you start it, after arming one"
+fi
 check "journal is kept across reboots" test -d /var/log/journal
 beat=$(journalctl -u kt.service -o cat -n 40 --no-pager 2>/dev/null | grep '"heartbeat"' | tail -1)
 [ -n "$beat" ] && pass "last heartbeat: ${beat:0:200}" || warn "no heartbeat in the journal yet (the first comes within 30 s of a start)"

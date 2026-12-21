@@ -392,6 +392,76 @@ def test_a_cannot_check_of_the_server_check_passes_only_when_the_test_really_ran
     assert run('echo "ran:1"', tmp_path / "missing") == "FAIL"               # nothing there to protect: not a pass either
 
 
+def test_the_clock_check_passes_only_when_chrony_follows_a_time_server(tmp_path):
+    """Found on a real systemd (the build session's rig, 2026-12-21): with no time source at all chrony reports
+    "System time : 0.000000000 seconds fast of NTP time", and a check that read only that number passed. The function
+    is taken from the script and run with a stand-in for `chronyc`."""
+    text = open(os.path.join(DEPLOY, "bin", "kt-server-check")).read()
+    fn = re.search(r"^clock_check\(\) \{.*?^\}$", text, re.S | re.M).group(0)
+    helpers = "\n".join(re.search(rf"^{name}\(\) \{{.*$", text, re.M).group(0) for name in ("pass", "fail", "warn"))
+    assert text.count("clock_check") == 2                                    # defined once, called once
+
+    def run(tracking: str | None) -> str:
+        stub = tmp_path / "bin"
+        stub.mkdir(exist_ok=True)
+        if tracking is None:
+            (stub / "chronyc").write_text("#!/bin/sh\necho '506 Cannot talk to daemon' >&2\nexit 1\n")
+        else:
+            (tmp_path / "tracking").write_text(tracking)
+            (stub / "chronyc").write_text(f"#!/bin/sh\ncat '{tmp_path / 'tracking'}'\n")
+        os.chmod(stub / "chronyc", 0o755)
+        return subprocess.run(["bash", "-c", f"fails=0\n{helpers}\n{fn}\nclock_check\n"], capture_output=True, text=True,
+                              env={"PATH": f"{stub}:/usr/bin:/bin"}).stdout.strip()
+
+    def tracking(ref: str, offset: str, leap: str) -> str:
+        return (f"Reference ID    : {ref}\nStratum         : 4\nRef time (UTC)  : Sat Nov 28 10:00:00 2026\n"
+                f"System time     : {offset} seconds fast of NTP time\nLast offset     : +0.000001234 seconds\n"
+                f"RMS offset      : 0.000004321 seconds\nFrequency       : 3.210 ppm slow\nUpdate interval : 16.0 seconds\nLeap status     : {leap}\n")
+
+    ok = run(tracking("A9FEA97B (169.254.169.123)", "0.000012345", "Normal"))
+    assert ok.startswith("PASS  clock follows a time server (A9FEA97B (169.254.169.123))") and "0.000012345 s" in ok
+    # exactly what the rig printed: no source, and an offset of zero
+    lost = run(tracking("00000000 ()", "0.000000000", "Not synchronised"))
+    assert lost.startswith("FAIL  clock is NOT following any time server") and "Not synchronised" in lost
+    assert run(tracking("A9FEA97B (169.254.169.123)", "0.512000000", "Normal")).startswith("FAIL  clock is 0.512000000 s away")
+    assert run(None).startswith("FAIL  clock: no answer from chrony")
+    assert run("").startswith("FAIL  clock: no answer from chrony")
+    assert run(tracking("A9FEA97B (169.254.169.123)", "0.000012345", "Insert second")).startswith("PASS")   # following a source, a leap second pending
+
+
+def test_the_setup_script_waits_for_a_busy_package_system_and_gives_up_cleanly(tmp_path):
+    """A new server holds the package lock for its own first update, and `apt-get` then fails at once. The set-up
+    script tries again for four minutes; its function is taken from the script and run with stand-ins for `apt-get`
+    and `sleep`."""
+    text = open(os.path.join(DEPLOY, "bootstrap.sh")).read()
+    parts = [re.search(rf"^{name}\(\)\s+\{{.*?^\}}$", text, re.S | re.M).group(0) for name in ("sys", "patiently")]
+    parts = [re.search(r"^say\(\).*$", text, re.M).group(0), re.search(r"^die\(\).*$", text, re.M).group(0)] + parts
+    assert text.count("patiently apt-get ") == 2 and not re.search(r"^\s+sys apt-get", text, re.M)       # both package commands go through it
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    (stub / "sleep").write_text(f"#!/bin/sh\necho \"$1\" >> '{tmp_path / 'slept'}'\n")
+    os.chmod(stub / "sleep", 0o755)
+
+    def run(fail_first: int):
+        (tmp_path / "slept").write_text("")
+        (tmp_path / "calls").write_text("")
+        (stub / "apt-get").write_text(f"#!/bin/sh\necho \"$*\" >> '{tmp_path / 'calls'}'\n"
+                                      f"[ \"$(wc -l < '{tmp_path / 'calls'}')\" -gt {fail_first} ] || {{ echo 'E: Could not get lock /var/lib/dpkg/lock-frontend' >&2; exit 100; }}\n")
+        os.chmod(stub / "apt-get", 0o755)
+        script = "set -Eeuo pipefail\nROOT=\n" + "\n".join(parts) + "\npatiently apt-get install -y -q git\necho DONE\n"
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env={"PATH": f"{stub}:/usr/bin:/bin"})
+        return r.returncode, r.stdout, r.stderr, (tmp_path / "calls").read_text().splitlines(), (tmp_path / "slept").read_text().split()
+
+    code, out, _, calls, slept = run(0)
+    assert code == 0 and out.strip() == "DONE" and len(calls) == 1 and slept == []                   # nothing in the way: one call, no wait
+    code, out, _, calls, slept = run(2)
+    assert code == 0 and out.strip().endswith("DONE") and len(calls) == 3 and slept == ["20", "20"]
+    assert out.count("trying again in 20 s") == 2 and "(attempt 2 of 12)" in out
+    code, out, err, calls, slept = run(99)
+    assert code == 1 and "DONE" not in out and len(calls) == 12 and len(slept) == 11                 # four minutes, then a plain statement
+    assert "Nothing is half-done" in err and calls == ["install -y -q git"] * 12
+
+
 @pytest.mark.skipif(not shutil.which("systemd-analyze"), reason="systemd-analyze is not installed here")
 def test_systemd_accepts_the_unit_files(tmp_path):
     """systemd's own verifier on the units. It only reads them: nothing is started here."""

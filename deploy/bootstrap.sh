@@ -94,11 +94,25 @@ preflight() {
     [ "$SRC" = "$REPO" ] || die "run the copy inside $REPO (this one is in $SRC): see docs/SERVER_SETUP.md"
 }
 
+patiently() {      # patiently <command...>: a package command, tried again while the package system is busy
+    # A new server spends its first minutes on its own package update, and Ubuntu's nightly upgrade holds the same
+    # lock: apt then fails at once ("Could not get lock"). Nothing is half-done by such a failure, so it is tried
+    # again for up to four minutes before this script gives up.
+    local n
+    for n in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        if sys "$@"; then return 0; fi
+        [ "$n" -lt 12 ] || break
+        say "   the package system is busy or could not be reached; trying again in 20 s (attempt $n of 12)"
+        sleep 20
+    done
+    die "the package system did not answer for four minutes. Nothing is half-done: wait a few minutes and run this script again"
+}
+
 packages() {
     step "system packages"
     export DEBIAN_FRONTEND=noninteractive
-    sys apt-get update -q
-    sys apt-get install -y -q --no-install-recommends git make ca-certificates openssh-client python3-venv chrony ufw unattended-upgrades sudo
+    patiently apt-get update -q
+    patiently apt-get install -y -q --no-install-recommends git make ca-certificates openssh-client python3-venv chrony ufw unattended-upgrades sudo
 }
 
 users() {
