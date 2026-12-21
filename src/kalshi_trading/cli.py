@@ -155,8 +155,9 @@ def cmd_handoff_open(a, cfg):
         return 2
     log = importer.open_handoff_file(a.zip, expected, cfg["artifacts_dir"], a.path, a.reason)
     _p({k: log[k] for k in ("path", "kind", "lines", "lines_kept_masked", "kept_masked", "written_to", "reason")})
-    print("\nOpened for reading. Blocks that name December 2026 or the protected period are still masked; if what is\n"
-          "shown reports the protected period anyway, stop reading it and tell the owner. Nothing was run.")
+    print("\nOpened for reading. Blocks that name December 2026, the protected period or the 5 pm study are still masked\n"
+          "(a JSON document that names them, whole); if what is shown reports the protected period anyway, stop reading\n"
+          "it and tell the owner. Nothing was run.")
     return 0
 
 

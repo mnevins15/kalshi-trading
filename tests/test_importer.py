@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 import os
 import stat
@@ -121,8 +122,10 @@ def test_manifest_shapes():
 
 
 # ------------------------------------------------------------------ an operational handoff: read masked first, opened one file at a time
-README = (b"# Collector operations\n\nThe frozen test runs December 8-28, 2026 and is read on December 30.\n"
+README = (b"# Collector operations\n\n## The frozen test\n\n"
+          b"The frozen test runs December 8-28, 2026 and is read on December 30.\n"
           b"Window constants: 2026-12-08 .. 2026-12-28, START = \"2026-12-08T00:00:00Z\", padded start 1796601600.\n\n"
+          b"## Recordings\n\n"
           b"Development recordings begin 2026-10-01 09:15 and end 2026-11-30 21:40.\n"
           b"The collector reconnects after 5 s, doubling to 60 s.\n")
 OPS = {"README.md": README, "docs/RECONNECT.md": b"Reconnect after 5 s, then 10 s.\n",
@@ -181,7 +184,8 @@ def test_an_operational_handoff_is_written_with_every_numeral_masked_and_can_nev
     assert "not a document" in left["samples/books.csv"] and "not a document" in left["config/.env"] and "UTF-8" in left["notes/latin.txt"]
     assert all(len(x["sha256"]) == 64 and x["bytes"] > 0 for x in rec["left_in_the_archive"])
     readme = next(w for w in rec["written"] if w["path"] == "README.md")
-    assert (readme["kind"], readme["lines"], readme["lines_naming_the_period"], readme["instants"]) == ("prose", 7, 2, 1)
+    assert (readme["kind"], readme["lines"], readme["lines_naming_the_period"], readme["instants"]) == ("prose", 11, 3, 1)
+    assert readme["period_lines"] == [[3, 3], [5, 6]]                                   # which masked lines name the period
     assert readme["numerals"] == numerals(README.decode()) and rec["files_naming_the_period"] == ["README.md"]
     assert rec["left_because_the_path_names_the_period"] == 0 and rec["left_because_of_a_credential"] == 0
     assert any("collector/feeds.py" in f and "socket" in f for f in rec["python"]["findings"])          # parsed, listed, never run
@@ -254,15 +258,24 @@ DECEMBER_2026 = [
     "\x1b[2m2026-12-10T14:03:22Z\x1b[0m px=97012.5", "\x1b[2m20261210T140322\x1b[0m px=97012.5", "\x1b[36m2026-12-10\x1b[0m \x1b[36m14:03:22\x1b[0m yes 57",
     "2026\u5e7412\u670810\u65e5 14:03 97012.5", "the frozen test runs December 8-28", "Between 2026-12-08 and 2026-12-28 the collector polls every 900 s",
     "During the block the feed dropped 3 times", "SEAL_DAY = '...'", "nothing after the seal is read: 4 checks", "12/2026 summary 41",
+    # from a second independent review, and research's names for its test and for the 5 pm study
+    "| 12/08-12/14 | 3 | 47.3 |", "12/08-12/14: 3 gaps, longest 47.3 s", "The recorder stopped for 812 s on 12/14.",
+    "10/12 14:03:22 px=97012.5", "On 10th Dec the feed dropped 3 times, longest gap 47.3 s",
+    '{"year": 2026, "month": 12, "day": 10, "px": 97012.5}', "{'year': 2026, 'month': 12, 'day': 10, 'px': 97012.5}",
+    "if (ts.year, ts.month) == (2026, 12): gaps = 3", "datetime(2026, 12, d)  # 97012.5", "Date.UTC(2026, 11, 10, 14, 3, 22) // 97012.5",
+    "10 d\u00e9c. 2026 14:03 px 97012.5", "10. Dez 14:03 px 97012.5", "10 dic 2026 14:03 px 97012.5", "46366 97012.5",
+    "start=12%2F10%2F2026&px=97012.5", "build 20261210abcdef12 px 97012.5", "import feeds_dec10_restart  # 3 restarts",
+    "day_index=20797 px=97012.5", "the frozen test produced 41 orders", "during the test window the feed dropped 3 times",
+    "the daily 5 pm study read 97012.5", "rows of the 5pm BTC study: 1203442", "the independent test: 41 orders",
 ]
 
 
 @pytest.mark.parametrize("line", DECEMBER_2026)
 def test_december_2026_is_recognized_in_every_form_and_its_numbers_stay_masked_when_the_file_is_opened(line):
     assert im.names_the_period(line), repr(line)
-    doc = f"Intro 12345 kept.\n\n{line}\n\nOutro 67890 kept.\n"
+    doc = f"# Before\n\nIntro 12345 kept.\n\n# The line\n\n{line}\n\n# After\n\nOutro 67890 kept.\n"
     out = im.apply_plan(doc, im.open_plan(doc, "prose")).split("\n")
-    assert numerals(out[2]) == 0 and out[0] == "Intro 12345 kept." and out[4] == "Outro 67890 kept."
+    assert numerals(out[6]) == 0 and out[2] == "Intro 12345 kept." and out[10] == "Outro 67890 kept."
 
 
 @pytest.mark.parametrize("line", [
@@ -270,17 +283,21 @@ def test_december_2026_is_recognized_in_every_form_and_its_numbers_stay_masked_w
     "2025-12-10 14:03 index 97012.5 (a year before)", "version 1.26.12", "decimal 10 of 0.5", "decision", "Python 3.12",
     "Copyright 2026. Collection started in 2025.", "12 months of history", "10 decimals: 0.1234567891", "the 15-minute markets",
     "def dec(value) -> Decimal:", "v = stage(i_dec, left, means[i_dec, 4])", "self.sealed[rec['path']] = rec", "Seal closed files hourly",
-    "sha256 8e36bafb21613abfe7b78426057f42ef1481ad32a8bdb75509dccb7fb0bd27d0", "--hash=sha256:1797000123abcdef0123abcdef",
+    "sha256 8e36bafb21613abfe7b78426057f42ef1481ad32a8bdb75509dccb7fb0bd27d0", "--hash=sha256:1797000123abcdef0123abcdef00000000000000000000000000000000000000",
     "https://files.pythonhosted.org/packages/12/9b/abc/x.whl", "https://files.pythonhosted.org/packages/12/09/abc/x.whl",
     "backoff 0.5 s doubling to 60 s, 30 attempts", "Kraken v2 book depth 100, checksum crc32", "2026-11-29 to 2026-11-30",
     "fee 0.07 rounded up to the cent", "every 15 s, at most 299 candles per request", "1,203,442 trades", "t=1796000000 (late November)",
+    "a ratio of 3/12 of the runs", "unit test data in tests/fixtures", "the service restarts at 5 pm", "the 2nd decimal place",
+    "codec10 profile", "the test suite ran 411 tests", "12/10.5 ms",
 ])
 def test_what_is_not_december_2026_is_not_taken_for_it(line):
     assert not im.names_the_period(line), repr(line)
 
 
 @pytest.mark.parametrize("path", ["recordings/2026-12-10/README.md", "logs/20261210.txt", "books/KXBTC15M-26DEC101215-15.json",
-                                  "rec_1797000123.md", "notes/Dec 10 summary.md", "day/2026-12-10T14/notes.md", "2026-12/notes.md"])
+                                  "rec_1797000123.md", "notes/Dec 10 summary.md", "day/2026-12-10T14/notes.md", "2026-12/notes.md",
+                                  "recordings/2026/12/10/summary.md", "logs/2026/12/collector.txt", "logs/collector-12-10.txt",
+                                  "studies/5pm_study/results.md"])
 def test_a_file_filed_under_december_2026_is_never_written_even_masked(tmp_path, path):
     z, digest, art, rec = imported(tmp_path, dict(OPS, **{path: b"# nothing dated in here\n", "notes/2026-11-20.md": b"a development day\n",
                                                           "docs/sealed_files.md": b"how the recorder seals files\n"}))
@@ -371,7 +388,7 @@ def test_opening_a_document_keeps_every_block_that_names_the_period_masked(tmp_p
         assert gone not in text, gone                                                   # the paragraph, the table, what a colon introduces,
     assert "coinbase #, kraken #" in text and "The recorder stopped for ### s." in text  # the fenced block, the whole section of a heading
     assert text.count("\n") == NOTES.count("\n") and len(text) == len(NOTES)            # line for line, character for character
-    assert log["kept_masked"] == [[5, 6], [8, 11], [13, 13], [15, 15], [17, 17], [19, 23], [25, 32]] and log["lines_kept_masked"] == 22
+    assert log["kept_masked"] == [[5, 32]] and log["lines_kept_masked"] == 28          # from line 5 to the next heading it does not name
     with open(os.path.join(art, f"HANDOFF_OPENED-{digest[:16]}.jsonl")) as fh:
         entries = [json.loads(x) for x in fh]
     assert entries == [log] and entries[0]["reason"] == "the masked copy is notes on reconnection settings" and entries[0]["opened_at"] == 1
@@ -379,23 +396,27 @@ def test_opening_a_document_keeps_every_block_that_names_the_period_masked(tmp_p
         im.open_handoff_file(z, digest, art, "docs/NOTES.md", "the masked copy is notes on reconnection settings")
 
 
-def test_opening_json_masks_each_record_of_the_period_and_keeps_the_settings(tmp_path):
+def test_opening_json_masks_the_whole_document_when_anything_in_it_names_the_period(tmp_path):
     doc = {"made": "2026-12-21",
            "collector": {"backoff_s": 0.5, "max_backoff_s": 60, "venues": ["coinbase", "kraken"]},
            "days": ["2026-12-08", "2026-12-09"], "gaps": [3, 5],
            "by_day": {"2026-12-10": {"gaps": 2, "longest_s": 47.3}, "2026-11-20": {"gaps": 1, "longest_s": 8.5}},
-           "samples": {"records": [{"t": "2026-12-10T14:03:22Z", "px": 97012.5}, {"t": "2026-11-20T14:03:22Z", "px": 91000.5}]},
            "trades": {"t": [1797000123456, 1797000124456], "px": [97013.5, 97014.5]},
            "note": "the collector was restarted after a disk filled up on 2026-12-14, which took 812 s"}
-    text = json.dumps(doc, indent=2)
-    out = im.apply_plan(text, im.open_plan(text, "json"))
-    for kept in ('"backoff_s": 0.5', '"max_backoff_s": 60', '"longest_s": 8.5', '"px": 91000.5', '"2026-11-20"'):
-        assert kept in out, kept
-    for gone in ("47.3", "97012.5", "97013.5", "97014.5", "812", "2026-12", "17970"):
-        assert gone not in out, gone
-    assert '"gaps": [\n    #,\n    #\n  ]' in out                                         # a list beside a list of the period's days
-    assert len(out) == len(text) and out.count("\n") == text.count("\n")
-    broken = '{"day": "2026-12-10",\n "px": 97012.5,\n\n "other": 1\n'                     # not JSON: the text rules, paragraph and block
+    shapes = [doc,                                                                    # and the shapes an independent review tried
+              {"type": "ticker", "ts": 1797000123456, "price": 97012.5, "book": {"bid": 97012.0, "ask": 97013.0, "bid_size": 0.5}},
+              {"generated_at": "2026-12-15T00:00:05Z", "health": {"gaps": 3, "longest_s": 47.3}},
+              {"month": "2026-12", "by_day": {"10": {"gaps": 2, "longest_s": 47.3}}},
+              {"days": ["2026-12-08"], "stats": {"gaps": [3, 5]}},
+              [{"meta": {"day": "2026-12-10"}, "stats": {"gaps": 2, "longest_s": 47.3}}],
+              {"window": {"start": "2026-12-08"}, "metrics": {"gaps": 3}},
+              {"incident": {"what": "recorder stopped after the disk filled on 2026-12-14", "stopped_s": 812, "lost_rows": 44120}}]
+    for d in shapes:
+        text = json.dumps(d, indent=2)
+        assert im.apply_plan(text, im.open_plan(text, "json")) == im.mask_numerals(text)        # one document, masked whole
+    settings = json.dumps({"collector": {"backoff_s": 0.5, "max_backoff_s": 60}, "made": "2026-11-20"}, indent=2)
+    assert im.apply_plan(settings, im.open_plan(settings, "json")) == settings                # naming nothing: as written
+    broken = '{"day": "2026-12-10",\n "px": 97012.5,\n\n "other": 1\n'                     # not JSON: the text rules
     assert "97012.5" not in im.apply_plan(broken, im.open_plan(broken, "json"))
 
 
@@ -427,7 +448,8 @@ def depth():
 
 def test_opening_source_text_and_configuration_masks_the_block_and_its_neighbours(tmp_path):
     out = im.apply_plan(PY, im.open_plan(PY, "python"))
-    assert "BACKOFF_S = 0.5" in out and "MAX_BACKOFF_S = 60" in out and "return 100" in out
+    assert "return 100" in out and '"""Collector settings.' in out
+    assert "BACKOFF_S = #.#" in out and "MAX_BACKOFF_S = ##" in out        # the paragraph a docstring that names December introduces
     for gone in ("17 restarts", "47.3", "GAPS = [3, 5]", "2026"):
         assert gone not in out, gone
     toml = "[collector]\nbackoff_s = 0.5\n\n[day.2026-12-10]\ngaps = 2\n\nlongest_s = 47.3\n\n[settings]\ndepth = 100\n"
@@ -438,6 +460,127 @@ def test_opening_source_text_and_configuration_masks_the_block_and_its_neighbour
     assert "backoff_s: 0.5" in out and "max_s: 60" in out and "- ##" in out and "41" not in out
     service = "[Service]\nExecStart=/usr/bin/true\nRestartSec=5\n"
     assert im.apply_plan(service, im.open_plan(service, "text")) == service                  # nothing named: nothing masked
+
+
+# shapes an independent review found leaking with the first rules: a line that names the period, numbers beside it
+REVIEWED_SHAPES = [
+    ("Collector health report\nDate: 2026-12-15\n\nMessages: 1203442\nGaps: 3\nLongest gap: 47.3 s\n", "prose"),
+    ("2026-12-14 incident\n===================\n\nThe recorder stopped for 812 s and lost 44120 rows.\n", "prose"),
+    ("## 2026-12-14 incident\n\nWhat we ran:\n\n```bash\n# restart the recorder\nsudo systemctl restart recorder\n```\n\n"
+     "The recorder stopped for 812 s and lost 44120 rows.\n", "prose"),
+    ("Gaps in the week of 2026-12-08:\n\n- coinbase: 4 gaps, longest 47.3 s\n\n- kraken: 7 gaps, longest 21.9 s\n", "prose"),
+    ("**Gaps per day, 2026-12-08 to 2026-12-14**\n\n| day | gaps | longest_s |\n|---|---|---|\n| Tue | 2 | 47.3 |\n", "prose"),
+    ("| day | gaps | longest_s |\n|---|---|---|\n| Tue | 2 | 47.3 |\n\n*Gaps per day, 2026-12-08 to 2026-12-14*\n", "prose"),
+    ("# Measured on the collector, 2026-12-08 to 2026-12-14:\n\nGAP_P99_S = 47.3\nMSGS_PER_S = 812\n", "python"),
+    ("# Measured on the collector, 2026-12-08 to 2026-12-14\n\nGAP_P99_S = 47.3\n", "python"),
+    ('CALIB = {\n    "day": "2026-12-10",\n\n    "gap_p99_s": 47.3,\n}\n', "python"),
+    ('class Calib:\n    """Measured 2026-12-08 to 2026-12-14."""\n\n    GAP_P99_S = 47.3\n', "python"),
+    ('"""Calibration of the collector, 2026-12-08 to 2026-12-14."""\n\nGAP_P99_S = 47.3\n', "python"),
+    ("[last_run]\nstarted = 2026-12-15T00:00:05Z\n\nrows = 1203442\ngaps = 3\n", "text"),
+    ("last_run:\n  date: 2026-12-15\n\n  rows: 1203442\n", "text"),
+    ("[2026-12-10 14:03:22] book snapshot KXBTC15M\nyes_bid=57 yes_ask=59\n\nno_bid=41 no_ask=43\n", "text"),
+]
+
+
+@pytest.mark.parametrize("text,kind", REVIEWED_SHAPES)
+def test_numbers_beside_a_line_that_names_the_period_stay_masked_when_the_file_is_opened(text, kind):
+    assert numerals(im.apply_plan(text, im.open_plan(text, kind))) == 0
+
+
+def test_the_scans_take_linear_time_on_long_lines_and_long_files():
+    import time
+    t0 = time.perf_counter()
+    for line in ("kxbtc15m-" * 11200, "a." * 100000, "-eyJ" * 50000, "-xoxb" * 40000, "http://a" * 30000):
+        assert not im._credential(line)
+    assert len(im.open_plan("gaps:\n" + "  - 2026-12-10T14:03:22Z 47.3\n" * 33000, "text")) == 33001
+    assert len(im.open_plan("## 2026-12-10\n" * 20000, "prose")) == 20001
+    assert time.perf_counter() - t0 < 15                                  # scans that were quadratic took minutes on these
+
+
+def test_a_refusal_or_a_record_never_shows_what_names_the_period(tmp_path):
+    for n, (extra, why) in enumerate([([("logs/2026-12-10T14:03:22Z.md", b"x")], "unsafe"),
+                                      ([("notes/2026-12-10_PNL_+3.42.md", b"a"), ("NOTES/2026-12-10_PNL_+3.42.md", b"b")], "duplicate"),
+                                      ([("recordings/2026-12-10/books.json", b"0" * (3 * 1024 * 1024))], "expansion")]):
+        z, digest = handoff(tmp_path, extra=extra, name=f"r{n}.zip")
+        with pytest.raises(im.ImportRejected, match=why) as e:
+            im.import_handoff(z, digest, str(tmp_path / f"a{n}"))
+        assert "2026" not in str(e.value) and "12-10" not in str(e.value), str(e.value)
+    man = {"files": [{"path": "README.md", "sha256": hashlib.sha256(b"# ops\n").hexdigest(), "bytes": 6}],
+           "recordings/2026-12-10T14:03:22Z_gap_47.3s.parquet": "1" * 64,
+           "again": {"path": "recordings/2026-12-10T14:03:22Z_gap_47.3s.parquet", "sha256": "2" * 64}}
+    z, digest = build(tmp_path, files={"README.md": b"# ops\n"}, manifest=man, name="m.zip")
+    with pytest.raises(im.ImportRejected, match="two different hashes") as e:
+        im.import_handoff(z, digest, str(tmp_path / "a3"))
+    assert "2026" not in str(e.value) and "47.3" not in str(e.value)
+    src = b"from calib_20261215 import GAP_P99_S\nimport feeds_dec10_restart\nimport socket\n"
+    z, digest, art, rec = imported(tmp_path, dict(OPS, **{"collector/calib.py": src}))
+    assert {"calib_########", "feeds_dec##_restart", "socket"} <= set(rec["python"]["third_party_imports"])
+    assert b"20261215" not in everything_under(art) and b"dec10" not in everything_under(art)
+
+
+def test_the_bytes_that_are_verified_are_the_bytes_that_are_unpacked(tmp_path, monkeypatch):
+    z, digest = handoff(tmp_path)
+    seen, real = [], zipfile.ZipFile
+
+    def spy(f, *a, **k):
+        seen.append(f)
+        return real(f, *a, **k)
+    monkeypatch.setattr(zipfile, "ZipFile", spy)
+    rec = im.import_handoff(z, digest, str(tmp_path / "artifacts"))
+    im.open_handoff_file(z, digest, str(tmp_path / "artifacts"), "README.md", "the masked copy is an overview of the collector")
+    assert len(seen) == 2 and all(isinstance(f, io.BytesIO) for f in seen)              # never the file a second time
+    assert rec["outer_sha256"] == digest
+
+
+def test_the_record_is_read_only_and_an_edited_record_cannot_open_what_the_import_left_out(tmp_path):
+    files = dict(OPS, **{"config/collector.toml": b'api_key = "a8f3k2j4h5g6d7s8a9q0w1e2r3t4"\n', "samples/books.csv": b"t,bid\n1,2\n",
+                         "docs/collector-12-10.md": b"14:03 index 97012.5\n"})
+    z, digest, art, rec = imported(tmp_path, files)
+    record = os.path.join(art, f"HANDOFF_RECORD-{digest[:16]}.json")
+    assert not os.stat(record).st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
+    with open(record) as fh:
+        changed = json.load(fh)
+    assert {x["path"] for x in changed["left_in_the_archive"]} == {"config/collector.toml", "samples/books.csv", "docs/collector-##-##.md"}
+    changed["written"] += [dict(x, kind="text", lines=1) for x in changed["left_in_the_archive"]]   # as if they had been written
+    os.chmod(record, 0o644)
+    with open(record, "w") as fh:
+        json.dump(changed, fh)
+    for path, why in (("config/collector.toml", "credential"), ("samples/books.csv", "not a document"),
+                      ("docs/collector-##-##.md", "differs from the import record")):
+        with pytest.raises(im.ImportRejected, match=why):
+            im.open_handoff_file(z, digest, art, path, "the masked copy is a configuration file")
+    assert not os.path.exists(rec["open_copies"])                                      # everything is decided again from the archive
+    masked = os.path.join(rec["masked_copies"], "README.md")
+    os.chmod(masked, 0o644)
+    with open(masked, "w") as fh:
+        fh.write("not what the import wrote\n")
+    with pytest.raises(im.ImportRejected, match="masked copy"):
+        im.open_handoff_file(z, digest, art, "README.md", "the masked copy is an overview of the collector")
+    assert not os.path.exists(rec["open_copies"])
+
+
+def test_an_opening_that_cannot_be_completed_or_recorded_leaves_no_open_copy(tmp_path, monkeypatch):
+    z, digest, art, rec = imported(tmp_path)
+    reason = "the masked copy is an overview of the collector"
+    real, fail = os.chmod, {"on": True}
+
+    def chmod(path, mode):
+        if fail["on"] and os.sep + "open" + os.sep in str(path):
+            raise OSError("simulated failure")
+        return real(path, mode)
+    monkeypatch.setattr(os, "chmod", chmod)
+    with pytest.raises(OSError, match="simulated"):
+        im.open_handoff_file(z, digest, art, "README.md", reason)
+    log = os.path.join(art, f"HANDOFF_OPENED-{digest[:16]}.jsonl")
+    assert not os.path.exists(os.path.join(rec["open_copies"], "README.md")) and not os.path.exists(log)
+    fail["on"] = False
+    os.makedirs(log)                                                                   # the log cannot be written
+    with pytest.raises(OSError):
+        im.open_handoff_file(z, digest, art, "README.md", reason)
+    assert not os.path.exists(os.path.join(rec["open_copies"], "README.md"))           # so the copy is not left
+    os.rmdir(log)
+    opened = im.open_handoff_file(z, digest, art, "README.md", reason)                 # and a later attempt is a clean one
+    assert os.path.exists(opened["written_to"]) and os.path.isfile(log)
 
 
 def test_only_a_file_written_masked_is_opened_only_once_only_with_a_reason_and_only_as_recorded(tmp_path):
@@ -485,7 +628,7 @@ def _special(name, kind):
     ([("readme.MD", b"x")], "duplicate"), ([("docs/reconnect.md", b"x")], "duplicate"),
     ([_special("docs/link.md", "link")], "regular"), ([_special("docs/dev.md", "device")], "regular"),
     ([("README.md/under.md", b"x")], "lies under"),
-    ([("docs/bomb.json", b"0" * (3 * 1024 * 1024))], "expansion"),
+    ([("docs/bomb.json", b"0" * (3 * 1024 * 1024))], "expansion"), ([("docs/" + "a" * 300 + ".md", b"x")], "unsafe"),
 ])
 def test_an_unsafe_handoff_is_rejected_before_anything_is_written(tmp_path, extra, why):
     z, digest = handoff(tmp_path, extra=extra)
@@ -624,7 +767,7 @@ def test_the_import_handoff_and_handoff_open_commands(tmp_path, capsys):
     assert cli.main(base + ["handoff-open", "--zip", z, "--expected-file", str(line), "--path", "README.md",
                             "--reason", "the masked copy is an overview of the collector"]) == 0
     out = capsys.readouterr().out
-    assert '"lines_kept_masked": 2' in out and "Blocks that name December 2026" in out
+    assert '"lines_kept_masked": 5' in out and "Blocks that name December 2026" in out
     with open(os.path.join(tmp_path, "artifacts", "ops-handoff-" + digest[:16], "open", "README.md")) as fh:
         opened = fh.read()
     assert "doubling to 60 s" in opened and "2026-12-08" not in opened and "1796601600" not in opened

@@ -15,6 +15,7 @@ import ast
 import bisect
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -342,15 +343,20 @@ def approve_real_money(artifacts_dir: str, outer_sha256: str, statement: str, by
 #      2026, a file that looks as if it held a credential (the record gives line numbers, never text).
 #   OPEN (`open_handoff_file`, one file at a time, deliberately):
 #   5. A file whose masked copy shows documentation, code or configuration, and nothing that reports the protected
-#      period, may be opened: written again under `open/` with its numerals, EXCEPT in every block that names December
-#      2026 or the protected period (its paragraph, table, section, indented block, JSON record), which stays masked.
-#      Each opening is recorded with the reason given.
+#      period, may be opened. Everything the import decided is decided again from the verified archive (the record is
+#      only an index), and the file is written under `open/` with its numerals EXCEPT around every line that names
+#      December 2026, the protected period or the daily 5 pm study: in prose, from that line's paragraph to the next
+#      heading, with a table or block just before it, and the whole section of a heading that names it; in code and
+#      configuration, its paragraph, its indented block, the function, class or top-level statement it is in, its
+#      [section], and the next paragraph when it introduces one (a comment, a docstring, a line ending in ':', a line
+#      of a log); in JSON, the whole document. Each opening is recorded with the reason given.
 #
-# December 2026 is recognized broadly on purpose (dates in any order and any script of digits, month names glued to
-# numbers, market tickers, instants since 1970 at any scale, ISO week and ordinal dates, spreadsheet serials, code
-# literals, research's words for the period): a false alarm masks the numbers of one block, a miss could show one. It
-# is still a FILTER, NOT A PROOF: a sentence that reports the period in words alone passes, which is why every file is
-# first read masked, by a person, and opened only on what that reading shows.
+# December 2026 is recognized broadly on purpose (dates in any order and any script of digits, ranges, month names
+# glued to numbers in several languages, market tickers, instants since 1970 at any scale, ISO week and ordinal dates,
+# spreadsheet serials and day numbers, code literals, encoded separators, research's words for the period and for the
+# 5 pm study): a false alarm masks the numbers of one block, a miss could show one. It is still a FILTER, NOT A PROOF:
+# a sentence that reports the period in words alone passes, which is why every file is first read masked, by a person,
+# with the record saying which of its lines name the period, and opened only on what that reading shows.
 #
 # The record (`HANDOFF_RECORD-<digest16>.json`) is what a review starts from. `approve` cannot pin anything from it: it
 # reads `IMPORT_RECORD-` files only, and a handoff's folder is never on any import path.
@@ -365,71 +371,96 @@ HANDOFF_REASON_MIN = 20
 HANDOFF_USE = ("documents and reference code about research's data collection, for reading only: nothing in this folder is "
                "imported, executed, loaded or approved as a model by this engine")
 HANDOFF_HOW_TO_READ = (
-    "1. This record. 2. EVERY file under masked/, as text, from outside the folder: every numeral there is '#'. Stop at any "
-    "file whose words report the protected period (8 to 28 December 2026: prices, signals, results, diagnostics) or data of "
-    "the daily 5 pm study, and name it to the owner; do not open it. 3. Open, one at a time and with the reason, only files "
-    "whose masked copy shows documentation, code or configuration: `kt handoff-open`. In the opened copy every block that "
-    "names December 2026 or the protected period is still masked. Nothing here is ever run, imported or installed.")
+    "1. This record. 2. EVERY file under masked/, as text, from outside the folder: every numeral there is '#', and each "
+    "file's `period_lines` says which of its lines name December 2026, the protected period or the daily 5 pm study. Stop "
+    "at any file whose words report the protected period (8 to 28 December 2026: prices, signals, results, diagnostics) "
+    "or data of the daily 5 pm study, and name it to the owner; do not open it. 3. Open, one at a time and with the "
+    "reason, only files whose masked copy shows documentation, code or configuration: `kt handoff-open`. In the opened "
+    "copy the blocks around every line that names December 2026, the protected period or the 5 pm study are still "
+    "masked, and a JSON document that names them is masked whole. Nothing here is ever run, imported or installed.")
 
 _DEC26 = (int(datetime(2026, 12, 1, tzinfo=timezone.utc).timestamp()), int(datetime(2027, 1, 1, tzinfo=timezone.utc).timestamp()))
 _INSTANTS = (int(datetime(2015, 1, 1, tzinfo=timezone.utc).timestamp()), int(datetime(2035, 1, 1, tzinfo=timezone.utc).timestamp()))
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _DASH = {ord(c): "-" for c in "\u2010\u2011\u2012\u2013\u2014\u2015\u2212\ufe58\ufe63\uff0d"}
 _ASCII_DIGIT = re.compile(r"[0-9]")
-# the month (in full anywhere; abbreviated only next to a number, as in Dec 10, 26DEC10, 10-dec-2026: a bare `dec`, or
-# `i_dec`, is an identifier) and research's own words for the period (`seal` only as the period's name, not as closing a file)
-_MONTH_WORD = r"""(?<![a-z]) december (?![a-z])
-              | \d [^a-z0-9\n]{0,3} dec (?![a-z])
-              | (?<![a-z_]) dec \.? [^a-z0-9\n]{0,3} \d"""
+_PERCENT = re.compile(r"%([2-7][0-9a-f])")             # a printable character escaped in a URL
+# the month, in English and in the languages a European log may use (in full anywhere; abbreviated only next to a
+# number, as in Dec 10, 10th Dec, 26DEC10, 10-dec-2026, feeds_dec10: a bare `dec`, or `i_dec, 4`, is an identifier)
+_MON = r"(?:dec|d\u00e9c|dez|dic)"
+_MONTH_WORD = r"""(?<![a-z]) (?:december|d\u00e9cembre|dezember|dezembro|diciembre|dicembre) (?![a-z])
+              | \d (?:st|nd|rd|th)? [^a-z0-9\n]{0,3} (?:of \s+)? """ + _MON + r""" (?![a-z])
+              | (?<![a-z]) """ + _MON + r""" \d
+              | (?<![a-z_]) """ + _MON + r""" \.? [^a-z0-9\n]{0,3} \d"""
+# the daily 5 pm study, whose data is protected as well
+_STUDY = r"""(?<![a-z\d]) (?:5|five) [\s_-]* p\.?m\.? [^\n]{0,24}? stud(?:y|ies)
+              | stud(?:y|ies) [^\n]{0,24}? (?<![a-z\d]) (?:5|five) [\s_-]* p\.?m (?![a-z])
+              | (?<![a-z]) daily [\s_-]+ (?:btc [\s_-]+)? (?:5|five) [\s_-]* p\.?m (?![a-z])"""
+# research's own words for the period (`seal` only as the period's name, not as closing a file) and for its test
 _PERIOD_WORDS = re.compile(r"(?x)" + _MONTH_WORD + r"""
               | (?<![a-z]) (?:the|its|since|before|after|until|from|at) [\s_-]+ seal (?![a-z])
               | (?<![a-z]) seal (?:ed)? [\s_-]+ (?:period|window|days?|data|block|dates?|from|boundary|instant|line) (?![a-z])
               | (?<![a-z]) (?:protected|reserved) [\s_-]+ (?:window|period|days?|data|block) (?![a-z])
               | (?<![a-z]) confirmation [\s_-]+ (?:block|window|period|days?) (?![a-z])
               | (?<![a-z]) (?:the|this|registered|confirmation) [\s_-]+ block (?![a-z])
-              | (?<![a-z]) block [\s_-]+ (?:days?|period|window) (?![a-z])""")
-_MONTH_ONLY = re.compile(r"(?x)" + _MONTH_WORD)
-# a hexadecimal hash (16 or more digits and letters a-f, with a letter other than the `e` of scientific notation): set
-# aside before reading, so that its digits are not taken for a date
-_HEX_RUN = re.compile(r"(?<![0-9a-z])(?=[0-9a-f]*[a-df])(?=[0-9a-f]*[0-9])[0-9a-f]{16,}(?![0-9a-z])")
+              | (?<![a-z]) block [\s_-]+ (?:days?|period|window) (?![a-z])
+              | (?<![a-z]) frozen [\s_-]+ (?:test|window|period|evaluation) (?![a-z])
+              | (?<![a-z]) (?:test|evaluation|holdout|hold-out) [\s_-]+ (?:window|period|days?) (?![a-z])
+              | (?<![a-z]) (?:evaluation|holdout|hold-out) [\s_-]+ data (?![a-z])
+              | (?<![a-z]) (?:registered|independent) [\s_-]+ (?:test|evaluation) (?![a-z])
+              | """ + _STUDY)
+_PATH_WORDS = re.compile(r"(?x)" + _MONTH_WORD + r" | " + _STUDY)
+# a hexadecimal hash (32 or more digits and letters a-f, as MD5, SHA-1 and SHA-256 are written, with a letter other
+# than the `e` of scientific notation): set aside before reading, so that its digits are not taken for a date. A
+# shorter run is read as it is: a build or record id that starts with a date (20261210abcdef12) names that date
+_HEX_RUN = re.compile(r"(?<![0-9a-z])(?=[0-9a-f]*[a-df])(?=[0-9a-f]*[0-9])[0-9a-f]{32,}(?![0-9a-z])")
 _SEP = r"[-/._\s\u5e74\u6708\u65e5]"                           # what stands between the parts of a date (also 年 月 日)
 _DAY = r"(?:0?[1-9]|[12]\d|3[01])"
 # `(?<!\d)(?<!\d\.)`: not the tail of a longer number or of a version (1.26.12); after a letter and a dot, as in
 # [day.2026-12-10], a date still counts
 _DEC26_TEXT = re.compile(rf"""(?x)
-    (?<!\d)(?<!\d\.) (?:20)?26 {_SEP}{{1,2}} 12 (?!\d)                              # 2026-12, 26/12, 2026.12.10, 26-12-10, 2026年12月
-  | (?<!\d)(?<!\d\.) {_DAY} {_SEP}{{1,2}} 12 {_SEP}{{1,2}} (?:20)?26 (?!\d)          # 10-12-2026, 10.12.26, 15/12/2026
-  | (?<!\d)(?<!\d\.) 12 {_SEP}{{1,2}} {_DAY} [-/._\s,]{{1,3}} (?:20)?26 (?!\d)       # 12/10/2026, 12-10-26, 12/10, 2026
-  | (?<!\d)(?<!\d\.) 12 [-/.] (?:20)?26 (?!\d)                                       # 12/2026
+    (?<!\d)(?<!\d\.) (?:20)?26 {_SEP}{{1,2}} 12 (?!\d)                         # 2026-12, 26/12, 2026.12.10, 26-12-10, 2026年12月, 2026/12/10
+  | (?<!\d)(?<!\d\.) {_DAY} {_SEP}{{1,2}} 12 {_SEP}{{1,2}} (?:20)?26 (?!\d)     # 10-12-2026, 10.12.26, 15/12/2026
+  | (?<!\d)(?<!\d\.) 12 {_SEP}{{1,2}} {_DAY} [-/._\s,]{{1,3}} (?:20)?26 (?!\d)  # 12/10/2026, 12-10-26, 12/10, 2026
+  | (?<!\d)(?<!\d\.) 12 [-/.] (?:20)?26 (?!\d)                                  # 12/2026
   | (?<!\d) (?:20)?26 12 (?:0[1-9]|[12]\d|3[01]) \d*                           # 20261210, 261210, 20261210140322...
   | (?<!\d) 202612 (?!\d)                                                      # 202612
   | (?<!\d) (?:0[1-9]|[12]\d|3[01]) 12 (?:20)?26 (?!\d)                        # 10122026, 101226
   | (?<!\d) 12 (?:0[1-9]|[12]\d|3[01]) (?:20)?26 (?!\d)                        # 12102026, 121026
-  | (?<![\d/])(?<!\d\.) (?<!\d[-/]) 12 [-/] {_DAY} (?![\da-z/.]) (?!\s*[-/]\s*\d)     # 12/10, 12-10 (no year; not in another year's date, a path, a hash)
-  | (?<!\d)(?<!\d\.) {_DAY} \. 12 \. (?!\d)                                          # 10.12. (no year)
+  | (?<![\d/])(?<!\d\.) (?<!\d[-/]) 12 [-/] {_DAY} (?![\da-z/]) (?!\.[\da-z]) (?!\s*[-/]\s*\d)
+                                                                               # 12/10, 12-10, "on 12/14." (no year; not in another
+                                                                               # year's date, a path, a hash, a file name)
+  | (?<![\d/])(?<!\d\.) 12 [-/] {_DAY} \s* (?:-|to|until|through) \s* 12 [-/] {_DAY} (?!\d)   # 12/08-12/14 (a range, no year)
+  | (?<![\d/])(?<!\d\.) {_DAY} [-/.] 12 (?:\s+|t) \d{{1,2}} : \d{{2}}             # 10/12 14:03, 10.12 14:03 (no year, a time)
+  | (?<!\d)(?<!\d\.) {_DAY} \. 12 \. (?![\da-z])                                # 10.12. (no year; not a version, 3.12.tar)
   | (?<!\d) (?:20)?26 \s*,\s* 12 \s*,\s* \d                                    # datetime(2026, 12, 10), [2026,12,10]
-  | date \s* \( \s* (?:20)?26 \s*,\s* 11 \s*,                                  # JavaScript's Date counts months from 0
-  | (?<![a-z]) m (?:on|onth)? \s* [=:] \s* ["']? 12 (?!\d)                     # tm_mon=12, month: 12, m=12
+  | (?<!\d) 2026 \s*,\s* 12 (?!\d)                                             # (2026, 12), datetime(2026, 12, d)
+  | (?:date|utc) \s* \( \s* (?:20)?26 \s*,\s* 11 (?!\d)                        # JavaScript's Date counts months from 0
+  | (?<![a-z]) m (?:on|onth)? ["']? \s* (?:[=:]|=>) \s* ["']? 12 (?!\d)        # tm_mon=12, month: 12, "month": 12, m=12
+  | (?<![a-z]) mon (?:th)? ["']? \s* (?:[=:]|=>) \s* ["']? dec                 # month: dec
   | (?<!\d) 2026 -? w (?:49|5[0-3]) (?!\d)                                     # ISO weeks 49 to 53
   | (?<!\d) 2026 -? (?:33[5-9]|3[45]\d|36[0-5]) (?!\d)                         # ordinal days 335 to 365
-  | (?<!\d)(?<!\d\.) 463 (?:5[7-9]|[67]\d|8[0-7]) \. \d                              # a spreadsheet's serial day
+  | (?<!\d)(?<!\d\.) 463 (?:5[7-9]|[67]\d|8[0-7]) (?!\d)                        # a spreadsheet's serial day (46357 is 1 December 2026)
+  | (?<!\d)(?<!\d\.) 20 (?:7(?:8[89]|9\d)|8(?:0\d|1[0-8])) (?!\d) (?!\.\d)      # days since 1970 (20788 is 1 December 2026)
   """)
 _NUMBER = re.compile(r"0x[0-9a-f]{8,16}(?![0-9a-f])|\d{1,3}(?:[,_]\d{3}){3,6}(?!\d)|\d+(?:_\d+)*(?:\.\d+)?(?:e[+-]?\d+)?")
 _ATX = re.compile(r"^\s{0,3}(#{1,6})(?:\s|$)")
-_SECTION = re.compile(r"^\s*\[[^\[\]]*\]\s*(?:[#;].*)?$")
-_LIST_ITEM = re.compile(r"^\s*[-*+]\s")
-_WORD = re.compile(r"[^\W\d_]{2,}")
+_SECTION = re.compile(r"^\s*\[\[?[^\[\]]*\]\]?\s*(?:[#;].*)?$")          # [section], and TOML's [[array]] of tables
 
 
 def _plain(text: str) -> str:
     """Text as the recognizer reads it: terminal escapes and invisible characters removed, compatibility forms folded
-    (fullwidth digits, non-breaking spaces), the digits of every script written as 0-9, every dash a hyphen, lower case."""
+    (fullwidth digits, non-breaking spaces), the digits of every script written as 0-9, every dash a hyphen, escaped
+    printable characters of a URL (%2F) decoded, lower case."""
     text = _ANSI.sub("", text)
     if not text.isascii():
         text = unicodedata.normalize("NFKC", text)
         text = "".join(str(unicodedata.digit(c)) if unicodedata.category(c) == "Nd" else c
                        for c in text if unicodedata.category(c) != "Cf").translate(_DASH)
-    return text.lower()
+    text = text.lower()
+    if "%" in text:
+        text = _PERCENT.sub(lambda m: chr(int(m.group(1), 16)), text).lower()
+    return text
 
 
 def _seconds(token: str) -> list[float]:
@@ -453,17 +484,22 @@ def _seconds(token: str) -> list[float]:
 
 
 def names_the_period(text: str, *, words: bool = True) -> bool:
-    """Whether a piece of text names December 2026 or (with `words`) the protected period, in any way recognized here."""
+    """Whether a piece of text names December 2026, or (with `words`) the protected period or its test, or the daily
+    5 pm study, in any way recognized here. Without `words`, as for a path: the month and the 5 pm study only."""
     p = _HEX_RUN.sub(" ", _plain(text))
-    if (_PERIOD_WORDS if words else _MONTH_ONLY).search(p) or _DEC26_TEXT.search(p):
+    if (_PERIOD_WORDS if words else _PATH_WORDS).search(p) or _DEC26_TEXT.search(p):
         return True
     lo, hi = _DEC26
     return any(lo <= s < hi for m in _NUMBER.finditer(p) for s in _seconds(m.group(0)))
 
 
 def path_names_the_period(path: str) -> bool:
-    """Whether a path names December 2026 (a day, an instant, a market of it): what is filed under one is about it."""
-    return names_the_period(path.replace("/", " / "), words=False)
+    """Whether a path names December 2026 (a day, an instant, a market of it) or the daily 5 pm study: what is filed
+    under one is about it. The path is read whole, without the extensions of its file, folder by folder, and the file
+    name piece by piece."""
+    parts = path.split("/")
+    pieces = parts[-1].split(".")
+    return any(names_the_period(t, words=False) for t in (path, "/".join(parts[:-1] + [pieces[0]]), *parts, *pieces))
 
 
 def _instants(text: str) -> int:
@@ -531,137 +567,157 @@ def _indent_blocks(lines: list[str]) -> tuple[list[int], list]:
     return ends, parent
 
 
-_JSON_TOKEN = re.compile(r'\s*(?:([{}\[\]:,])|("(?:[^"\\]|\\.)*")|(-?(?:\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|Infinity)|NaN|true|false|null))', re.S)
+_UNDERLINE = re.compile(r"""^\s{0,3}([=\-~^*+#"'`:._<>])\1{2,}\s*$""")
+_CODE_HEAD = re.compile(r"^\s*(?:async\s+def|def|class)\s")
+_COMMENT = re.compile(r"^\s*(?:#|//|;|--|/\*|\*)")
+_TABLE_ROW = re.compile(r"^\s*\||\|.*\||\t")
 
 
-def _json_spans(text: str) -> list[tuple[int, int]] | None:
-    """Line ranges (0-based, inclusive) of a JSON text to keep masked, from its structure; None if it is not JSON.
-    A key that names the period: its value. A value that names it inside a list: the record that holds the list
-    (lists side by side are columns of one table). A value that names it inside an object: that object, its record,
-    unless the value is a sentence (then only its line). The document itself is not one record: where the record is
-    the document, its plain values and its lists stay masked, not the objects in it."""
-    try:
-        json.loads(text)
-    except (ValueError, RecursionError):
-        return None
-    breaks = [m.start() for m in re.finditer("\n", text)]
-    frames, stack, key, pos = [], [], None, 0
-    for m in _JSON_TOKEN.finditer(text):
-        if m.start() != pos:
-            return None                                                    # not walked as parsed: fall back to the text rules
-        pos = m.end()
-        punct, string, scalar = m.groups()
-        at = bisect.bisect_left(breaks, m.start(m.lastindex))
-        top = frames[stack[-1]] if stack else None
-        if punct in ("{", "["):
-            frames.append(dict(kind=punct, first=at if key is None else min(at, key[1]), last=at,
-                               parent=stack[-1] if stack else None, members=[], want_key=punct == "{"))
-            if top is not None:
-                top["members"].append((key, ("frame", len(frames) - 1)))
-            key = None
-            stack.append(len(frames) - 1)
-        elif punct in ("}", "]"):
-            frames[stack.pop()]["last"] = at
-        elif punct == ",":
-            if top is not None and top["kind"] == "{":
-                top["want_key"] = True
-        elif punct is None:
-            value = json.loads(string) if string is not None else scalar
-            if top is not None and top["kind"] == "{" and top["want_key"]:
-                key, top["want_key"] = (value, at), False
-            elif top is not None:
-                top["members"].append((key, ("scalar", value, at)))
-                key = None
-    if pos != len(text) and text[pos:].strip():
-        return None
-    spans = []
-
-    def record(f):
-        if f["parent"] is None and f["kind"] == "{":                       # the document itself is not one record:
-            for k2, v2 in f["members"]:                                    # its plain values and its lists, not its objects
-                if v2[0] == "scalar":
-                    spans.append((k2[1] if k2 is not None else v2[2], v2[2]))
-                elif frames[v2[1]]["kind"] == "[":
-                    c = frames[v2[1]]
-                    spans.append((min(k2[1], c["first"]) if k2 is not None else c["first"], c["last"]))
+def _fenced(lines: list[str]) -> list[bool]:
+    """For every line, whether it lies in a fenced block (``` or ~~~), its fence lines included."""
+    out, fence = [], ""
+    for line in lines:
+        s = line.strip()
+        if s[:3] in ("```", "~~~"):
+            out.append(True)
+            fence = "" if fence and s.startswith(fence) else (fence or s[:3])
         else:
-            spans.append((f["first"], f["last"]))
-
-    for f in frames:
-        for k, value in f["members"]:
-            key_named = k is not None and isinstance(k[0], str) and names_the_period(k[0])
-            if value[0] == "frame":
-                child = frames[value[1]]
-                if key_named:
-                    spans.append((min(k[1], child["first"]), child["last"]))
-                continue
-            _, v, at = value
-            first = k[1] if k is not None else at
-            if key_named:
-                spans.append((first, at))
-            if not (isinstance(v, str) and names_the_period(v)):
-                continue
-            if f["kind"] == "[":
-                record(frames[f["parent"]] if f["parent"] is not None else f)
-            elif string_is_a_sentence(v):
-                spans.append((first, at))
-            else:
-                record(f)
-    return spans
+            out.append(bool(fence))
+    return out
 
 
-def string_is_a_sentence(s: str) -> bool:
-    return len(_WORD.findall(s)) >= 4
+def _headings(lines: list[str], fenced: list[bool]) -> list[tuple[int, int]]:
+    """(line, level) of every heading outside a fenced block: `#` headings, and a line underlined with one character
+    repeated (Markdown's = and -, reStructuredText's others, whose levels follow their first use)."""
+    heads, levels = [], {"=": 1, "-": 2}
+    for i, line in enumerate(lines):
+        if fenced[i]:
+            continue
+        m = _ATX.match(line)
+        if m:
+            heads.append((i, len(m.group(1))))
+        elif (i + 1 < len(lines) and line.strip() and not fenced[i + 1] and not _UNDERLINE.match(line)
+              and not line.lstrip().startswith(("|", "- ", "* ", "+ ", ">")) and (u := _UNDERLINE.match(lines[i + 1]))):
+            heads.append((i, levels.setdefault(u.group(1), len(levels) + 1)))
+    return heads
+
+
+def _in_strings(lines: list[str]) -> list[bool]:
+    """For every line of source text, whether it is a comment or part of a string written over several lines, or a
+    docstring: the lines that introduce what follows them."""
+    out, quote = [], None
+    for line in lines:
+        s = line.strip()
+        if quote:
+            out.append(True)
+            if line.count(quote) % 2:
+                quote = None
+            continue
+        q = next((t for t in ('"""', "'''") if t in line), None)
+        starts = s.lstrip("rRuUbBfF")[:3] in ('"""', "'''")
+        out.append(starts or bool(_COMMENT.match(line)))
+        if q and line.count(q) % 2:
+            quote = q
+    return out
+
+
+def _union(spans) -> set[int]:
+    """The lines covered by inclusive (first, last) spans, in one pass over the spans sorted."""
+    out, last = set(), -1
+    for a, b in sorted(spans):
+        if b > last:
+            out.update(range(max(a, last + 1), b + 1))
+            last = b
+    return out
 
 
 def open_plan(text: str, kind: str) -> set[int]:
-    """The lines (0-based) of a text that stay masked when it is opened: every line that names December 2026 or the
-    protected period, and the block it belongs to. Prose: its paragraph (a table, a list, a fenced block with what
-    touches it), the paragraph it introduces (ending with a colon) or the fenced block right after it, and the whole
-    section of a heading that names it. JSON: its record (`_json_spans`). Source text and configuration: its
-    paragraph, its indented block, the block of a list it is an item of, and the section ([name]) it heads."""
+    """The lines (0-based) of a text that stay masked when it is opened: every line that names December 2026, the
+    protected period or the 5 pm study, and around it:
+      prose: from its paragraph to the next heading, with a table or fenced block just before it (a caption below
+        one), and the whole section, subsections included, of a heading that names it;
+      source text and configuration: its paragraph; its indented block; the function or class it is in (in Python),
+        else its top-level statement or key; its [section]; and the next paragraph when its own introduces one (only
+        comments or docstrings, or ending in ':') or, outside Python, when it is not indented (a line of a log);
+      JSON: the whole document. A document is one thing with its parts; its structure says nothing of which of its
+        numbers belong to the period.
+    The cost is linear in the length of the text."""
     lines = text.split("\n")
-    named = [names_the_period(line) for line in lines]
-    mask = {i for i, n in enumerate(named) if n}
-    if not mask:
-        return mask
+    n = len(lines)
+    named = [i for i, line in enumerate(lines) if names_the_period(line)]
+    if not named:
+        return set()
     if kind == "json":
-        spans = _json_spans(text)
-        if spans is not None:
-            for a, b in spans:
-                mask.update(range(a, b + 1))
-            return mask
-        kind = "text"
+        try:
+            json.loads(text)
+        except (ValueError, RecursionError):
+            kind = "text"                                                  # not JSON after all: read as text
+        else:
+            return set(range(n))
+    spans = [(i, i) for i in named]
     para = _paragraphs(lines, fences=kind == "prose")
-    members: dict[int, list[int]] = {}
+    first_of: dict[int, int] = {}
+    last_of: dict[int, int] = {}
     for i, p in enumerate(para):
         if p >= 0:
-            members.setdefault(p, []).append(i)
-    hit = sorted({para[i] for i in mask if para[i] >= 0})
-    for p in hit:
-        mask.update(members[p])
+            first_of.setdefault(p, i)
+            last_of[p] = i
     if kind == "prose":
-        for p in hit:
-            nxt = members.get(p + 1)
-            if nxt and (lines[members[p][-1]].rstrip().endswith(":") or lines[nxt[0]].strip()[:3] in ("```", "~~~")):
-                mask.update(nxt)
-        heads = [(i, len(m.group(1))) for i, line in enumerate(lines) if (m := _ATX.match(line))]
-        for n, (i, level) in enumerate(heads):
-            if named[i]:
-                end = next((j for j, lv in heads[n + 1:] if lv <= level), len(lines))
-                mask.update(range(i, end))
-        return mask
+        fenced = _fenced(lines)
+        heads = _headings(lines, fenced)
+        is_head = [False] * n
+        for i, _ in heads:
+            is_head[i] = True
+        nxt = [n] * (n + 1)                                                # the next heading at or after each line
+        for i in range(n - 1, -1, -1):
+            nxt[i] = i if is_head[i] else nxt[i + 1]
+        section_end, stack = {}, []
+        for i, level in heads:
+            while stack and stack[-1][1] >= level:
+                section_end[stack.pop()[0]] = i - 1
+            stack.append((i, level))
+        for i, _ in stack:
+            section_end[i] = n - 1
+        for i in named:
+            if is_head[i]:
+                spans.append((i, section_end[i]))
+                continue
+            p = para[i]
+            if p >= 0:
+                spans.append((first_of[p], last_of[p]))
+            spans.append((first_of[p] if p >= 0 else i, nxt[i + 1] - 1))
+            if p > 0 and (p - 1) in first_of and any(fenced[j] or _TABLE_ROW.search(lines[j])
+                                                     for j in range(first_of[p - 1], last_of[p - 1] + 1)):
+                spans.append((first_of[p - 1], last_of[p - 1]))
+        return _union(spans)
+    code = kind == "python"
     ends, parent = _indent_blocks(lines)
-    for i in [i for i, n in enumerate(named) if n]:
-        mask.update(range(i, ends[i] + 1))
-        if _LIST_ITEM.match(lines[i]) and parent[i] is not None:
-            mask.update(range(parent[i], ends[parent[i]] + 1))
-    if kind == "text":
-        heads = [i for i, line in enumerate(lines) if _SECTION.match(line)]
-        for n, i in enumerate(heads):
-            if named[i]:
-                mask.update(range(i, heads[n + 1] if n + 1 < len(heads) else len(lines)))
-    return mask
+    top, near = [None] * n, [None] * n                                     # top-level ancestor; nearest def or class
+    for i in range(n):
+        q = parent[i]
+        if q is not None:
+            top[i] = top[q] if top[q] is not None else q
+            near[i] = q if code and _CODE_HEAD.match(lines[q]) else near[q]
+    intro = _in_strings(lines) if code else [bool(_COMMENT.match(line)) for line in lines]
+    sections = [] if code else [i for i, line in enumerate(lines) if _SECTION.match(line)]
+    for i in named:
+        p = para[i]
+        if p >= 0:
+            spans.append((first_of[p], last_of[p]))
+            introduces = (all(intro[j] or not lines[j].strip() for j in range(first_of[p], last_of[p] + 1))
+                          or lines[last_of[p]].rstrip().endswith(":")
+                          or (not code and parent[i] is None))
+            if introduces and (p + 1) in first_of:
+                spans.append((first_of[p + 1], last_of[p + 1]))
+        spans.append((i, ends[i]))
+        a = near[i] if near[i] is not None else top[i]
+        if a is not None:
+            spans.append((a, ends[a]))
+        if sections:
+            k = bisect.bisect_right(sections, i) - 1
+            if k >= 0:
+                spans.append((sections[k], sections[k + 1] - 1 if k + 1 < len(sections) else n - 1))
+    return _union(spans)
 
 
 def apply_plan(text: str, masked: set[int]) -> str:
@@ -701,8 +757,9 @@ _PEM = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")
 _SECRET = re.compile(r"""(?ix) (?:api[_-]?key|api[_-]?secret|secret(?:[_-]?key)?|token|passw(?:or)?d|private[_-]?key|access[_-]?key(?:[_-]?id)?|key[_-]?id|
                               authorization|bearer) ["']? \s* [:=] \s* (?:bearer\s+)? ["']? ([A-Za-z0-9+/=_.\-]{20,})""")
 _PASSWORD = re.compile(r"""(?ix) (?:passw(?:or)?d|passphrase|pwd|secret) ["']? \s* [:=] \s* ["']? ([^\s"',;]{6,})""")
-_URL_LOGIN = re.compile(r"(?i)\b[a-z][a-z0-9+.\-]*://[^\s:/@]+:([^\s@/]{3,})@")
-_TOKEN = re.compile(r"""(?x) (?<![A-Za-z0-9]) (?: gh[pousr]_[A-Za-z0-9]{30,} | github_pat_[A-Za-z0-9_]{30,} | xox[abprs]-[A-Za-z0-9-]{10,}
+# bounded, so that a long line costs linear time (a credential longer than these is not a login in a URL)
+_URL_LOGIN = re.compile(r"(?i)(?<![a-z0-9+.\-])[a-z][a-z0-9+.\-]{0,31}://[^\s:/@]{1,256}:([^\s@/]{3,512})@")
+_TOKEN = re.compile(r"""(?x) (?<![A-Za-z0-9_-]) (?: gh[pousr]_[A-Za-z0-9]{30,} | github_pat_[A-Za-z0-9_]{30,} | xox[abprs]-[A-Za-z0-9-]{10,}
                            | eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,} | AIza[0-9A-Za-z_-]{35} | sk_live_[0-9A-Za-z]{20,}
                            | (?:AKIA|ASIA)[A-Z0-9]{16} ) (?![A-Za-z0-9])""")
 _PLACEHOLDER = re.compile(r"(?i)[<>{}()$\[\]]|environ|getenv|example|changeme|your|redacted|placeholder|\.\.\.")
@@ -721,7 +778,8 @@ def _handoff_entries(zf: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
         is_dir = name.endswith("/")
         parts = (name[:-1] if is_dir else name).split("/")
         if (not name or name.startswith(("/", "\\")) or "\\" in name or "\x00" in name or ":" in name
-                or any(p in ("", ".", "..") for p in parts) or not name.isascii() or not name.isprintable()):
+                or any(p in ("", ".", "..") for p in parts) or not name.isascii() or not name.isprintable()
+                or len(name) > 1024 or any(len(p) > 200 for p in parts)):
             raise ImportRejected(f"unsafe path: {name!r}")
         key = "/".join(parts).lower()
         if key in seen:
@@ -766,43 +824,76 @@ def _lines(numbers: list[int], most: int = 12) -> str:
 
 
 def _shown(path: str) -> str:
-    """A path as a record shows it: with its numerals masked when it names December 2026."""
+    """A path as a record shows it: with its numerals masked when it names December 2026 or the 5 pm study."""
     return mask_numerals(path) if path_names_the_period(path) else path
 
 
-def _read_handoff(zip_path: str) -> dict[str, bytes]:
-    """Every file of a vetted archive, read into memory with its declared size checked; nothing written."""
+def _scrubbed(message: str) -> str:
+    """A refusal as it may be shown: with every numeral masked when a path in it names December 2026."""
+    return mask_numerals(message) if path_names_the_period(message) else message
+
+
+def _shown_review(review: dict) -> dict:
+    """The static review of a handoff's source text as its record shows it: a module name or a finding that names
+    December 2026 has its numerals masked, as a path does."""
+    return dict(review, third_party_imports=sorted({_shown(m) for m in review["third_party_imports"]}),
+                findings=[_shown(f) for f in review["findings"]])
+
+
+def _read_handoff(data: bytes) -> dict[str, bytes]:
+    """Every file of a vetted archive, read into memory from the verified bytes with its declared size checked;
+    nothing written. A refusal never shows a path that names December 2026."""
     blobs: dict[str, bytes] = {}
     try:
-        with zipfile.ZipFile(zip_path) as zf:
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
             for i in _handoff_entries(zf):
                 with zf.open(i) as src:
-                    data = src.read(i.file_size + 1)
-                if len(data) != i.file_size:
+                    blob = src.read(i.file_size + 1)
+                if len(blob) != i.file_size:
                     raise ImportRejected(f"entry size differs from what the archive declares: {i.filename!r}")
-                blobs[i.filename] = data
-    except (zipfile.BadZipFile, EOFError, zlib.error, NotImplementedError, RuntimeError) as e:
-        raise ImportRejected(f"the archive cannot be read ({type(e).__name__})") from e
+                blobs[i.filename] = blob
+    except ImportRejected as e:
+        raise ImportRejected(_scrubbed(str(e))) from None
+    except (zipfile.BadZipFile, EOFError, zlib.error, NotImplementedError, RuntimeError, ValueError, OverflowError) as e:
+        raise ImportRejected(f"the archive cannot be read ({type(e).__name__})") from None
     return blobs
 
 
-def _verified_digest(zip_path: str, expected_sha256: str) -> str:
+def _verified_bytes(zip_path: str, expected_sha256: str) -> tuple[str, bytes]:
+    """The archive's bytes, read ONCE, and their SHA-256 compared with the separately supplied value: the bytes that
+    are verified are the bytes that are unpacked, whatever happens to the file afterwards."""
     expected = parse_expected(expected_sha256)
-    actual = sha256_file(zip_path)
+    try:
+        with open(zip_path, "rb") as fh:
+            data = fh.read(MAX_TOTAL + 1)
+    except OSError as e:
+        raise ImportRejected(f"the archive cannot be read ({type(e).__name__})") from None
+    if len(data) > MAX_TOTAL:
+        raise ImportRejected("the archive is larger than any handoff may be; not opened")
+    actual = hashlib.sha256(data).hexdigest()
     if not hmac.compare_digest(actual, expected):
         raise ImportRejected("outer SHA-256 does not match the separately supplied value; archive not opened")
-    return actual
+    return actual, data
 
 
-def _write_read_only(root: str, rel: str, data: bytes):
+def _write_read_only(root: str, rel: str, data: bytes) -> str:
+    """Write one new file under `root`, read-only and never executable; on any failure nothing of it is left."""
     real_root = os.path.realpath(root)
     target = os.path.realpath(os.path.join(root, *rel.split("/")))
     if not target.startswith(real_root + os.sep):
-        raise ImportRejected(f"path escapes destination: {rel!r}")
+        raise ImportRejected(f"path escapes destination: {_shown(rel)!r}")
     os.makedirs(os.path.dirname(target), exist_ok=True)
-    with open(target, "xb") as out:
-        out.write(data)
-    os.chmod(target, 0o444)                                                  # read-only, never executable
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+        os.chmod(target, 0o444)                                              # read-only, never executable
+    except BaseException:
+        try:
+            os.unlink(target)
+        except OSError:
+            pass
+        raise
     return target
 
 
@@ -810,12 +901,12 @@ def import_handoff(zip_path: str, expected_sha256: str, artifacts_dir: str, *, o
     """Verify an operational handoff and write its documents with every numeral masked (the rules are in the note
     above). Returns the record it wrote. Raises `ImportRejected`, with nothing written, when the digest differs, an
     entry is unsafe, the manifest does not cover the archive exactly, or the folder already exists."""
-    actual = _verified_digest(zip_path, expected_sha256)
+    actual, data = _verified_bytes(zip_path, expected_sha256)
     dest = os.path.join(artifacts_dir, HANDOFF_PREFIX + actual[:16])
     record_path = os.path.join(artifacts_dir, f"HANDOFF_RECORD-{actual[:16]}.json")
     if os.path.lexists(dest) or os.path.lexists(record_path):
         raise ImportRejected(f"{dest} or its record already exists; refusing to extract over it")
-    blobs = _read_handoff(zip_path)
+    blobs = _read_handoff(data)
     hashes = {k: hashlib.sha256(v).hexdigest() for k, v in blobs.items()}
     manifests = [k for k in blobs if k.lower() == MANIFEST.lower()]
     if manifests:
@@ -823,6 +914,8 @@ def import_handoff(zip_path: str, expected_sha256: str, artifacts_dir: str, *, o
             listed, sizes, provenance = payload_listing(json.loads(blobs[manifests[0]].decode("utf-8")))
         except (ValueError, RecursionError) as e:
             raise ImportRejected("MANIFEST.json cannot be read as JSON") from e
+        except ImportRejected as e:
+            raise ImportRejected(_scrubbed(str(e))) from None
         payload = {k: v for k, v in hashes.items() if k != manifests[0]}
         missing, extra = sorted(set(payload) - set(listed)), sorted(set(listed) - set(payload))
         bad = sorted(k for k in payload if k in listed and (listed[k] != payload[k] or (k in sizes and sizes[k] != len(blobs[k]))))
@@ -839,38 +932,22 @@ def import_handoff(zip_path: str, expected_sha256: str, artifacts_dir: str, *, o
                              "the package was made without one, the owner may accept the outer digest alone: --outer-digest-only")
     written, left, texts = [], [], {}
     for name in sorted(blobs):
-        data = blobs[name]
-        entry = {"path": _shown(name), "bytes": len(data), "sha256": hashes[name]}
-        if path_names_the_period(name):
-            left.append(dict(entry, period=True, why="its path names December 2026: not written, not even masked, and not read here"))
-            continue
-        if not _handoff_kind(name):
-            left.append(dict(entry, why="not a document, source text or configuration file by its name: left in the archive"))
-            continue
-        try:
-            text = data.decode("utf-8")
-        except UnicodeDecodeError:
-            left.append(dict(entry, why="not UTF-8 text: left in the archive"))
-            continue
-        if "\x00" in text:
-            left.append(dict(entry, why="holds a NUL byte, so it is not text: left in the archive"))
+        entry = {"path": _shown(name), "bytes": len(blobs[name]), "sha256": hashes[name]}
+        text, why = _readable(name, blobs[name])
+        if why is not None:
+            left.append(dict(entry, **why))
             continue
         lines = text.split("\n")
-        creds = [n for n, line in enumerate(lines, start=1) if _credential(line)]
-        if creds:
-            left.append(dict(entry, credential=True, lines=creds[:200],
-                             why=f"looks as if it held a credential (lines {_lines(creds)}): never written, not even masked. Tell "
-                                 "research: a credential in a package that was sent should be changed"))
-            continue
-        naming = sum(1 for line in lines if names_the_period(line))
+        named = [n for n, line in enumerate(lines) if names_the_period(line)]
         written.append(dict(entry, kind=_text_kind(name), lines=text.count("\n") + (1 if text and not text.endswith("\n") else 0),
-                            numerals=_numerals(text), lines_naming_the_period=naming, instants=_instants(text)))
+                            numerals=_numerals(text), lines_naming_the_period=len(named), period_lines=_ranges(named)[:200],
+                            instants=_instants(text)))
         texts[name] = text
     os.makedirs(dest)
     try:
         for w in written:
             _write_read_only(os.path.join(dest, "masked"), w["path"], mask_numerals(texts[w["path"]]).encode("utf-8"))
-        python = static_review_sources([(k, v) for k, v in texts.items() if k.endswith(".py")])
+        python = _shown_review(static_review_sources([(k, v) for k, v in texts.items() if k.endswith(".py")]))
     except BaseException:
         shutil.rmtree(dest, ignore_errors=True)                              # nothing half-unpacked is left behind
         raise
@@ -884,34 +961,76 @@ def import_handoff(zip_path: str, expected_sha256: str, artifacts_dir: str, *, o
                   files_naming_the_period=[w["path"] for w in written if w["lines_naming_the_period"]],
                   provenance_digests_not_in_archive=sorted(_shown(p) for p in provenance), python=python,
                   how_to_read=HANDOFF_HOW_TO_READ)
-    with open(record_path, "x") as fh:
-        json.dump(record, fh, indent=2, sort_keys=True)
+    try:
+        with open(record_path, "x") as fh:
+            json.dump(record, fh, indent=2, sort_keys=True)
+        os.chmod(record_path, 0o444)                                         # the record is read, never edited
+    except BaseException:
+        shutil.rmtree(dest, ignore_errors=True)
+        try:
+            os.unlink(record_path)
+        except OSError:
+            pass
+        raise
     return record
 
 
+def _readable(name: str, data: bytes) -> tuple[str | None, dict | None]:
+    """A file's text, or why it is never written (masked or open): the same answer at import and at opening."""
+    if path_names_the_period(name):
+        return None, dict(period=True, why="its path names December 2026 or the daily 5 pm study: not written, not even "
+                                            "masked, and not read here")
+    if not _handoff_kind(name):
+        return None, dict(why="not a document, source text or configuration file by its name: left in the archive")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, dict(why="not UTF-8 text: left in the archive")
+    if "\x00" in text:
+        return None, dict(why="holds a NUL byte, so it is not text: left in the archive")
+    creds = [n for n, line in enumerate(text.split("\n"), start=1) if _credential(line)]
+    if creds:
+        return None, dict(credential=True, lines=creds[:200],
+                          why=f"looks as if it held a credential (lines {_lines(creds)}): never written, not even masked. Tell "
+                              "research: a credential in a package that was sent should be changed")
+    return text, None
+
+
 def open_handoff_file(zip_path: str, expected_sha256: str, artifacts_dir: str, path: str, reason: str, *, at: int | None = None) -> dict:
-    """Write ONE file of an imported handoff again, under `open/`, with its numerals, except in the blocks that name
-    December 2026 or the protected period (`open_plan`). Only a file the import wrote masked; only once; only with a
-    reason (what its masked copy showed). The archive's digest and the file's hash are checked again first. Appends
-    the opening to `HANDOFF_OPENED-<digest16>.jsonl` and returns that entry."""
-    actual = _verified_digest(zip_path, expected_sha256)
+    """Write ONE file of an imported handoff again, under `open/`, with its numerals, except around the lines that name
+    December 2026, the protected period or the 5 pm study (`open_plan`). Only a file the import wrote masked, whose
+    masked copy is on disk as the import wrote it; only once; only with a reason (what its masked copy showed).
+    Nothing is taken from the record on trust: the archive's digest is checked again, and the file's hash, its name,
+    its text and the absence of a credential are checked again from the verified bytes. Appends the opening to
+    `HANDOFF_OPENED-<digest16>.jsonl` and returns that entry; if the entry cannot be written, the open copy is removed."""
+    actual, data = _verified_bytes(zip_path, expected_sha256)
     record_path = os.path.join(artifacts_dir, f"HANDOFF_RECORD-{actual[:16]}.json")
     if not os.path.exists(record_path):
         raise ImportRejected("this archive has not been imported: run import-handoff first, and read its masked copies")
     with open(record_path) as fh:
         record = json.load(fh)
-    entry = next((w for w in record.get("written", []) if w.get("path") == path), None)
+    entry = next((w for w in record.get("written", []) if isinstance(w, dict) and w.get("path") == path), None)
     if entry is None:
         raise ImportRejected(f"{_shown(path)!r} is not among the files the import wrote masked; nothing else can be opened")
     if len((reason or "").strip()) < HANDOFF_REASON_MIN:
         raise ImportRejected(f"say what the masked copy showed, in at least {HANDOFF_REASON_MIN} characters (--reason)")
     dest = os.path.join(artifacts_dir, HANDOFF_PREFIX + actual[:16])
     if os.path.lexists(os.path.join(dest, "open", *path.split("/"))):
-        raise ImportRejected(f"{path!r} is already open")
-    data = _read_handoff(zip_path).get(path)
-    if data is None or hashlib.sha256(data).hexdigest() != entry["sha256"] or len(data) != entry["bytes"]:
-        raise ImportRejected(f"{path!r} in the archive differs from the import record; nothing was opened")
-    text = data.decode("utf-8")
+        raise ImportRejected(f"{_shown(path)!r} is already open")
+    blob = _read_handoff(data).get(path)
+    if blob is None or hashlib.sha256(blob).hexdigest() != entry.get("sha256") or len(blob) != entry.get("bytes"):
+        raise ImportRejected(f"{_shown(path)!r} in the archive differs from the import record; nothing was opened")
+    text, why = _readable(path, blob)
+    if why is not None:
+        raise ImportRejected(f"{_shown(path)!r} is never written, masked or open ({why['why'].split(':')[0]}); nothing was opened")
+    try:
+        with open(os.path.join(dest, "masked", *path.split("/")), "rb") as fh:
+            masked_copy = fh.read()
+    except OSError:
+        masked_copy = None
+    if masked_copy != mask_numerals(text).encode("utf-8"):
+        raise ImportRejected(f"the masked copy of {_shown(path)!r} is missing or is not what the import wrote: a file is opened "
+                             "only after its masked copy has been read; nothing was opened")
     kind = _text_kind(path)
     masked = open_plan(text, kind)
     out = apply_plan(text, masked).encode("utf-8")
@@ -919,6 +1038,13 @@ def open_handoff_file(zip_path: str, expected_sha256: str, artifacts_dir: str, p
     log = dict(path=path, opened_at=int(time.time()) if at is None else at, reason=reason.strip(), kind=kind,
                lines=entry["lines"], lines_kept_masked=len(masked), kept_masked=_ranges(masked),
                sha256_of_the_open_copy=hashlib.sha256(out).hexdigest(), written_to=target)
-    with open(os.path.join(artifacts_dir, f"HANDOFF_OPENED-{actual[:16]}.jsonl"), "a") as fh:
-        fh.write(json.dumps(log, sort_keys=True) + "\n")
+    try:
+        with open(os.path.join(artifacts_dir, f"HANDOFF_OPENED-{actual[:16]}.jsonl"), "a") as fh:
+            fh.write(json.dumps(log, sort_keys=True) + "\n")
+    except BaseException:
+        try:
+            os.unlink(target)                                                # no opening that is not on record
+        except OSError:
+            pass
+        raise
     return log

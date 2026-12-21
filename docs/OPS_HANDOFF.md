@@ -44,30 +44,48 @@ kt --config $CFG handoff-open --zip <path to strategy-a-ops-v1.zip> --expected "
 5. Writes nothing at all, not even masked, for: a file that is not a document by its name (recordings,
    databases, binaries), a file whose path names December 2026 (the record shows that path masked), and a file
    that looks as if it held a credential (the record gives line numbers, never text).
-6. Writes `artifacts/HANDOFF_RECORD-<digest16>.json`: every file written or left, with its size, hash and
-   reason, how many lines of each name December 2026 or the protected period, and how the folder is to be read.
+6. Writes `artifacts/HANDOFF_RECORD-<digest16>.json`, read-only: every file written or left, with its size,
+   hash and reason; for each written file, which of its lines name December 2026, the protected period or the
+   daily 5 pm study (`period_lines`), so that a reader of the masked copy knows which masked lines are dated
+   in the period; and how the folder is to be read. A refusal or a record never shows a path, a module name
+   or any other text that names December 2026 unmasked.
+7. Reads the archive once: the bytes whose digest was checked are the bytes that are unpacked.
 
 **Layer 2, `kt handoff-open`** (`importer.open_handoff_file`), one file at a time:
 
 * only a file the import wrote masked, only once, and only with a reason of at least 20 characters;
-* the digest is checked again and the file's hash is compared with the record before anything is written;
-* the file is written again under `open/` with its numerals, **except in every block that names December 2026
-  or the protected period**, which stays masked. A block is: in prose, its paragraph (a table, a list, a
-  fenced block), the paragraph or fenced block it introduces, and the whole section under a heading that names
-  it; in JSON, the record (the object) that holds it, or the value of a key that names it (the document as a
-  whole is not one record: there only its plain values and its lists stay masked); in code and configuration,
-  its paragraph, its indented block, the block of a list it is an item of, and a `[section]` it heads;
+* nothing is taken from the record on trust: the digest is checked again, and from the verified archive the
+  file's hash, its name, its text and the absence of a credential are checked again; its masked copy must be
+  on disk exactly as the import wrote it (a file is opened only after its masked copy has been read);
+* the file is written again under `open/` with its numerals, **except around every line that names December
+  2026, the protected period or the daily 5 pm study**, which stays masked:
+  * in prose: from that line's paragraph to the next heading, the table or fenced block just before it (a
+    caption below a table), and the whole section, subsections included, of a heading that names it;
+  * in code and configuration: its paragraph; its indented block; the function or class it is in (Python),
+    else its top-level statement or key; its `[section]` or `[[table]]`; and the next paragraph when its own
+    introduces one (comments, a docstring, a line ending in `:`) or, outside Python, when it is not indented
+    (a line of a log);
+  * in JSON: **the whole document**. Its structure says nothing of which of its numbers belong to the period;
 * each opening is appended, with its reason and the masked line ranges, to
-  `artifacts/HANDOFF_OPENED-<digest16>.jsonl`.
+  `artifacts/HANDOFF_OPENED-<digest16>.jsonl`. If that line cannot be written, the open copy is removed.
 
 December 2026 is recognized broadly on purpose, because a false alarm costs only the numbers of one block:
-dates in any order, separator and script of digits; the month by name, and abbreviated next to a number (as
-in market tickers); instants since 1970 at any scale, in scientific or hexadecimal notation; ISO weeks 49 to 53
-and ordinal days 335 to 365 of 2026; spreadsheet serial days; date literals in code; and research's own words
-for the period ("the seal", "sealed from", "protected window", "the block", "block days"). Hexadecimal hashes
-are set aside first, so that their digits are not read as dates. Measured on the first package (already
-approved and read): opening every one of its files would keep 11.7% of its non-blank lines masked, mostly in
-research-process notes; core code is almost entirely readable.
+dates in any order, separator and script of digits, ranges without a year (12/08-12/14), a day and month
+followed by a time; the month by name in English, French, German, Spanish, Italian and Portuguese, and
+abbreviated next to a number (market tickers, `10th Dec`, `feeds_dec10`); instants since 1970 at any scale,
+in scientific or hexadecimal notation; ISO weeks 49 to 53 and ordinal days 335 to 365 of 2026; spreadsheet
+serial days and days since 1970; date literals in code (`(2026, 12)`, `"month": 12`, `Date.UTC(2026, 11, ...)`);
+separators escaped in a URL (`%2F`); research's own words for the period and its test ("the seal", "sealed
+from", "protected window", "the block", "frozen test", "test window", "independent test"); and the daily 5 pm
+study. Hexadecimal hashes of 32 or more characters are set aside first, so that their digits are not read as
+dates. A second independent review found gaps in the first rules: date forms, paths such
+as `recordings/2026/12/10/`, numbers in the paragraph after a dated one, nested JSON records, refusals that
+showed a dated path, a record that could be edited to open a file the import had left out, and two scans
+that took quadratic time on a long line. Each is fixed and has a regression test.
+
+Measured on the first package (already approved and read): opening every one of its files would keep 11.4% of
+the non-blank lines outside JSON masked (core code mostly readable; research-process files mostly masked), and
+13 of its 20 JSON files whole.
 
 Nothing from the archive is executed, imported or loaded. Source text in it is parsed for the review's list of
 imports and never run. The folder cannot become a model: `kt approve-model` reads import records of the model
@@ -76,7 +94,8 @@ importer only.
 **It is a filter, not a proof.** It reads shapes, not meaning; a sentence that reports the reserved period in
 words alone, with no date beside it, is not caught. So the reading has rules of its own:
 
-* the record is read first, then **every** masked copy, before anything is opened;
+* the record is read first, then **every** masked copy, before anything is opened, with each file's
+  `period_lines` beside it;
 * a file whose masked copy reports prices, signals, results or diagnostics of 8 to 28 December 2026, or data
   of the daily 5 pm study, is not opened, not summarized, and is named to the owner;
 * a file is opened only when its masked copy shows documentation, code or configuration, and the reason says so;

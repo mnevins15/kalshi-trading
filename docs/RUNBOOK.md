@@ -161,10 +161,12 @@ written at all. `artifacts/HANDOFF_RECORD-<digest16>.json` says what was written
 
 Read the record, then every masked copy. A file whose masked copy reports the reserved period, or the daily
 5 pm study's data, is not opened and is named to the owner. Only a file whose masked copy shows documentation,
-code or configuration is opened, one at a time, with `handoff-open`: it is written again under `open/` with
-its numbers, except in each block that names December 2026 or the protected period, which stays masked. Every
-opening is logged in `artifacts/HANDOFF_OPENED-<digest16>.jsonl`. Nothing in the folder is executed, imported
-or approved, and it can never become a model. `docs/OPS_HANDOFF.md` has the full rules and the list of what
+code or configuration is opened, one at a time, with `handoff-open`: everything is checked again from the
+verified archive, and the file is written again under `open/` with its numbers, except around each line that
+names December 2026, the protected period or the daily 5 pm study (in prose to the next heading; in code its
+paragraph, block and function; a JSON document whole), which stays masked. The record's `period_lines` says
+which masked lines name the period. Every opening is logged in `artifacts/HANDOFF_OPENED-<digest16>.jsonl`.
+Nothing in the folder is executed, imported or approved, and it can never become a model. `docs/OPS_HANDOFF.md` has the full rules and the list of what
 the package is compared against.
 
 ## 3. Simulated exchange scenarios (no network)
