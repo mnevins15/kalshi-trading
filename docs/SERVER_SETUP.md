@@ -151,9 +151,10 @@ insist on:
 256 SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU github.com (ED25519)
 ```
 
-Compare it with the Ed25519 line on GitHub's help page "GitHub's SSH key fingerprints". The value above was
-written from memory: the build session could not open GitHub's help pages. If it were wrong the clone would
-simply fail (the server refuses any other key); it cannot make the server trust a wrong host.
+Compare it with the Ed25519 line on GitHub's help page "GitHub's SSH key fingerprints". The build session
+could not open that page itself; a web search on 2026-12-21 returned the same key and the same fingerprint
+from GitHub's documentation and blog. If the value were wrong the clone would simply fail (the server refuses
+any other key); it cannot make the server trust a wrong host.
 
 The script ends with a list of checks. On a new server, expect:
 

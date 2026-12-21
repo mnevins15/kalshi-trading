@@ -70,7 +70,10 @@ channel is public: fine for question 4, not the place for the rest.
 >    `cfbenchmarks_value`, solely to decide my own orders on Kalshi, under the Developer Agreement and under
 >    Kalshi's arrangement with CF Benchmarks, without my holding a separate licence from CF Benchmarks?
 > 2. May I store those values on my own server for my own records only (reconciling my orders, and rebuilding
->    the program's state after a restart)? If there is a limit on how much or for how long, what is it?
+>    the program's state after a restart)? If there is a limit on how much or for how long, what is it? The
+>    same question for the market data of the Bitcoin markets my program reads (their order-book quotes and
+>    the one-minute candlesticks you publish for them), which it would keep for about three weeks to check
+>    its own readings.
 > 3. Is the channel available to every member with an API key, or does it need a particular access tier or
 >    entitlement? The documentation says a successful subscribe response does not confirm that an index is
 >    available: how can I tell whether `BRTI` is enabled for my key, and if it is not, how do I request it?
@@ -91,6 +94,13 @@ channel is public: fine for question 4, not the place for the rest.
 >    KXBTC15M and of the hourly Bitcoin markets and the index channel, so that I can check its inputs first.
 >    Is that preparation within the permitted use of the API?
 >
+> 9. In operation my program would keep two WebSocket connections open around the clock (one for the current
+>    KXBTC15M market and the index channel, one for the order books of a few dozen strikes of the hourly
+>    market KXBTCD near the current price), ask for the list of open 15-minute markets every 15 seconds and of
+>    hourly strikes once a minute, and fetch the published one-minute candlesticks of the hourly strikes it
+>    read after each 15-minute market closes. Is that within the limits of a standard API key, and is there a
+>    limit on subscriptions that I should know of?
+>
 > A written reply that I can keep would be very helpful. Thank you.
 
 Questions 1 to 3 are the permission. Questions 4 and 5 are technical and decide whether the channel can feed
@@ -99,7 +109,9 @@ nobody has verified yet (`DATA_SOURCES.md`, `PRODUCTION_SETUP.md`); drop it if y
 schedule yourself. Question 7 is optional. Question 8 is about the observe phase of the read-only shadow run
 (`RUNBOOK.md` section 4): it reads for a period before any order exists. I read that as preparing your own
 trading, which section 3 allows, but section 3 is also the clause that disallows every other use, so it is
-worth the one sentence.
+worth the one sentence. Question 9 (added 2026-12-21, with the second half of question 2) states the load the
+hourly ladder adds (`MAPPING.md` section 4b): the engine keeps within the limits Kalshi documents, and section
+4.3 of the agreement asks for exactly that, so this one is a courtesy and a check, not a permission.
 
 ## What to do with the answer
 

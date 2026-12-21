@@ -1,0 +1,269 @@
+# Options input: specification for a compliant adapter, and where the data could lawfully come from
+
+Status 2026-12-21. **A specification. No adapter for a live options source exists, none is enabled, and nothing
+was connected, bought or asked of anyone.** The research side confirmed that Deribit was read as history only;
+this engine has never met a Deribit host and refuses to (`live.open_source`, `sources.BLOCKED_HOSTS`). Statements
+about vendors and terms below are from search summaries of public pages: the build session's network could not
+open the pages themselves, so every one of them is to be confirmed with the vendor before it is relied on.
+
+Owner's instruction of 21 December 2026, kept by this document: do not assume live access is permitted, do not
+connect to Deribit, keep the frozen strategy blocked from live execution until this input is resolved, and never
+let the realized-variance value stand in for it silently.
+
+## 1. What the frozen rule reads
+
+One input, defined by the frozen file `e018/options.py` and `STRATEGY.md` section 4.5 (row 8 of `MAPPING.md`).
+The adapter must deliver exactly these ten columns for **every BTC option trade of the venue**, and nothing
+computed by anyone else:
+
+| Column | Meaning as the frozen code uses it | Deribit's own field (public trade message) |
+|---|---|---|
+| `timestamp` | the venue's stamp of the trade, milliseconds | `timestamp` |
+| `iv` | **the venue's own implied volatility of that trade, in percent** (the code divides by 100) | `iv` (options only) |
+| `index_price` | **the venue's index at the moment of the trade**, USD | `index_price` |
+| `amount` | size in bitcoin | `amount` (for options: units of the underlying) |
+| `strike` | strike, USD | from `instrument_name` |
+| `call` | true for a call | from `instrument_name` |
+| `direction` | `"buy"` when the taker bought. Read into the table; **no column the rule uses depends on it** | `direction` |
+| `expiry_ms` | the option's expiry, milliseconds | from `instrument_name` (see open point O1) |
+| `block_trade_id` | empty for a screen trade | `block_trade_id` |
+| `block_rfq_id` | empty for a screen trade | `block_rfq_id` |
+
+What the frozen code does with them, so that a reviewer can see what a wrong field would change:
+
+* A trade is **usable** when it is a screen trade (both block columns empty), with `iv > 0`, `index_price > 0`,
+  `strike > 0`, `amount > 0`, stamped before its expiry. Block trades and Block RFQ trades are in no input.
+* At each grid time `g` (every five minutes; the value serves `[g, g + 5 min)`): the two nearest expiries at
+  least 60 minutes after `g` **that already had a usable screen trade stamped at or before `g − 60 s`**. Expiries
+  are found from the trades; no list of instruments is an input.
+* For each of the two: the usable screen trades stamped in `(g − 90 min, g − 60 s]`, widened to 6 and then to 24
+  hours while fewer than 8 are usable; the venue's `iv` regressed on `log(strike / index_price)` standardized by
+  the window's median volatility and the time to expiry, weights `sqrt(amount) × exp(−age / 30 min)`. The
+  intercept is the at-the-money volatility; with the seasonal clock it becomes `u_iv1`, `u_iv2`.
+* S3 takes the option model's value where a first-expiry fit exists and the realized-variance model's where none
+  does. **That second branch is the frozen rule's own behaviour for a complete trade record with too few trades
+  in it. It is not a licence to run without the record**: see section 4.
+
+Three consequences for any carrier:
+
+1. **A vendor's own implied volatility, surface or index is a different input.** Only the venue's per-trade `iv`
+   and `index_price`, passed through unaltered, are the registered input. A recomputed figure could be accepted
+   only by a parity run against the venue's own figure over a common period, which itself needs permitted
+   access to the venue's figure.
+2. **Both block columns are needed.** A feed that cannot tell block and Block RFQ trades from screen trades
+   cannot reproduce the input.
+3. **Every trade is needed, of every expiry.** Which expiries exist is read from the trades, and the fit's
+   window is by time, not by count.
+
+## 2. Timing: what research assumed and what a live adapter must measure
+
+Research read the venue's public trade history after the fact. It had no receipt time for any trade and took
+each as known 60 seconds after its stamp (`MARGIN_MS`): "a margin, not a measurement". The wrapper
+(`LiveChain.add_option_trades`) keeps a receipt time with every trade and uses a trade only once received.
+
+* If every screen trade is received within 60 seconds of its stamp, the live fit at `g` reads the same trades
+  as research's and the two are equal. **Delivery within 60 seconds, always, is therefore the requirement**, and
+  the adapter measures it instead of assuming it.
+* A trade that arrives later than that is a **late trade**. Its effect is exact and recordable: the fit at any
+  `g` with `stamp ≤ g − 60 s` and `g ≤ receipt` was computed without it for the seconds before its receipt,
+  and with it afterwards (the wrapper recomputes the grid time's fit when new trades arrive). The adapter
+  counts late trades, the grid times they touched, and the seconds in which a decision read the earlier fit.
+* A Block RFQ trade can be published hours after its stamp. It is excluded by its id column, which is why that
+  column must be present from the first message, not filled in later.
+
+## 3. What makes a source compliant
+
+All of these, in writing where it is a permission:
+
+| # | Requirement | Why |
+|---|---|---|
+| C1 | The source may lawfully serve **a US-resident individual**, and says so | Deribit lists the United States as a restricted jurisdiction; the reach of that restriction over public market data is not established |
+| C2 | The source holds the right to pass Deribit's trade data on (it is Deribit or its parent, or a vendor Deribit authorizes) | data rights do not come with technical reachability |
+| C3 | The permitted use covers: automated, non-display, internal use by one person, to decide that person's own orders **on another venue (Kalshi)** | Deribit's terms as reported limit market data to personal use and send other uses to written approval |
+| C4 | Keeping the trades on the owner's server is permitted, for at least 25 hours (the model's window) and, if allowed, for the engine's own records | the fit reads 24 hours; a restart must be able to rebuild them |
+| C5 | Every field of section 1 is delivered as the venue published it; the vendor states that `iv` and `index_price` are the venue's | consequence 1 above |
+| C6 | Every BTC option trade is delivered, with a way to prove none was missed: the venue's per-instrument trade sequence number passed through, or a history query that can be reconciled against the stream | consequence 3 |
+| C7 | A history query for at least the last 24 hours, and for the older trades of expiries still listed | start-up (section 5) and repair after a disconnection |
+| C8 | Delivery within 60 seconds of the trade's stamp in normal operation, with the trade's own stamp unchanged | section 2 |
+| C9 | Stated limits (rate, connections, authentication) that one polling client can keep | the engine never works around a limit |
+| C10 | A price the owner has approved, if there is one | nothing is bought without the owner |
+
+Not acceptable, whatever the price: a vendor's surface or volatility index in place of trades; a feed without
+the block columns; trades of some expiries only; data scraped from a page; any route that depends on presenting
+the owner as somebody other than a US resident (a VPN, a non-US server, another person's account).
+
+## 4. How the engine stays blocked until then, and what "resolved" will mean
+
+Today (all tested):
+
+* `sources.SOURCES["deribit"]["rights"]` begins `BLOCKED`; `live.open_source` refuses its host
+  (`SourceBlocked`); the host is in no allowlist (`STAGE_C_HOSTS`, `PRODUCTION_SETUP.md`).
+* `shadow.readiness` lists `input options: …` as a blocker of the paper phase, and `pilot.gates` carries the
+  same blocker, so neither a paper run nor a pilot can be authorized. The observe phase never opens the source.
+* While anything runs, `live.RawHub.status` is unhealthy with "options input not current: the model is not
+  allowed to fall back silently to its realized-variance value" until a trade record has been handed over, and
+  `live.safeguards` blocks every signal while that lasts. A paper pilot stops on it; nothing is bought.
+* No setting unblocks any of this. There is no configuration key for an options source.
+
+"Resolved" will mean all four of the following, and the last is a code change that is reviewed, tested and
+deployed like any other, never a switch:
+
+1. a route that meets C1 to C10, with the written permission in the owner's hands;
+2. the owner's recorded statement naming that permission (the same mechanism `kt backfill` uses for the candle
+   history: typed at the preview, kept in the ledger, part of what is approved);
+3. the acceptance run of section 6 passed on that route's data, after release;
+4. an adapter for that route in `strategy_a/`, with its source entry replacing the blocked one.
+
+Until then the realized-variance value is never used in place of a missing record. The one case in which the
+frozen rule itself takes that value, a complete record in which the first expiry has fewer than 8 usable
+trades in 24 hours, can only arise once a complete record exists; it is reported in every row
+(`S3_took_the_realized_value`) and counted.
+
+## 5. The adapter, part by part
+
+Nothing here is built except where a file is named.
+
+**Row normalizer.** Built for Deribit's own message shape: `sources.deribit_trade_row` (tested on made-up
+rows). It reads strike, type and expiry from the instrument name and takes expiries at 08:00 UTC. For a
+vendor, a second normalizer maps the vendor's row to the same ten columns and refuses a row without any of
+them. The trade's identifiers (the venue's `trade_id`, and `trade_seq` with the instrument) travel beside the
+ten columns for the checks below; the rule never sees them.
+
+**Receipt.** Each batch is stamped on the hub's clock when it arrives and handed to the strategy process as
+`{"op": "option_trades", "rows": …, "received_s": …}` (`strategy_a/worker.py`, existing). The chain keeps 25
+hours of trades and each expiry's first usable screen trade (`LiveChain._prune_options`, existing).
+
+**Validation of every row.** Type and range of each column (`iv` between 1 and 1,000 percent, `index_price`
+within 5% of the index the engine already receives for the same second, `amount` a positive multiple of the
+venue's lot, expiry at 08:00 UTC and after the stamp, stamp not in the future by more than a second and not
+inside the protected window). A row that fails is not dropped silently: it is counted, kept aside with the
+reason, and the input is marked incomplete from its stamp until a history query has confirmed the trade.
+
+**Duplicates and order.** One trade is one `(instrument, trade_id)`. A second copy with the same values is
+dropped and counted; a second copy with different values is a fault. Rows may arrive out of order; the chain
+sorts by stamp.
+
+**Completeness.** Either the venue's per-instrument sequence numbers are checked for breaks, or, the baseline
+that needs nothing from the stream, **the history query is the record and the stream is only an earlier
+copy**: every five minutes, shortly before each grid time, the adapter asks the history for
+`(last confirmed stamp, g − 60 s]`, pages to the end, and compares with what the stream brought. Trades the
+history holds and the stream did not are added (and counted as missed by the stream, late if they are); trades
+the stream brought and the history does not hold are a fault. The input is **current for grid time `g`** only
+when that query has completed without a fault. This is the rule the hub already expresses as "a successful
+poll"; its present limit of 10 minutes without one becomes: no confirmed grid time for more than one grid
+interval.
+
+**Start-up.** A new process has no trades. Before the input counts as complete it loads from the history:
+
+* every BTC option trade of the last 24 hours (the widest window of a fit), and
+* for each expiry at least 60 minutes ahead and within 12 days (the reach of the frozen clock to an expiry)
+  that has no usable screen trade among those, its most recent earlier screen trade, or the source's answer
+  that it has none. Which expiries to ask about comes from the source's list of instruments, used for this
+  check alone and never as an input: without it, an expiry that last traded two days ago would be unknown to a
+  new process and known to research's record, and the two would pick different expiries.
+
+Until both are done the input is not current and every signal is blocked. A source without such a history
+(C7) cannot support a restart and is not acceptable.
+
+**Disconnection.** The stream reconnects through the existing runner (`pump.py`: backoff, numbered
+connections). Nothing is assumed about the gap: the next history query covers it, and the input is not current
+for any grid time whose query has not completed. There is no replay from memory and no interpolation.
+
+**Health and faults**, each making the input not current, which blocks every signal and stops a pilot:
+no completed history query for a grid time; a history query that failed, was rate limited or returned a page
+it could not read; a conflicting duplicate; a trade in the stream that the history does not hold; a row that
+failed validation and is not yet confirmed; the source's clock more than a second from the engine's; an
+authentication failure. A late trade is not a fault: it is counted and reported (section 2), and the owner
+sees the count before any arming.
+
+**Credentials and network.** If the route needs a key, it is a read-only market-data key kept on the server
+in the same way as the Kalshi key (`/etc/kt/`, root-owned, never in the repository, a report or a log). One
+host is added to the server's allowlist and to `sources.STAGE_C_HOSTS`, in the same change that adds the
+adapter.
+
+**Protected window.** The adapter asks for no trade stamped from 7 to 29 December 2026 and refuses one if it
+is offered (`guards.assert_ts_allowed`), exactly like the candle history. It starts only after the release
+acknowledgment.
+
+**What it records** (for the three ledgers and the owner's reports): per grid time, the trades in each fit,
+the window used, whether the value came from the option model; per day, trades received, duplicates, rows set
+aside, stream trades confirmed by the history, trades the stream missed, late trades and the seconds they
+affected, the distribution of `receipt − stamp`, history queries and their failures.
+
+## 6. Acceptance of a route, before the model may be armed on it
+
+Run after release, read-only, on the route's real data, and reported with every count:
+
+1. **Fields**: every row of at least three days validates; `iv`, `index_price` and both block columns are
+   present on every row; the vendor's written statement that the two figures are the venue's.
+2. **Completeness**: stream and history agree over those days after repair; no unexplained trade on either
+   side; where sequence numbers exist, no break.
+3. **Timing**: the distribution of `receipt − stamp`; the count of late trades and of decision seconds that
+   read a fit later changed. The owner decides whether the measured count is acceptable; zero is the
+   registered convention.
+4. **Arithmetic**: the handoff's `value_core / option_fits` fixtures through the adapter's normalizer and the
+   chain (the chain's part passes today: `kt parity`).
+5. **Expiry**: open point O1 closed.
+6. **Start-up**: a process started cold reaches the same fits as one that has run for two days, at every
+   common grid time.
+7. **A second look at the same trades**, if a permitted second source exists for the period (for example a
+   licensed historical file of the venue's raw trades): row-for-row equality of the ten columns.
+
+The existing checks on made-up trades already cover the arithmetic and the blocking; they say nothing about
+any real feed.
+
+## 7. Where the data could come from
+
+None is confirmed to meet section 3. "Unknown" means not found in public pages, not "no". No price was
+requested; nothing below is a quotation. The inquiries that would settle the first two rows are drafted in
+`DATA_RIGHTS_INQUIRIES.md` (not sent).
+
+| Route | What public pages say | Against section 3 | First question to ask |
+|---|---|---|---|
+| **Deribit itself, with written permission** | The trade stream (`trades.option.BTC.<interval>`) and the history by currency and time carry `iv`, `index_price`, `amount`, `direction`, `trade_seq`, `trade_id` and the block ids: exactly the registered input. Its terms (Deribit FZE membership terms of 26 January 2026; the Panama entity's terms, clause 4.6 or 32.3 depending on the copy) are reported to limit Market Data and Derived Data to personal use and to send any other use to written approval (info@deribit.com). The United States is on its list of restricted jurisdictions | C5 to C8 met by construction. **C1 and C3 open**: whether a US resident may receive public market data at all, and whether deciding one's own orders elsewhere is "personal use" | Draft 5 |
+| **Coinbase, Deribit's owner since August 2025** | Deribit's API documentation is now also published on Coinbase's developer site. Coinbase reports that eligible US institutions reach Deribit's options through its CFTC-regulated unit since autumn 2026, that options opened to non-US retail users on 19 November 2026, and that US retail access is "coming"; no US retail launch was found as of 21 December 2026 | If Coinbase offers US customers a market-data route to the same trades, C1 and C2 would be met by the owner of the data. **Unknown** whether any such API exists for an individual, and with which fields | Draft 2, second part |
+| Coin Metrics (listed by Deribit as a data provider) | Its market-data feed documents option trades with the exchange's mark price, an index price and `iv_trade`, described as an implied volatility calculated from the trade price, by HTTP and WebSocket | **C5 unknown**: whether `iv_trade` and the index are Deribit's own figures or Coin Metrics'; block columns unknown; institutional, by quote | Are `iv_trade` and the index price the venue's own per-trade fields, unaltered? Are block and Block RFQ trades flagged? |
+| Amberdata | A WebSocket channel of option trades per instrument and exchange whose messages include an implied volatility and the underlying's price; an HTTP history of option trades | **C5 unknown** (whose volatility), block columns not seen, per-instrument subscription against "every trade of every expiry" (C6); relation to Deribit not stated in what was found; by quote | The same two questions, and: one subscription for all BTC options? |
+| Kaiko (listed by Deribit as a data provider) | Live and historical Deribit data by WebSocket, REST and file. Its published volatility is its own calculation | Its own volatility is not acceptable (consequence 1). **Unknown** whether its trade rows pass Deribit's `iv`, `index_price` and block ids through; institutional, by quote | Do tick trades carry the venue's `iv`, `index_price`, `block_trade_id`, `block_rfq_id`? |
+| CoinDesk Data (formerly CryptoCompare), CoinAPI | Aggregated market data including Deribit | fields **unknown**; normalized trade rows commonly drop venue-specific columns | the same |
+| Tardis.dev | The venue's raw messages with a local receipt stamp: every field of section 1. **Historical only**: its real-time offering is a library that connects the user directly to the exchange, which is the Deribit connection this document excludes | Not a live source. Possible use, if its licence allows: the second look of section 6, item 7 | Licence for one individual's internal use; delay before a day's file is available |
+| Block Scholes, Laevitas, CoinGlass | Analytics: surfaces, indices, aggregates | Derived data: **not the registered input** | none |
+
+Two routes that are not offered: reading Deribit's public endpoints without permission because they answer,
+and the realized-variance variant. The first is the access question the owner has said not to assume; the
+second is a different rule that research never replayed after its correction (`RESEARCH_NOTES.md`).
+
+## 8. Open points
+
+| # | Point | Who can close it |
+|---|---|---|
+| O1 | How research's record derived `expiry_ms` (this engine reads the instrument name and takes 08:00 UTC). A difference of an hour changes which expiry is "at least 60 minutes away" | the supplemental operational handoff, once its checksum has been verified |
+| O2 | Whether research's record held every trade the venue's history returns (pagination, the block-trade endpoints) | the same |
+| O3 | C1 to C4 for any route | the owner, with the vendor's written answer |
+| O4 | The measured delay of the chosen route, and the count of late trades | acceptance run, after release |
+| O5 | Cost | the owner; no quote was requested |
+
+## Sources
+
+Search summaries of public pages, read 2026-12-21. The pages themselves could not be opened from the build
+session, so read them before relying on any line above. The links are for a browser; nothing in the engine
+uses them.
+
+* Deribit, Exchange Membership Terms (Deribit FZE):
+  https://support.deribit.com/hc/en-us/articles/25944532191645-Deribit-Exchange-Membership-Terms-Deribit-FZE
+* Deribit, Terms of Service (DRB Panama): https://statics.deribit.com/files/TermsofServiceDeribit.pdf
+* Deribit, Restricted Jurisdictions:
+  https://support.deribit.com/hc/en-us/articles/25944487427741-Restricted-Jurisdictions
+* Deribit, partners and data providers: https://insights.deribit.com/partners/
+* Deribit API reference as published by Coinbase, trades channel:
+  https://docs.cdp.coinbase.com/api-reference/coinbase-deribit-app-api/websocket/trades/tradeskindcurrencyinterval
+  and trade history by currency and time:
+  https://docs.cdp.coinbase.com/api-reference/market-data/public-get_last_trades_by_currency_and_time.md
+* Coinbase and Deribit: https://www.theblock.co/post/366957/coinbase-completes-2-9-billion-cash-and-stock-acquisition-of-deribit ,
+  https://cointelegraph.com/news/coinbase-deribit-us-crypto-options-perpetual-futures ,
+  https://cryptobriefing.com/coinbase-launches-crypto-options-non-us-users/
+* Coin Metrics, "Market Trades": https://docs.coinmetrics.io/market-data/market-data-overview/market-trades
+* Amberdata, options WebSocket: https://docs.amberdata.io/real-time/market/websocket-market-options
+* Kaiko, implied volatility methodology: https://www.kaiko.com/resources/methodologies-kaiko-implied-volatility
+* Tardis.dev, Deribit data and FAQ: https://docs.tardis.dev/historical-data-details/deribit ,
+  https://docs.tardis.dev/faq/general.md

@@ -1,6 +1,7 @@
 # Data sources for Stage C (BTC shadow and pilot): rights, access, blockers
 
-Status 2026-12-20. Compiled from the private handoff (which names every input exactly; see `MAPPING.md`),
+Status 2026-12-20, with additions of 2026-12-21 (the options specification, the inquiry drafts, the history
+mode). Compiled from the private handoff (which names every input exactly; see `MAPPING.md`),
 vendor documentation and web search results. **No feed was connected, no vendor or exchange was contacted,
 nothing was bought.** Statements about terms are from public pages and search summaries, not legal advice,
 and several could not be read in full; each is marked. The adapters exist in
@@ -11,7 +12,7 @@ and several could not be read in full; each is marked. The adapters exist in
 | 1 | KXBTC15M book and trades | Kalshi WebSocket, `external-api-ws.kalshi.com`, authenticated | your Kalshi API key, read scope | adapter built; no rights issue found |
 | 2 | Hourly BTC ladder quotes | Kalshi books for the hourly event, same socket | same | built. The handoff says a live system must read the hourly books itself at each minute end (research used candles); this is replacement L2 in `MAPPING.md` |
 | 3 | BRTI index seconds (strike, settlement average) | Kalshi's authenticated `cfbenchmarks_value` channel | same key | built; **permission question below** |
-| 4 | Signed spot trades | Coinbase `ws-feed.exchange.coinbase.com` (`matches`), Kraken `ws.kraken.com`, Bitstamp `ws.bitstamp.net` | public market data, no account | built; the subscription texts are the research collector's own (shipped in the handoff as reference), but this engine has never met the hosts. Each venue's market-data terms should be read once before continuous use |
+| 4 | Signed spot trades | Coinbase `ws-feed.exchange.coinbase.com` (`matches`), Kraken `ws.kraken.com`, Bitstamp `ws.bitstamp.net` | public market data, no account | built; the subscription texts are the research collector's own (shipped in the handoff as reference), but this engine has never met the hosts. What each venue's terms are reported to say, and the question that would settle this use, are in `DATA_RIGHTS_INQUIRIES.md` (drafts 2 to 4; not sent) |
 | 5 | One-minute spot candles (realized volatility, 7-day and seasonal means) | Coinbase REST candles `api.exchange.coinbase.com`, and minutes built from the trade feed | public | built, never sent to the host (L1 in `MAPPING.md` 4a: the record is the venue's candle history; only the minute just ended is built from trades, and only when the trade numbers show nothing was missed). The request is unverified against research's fetcher, which the handoff does not ship |
 | 6 | Option trades with IV, index price and block flag | Deribit public trades | **blocked: rights unresolved** | adapter refuses to open; model cannot arm |
 
@@ -62,32 +63,32 @@ is a fault even while books arrive, and an error message from the exchange is a 
 
 ## Deribit options input (item 6 and owner question 4)
 
-* Deribit does not accept US residents as customers; the US is on its restricted list.
-* Deribit's API terms (as summarised by search; full text not read) allow market data for personal use and
-  require prior written approval for other use; public requests are rate-limited per IP and Deribit prefers
-  authenticated requests, which a US resident cannot obtain.
-* Whether unauthenticated public market data is served to US addresses, and whether reading it from the US is
-  consistent with those terms, is **not established**. Reliability is therefore also not established: an
-  unauthenticated, tolerated-at-best feed is a weak base for a model that cannot run without it.
-* The handoff itself records this as unresolved for a US operator.
+The full treatment is `OPTIONS_ADAPTER_SPEC.md`: what the frozen rule reads from each trade, what a compliant
+source must offer, how the engine stays blocked, the adapter part by part, the acceptance run, and the routes.
+In short:
 
-Authorized alternatives to investigate (none confirmed to deliver what the model reads: every option trade
-with its implied volatility, the index price at the trade and the block-trade flag, in real time, with rights
-for automated internal use):
-
-| Vendor | What is known | Cost signal |
-|---|---|---|
-| Tardis.dev | Deribit trades, historical and a real-time relay; widely used | historical plans from a few hundred dollars a month; real-time and usage rights need checking |
-| Amberdata | Deribit options analytics and trades, institutional | quote |
-| Kaiko | licensed derivatives data, institutional | quote |
-| Laevitas, Block Scholes | options analytics; may expose derived surfaces rather than raw trades | subscription / quote |
-| CoinAPI | aggregated market data incl. Deribit | tiered subscription |
+* The research side confirmed (owner, 21 December 2026) that Deribit was read as history only. Live access is
+  not assumed, and this engine has never contacted a Deribit host.
+* Deribit does not accept US residents; the United States is on its restricted list. Its terms as reported
+  limit Market Data and Derived Data to personal use and send any other use to written approval. Whether
+  public, unauthenticated market data may be read from the US, and whether deciding one's own orders on
+  another venue is "personal use", is **not established**.
+* Deribit has been a Coinbase company since August 2025, and its API documentation is now also published on
+  Coinbase's developer site. Coinbase reports access for eligible US institutions since autumn 2026 and says
+  US retail access is coming; none was found as of 21 December 2026. Whether that opens a lawful route to the
+  trade data for a US individual is a question for Coinbase (draft 2 in `DATA_RIGHTS_INQUIRIES.md`).
+* Vendors: none is confirmed to deliver the registered input (every option trade with the venue's own implied
+  volatility, the index at the trade and the block-trade identifiers, within 60 seconds, with rights for this
+  use). A correction to the earlier version of this file: **Tardis.dev offers no hosted real-time feed**; its
+  real-time tool connects the user directly to the exchange, so it is a historical source only. Coin Metrics,
+  Amberdata and Kaiko publish option trades; whether their volatility and index figures are Deribit's own is
+  the first question for each (`OPTIONS_ADAPTER_SPEC.md` section 7). No price was requested.
 
 Rules that apply whichever is chosen: the same rows from another carrier are a change of *adapter*, to be
-shown equal by its own parity run; a vendor's own volatility surface or any other derived substitute is a
+shown equal by its own acceptance run; a vendor's own volatility surface or any other derived substitute is a
 change of *model input* and is not permitted for the frozen strategy. Until one route is cleared in writing,
 `sources.SOURCES["deribit"]` stays BLOCKED, the hub reports unhealthy, and the model stays unarmed. There is
-no fallback to the two-source or plain-value variants.
+no fallback to the realized-variance value, the two-source variant or the plain-value control.
 
 ## Historical warm-up
 
@@ -99,7 +100,9 @@ no fallback to the two-source or plain-value variants.
   `kt backfill` (`MAPPING.md` 4a) asks Coinbase Exchange's public candle history afresh, after release, under
   its own single-use authorization, and records the owner's statement of the data permission it relies on.
   The question that would settle that permission is drafted in `DATA_RIGHTS_INQUIRIES.md` (not sent). Nothing
-  is fetched before release, and nothing of research's collector or recordings is ever read.
+  is fetched before release, and nothing of research's collector or recordings is ever read. Coinbase's
+  documentation is reported to allow 10 public requests a second per address; the mode sends one every two
+  seconds and stops when the venue says it is too fast.
 * Research used exchange candles. The engine uses the same history for every finished minute and builds only
   the minute just ended from trades (L1, `MAPPING.md` 4a); each such minute is later compared with the
   history's copy and the differences are counted.

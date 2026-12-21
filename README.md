@@ -92,6 +92,8 @@ docs/MAPPING.md            every input, formula, threshold, replacement and pari
 docs/KALSHI_API_NOTES.md   API facts relied on, and what is unverified
 docs/DATA_SOURCES.md       BTC input rights (BRTI, Deribit), alternatives, warm-up
 docs/KALSHI_SUPPORT_QUESTION.md   draft question to Kalshi about the index channel (not sent)
+docs/DATA_RIGHTS_INQUIRIES.md      draft inquiries to Kalshi, Coinbase, Kraken, Bitstamp and Deribit (not sent)
+docs/OPTIONS_ADAPTER_SPEC.md      the options input: what a compliant adapter and source must be (blocked until then)
 docs/PRODUCTION_SETUP.md   production stages A/B/C, allowlist, what each stage checks
 docs/HOSTING.md            persistent US VM: recommendation, cost, architecture, security
 docs/SERVER_SETUP.md       the server, step by step from an iPad (owner steps, copy and paste)
