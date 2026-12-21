@@ -113,6 +113,53 @@ def cmd_import(a, cfg):
     return 0
 
 
+def _expected_line(a):
+    """The separately supplied digest line, from --expected or --expected-file; None if neither was given."""
+    if a.expected:
+        return a.expected
+    if not a.expected_file or not os.path.exists(a.expected_file):
+        return None
+    with open(a.expected_file) as fh:
+        return fh.read()
+
+
+def cmd_import_handoff(a, cfg):
+    """An OPERATIONAL handoff (documents about research's data collection): digest first, then its documents written
+    with every numeral masked. Nothing in it is run, imported or approved; a file whose path names December 2026, or
+    that looks as if it held a credential, is not written at all."""
+    expected = _expected_line(a)
+    if expected is None:
+        print("REFUSED: no separately supplied digest (--expected \"EXPECTED_SHA256=...\" or --expected-file). Nothing was opened.")
+        return 2
+    os.makedirs(cfg["artifacts_dir"], exist_ok=True)
+    rec = importer.import_handoff(a.zip, expected, cfg["artifacts_dir"], outer_digest_only=a.outer_digest_only)
+    brief = {k: rec[k] for k in ("kind", "outer_sha256", "masked_copies", "status", "manifest", "entries", "files_written_masked",
+                                 "files_left_in_the_archive", "left_because_the_path_names_the_period", "left_because_of_a_credential",
+                                 "top_level", "files_naming_the_period")}
+    _p(brief)
+    for x in rec["left_in_the_archive"]:
+        print(f"LEFT IN THE ARCHIVE  {x['path']}  ({x['bytes']} bytes): {x['why']}")
+    print(f"\nRecord: {os.path.join(cfg['artifacts_dir'], 'HANDOFF_RECORD-' + rec['outer_sha256'][:16] + '.json')}\n"
+          "Every numeral in the masked copies is '#'. Read all of them first; open a file with its numbers only with\n"
+          "`kt handoff-open`, one at a time, when its masked copy shows documentation, code or configuration.\n"
+          "Nothing from the archive was executed, and nothing in that folder is imported or approved by the engine.")
+    return 0
+
+
+def cmd_handoff_open(a, cfg):
+    """One file of an imported handoff, written again with its numerals except in the blocks that name December 2026
+    or the protected period. Digest first; only a file the import wrote masked; only once; only with a reason."""
+    expected = _expected_line(a)
+    if expected is None:
+        print("REFUSED: no separately supplied digest (--expected \"EXPECTED_SHA256=...\" or --expected-file). Nothing was opened.")
+        return 2
+    log = importer.open_handoff_file(a.zip, expected, cfg["artifacts_dir"], a.path, a.reason)
+    _p({k: log[k] for k in ("path", "kind", "lines", "lines_kept_masked", "kept_masked", "written_to", "reason")})
+    print("\nOpened for reading. Blocks that name December 2026 or the protected period are still masked; if what is\n"
+          "shown reports the protected period anyway, stop reading it and tell the owner. Nothing was run.")
+    return 0
+
+
 def cmd_approve(a, cfg):
     if a.real_money:
         _p(importer.approve_real_money(cfg["artifacts_dir"], a.digest, a.statement, a.reviewed_by))
@@ -850,6 +897,20 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--expected-file", default="incoming/EXPECTED_SHA256")
     s.add_argument("--expected", help="the EXPECTED_SHA256 line from the research session")
     s.set_defaults(fn=cmd_import)
+    s = sub.add_parser("import-handoff", help="verify digest and write an OPERATIONAL handoff's documents with every numeral masked (never run, never a model)")
+    s.add_argument("--zip", required=True)
+    s.add_argument("--expected", help="the EXPECTED_SHA256 line supplied separately by the owner")
+    s.add_argument("--expected-file", help="a file holding that line")
+    s.add_argument("--outer-digest-only", action="store_true",
+                   help="accept an archive that has no MANIFEST.json on its outer digest alone; the record says so")
+    s.set_defaults(fn=cmd_import_handoff)
+    s = sub.add_parser("handoff-open", help="open ONE file of an imported handoff with its numbers, after reading its masked copy")
+    s.add_argument("--zip", required=True)
+    s.add_argument("--expected", help="the EXPECTED_SHA256 line supplied separately by the owner")
+    s.add_argument("--expected-file", help="a file holding that line")
+    s.add_argument("--path", required=True, help="the file's path inside the archive, as the record lists it")
+    s.add_argument("--reason", required=True, help="what its masked copy showed (documentation, code, configuration)")
+    s.set_defaults(fn=cmd_handoff_open)
     s = sub.add_parser("approve-model", help="owner: pin an imported artifact for development, offline replay and paper trading")
     s.add_argument("--digest", required=True)
     s.add_argument("--reviewed-by", required=True, help="the owner (who reviewed `kt model-summary`)")

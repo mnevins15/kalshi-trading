@@ -32,6 +32,11 @@ kt shadow rehearse        # the read-only run over a series, market after market
 kt backfill demo          # DEVELOPMENT ONLY: the spot-history mode on a made-up venue, and the frozen clock on its record
 ```
 
+A package of documents from research (an operational handoff) is not a model and has its own commands, for
+reading only: `kt import-handoff --zip <path> --expected "<EXPECTED_SHA256 line>"` writes its documents with
+every numeral masked; after they are read, `kt handoff-open` opens one file at a time with its numbers, except
+where a block names December 2026 or the protected period (`docs/OPS_HANDOFF.md`).
+
 `kt pilot rehearse --stand-in` and `kt shadow rehearse --stand-in` run the same paths with a scripted
 stand-in when the handoff is not there (CI does); it is not Strategy A. The frozen research code is
 only ever started without a network: where that cannot be arranged the command refuses.
@@ -65,7 +70,8 @@ src/kalshi_trading/
   reconcile.py      read-only reconciliation report
   measure.py        three-ledger comparison (frozen sim / simulated pilot / actual)
   guards.py         protected window, release acknowledgment, unrelated-market checks
-  importer.py       digest-first, safe extraction, manifest check, static review
+  importer.py       digest-first, safe extraction, manifest check, static review; and the reading-only
+                    import of an operational handoff (documents: never run, never a model)
   strategy.py       strategy interface + SYNTHETIC test adapter (not Strategy A)
   health.py         feed freshness / sequence / warm-up monitor
   feeds.py          venue-independent feed machinery (reconnect, gap resync, drift, sync)
@@ -94,6 +100,7 @@ docs/DATA_SOURCES.md       BTC input rights (BRTI, Deribit), alternatives, warm-
 docs/KALSHI_SUPPORT_QUESTION.md   draft question to Kalshi about the index channel (not sent)
 docs/DATA_RIGHTS_INQUIRIES.md      draft inquiries to Kalshi, Coinbase, Kraken, Bitstamp and Deribit (not sent)
 docs/OPTIONS_ADAPTER_SPEC.md      the options input: what a compliant adapter and source must be (blocked until then)
+docs/OPS_HANDOFF.md        the supplemental operational handoff: how it is opened, and what it is compared against
 docs/PRODUCTION_SETUP.md   production stages A/B/C, allowlist, what each stage checks
 docs/HOSTING.md            persistent US VM: recommendation, cost, architecture, security
 docs/SERVER_SETUP.md       the server, step by step from an iPad (owner steps, copy and paste)

@@ -143,6 +143,30 @@ record arms nothing either: the release acknowledgment, parity, healthy shadow o
 reconciled Stage B and the single-use pilot authorization are all still required. The record on
 file was made on 2026-12-20 from the owner's written instruction, for the limited scope only.
 
+### An operational handoff from research (documents; read, never run)
+
+A package about research's data collection is not a model and goes through its own two commands. Both need
+the `EXPECTED_SHA256` line from the research session, by a route other than the package itself:
+
+```
+kt --config $CFG import-handoff --zip <path> --expected "EXPECTED_SHA256=<line>"
+kt --config $CFG handoff-open --zip <path> --expected "EXPECTED_SHA256=<line>" --path <file> --reason "<what its masked copy showed>"
+```
+
+`import-handoff` compares the digest before the file is opened, vets every entry before anything is written,
+requires the manifest to cover the archive exactly, and writes documents, source text and configuration with
+**every numeral masked** into `artifacts/ops-handoff-<digest16>/masked/`, read-only. Recordings, databases and
+binaries, any file whose path names December 2026 and any file that looks as if it held a credential are not
+written at all. `artifacts/HANDOFF_RECORD-<digest16>.json` says what was written, what was left and why.
+
+Read the record, then every masked copy. A file whose masked copy reports the reserved period, or the daily
+5 pm study's data, is not opened and is named to the owner. Only a file whose masked copy shows documentation,
+code or configuration is opened, one at a time, with `handoff-open`: it is written again under `open/` with
+its numbers, except in each block that names December 2026 or the protected period, which stays masked. Every
+opening is logged in `artifacts/HANDOFF_OPENED-<digest16>.jsonl`. Nothing in the folder is executed, imported
+or approved, and it can never become a model. `docs/OPS_HANDOFF.md` has the full rules and the list of what
+the package is compared against.
+
 ## 3. Simulated exchange scenarios (no network)
 
 `kt demo scenarios` runs seven lifecycle cases on the in-process mock (acceptance, rejection, zero
