@@ -57,11 +57,11 @@ import uuid
 from dataclasses import dataclass
 from decimal import Decimal
 
-from .. import fivepm, guards, measure, reconcile
+from .. import fivepm, guards, keyscope, measure, reconcile
 from .. import ledger as L
 from ..fees import FeeScheduleMissing
 from ..importer import REAL_MONEY
-from ..strategy_a import ladder
+from ..strategy_a import ladder, sources, wsclient
 from . import backfill, pilot, pilot_keys, pilot_run, prodcheck, series, shadow, shadow_run
 
 HEALTHY_MARKETS = 8                         # the paper-phase shadow run's last eight reported markets (two hours) must all be clean, and
@@ -360,6 +360,24 @@ def _history_from(state_dir: str) -> int | None:
         led.close()
 
 
+def _openings_seen_by(guard_of, connect=None):
+    """The pilot's WebSocket openings, as `live.open_source` makes them. Kalshi's are signed by the data key, and an
+    opening Kalshi refuses with 401 or 403 is told to the key guard as any REST answer of either key is: the binding
+    is void, the next order is blocked before it is reserved, and the watchdog stops the pilot. The source itself ends
+    on that refusal without asking again (`pump`). Another venue's refusal says nothing about either key."""
+    make = connect or wsclient.WsClient
+
+    def open_(host, path, headers=None):
+        try:
+            return make(host, path, headers=headers)
+        except wsclient.WsRefused as e:
+            guard = guard_of()
+            if host == sources.KALSHI_WS_HOST and e.status in (401, 403) and guard is not None:
+                guard.saw(keyscope.DATA, "GET", path, e.status)
+            raise
+    return open_
+
+
 def _stop(led: L.Ledger, why: str) -> None:
     if not led.get_meta("pilot_stopped"):
         led.set_meta("pilot_stopped", why)                       # durable; never cleared
@@ -567,6 +585,7 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
                 except ValueError:                               # not the main thread (tests)
                     pass
         status: dict = {}
+        fakes["connect"] = _openings_seen_by(lambda: state["guard"], fakes.get("connect"))
         try:
             status = series.live_run(permit=window, control_path=control_path, shadow_ledger=None, earliest_minute_s=_history_from(state_dir),
                                      artifacts_dir=artifacts_dir, state_dir=state_dir, api=shadow.ReadOnlyApi(data), fees=fees, halt=halt,

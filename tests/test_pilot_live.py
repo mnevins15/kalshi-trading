@@ -697,6 +697,122 @@ def test_a_401_or_403_seen_during_the_run_stops_the_pilot_for_good_before_any_or
         w.start(p, lambda a: True)
 
 
+def _quarter_hour_sockets(w) -> list:
+    """The pilot's connections to Kalshi that asked for its market, in the order they were opened."""
+    return [s for s in w.sockets if s.host == sources.KALSHI_WS_HOST and any(BTC in json.dumps(c) for c in s.sent)]
+
+
+def _break(ws) -> None:
+    """The connection fails at its next read, as a reset one does."""
+    def recv(timeout):
+        raise OSError("connection reset (made up by the test)")
+    ws.recv = recv
+
+
+def test_a_reconnection_is_signed_by_the_data_key_alone_and_adds_no_remote_check(tmp_path, gates_open, monkeypatch):
+    """The 15-minute connection breaks twice: before the market's first order, and inside the market after it. Each
+    new opening is signed by the data key, asked afresh; the execution key signs nothing for it, and no key list or
+    balance read is added. The first order still gets its full proof, once. The break inside the market is a feed
+    fault: the pilot stops for good, and the mended connection re-arms nothing."""
+    from kalshi_trading.engine import Health
+    from kalshi_trading.strategy_a import pump
+    monkeypatch.setattr(pump.Reader, "BACKOFF", pump.Backoff(base_ms=100, cap_ms=100))     # the next attempt in about 0.1 s
+    w = PilotWorld(tmp_path)
+    w.core = ts.Approved({9: ("yes", "0.55", "0.60"), 12: ("yes", "0.55", "0.60")})
+    p = w.preview()
+    down = {"now": False}
+    seen = {"breaks": 0, "orders_at_the_first_reconnection": None}
+
+    def ready(a):                                                                 # unhealthy while the second break is not mended
+        a.run.hub.status = lambda now_ms: Health(False, "kalshi: no connection (made up)") if down["now"] else Health(True)
+
+    def until(a):
+        socks = _quarter_hour_sockets(w)
+        if seen["breaks"] == 0 and socks:
+            seen["breaks"] = 1
+            _break(socks[0])
+        elif seen["breaks"] == 1 and len(socks) >= 2 and seen["orders_at_the_first_reconnection"] is None:
+            seen["orders_at_the_first_reconnection"] = w.ex.create_calls
+        elif seen["breaks"] == 1 and w.ex.create_calls == 1:
+            seen["breaks"], seen["at"], down["now"] = 2, a.run.counts["seconds"], True
+            _break(socks[-1])
+        elif seen["breaks"] == 2 and len(socks) >= 3 and a.run.counts["seconds"] >= seen["at"] + 2:
+            down["now"] = False                                                   # mended, once two seconds have seen it broken
+        e = a.run.live.get(BTC)
+        decided = 0 if e is None or e["run"] is None else sum(1 for d, _ in e["run"].loop.record if d.skip is None)
+        return decided >= 2 and not down["now"]
+    mark = len(w.calls)
+    out = w.start(p, until, ready=ready, timeout_s=30)
+    socks = _quarter_hour_sockets(w)
+    assert len(socks) == 3 and seen["orders_at_the_first_reconnection"] == 0      # reopened twice; the first time before any order
+    assert {s.headers["KALSHI-ACCESS-KEY"] for s in socks} == {"mock-data-key"}
+    data, ex = w.by("data", since=mark), w.by("execution", since=mark)
+    assert data.count("ws_headers") == 4                                         # two connections, and each reopening asked anew
+    # The execution key: the arm's own read, the permit, the write gate, the first order's own read and the one order. Nothing else.
+    assert ex == ["get_balance", "bind_permit", "open_write_gate", "get_balance", "create_order"] and w.ex.create_calls == 1
+    assert data.count("list_api_keys") == 2 and "get_balance" not in data       # the arm and the first order; no reopening asked either
+    assert out["orders_sent"] == 1 and out["blocked_signals"] == 1 and out["unresolved"] == [] and out["pilot_stopped"] == "fault"
+    assert not out["ended"].startswith("key binding")                            # a feed fault, not a key failure
+    # Not reconciled for one reason only: the halt, which the owner reads. The one order and its fill are accounted for.
+    assert not out["reconciled"] and [x.strip() for x in out["reconciliation"].splitlines() if "PROBLEM" in x] == [
+        "PROBLEM: HALTED: feed_unhealthy: kalshi: no connection (made up)"]
+    led = w.ledger()
+    assert (led.halted() or "").startswith("feed_unhealthy: kalshi: no connection") and led.armed() == []
+    assert [b["reason"] for b in led.blocked()] == ["pilot_stopped:fault"] and len(led.intents()) == 1   # the later signal: recorded, not sent
+    kinds = [r["kind"] for r in led.db.execute("SELECT kind FROM journal ORDER BY id")]
+    assert kinds.count("key_binding_proven") == 2 and "key_binding_refused" not in kinds     # the arm and the first order; never refused
+    led.close()
+    with pytest.raises(pilot.PilotBlocked, match="already been used"):              # mended feeds re-arm nothing; nor does a restart
+        w.start(p, lambda a: True)
+
+
+@pytest.mark.parametrize("venue,status", [("kalshi", 401), ("kalshi", 403), ("coinbase", 401)])
+def test_a_reopening_refused_401_or_403_by_kalshi_voids_the_binding_and_another_venues_does_not(tmp_path, gates_open, monkeypatch, venue, status):
+    """The data key signs every Kalshi opening. Kalshi refusing one with 401 or 403 voids the binding as a REST answer
+    would: the watchdog stops the pilot within 5 seconds, before its first order; the source asks nothing again, and
+    nothing broader is tried. Another venue's refusal says nothing about either key: that source ends, the pilot runs on."""
+    from kalshi_trading.strategy_a import pump, wsclient
+    monkeypatch.setattr(pump.Reader, "BACKOFF", pump.Backoff(base_ms=100, cap_ms=100))
+    w = PilotWorld(tmp_path)
+    w.core = ts.Approved({14: ("yes", "0.55", "0.60")})                          # 15:01:19: later than any watchdog check this needs
+    p = w.preview()
+    host = sources.KALSHI_WS_HOST if venue == "kalshi" else sources.SOURCES[venue]["host"]
+    refuse = {"on": False, "refused": 0}
+    real = w.connect
+
+    def connect(h, path, headers=None):
+        if refuse["on"] and h == host:
+            refuse["refused"] += 1
+            raise wsclient.WsRefused(f"HTTP/1.1 {status} Refused")
+        return real(h, path, headers)
+    w.connect = connect
+
+    def until(a):
+        if not refuse["on"]:
+            socks = _quarter_hour_sockets(w) if venue == "kalshi" else [s for s in w.sockets if s.host == host]
+            if socks:
+                refuse["on"] = True
+                _break(socks[0])
+        return venue != "kalshi" and refuse["refused"] == 1 and w.ex.create_calls >= 1
+    mark = len(w.calls)
+    out = w.start(p, until, timeout_s=30)
+    assert refuse["refused"] == 1                                                  # asked once; a 4xx is not asked again
+    ex = w.by("execution", since=mark)
+    if venue == "kalshi":
+        assert out["ended"].startswith(f"key binding: the exchange answered HTTP {status} to the data key (GET /trade-api/ws/v2)")
+        assert out["pilot_stopped"] == pilot_keys.STOPPED and out["orders_sent"] == 0 and w.ex.create_calls == 0
+        assert ex == ["get_balance", "bind_permit", "open_write_gate"]            # the arm, and nothing after it
+        assert w.by("data", since=mark).count("list_api_keys") == 1              # the arm's: nothing broader was tried after the refusal
+        led = w.ledger()
+        assert led.get_meta("pilot_stopped") == "key_binding" and led.armed() == [] and led.intents() == []
+        led.close()
+    else:
+        assert not out["ended"].startswith("key binding") and out["pilot_stopped"] != pilot_keys.STOPPED
+        assert out["orders_sent"] == 1 and ex[-1] == "create_order"
+    with pytest.raises(pilot.PilotBlocked, match="already been used"):
+        w.start(p, lambda a: True)
+
+
 def test_a_reconciliation_failure_in_the_live_pilot_resends_nothing_and_recovery_reads_with_the_data_key(tmp_path, gates_open):
     w = PilotWorld(tmp_path)
     p = w.preview()

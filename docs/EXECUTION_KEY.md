@@ -317,7 +317,14 @@ half again. Both clients also report every answer to the guard. A 401 or 403 to 
 order, a listing poll, a candle check), voids the binding. The next order is then blocked before anything is
 reserved, the ledger halts, the pilot stops for good, and the watchdog ends the process within 5 seconds. A newer
 Stage A record of other keys, scopes or locks, a failed one, one that has grown stale, or a check ledger that cannot
-be read voids it the same way.
+be read voids it the same way. So does Kalshi refusing a WebSocket opening with 401 or 403 (since 22 December 2026):
+the data key signs every opening, and the pilot's openings are watched for that answer
+(`pilot_live._openings_seen_by`). That source then ends without asking again. Another venue's refusal says nothing
+about either key.
+
+**A reconnection adds no request of the execution key and no remote check.** Each new Kalshi opening is signed by the
+data key, with headers asked afresh. Nothing is re-proven and nothing re-arms. A break inside the pilot's market is a
+feed fault: the pilot stops for good, and the mended connection does not start it again.
 What a key list would have shown between orders is shown instead by the first request that key makes: a deleted or
 refused key is answered 401 or 403.
 
@@ -333,7 +340,10 @@ the armed process on fakes):
   because its private half does not match; a changed identity;
 * after the arm: a permission change before the first order (blocked before anything is reserved); a rotation of
   either key, or a failed Stage A, during the run; a 401 to an order (rejected, then the next order is blocked); a
-  403 to another thread's read; a 429 to the key list, the own read or the order; a lost acknowledgement (one POST,
+  403 to another thread's read; a Kalshi WebSocket reopening refused 401 or 403 (and, for contrast, another
+  venue's 401, which voids nothing); a reconnection before the first order and one inside the market (the data key
+  signs both, nothing is re-proven, the second stops the pilot as a feed fault); a 429 to the key list, the own
+  read or the order; a lost acknowledgement (one POST,
   unknown, found by the data key, never resent); fills that cannot be read (the order stays unresolved, nothing is
   resent, the data key reconciles it later, read-only);
 * a binding that fails at the arm revokes the authorization, so only a new preview can follow. Re-checking the same
