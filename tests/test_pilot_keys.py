@@ -465,3 +465,36 @@ def test_the_local_check_asks_nothing_and_the_execution_key_never_signs_market_d
         with pytest.raises(PermitError, match="execution key"):
             call()
     assert len(w.k.log) == n and w.api.data.ws_headers()["KALSHI-ACCESS-KEY"] == DATA
+
+
+# ------------------------------------------------------------------------------------------------ the last check
+def test_a_first_order_refused_at_its_last_check_sent_nothing_so_the_next_is_proven_again(tmp_path):
+    """The market's first order is proven (key list, balance), then refused at its handoff (here: late). It never
+    left, so the next attempt is again the market's first and is proven again from the exchange, a second later (the
+    balance's one request a second); once an order may have left, later orders carry the local half alone. The
+    refused attempt is UNSENT on the strict stand-in: no POST reached it, nothing is charged."""
+    from kalshi_trading.modes import handoff
+    w = ready(tmp_path)
+    w.arm()
+    refuse = {"n": 1}
+
+    def last_check(sig, intent_id):
+        if refuse["n"]:
+            refuse["n"] -= 1
+            raise handoff.Refused("late", "handed over 340 ms after its second (made up)")
+    w.session.engine.handoff = last_check
+    n = len(w.k.log)
+    first = w.decide()
+    assert first.status == L.UNSENT and D(w.led.intent(first.intent_id)["charged"]) == 0 and w.led.halted() is None
+    assert w.signed(n) == TERMS + BINDING                                                # proven; then refused before the write
+    n = len(w.k.log)
+    second = w.decide()
+    o2 = w.led.intent(second.intent_id)["order_id"]
+    assert second.status == L.FILLED and w.signed(n) == TERMS + BINDING + ORDER + reconciled(o2)   # proven again: never skipped
+    n = len(w.k.log)
+    third = w.decide()
+    o3 = w.led.intent(third.intent_id)["order_id"]
+    assert third.status == L.FILLED and w.signed(n) == TERMS + ORDER + reconciled(o3)
+    assert w.guard.proofs == 2 and [k for k, _p in w.journal] == ["key_binding_proven"] * 2
+    assert [(b["reason"]) for b in w.led.blocked()] == ["handoff_late"]
+    assert sum(1 for kid, m, *_ in w.k.log if m == "POST") == 2

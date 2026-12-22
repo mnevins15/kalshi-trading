@@ -1,0 +1,218 @@
+"""Kalshi's request limits at the Basic tier, every request the BTC pilot makes from its preview to its last
+reconciliation, and a small timing model of an order's way to its handoff. Nothing here makes a request: a fake Basic
+account (`FakeBasicAccount`) stands in front of the tests' stand-in exchange (tests/test_request_budget.py).
+
+DOCUMENTED (https://docs.kalshi.com/getting_started/rate_limits, read for this repository on 22 December 2026):
+  - token buckets that refill continuously; Basic: Read 200 tokens a second, bucket of 600 (three seconds of budget);
+    Write 100 tokens a second, bucket of 100 (one second);
+  - most requests cost 10 tokens; the authoritative costs of the others are at GET /account/endpoint_costs (not read);
+  - the balance (GET /portfolio/balance) has its own limit, not drawn from the Read budget: one request a second at
+    Basic and Advanced, its bucket holding one second (no burst);
+  - an empty bucket answers 429 {"error": {"code": "too_many_requests"}} with no Retry-After and no penalty; the
+    documentation advises exponential backoff (the pilot HALTS instead: it never waits to send);
+  - a malformed order is still charged.
+ASSUMED here (not documented; the stricter reading where there is one):
+  - every bucket is the ACCOUNT's, shared by both keys (the page speaks of "your account's Read bucket"; per key is
+    not excluded): `SHARED_ACROSS_KEYS`;
+  - a candlestick request costs 50 tokens (research's handoff; Kalshi's page names no cost for it); every other
+    request the pilot makes costs the default 10;
+  - public endpoints charging the IP's budget first: not modelled (every request of the pilot is signed).
+
+The first bottleneck of an order is not the token budget but its latency: the six reads before every order, two more
+before the market's first, each on its own new HTTPS connection (`kalshi_client.https_transport`), in one thread.
+`handoff_ms` models it; the Stage A record's measured `latency_ms` (`kt status`) is the input it needs from the server."""
+from __future__ import annotations
+
+import json
+import threading
+from dataclasses import dataclass
+
+from ..exchange import hand_over
+
+PREFIX = "/trade-api/v2"
+SOURCE = "https://docs.kalshi.com/getting_started/rate_limits"
+
+
+@dataclass(frozen=True)
+class Limits:
+    read_per_s: float = 200.0
+    read_bucket: float = 600.0
+    write_per_s: float = 100.0
+    write_bucket: float = 100.0
+    balance_per_s: float = 1.0
+    balance_bucket: float = 1.0
+
+
+BASIC = Limits()                       # documented
+DEFAULT_COST = 10                      # documented: "most requests"
+CANDLES_COST = 50                      # ASSUMED (research's handoff)
+SHARED_ACROSS_KEYS = True              # ASSUMED: the account's buckets, both keys drawing on them
+BALANCE_SHARED_ACROSS_KEYS = SHARED_ACROSS_KEYS
+
+# Every request of the pilot, by phase, as this code makes it: (key, method, route). Checked against the calls the
+# real pilot makes from its preview to its end (tests/test_request_budget.py) and, request by request, against the
+# strict stand-in (tests/test_pilot_keys.py).
+TERMS = [("data", "GET", "/markets/{t}"), ("data", "GET", "/events/{e}"), ("data", "GET", "/series/{s}")]
+FLAT = [("data", "GET", "/portfolio/positions"), ("data", "GET", "/portfolio/orders"),        # resting: the subaccount's,
+        ("data", "GET", "/portfolio/orders")]                                                 # and every subaccount's
+BINDING = [("data", "GET", "/api_keys"), ("execution", "GET", "/portfolio/balance")]
+IDENTITY = [("data", "GET", "/portfolio/orders")]                                             # the newest order, account-wide
+PREVIEW = TERMS + BINDING + IDENTITY + TERMS + FLAT                  # 12: `pilot_live.preview`, then `pilot.preview`
+ARM = BINDING + IDENTITY + TERMS + FLAT                              # 9: the proof at the arm, then `pilot.arm`
+ENGINE_START = IDENTITY                                              # 1: the order engine pins the identity when made
+BEFORE_EVERY_ORDER = TERMS + FLAT                                    # 6: the terms, the position, the resting orders
+FIRST_ORDER_PROOF = BINDING                                          # 2: before the market's first order only
+ORDER = [("execution", "POST", "/portfolio/events/orders")]
+AFTER_EVERY_ORDER = [("data", "GET", "/portfolio/orders/{id}"), ("data", "GET", "/portfolio/fills")]   # 2, or more on retry
+AT_THE_END = [("data", "GET", "/portfolio/settlements"), ("data", "GET", "/portfolio/positions")]     # the settlement, the report
+LISTING_EVERY_S = 15                   # the KXBTC15M listing (`series.assemble`)
+LADDER_LISTING_EVERY_S = 60            # the KXBTCD listing (one page or more)
+CANDLE_REQUESTS_PER_MARKET = 2         # the published candles of the strikes read: twice after the close (`ladder.Backcheck`)
+
+
+def bucket_of(method: str, path: str) -> tuple[str, float]:
+    """(bucket, cost) of one request."""
+    route = path.split("?", 1)[0].removeprefix(PREFIX)
+    if route == "/portfolio/balance":
+        return "balance", 1.0
+    if method == "POST":
+        return "write", float(DEFAULT_COST)
+    if route.endswith("/candlesticks"):
+        return "read", float(CANDLES_COST)
+    return "read", float(DEFAULT_COST)
+
+
+class Bucket:
+    """A token bucket that refills continuously, full at first."""
+
+    def __init__(self, per_s: float, size: float, now_s: float):
+        self.per_s, self.size, self.level, self.t = per_s, size, size, now_s
+
+    def take(self, cost: float, now_s: float) -> bool:
+        self.level = min(self.size, self.level + max(0.0, now_s - self.t) * self.per_s)
+        self.t = max(self.t, now_s)
+        if self.level + 1e-9 >= cost:
+            self.level -= cost
+            return True
+        return False
+
+
+class FakeBasicAccount:
+    """A transport in front of another (the tests' strict stand-in): each request draws on the account's buckets
+    first, and an empty bucket answers 429 as Kalshi documents it, without the request reaching the exchange. An
+    order's last check (`handoff`) runs before anything is drawn: an order refused there draws nothing. `latency_ms`
+    advances the test clock by each request's time, so that a run's timing follows from its requests."""
+
+    takes_handoff = True
+
+    def __init__(self, inner, clock, *, limits: Limits = BASIC, shared: bool = SHARED_ACROSS_KEYS, latency_ms: float = 0.0):
+        self.inner, self.clock, self.limits, self.shared, self.latency_ms = inner, clock, limits, shared, latency_ms
+        self.buckets: dict = {}
+        self.log: list[dict] = []
+        self._lock = threading.Lock()
+
+    def _bucket(self, who: str, name: str, now_s: float) -> Bucket:
+        lim = self.limits
+        rate = {"read": (lim.read_per_s, lim.read_bucket), "write": (lim.write_per_s, lim.write_bucket),
+                "balance": (lim.balance_per_s, lim.balance_bucket)}[name]
+        return self.buckets.setdefault((who, name), Bucket(*rate, now_s))
+
+    def __call__(self, method, host, path, headers, body, handoff=None):
+        if handoff is not None:
+            hand_over(handoff)
+        kid = headers.get("KALSHI-ACCESS-KEY")
+        name, cost = bucket_of(method, path)
+        with self._lock:
+            now_s = self.clock() / 1000
+            ok = self._bucket("account" if self.shared else kid, name, now_s).take(cost, now_s)
+            self.log.append(dict(t_ms=self.clock(), key=kid, method=method, route=path.split("?", 1)[0].removeprefix(PREFIX), bucket=name, cost=cost, ok=ok))
+        if hasattr(self.clock, "t") and self.latency_ms:
+            self.clock.t += self.latency_ms
+        if not ok:
+            return 429, json.dumps({"error": {"code": "too_many_requests", "message": "made up by the fake Basic account"}}).encode()
+        return self.inner(method, host, path, headers, body)
+
+
+# ------------------------------------------------------------------------------------------- one market, second by second
+def simulate_market(order_seconds, *, life_s: int = 900, limits: Limits = BASIC, ladder_pages: int = 1, arm_lead_s: float = 2.0,
+                    candles_at_s=(900 + 60, 900 + 600)) -> dict:
+    """The pilot's requests over one market on the account's buckets (shared by both keys), from the arm to the
+    end: the arm `arm_lead_s` before the open, the engine made at the open, an order at each second of
+    `order_seconds` (the first with its proof), the listing polls, and the candle requests after the close. Returns
+    the lowest level each bucket reached and every request a bucket would have refused (each one a 429: the pilot
+    halts). Requests of one second are made one after another within it."""
+    buckets = {"read": Bucket(limits.read_per_s, limits.read_bucket, -arm_lead_s), "write": Bucket(limits.write_per_s, limits.write_bucket, -arm_lead_s),
+               "balance": Bucket(limits.balance_per_s, limits.balance_bucket, -arm_lead_s)}
+    low = {k: b.level for k, b in buckets.items()}
+    refused: list = []
+    sent = {"read": 0, "write": 0, "balance": 0}
+
+    def ask(seq, t, what):
+        for key, method, route in seq:
+            name, cost = bucket_of(method, PREFIX + route.replace("{t}", "X"))
+            if route.endswith("/candlesticks"):
+                name, cost = "read", float(CANDLES_COST)
+            b = buckets[name]
+            if not b.take(cost, t):
+                refused.append(dict(t_s=t, what=what, key=key, route=route, bucket=name))
+            low[name] = min(low[name], b.level)
+            sent[name] += 1
+            t += 0.001
+        return t
+
+    events = [(-arm_lead_s, "arm", ARM), (0.0, "engine", ENGINE_START)]
+    events += [(float(s), "listing", [("data", "GET", "/markets")]) for s in range(0, life_s, LISTING_EVERY_S)]
+    events += [(float(s), "ladder listing", [("data", "GET", "/markets")] * ladder_pages) for s in range(0, life_s, LADDER_LISTING_EVERY_S)]
+    first = True
+    for s in sorted(set(order_seconds)):
+        if 0 <= s < life_s:
+            seq = BEFORE_EVERY_ORDER + (FIRST_ORDER_PROOF if first else []) + ORDER + AFTER_EVERY_ORDER
+            events.append((float(s) + 0.05, "order", seq))
+            first = False
+    events += [(float(t), "candles", [("data", "GET", "/markets/candlesticks")]) for t in candles_at_s]
+    events.append((float(life_s) + 1, "end", AT_THE_END))
+    for t, what, seq in sorted(events, key=lambda e: e[0]):
+        ask(seq, t, what)
+    return dict(lowest=low, refused=refused, requests=sent, limits=limits)
+
+
+# ------------------------------------------------------------------------------------------- the time to the handoff
+@dataclass(frozen=True)
+class Assumptions:
+    """Inputs of one timing row, in milliseconds. Every one is an ASSUMPTION until measured on the server; the
+    round trip (`rtt_ms`) is what the Stage A record's `latency_ms` measures (a whole request, about 3 round trips)."""
+    rtt_ms: float
+    server_ms: float = 5.0             # the exchange's own time to answer a read
+    decision_ms: float = 30.0          # the second's start to its decision: the pump's 10 ms grace, routing, the rule
+    commits_ms: float = 4.0            # the reservation and the SENT marker: two SQLite commits with fsync
+    sign_ms: float = 2.0               # one signature
+    rtts_per_new_connection: int = 2   # TCP and TLS 1.3, before a request's own round trip
+
+
+def handoff_ms(a: Assumptions, *, first: bool, keep_alive: bool = False) -> float:
+    """When an order reaches its last check, from its scheduled second: the decision, the reads (each a new HTTPS
+    connection today: TCP, TLS and the request), the commits, the signature and the order's own connection."""
+    reads = len(BEFORE_EVERY_ORDER) + (len(FIRST_ORDER_PROOF) if first else 0)
+    per_read = (1 if keep_alive else 1 + a.rtts_per_new_connection) * a.rtt_ms + a.server_ms
+    connect = 0 if keep_alive else a.rtts_per_new_connection * a.rtt_ms
+    return a.decision_ms + reads * per_read + a.commits_ms + a.sign_ms + connect
+
+
+def table(rtts=(2, 5, 10, 15, 25), ceiling_ms: int = 300) -> list[dict]:
+    rows = []
+    for rtt in rtts:
+        a = Assumptions(rtt_ms=rtt)
+        later, first = handoff_ms(a, first=False), handoff_ms(a, first=True)
+        rows.append(dict(rtt_ms=rtt, later_order_ms=round(later), first_order_ms=round(first),
+                         later_within=later <= ceiling_ms, first_within=first <= ceiling_ms,
+                         later_with_keep_alive_ms=round(handoff_ms(a, first=False, keep_alive=True)),
+                         first_with_keep_alive_ms=round(handoff_ms(a, first=True, keep_alive=True))))
+    return rows
+
+
+def largest_rtt_within(ceiling_ms: int = 300, *, first: bool, keep_alive: bool = False) -> float:
+    """The largest round trip (whole ms) at which an order still reaches its handoff within the ceiling."""
+    rtt = 0
+    while handoff_ms(Assumptions(rtt_ms=rtt + 1), first=first, keep_alive=keep_alive) <= ceiling_ms:
+        rtt += 1
+    return rtt

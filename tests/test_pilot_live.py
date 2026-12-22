@@ -754,16 +754,96 @@ def test_a_reconnection_is_signed_by_the_data_key_alone_and_adds_no_remote_check
     assert out["orders_sent"] == 1 and out["blocked_signals"] == 1 and out["unresolved"] == [] and out["pilot_stopped"] == "fault"
     assert not out["ended"].startswith("key binding")                            # a feed fault, not a key failure
     # Not reconciled for one reason only: the halt, which the owner reads. The one order and its fill are accounted for.
-    assert not out["reconciled"] and [x.strip() for x in out["reconciliation"].splitlines() if "PROBLEM" in x] == [
-        "PROBLEM: HALTED: feed_unhealthy: kalshi: no connection (made up)"]
+    # Which of the two ways of seeing the break comes first is the threads' race: the reader notes the break on the
+    # latch the moment it sees it (`live.BreakLatch`), the hub's health says it at the next second. Either halts.
+    problems = [x.strip() for x in out["reconciliation"].splitlines() if "PROBLEM" in x]
+    assert not out["reconciled"] and len(problems) == 1 and problems[0] in (
+        "PROBLEM: HALTED: feed_unhealthy: kalshi: no connection (made up)",
+        "PROBLEM: HALTED: feed_unhealthy: kalshi connection ended inside the market's life (closed: OSError: connection reset (made up by "
+        "the test)); a mended connection does not mend the market")
     led = w.ledger()
-    assert (led.halted() or "").startswith("feed_unhealthy: kalshi: no connection") and led.armed() == []
+    assert (led.halted() or "").startswith(("feed_unhealthy: kalshi: no connection", "feed_unhealthy: kalshi connection ended inside")) and led.armed() == []
     assert [b["reason"] for b in led.blocked()] == ["pilot_stopped:fault"] and len(led.intents()) == 1   # the later signal: recorded, not sent
     kinds = [r["kind"] for r in led.db.execute("SELECT kind FROM journal ORDER BY id")]
     assert kinds.count("key_binding_proven") == 2 and "key_binding_refused" not in kinds     # the arm and the first order; never refused
     led.close()
     with pytest.raises(pilot.PilotBlocked, match="already been used"):              # mended feeds re-arm nothing; nor does a restart
         w.start(p, lambda a: True)
+
+
+def test_a_disconnect_mended_between_two_ticks_is_latched_and_no_later_healthy_tick_erases_it(tmp_path, gates_open, monkeypatch):
+    """After the market's first order its 15-minute connection breaks and is mended within a tenth of a second, the
+    hub's health good throughout: no second ever looked unhealthy. The reader noted the break on the latch when it saw
+    it; the market's next second stops the pilot for good, and every later, healthy second leaves it stopped."""
+    from kalshi_trading.strategy_a import pump
+    monkeypatch.setattr(pump.Reader, "BACKOFF", pump.Backoff(base_ms=100, cap_ms=100))
+    w = PilotWorld(tmp_path)
+    w.core = ts.Approved({1: ("yes", "0.55", "0.60"), 6: ("yes", "0.55", "0.60")})
+    p = w.preview()
+    seen = {"broke": False, "after": 0}
+
+    def until(a):
+        socks = _quarter_hour_sockets(w)
+        if not seen["broke"] and w.ex.create_calls == 1 and socks:
+            seen["broke"] = True
+            _break(socks[-1])
+        e = a.run.live.get(BTC)
+        run = None if e is None else e["run"]
+        if run is not None and run.break_seen is not None:
+            seen["break"] = dict(run.break_seen)
+            seen["after"] += 1                                                    # seconds looked at since; each one healthy
+        decided = 0 if run is None else sum(1 for d, _ in run.loop.record if d.skip is None)
+        return decided >= 2 and len(_quarter_hour_sockets(w)) >= 2 and seen["after"] >= 20
+    out = w.start(p, until, timeout_s=30)
+    assert seen["break"]["source"] == "kalshi" and seen["break"]["kind"] == "closed" and "connection reset" in seen["break"]["why"]
+    assert len(_quarter_hour_sockets(w)) == 2                                    # mended: a new connection
+    assert out["orders_sent"] == 1 and w.ex.create_calls == 1 and out["pilot_stopped"] == "fault"
+    led = w.ledger()
+    assert (led.halted() or "").startswith("feed_unhealthy: kalshi connection ended inside the market's life (closed: OSError")
+    assert [b["reason"] for b in led.blocked()] == ["pilot_stopped:fault"]       # the later signal, on a healthy feed: recorded, not sent
+    led.close()
+
+
+@pytest.mark.parametrize("what", ["stop", "feed"])
+def test_stop_or_a_feed_failure_during_an_orders_checks_refuses_it_at_its_handoff(tmp_path, gates_open, what):
+    """The STOP switch is set (or a feed fails) while the market's first order is being checked, after the engine's
+    own STOP check and before the order is written: the order's last check refuses it. Nothing is written, the intent
+    is UNSENT with nothing charged, the signal is recorded. STOP is no fault (the watchdog then stops the pilot); a
+    feed failure halts at once."""
+    w = PilotWorld(tmp_path)
+    w.core = ts.Approved({1: ("yes", "0.55", "0.60")})
+    p = w.preview()
+    from kalshi_trading.engine import Health
+
+    def ready(a):                                                                 # after the arm: the next position read is the order's
+        real = w.ex.get_position
+
+        def get_position(ticker):
+            w.ex.get_position = real
+            if what == "stop":
+                open(os.path.join(w.state, "STOP"), "w").close()
+            else:
+                a.run.hub.status = lambda now_ms: Health(False, "coinbase: silent for 16000 ms (made up)")
+            return real(ticker)
+        w.ex.get_position = get_position
+    mark = len(w.calls)
+    out = w.start(p, (lambda a: False) if what == "stop" else (lambda a: w.ex.create_calls > 0 or a.run.counts["seconds"] >= 8),
+                  ready=ready, timeout_s=20)
+    assert w.ex.create_calls == 0 and out["orders_sent"] == 0
+    assert w.by("execution", since=mark) == ["get_balance", "bind_permit", "open_write_gate", "get_balance", "create_order_not_sent"]
+    led = w.ledger()
+    [i] = led.intents()
+    assert i["status"] == L.UNSENT and D(i["charged"]) == 0 and led.unresolved() == []
+    assert [b["reason"] for b in led.blocked()][:1] == [f"handoff_{what}"]
+    kinds = [r["kind"] for r in led.db.execute("SELECT kind FROM journal ORDER BY id")]
+    assert "handoff" in kinds
+    if what == "stop":
+        assert out["pilot_stopped"] == "stop_switch" and led.halted() is None
+        os.remove(os.path.join(w.state, "STOP"))
+    else:
+        assert out["pilot_stopped"] == "fault" and (led.halted() or "").startswith("handoff_feed: ")
+    assert out["handoff"]["refused"] == 1 and out["handoff"][f"refused_{what}"] == 1 and out["handoff"]["handed_over"] == 0
+    led.close()
 
 
 @pytest.mark.parametrize("venue,status", [("kalshi", 401), ("kalshi", 403), ("coinbase", 401)])

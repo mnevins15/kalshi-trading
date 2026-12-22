@@ -37,6 +37,12 @@ REQUIRED_MARGIN = Decimal("0.02")
 KIND = "pilot"
 SERIES = "KXBTC15M"
 ARM_WITHIN_MS = 300_000
+MARKET_LIFE_MS = 900_000      # a KXBTC15M market opens 15 minutes before its close
+# The arm must begin at least this long before the market opens (PROVISIONAL, 22 December 2026). The arm's own proof
+# asks the balance; the market's first order asks it again, and Kalshi allows one balance request a second, taken as
+# shared by both keys (`pilot_keys.BALANCE_SPACING_MS`); the arm's nine requests and the sources' openings follow.
+# Refused before any request; a later arm is never armed (the market would open with its first signals blocked).
+ARM_LEAD_MIN_MS = 2_000
 
 
 class PilotBlocked(Exception):

@@ -1,0 +1,196 @@
+"""The pilot's requests against Kalshi's Basic-tier limits (`modes/request_budget.py`): the documented numbers and
+what is assumed, the requests the real pilot makes from its preview to its end, one market on a fake Basic account
+whose buckets both keys share, a rapid arm followed by the market's first order, a too-late arm, and the timing model
+of an order's way to its last check. Everything is made up; nothing leaves the process."""
+import os
+from decimal import Decimal as D
+
+import pytest
+
+import test_pilot_keys as tk
+from test_pilot_live import PilotWorld, gates_open  # noqa: F401 - the fixture
+from kalshi_trading import kalshi_client as kc
+from kalshi_trading import ledger as L
+from kalshi_trading.modes import pilot, pilot_keys, pilot_live
+from kalshi_trading.modes import request_budget as rb
+from kalshi_trading.strategy import Decision
+
+
+def test_the_documented_basic_limits_and_what_is_assumed():
+    assert rb.SOURCE == "https://docs.kalshi.com/getting_started/rate_limits"
+    b = rb.BASIC
+    assert (b.read_per_s, b.read_bucket, b.write_per_s, b.write_bucket, b.balance_per_s, b.balance_bucket) == (200, 600, 100, 100, 1, 1)
+    assert rb.DEFAULT_COST == 10                                                   # documented for most requests
+    assert rb.CANDLES_COST == 50 and rb.SHARED_ACROSS_KEYS is True                 # ASSUMED, both
+    assert pilot_keys.BALANCE_SPACING_MS == 1000 and rb.BALANCE_SHARED_ACROSS_KEYS
+    assert rb.bucket_of("GET", "/trade-api/v2/portfolio/balance?subaccount=0") == ("balance", 1.0)
+    assert rb.bucket_of("POST", "/trade-api/v2/portfolio/events/orders") == ("write", 10.0)
+    assert rb.bucket_of("GET", "/trade-api/v2/markets/candlesticks?tickers=A") == ("read", 50.0)
+    assert rb.bucket_of("GET", "/trade-api/v2/api_keys") == ("read", 10.0)
+
+
+def test_a_bucket_refills_continuously_and_the_balance_has_no_burst():
+    read = rb.Bucket(200, 600, 0.0)
+    assert all(read.take(10, 0.0) for _ in range(60)) and not read.take(10, 0.0)    # three seconds of budget at once, then empty
+    assert read.take(10, 0.05) and not read.take(10, 0.05)                          # 200 a second: 10 tokens every 50 ms
+    bal = rb.Bucket(1, 1, 0.0)
+    assert bal.take(1, 0.0) and not bal.take(1, 0.5) and bal.take(1, 1.0) and not bal.take(1, 1.999)
+
+
+def _http(calls):
+    """The fake pair's calls as the real client's requests: the market's terms are three requests, the rest one each;
+    signing a WebSocket opening, binding the permit and opening the write gate are none."""
+    out = []
+    for role, name in calls:
+        if name == "get_market":
+            out += [(role, "GET", r) for _k, _m, r in rb.TERMS]
+        elif name in ("ws_headers", "bind_permit", "open_write_gate", "markets_text"):
+            continue
+        else:
+            out.append((role, name))
+    return out
+
+
+def test_the_pilots_requests_from_its_preview_to_its_end_are_the_listed_ones(tmp_path, gates_open):
+    w = PilotWorld(tmp_path)
+    p = w.preview()
+    preview = _http(w.calls)
+    mark = len(w.calls)
+    out = w.start(p, lambda a: a.run.counts["seconds"] >= 9)
+    run = _http(w.calls[mark:])
+    named = {("data", "list_api_keys"): ("data", "GET", "/api_keys"), ("execution", "get_balance"): ("execution", "GET", "/portfolio/balance"),
+             ("data", "account_identity"): ("data", "GET", "/portfolio/orders"), ("data", "get_position"): ("data", "GET", "/portfolio/positions"),
+             ("data", "resting_orders"): ("data", "GET", "/portfolio/orders"), ("execution", "create_order"): ("execution", "POST", "/portfolio/events/orders"),
+             ("data", "get_order"): ("data", "GET", "/portfolio/orders/{id}"), ("data", "get_fills"): ("data", "GET", "/portfolio/fills")}
+    as_routes = lambda seq: [x if len(x) == 3 else named[x] for x in seq]   # noqa: E731
+    assert as_routes(preview) == rb.PREVIEW and len(rb.PREVIEW) == 12
+    first = rb.BEFORE_EVERY_ORDER + rb.FIRST_ORDER_PROOF + rb.ORDER + rb.AFTER_EVERY_ORDER
+    later = rb.BEFORE_EVERY_ORDER + rb.ORDER + rb.AFTER_EVERY_ORDER
+    assert out["orders_sent"] == 2
+    assert as_routes(run) == rb.ARM + rb.ENGINE_START + first + later + rb.AT_THE_END[1:]   # the market had not ended: no settlement read
+    assert (len(rb.ARM), len(rb.BEFORE_EVERY_ORDER), len(rb.FIRST_ORDER_PROOF), len(rb.AFTER_EVERY_ORDER)) == (9, 6, 2, 2)
+    # The two listings asked once each at the start (every 15 s and 60 s after): the market data, signed by the data key.
+    assert [c for c in w.calls[mark:] if c[1] == "markets_text"] == [("data", "markets_text")] * 2
+
+
+def test_one_market_fits_the_basic_buckets_even_with_an_order_every_second():
+    """900 orders, one a second, with every poll and the candles: the Read bucket never empties (80 tokens a second
+    for the orders against 200 refilled), nor does Write; the balance is asked twice (the arm, the first order),
+    two seconds apart. The token budget is not the bottleneck; the time is (below)."""
+    r = rb.simulate_market(range(900))
+    assert r["refused"] == [] and r["requests"]["balance"] == 2 and r["requests"]["write"] == 900
+    assert r["lowest"]["read"] > 400 and r["lowest"]["write"] >= 89
+    # On limits a tenth of Basic's, the same market would be refused: each refusal a 429, which halts the pilot.
+    tight = rb.simulate_market(range(900), limits=rb.Limits(read_per_s=20, read_bucket=60, write_per_s=10, write_bucket=10))
+    assert tight["refused"] and tight["refused"][0]["bucket"] == "read"
+    # An arm less than a second before the first order: its balance request would be refused (one a second, no burst).
+    rapid = rb.simulate_market([0], arm_lead_s=0.5)
+    assert [x["route"] for x in rapid["refused"]] == ["/portfolio/balance"]
+
+
+def _fake_basic_world(tmp_path, latency_ms=0.0):
+    """The strict stand-in behind a fake Basic account, both keys' clients on it (the account's buckets, shared)."""
+    w = tk.ready(tmp_path)
+    w.basic = rb.FakeBasicAccount(w.k, w.clock, latency_ms=latency_ms)
+
+    def client(data=tk.DATA, ex=tk.EXEC, subaccount=0):
+        clock = lambda: w.clock.t / 1000  # noqa: E731
+        d = kc.KalshiClient("prod", f"prod-key-{tk.keyscope.fingerprint(data)}-sub{subaccount}", data, w.signers[data], transport=w.basic,
+                            clock=clock, subaccount=subaccount)
+        e = kc.KalshiClient("prod", f"prod-key-{tk.keyscope.fingerprint(ex)}-sub{subaccount}", ex, w.signers[ex], transport=w.basic,
+                            clock=clock, subaccount=subaccount, key_role="execution", data_key_id=data)
+        return kc.TwoKeyClient(d, e)
+    w.api = client()
+    return w
+
+
+def _decide(w, at_ms):
+    w.clock.t = at_ms
+    return w.session.on_decision(Decision(at_ms - at_ms % 1000, tk.BTC, {}, None, side="yes", count=D("1"), limit=D("0.55"), fair_value=D("0.70")))
+
+
+def test_a_rapid_arm_then_the_first_order_never_breaks_the_balance_limit_and_never_skips_the_proof(tmp_path):
+    """The arm's proof asks the balance; a signal 400 ms later would need it again. Asked within the second, Kalshi
+    would answer 429 (the fake account does), which halts the pilot. The guard does not ask: that signal is blocked
+    and recorded (`not_yet`), nothing is reserved, sent or halted; the next second's signal makes the proof in full
+    and its order goes. No proof is skipped."""
+    w = _fake_basic_world(tmp_path)
+    w.clock.t += 5_000                                                             # Stage A's balance reads are seconds old
+    w.arm()
+    armed_at = w.clock.t
+    n = len(w.basic.log)
+    early = _decide(w, armed_at + 400)
+    assert early.status == "BLOCKED" and early.reason.startswith("not_yet: ") and w.led.halted() is None and w.led.intents() == []
+    assert [x["route"] for x in w.basic.log[n:]] == [f"/markets/{tk.BTC}", f"/events/{tk.EVENT}", "/series/KXBTC15M", "/portfolio/positions",
+                                                     "/portfolio/orders", "/portfolio/orders"]   # the six reads; no proof was asked
+    assert w.guard.not_yet == 1 and w.guard.proofs == 0 and all(x["ok"] for x in w.basic.log)
+    then = _decide(w, armed_at + 1_400)
+    assert then.status == L.FILLED and w.guard.proofs == 1 and all(x["ok"] for x in w.basic.log)
+    assert [(b["reason"], "balance" in b["detail"]) for b in w.led.blocked()] == [("not_yet", True)]
+    assert w.by_exec()[-2:] == [("GET", "/portfolio/balance"), ("POST", "/portfolio/events/orders")]
+
+
+def test_without_the_spacing_the_account_would_answer_429_and_the_pilot_halts_on_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(pilot_keys, "BALANCE_SPACING_MS", 0)                      # what the guard prevents, shown
+    w = _fake_basic_world(tmp_path)
+    w.clock.t += 5_000
+    w.arm()
+    out = _decide(w, w.clock.t + 400)
+    refused = [x for x in w.basic.log if not x["ok"]]
+    assert [x["route"] for x in refused] == ["/portfolio/balance"] and out.status == "BLOCKED"
+    assert w.led.halted() and w.led.intents() == [] and w.k.log[-1][1] != "POST"   # halted on the 429; nothing reserved or sent
+    assert _decide(w, w.clock.t + 2_000).status == "BLOCKED" and not any(m == "POST" for _k, m, *_ in w.k.log)
+
+
+def test_a_too_late_arm_is_refused_before_any_request(tmp_path, gates_open, monkeypatch):
+    w = PilotWorld(tmp_path)
+    p = w.preview()
+    mark, connected = len(w.calls), w.connected
+    monkeypatch.setattr(pilot, "ARM_LEAD_MIN_MS", 60_000)                         # the market opens in about five seconds
+    with pytest.raises(pilot.PilotBlocked, match="too late to arm"):
+        w.start(p, lambda a: True)
+    assert w.calls[mark:] == [] and w.connected == connected and w.sockets == []   # nothing asked, nothing connected
+    led = w.ledger()
+    assert led.get_meta("pilot_armed") is None and led.db.execute("SELECT consumed_ts, revoked_ts FROM authorizations").fetchone()[0] is None
+    led.close()
+    # The boundary: exactly the lead is enough; a millisecond less is not.
+    stored = {"end_ts": 10_000_000}
+    pilot_live._refuse_late_arm(stored, 10_000_000 - pilot.MARKET_LIFE_MS - 60_000)
+    with pytest.raises(pilot.PilotBlocked, match="too late to arm"):
+        pilot_live._refuse_late_arm(stored, 10_000_000 - pilot.MARKET_LIFE_MS - 60_000 + 1)
+
+
+def test_an_arm_that_became_too_late_while_the_process_started_asks_nothing_and_spends_its_authorization(tmp_path, gates_open, monkeypatch):
+    w = PilotWorld(tmp_path)
+    p = w.preview()
+    mark = len(w.calls)
+    seen = {"n": 0}
+    real = pilot_live._refuse_late_arm
+
+    def late_at_the_arm(stored, now_ms):                                          # in time at the start, too late at the arm
+        seen["n"] += 1
+        if seen["n"] == 2:
+            raise pilot.PilotBlocked("too late to arm: made up by the test")
+        return real(stored, now_ms)
+    monkeypatch.setattr(pilot_live, "_refuse_late_arm", late_at_the_arm)
+    with pytest.raises(pilot.PilotBlocked, match="too late to arm"):
+        w.start(p, lambda a: True)
+    assert w.by("execution", since=mark) == [] and w.ex.create_calls == 0          # the execution key asked nothing; no proof, no order
+    led = w.ledger()
+    assert led.get_meta("pilot_armed") is None and led.db.execute("SELECT revoked_ts FROM authorizations").fetchone()[0] is not None
+    led.close()
+
+
+def test_the_timing_table_and_the_first_bottleneck():
+    """The model of an order's way to its handoff, with every input an assumption until measured on the server. The
+    six reads before every order (eight before the first), each on its own new HTTPS connection, in one thread, are
+    most of it: they bound the round trip at which the 300 ms ceiling can be met."""
+    rows = {r["rtt_ms"]: r for r in rb.table()}
+    assert (rows[10]["later_order_ms"], rows[10]["first_order_ms"]) == (266, 336)    # 30 + 6 x (3 x 10 + 5) + 4 + 2 + 2 x 10; first: 8 reads
+    assert rows[10]["later_within"] and not rows[10]["first_within"]
+    assert (rows[2]["later_order_ms"], rows[2]["first_order_ms"], rows[25]["later_order_ms"]) == (106, 128, 566)
+    assert rb.largest_rtt_within(first=False) == 11 and rb.largest_rtt_within(first=True) == 8
+    assert rb.largest_rtt_within(first=False, keep_alive=True) == 39 and rb.largest_rtt_within(first=True, keep_alive=True) == 28
+    a = rb.Assumptions(rtt_ms=10)
+    reads = 6 * (3 * a.rtt_ms + a.server_ms)
+    assert reads / rb.handoff_ms(a, first=False) > 0.75                           # the reads are three quarters of the time

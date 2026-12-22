@@ -95,7 +95,7 @@ def same_orders(frozen: dict, paper: dict) -> dict:
 class MarketRun:
     def __init__(self, *, strategy, market: dict, paper: PilotSession, clock, actual: PilotSession | None = None, hub=None,
                  control_ledger=None, parity_verified: bool = False, shadow_permit=None, frozen_sim=frozen_simulation,
-                 max_decision_lag_ms: int = 300, extra_safeguard=None):
+                 max_decision_lag_ms: int = 300, extra_safeguard=None, handoff=None):
         self.strategy, self.market, self.ticker = strategy, market, market["ticker"]
         self.paper, self.actual, self.clock = paper, actual, clock
         if guards.is_crypto_ticker(self.ticker) and actual is None:
@@ -117,6 +117,9 @@ class MarketRun:
         # `decision -> (kind, why) or None`: a safeguard that needs more than the decision itself (the hourly ladder's
         # coverage, kept by the series run). Like every safeguard it can only block, and what it blocks is recorded.
         self.extra_safeguard = extra_safeguard
+        # The actual session's last check at the transport (`modes/handoff.py`), told when each second was decided.
+        self.handoff = handoff
+        self.break_seen: dict | None = None       # the first connection break inside the market's life (`live.BreakLatch`)
         # LiveLoop keeps its own gates: a BTC ticker needs the release acknowledgment, the real strategy and verified parity.
         self.loop = LiveLoop(strategy=strategy, sync=self.hub, ticker=self.ticker, sink=self._sink, control_ledger=control_ledger,
                              parity_verified=parity_verified)
@@ -138,6 +141,7 @@ class MarketRun:
             if self.market["open_ts"] <= g["recv_ms"] < self.market["close_ts"]:
                 self._feed_fault(g["recv_ms"], self.hub.gap_text(g))
         self._gaps_seen = len(self.hub.gaps)
+        self._breaks()
         d = self.loop.tick(now_ms)
         if d is not None and self.market["open_ts"] <= now_ms < self.market["close_ts"]:
             health = self.loop.record[-1][1]
@@ -145,6 +149,19 @@ class MarketRun:
                 self.unhealthy_seconds += 1
                 self._feed_fault(now_ms, health.reason)
         return d
+
+    def _breaks(self) -> None:
+        """A market-data connection that ended inside the market's life, however soon it was mended, is a fault: the
+        reader noted it on the hub's latch at that moment, and later healthy seconds do not erase it. Once seen, it
+        stays seen for this market (the market's report and the shadow gate read it)."""
+        latch = getattr(self.hub, "latch", None)
+        if latch is None or self.break_seen is not None:
+            return
+        b = latch.first_within(self.market["open_ts"], self.market["close_ts"])
+        if b is not None:
+            self.break_seen = b
+            self._feed_fault(b["ts_ms"], f"{b['source']} connection ended inside the market's life ({b['kind']}: {b['why']}); "
+                                         "a mended connection does not mend the market")
 
     def _feed_fault(self, now_ms: int, reason: str) -> None:
         stopped = []
@@ -191,6 +208,8 @@ class MarketRun:
                 s.ledger.block(run_id=s.engine.run_id, ticker=d.ticker, side=d.side, decision_ts=d.ts, reason="safeguard", detail=blocked["why"])
             return
         self.queue.append((d, health))
+        if self.handoff is not None:               # the decision's own lateness, for the order's last check and its record
+            self.handoff.note_decided(d.ts, now)
         if self.actual is not None:                # feed health goes to the engine, which blocks, halts and records
             self._show_book(self.actual, now * NS_PER_MS, "actual")
             self._after("actual", self.actual, self.actual.on_decision(d, health))
@@ -248,6 +267,8 @@ class MarketRun:
                     seconds_decided=len(self.loop.record), orders_decided_by_the_rule=sum(1 for d, _ in self.loop.record if d.skip is None),
                     skips_by_reason=skips, safeguard_blocks=list(self.safeguard_blocks), feed_faults=list(self.feed_faults),
                     unhealthy_seconds_in_market=self.unhealthy_seconds, numbering_breaks=list(self.hub.gaps),
+                    connection_break_in_market=self.break_seen,
+                    handoff=self.handoff.summary() if self.handoff is not None else None,
                     frozen_ledger=frozen_note or f"{len(frozen)} orders through the frozen one-second code",
                     paper_vs_frozen_on_the_same_orders=same_orders(frozen, paper) if frozen is not None else None,
                     paper_stopped=self.paper.stopped, actual_stopped=self.actual.stopped if self.actual is not None else None,

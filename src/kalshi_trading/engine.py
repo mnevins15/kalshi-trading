@@ -21,7 +21,7 @@ from decimal import Decimal
 
 from . import guards
 from . import ledger as L
-from .exchange import AmbiguousSubmit, OrderRequest, RateLimited, Rejected
+from .exchange import AmbiguousSubmit, NotSent, OrderRequest, RateLimited, Rejected
 from .fees import FeeBook, FeeScheduleMissing
 from .money import ZERO, MoneyError, dec, to_wire
 
@@ -45,6 +45,12 @@ class StorageLost(Exception):
 
 class PermitError(Exception):
     pass
+
+
+class NotYet(Exception):
+    """Raised by a pre-send check that cannot be made at this moment without breaking an exchange limit (the pilot's
+    first-order proof inside the balance limit's one second): the order is blocked and recorded, the ledger is not
+    halted, and a later signal makes the check in full. Nothing is ever skipped."""
 
 
 @dataclass(frozen=True)
@@ -102,7 +108,7 @@ class Outcome:
 class Engine:
     def __init__(self, *, ledger: L.Ledger, api, mode: str, account: str, fees: FeeBook, scopes: dict,
                  permit: WritePermit, stop_file: str, run_id: str, model_pin: str,
-                 reconcile_attempts: int = 3, sleep=None, expected_user_id: str | None = None, pre_send=None):
+                 reconcile_attempts: int = 3, sleep=None, expected_user_id: str | None = None, pre_send=None, handoff=None):
         if not ledger.is_writer:
             raise L.SingleWriterError("engine requires the single-writer ledger handle")
         if mode not in MODE_ENVS or api.env not in MODE_ENVS[mode]:
@@ -122,6 +128,10 @@ class Engine:
         # The last check before money is reserved for an order (the pilot's key binding, `modes/pilot_keys.Guard`).
         # Whatever it raises blocks that order and halts the ledger; nothing is reserved, journalled as sent or sent.
         self.pre_send = pre_send
+        # The LAST check of an order (the BTC pilot's, `modes/handoff.py`): run by the transport once the connection is
+        # open and before one byte is written, after every read, the reservation, the durable SENT marker and the
+        # signature. A refusal is proven unsent: the intent becomes UNSENT and its reservation is released.
+        self.handoff = handoff
         self._guard(self._init_ledger)
 
     def _init_ledger(self):
@@ -208,6 +218,8 @@ class Engine:
         if self.pre_send is not None:
             try:
                 self.pre_send(sig)
+            except NotYet as e:                    # cannot be checked at this moment: blocked and recorded, not a fault
+                return self._block(sig, "not_yet", str(e)[:400])
             except Exception as e:  # noqa: BLE001 - what the check cannot prove blocks the order, before any reservation
                 return self._block(sig, "key_binding", f"{type(e).__name__}: {e}"[:400], halt=True)
 
@@ -229,22 +241,45 @@ class Engine:
         self.ledger.update_intent(intent_id, status=L.SENT, send_ts=self.ledger.now())
         req = OrderRequest(sig.ticker, wire.book_side, wire.yes_price, count, intent["client_order_id"])
         try:
-            ack = self.api.create_order(req)
+            if self.handoff is None:
+                ack = self.api.create_order(req)
+            else:
+                ack = self.api.create_order(req, handoff=lambda: self.handoff(sig, intent_id))
+        except NotSent as e:
+            # Proven: not one byte of this order left the process. In one transaction: UNSENT with nothing charged (the
+            # reservation released), the signal recorded as blocked with the check's own reason, and a fault (a feed
+            # break, a voided binding, a closed market) halting the ledger. A late order is never held to be sent later.
+            kind = getattr(e.refusal, "kind", None) or "transport"
+            self.ledger.mark_unsent(intent_id, detail=f"not sent: {e}"[:400],
+                                    block=dict(run_id=self.run_id, ticker=sig.ticker, side=sig.side, decision_ts=sig.decision_ts,
+                                               reason=f"handoff_{kind}", detail=str(e)[:400]),
+                                    halt=f"handoff_{kind}: {e}"[:400] if e.halt else None)
+            self._handed(intent_id, "unsent")
+            return Outcome(L.UNSENT, intent_id, f"handoff_{kind}: {e}")
         except RateLimited as e:
+            self._written()
             self._terminal(intent_id, L.REJECTED, detail=str(e))
             self.ledger.halt("rate_limited")
+            self._handed(intent_id, "rate_limited")
             return Outcome(L.REJECTED, intent_id, str(e))
         except Rejected as e:
+            self._written()
             self._terminal(intent_id, L.REJECTED, detail=str(e))
+            self._handed(intent_id, "rejected")
             return Outcome(L.REJECTED, intent_id, str(e))
         except sqlite3.Error:
+            self._written()
             raise
         except Exception as e:  # noqa: BLE001 - everything else is ambiguous
+            self._written()
             self.ledger.update_intent(intent_id, status=L.UNKNOWN, detail=f"ambiguous: {type(e).__name__}: {e}")
             self.ledger.halt(f"ambiguous submit for intent {intent_id}; reconcile read-only, never resend")
+            self._handed(intent_id, "ambiguous")
             return Outcome(L.UNKNOWN, intent_id, str(e))
+        self._written()
         self.ledger.update_intent(intent_id, status=L.ACKED, ack_ts=self.ledger.now(), order_id=ack.order_id,
                                   exchange_ts=ack.exchange_ts)
+        self._handed(intent_id, "acknowledged")
         for i in range(self.reconcile_attempts):
             if self._reconcile_intent(intent_id):
                 break
@@ -252,6 +287,20 @@ class Engine:
         else:
             self.ledger.halt(f"intent {intent_id} acknowledged but not reconciled")
         return Outcome(self.ledger.intent(intent_id)["status"], intent_id)
+
+    def _written(self) -> None:
+        """The order may have left this process (whatever its answer): the pre-send check is told, once per order
+        (`pilot_keys.Guard.written`: the market's first order is the first one that may have left)."""
+        told = getattr(self.pre_send, "written", None)
+        if told is not None:
+            told()
+
+    def _handed(self, intent_id, what: str) -> None:
+        """The order's timing at its last check, journalled once its answer is in (never in the way of the write)."""
+        took = getattr(self.handoff, "taken", None)
+        rec = took(intent_id) if took is not None else None
+        if rec is not None:
+            self.ledger.journal("handoff", dict(rec, intent_id=intent_id, outcome=what))
 
     def _terminal(self, intent_id, status, *, filled=ZERO, cost=ZERO, fee=ZERO, detail=""):
         row = self.ledger.intent(intent_id)

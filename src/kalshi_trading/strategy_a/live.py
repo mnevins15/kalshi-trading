@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from collections import deque
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -273,6 +274,33 @@ class _Ack:
         return self._raw if key == "release_ack" else None
 
 
+class BreakLatch:
+    """Every end of a market-data connection, noted by the reader's own thread at the moment it saw it, before the
+    pump hears of it (`pump.Reader`): a close for any reason but the run's own end, a failed or refused opening, a
+    source that gave up. Never cleared. A market is judged on whether ANY break fell inside its life, however soon
+    the connection was mended: the pilot's market run stops its sessions at its next second, and an order's last check
+    (`modes/handoff.py`) refuses at once, whatever the ticks since have shown. Thread-safe; bounded (the most recent
+    are kept, which are the ones a market still open can be judged on)."""
+
+    KEEP = 20_000
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._breaks: deque = deque(maxlen=self.KEEP)
+        self.count = 0
+
+    def trip(self, source: str, stamp_ns: int, kind: str, why) -> None:
+        with self._lock:
+            self._breaks.append({"source": source, "ts_ms": stamp_ns // 1_000_000, "kind": kind, "why": str(why)[:200]})
+            self.count += 1
+
+    def first_within(self, lo_ms: int, hi_ms: int) -> dict | None:
+        """The first break noted from `lo_ms` (included) to `hi_ms` (excluded), or None."""
+        with self._lock:
+            hits = [b for b in self._breaks if lo_ms <= b["ts_ms"] < hi_ms]
+        return dict(min(hits, key=lambda b: b["ts_ms"])) if hits else None
+
+
 class RawHub:
     """Stands where `feeds.Synchronizer` stands for `LiveLoop`: `drain()` and `status(now_ms)`."""
 
@@ -303,6 +331,7 @@ class RawHub:
         self.accounted: set = set()                              # (connection, command id) of errors a subscriber has judged
         self.kalshi_conn: int | None = None                      # the connection of the latest Kalshi message
         self.checks: list = []                                   # further health tests, each `now_ms -> Health` (the connection runner's)
+        self.latch = BreakLatch()                                # every end of a market-data connection, noted at once by its reader
 
     def connected(self, stream: str) -> int:
         """A transport calls this for every new connection; the number travels with each message so that the frozen

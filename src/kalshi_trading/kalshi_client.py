@@ -43,8 +43,8 @@ from decimal import Decimal
 
 from . import CODE_ROOT, fivepm, guards, keyscope
 from .engine import PermitError, WritePermit
-from .exchange import (AmbiguousSubmit, ExchangeError, Fill, MarketInfo, OfflineError, OrderAck, OrderRequest, OrderState,
-                       RateLimited, Rejected)
+from .exchange import (AmbiguousSubmit, ExchangeError, Fill, MarketInfo, NotSent, OfflineError, OrderAck, OrderRequest, OrderState,
+                       RateLimited, Rejected, hand_over)
 from .money import ONE, ZERO, TickTable, dec, fmt_count, fmt_price
 
 # Recommended hosts per the docs (demo-api.kalshi.co / api.elections.kalshi.com are the older aliases).
@@ -176,17 +176,32 @@ class Credentials:
         return sign
 
 
-def https_transport(method: str, host: str, path: str, headers: dict, body: bytes | None, timeout: float = 5.0):
-    """One attempt, no redirects, no retries. Refuses to run when KT_OFFLINE=1 (CI, tests)."""
+def https_transport(method: str, host: str, path: str, headers: dict, body: bytes | None, timeout: float = 5.0, *, handoff=None):
+    """One attempt, no redirects, no retries. Refuses to run when KT_OFFLINE=1 (CI, tests).
+
+    `handoff` (the BTC pilot's orders only, `modes/handoff.py`): the order's LAST check. The connection is opened first
+    (TCP and TLS: not one byte of the request), then the check runs, then the request is written. A connection that
+    cannot be opened, or a check that refuses, raises `NotSent`: the order provably never left this machine. Anything
+    that fails once writing has begun stays ambiguous, as before."""
     if guards.offline():
         raise OfflineError("network disabled (KT_OFFLINE=1)")
     conn = http.client.HTTPSConnection(host, timeout=timeout)
     try:
+        if handoff is not None:
+            try:
+                conn.connect()
+            except (OSError, http.client.HTTPException) as e:
+                raise NotSent(f"the connection to the exchange could not be opened ({type(e).__name__}); nothing was written",
+                              halt=True) from e
+            hand_over(handoff)
         conn.request(method, path, body=body, headers=headers)
         resp = conn.getresponse()
         return resp.status, resp.read()
     finally:
         conn.close()
+
+
+https_transport.takes_handoff = True                 # a transport that can hold an order for its last check (`_call`)
 
 
 def order_body(req: OrderRequest, subaccount: int = 0) -> dict:
@@ -238,6 +253,7 @@ class KalshiClient:
         self._permit: WritePermit | None = None
         self.subaccount = int(subaccount)
         self.requests_made = 0
+        self.balance_read_at: float | None = None  # this client's clock when it last asked the balance (its own limit)
         self._write_gate: dict | None = None        # a passing Stage A record; None = writes refused
         # Called with (key role, method, path, HTTP status) after every answer. They only look: the pilot's key guard
         # notes a 401 or 403 here, and the next order is then refused before it is reserved (`modes/pilot_keys.py`).
@@ -274,7 +290,7 @@ class KalshiClient:
         self._permit = permit
 
     # ---- transport -------------------------------------------------------------
-    def _call(self, method: str, path: str, query: dict | None = None, body: dict | None = None):
+    def _call(self, method: str, path: str, query: dict | None = None, body: dict | None = None, *, handoff=None):
         if method not in ("GET", "POST") or not path.startswith(API_PREFIX + "/"):
             raise PermitError(f"request not allowed: {method} {path}")
         if method == "POST" and path != ORDERS_PATH:
@@ -293,8 +309,22 @@ class KalshiClient:
             raw = json.dumps(body, separators=(",", ":")).encode()
             headers["Content-Type"] = "application/json"
         full = path + ("?" + urllib.parse.urlencode({k: v for k, v in (query or {}).items() if v is not None}) if query else "")
-        self.requests_made += 1
-        status, data = self._transport(method, self.host, full, headers, raw)
+        if path == API_PREFIX + "/portfolio/balance":
+            self.balance_read_at = self._clock()         # its own limit, one request a second: counted when asked (`request_budget`)
+        if handoff is not None:
+            if not getattr(self._transport, "takes_handoff", False):
+                raise NotSent("this transport cannot hold the order for its last check; nothing was sent", halt=True)
+            try:
+                status, data = self._transport(method, self.host, full, headers, raw, handoff=handoff)
+            except NotSent:
+                raise                                    # nothing was written: no request was made
+            except BaseException:
+                self.requests_made += 1                  # written, or perhaps: it counts
+                raise
+            self.requests_made += 1
+        else:
+            self.requests_made += 1
+            status, data = self._transport(method, self.host, full, headers, raw)
         for look in self.observers:
             look(self.key_role, method, path, status)
         return status, data
@@ -386,7 +416,9 @@ class KalshiClient:
         return data.decode("utf-8")
 
     # ---- the single write ------------------------------------------------------
-    def create_order(self, req: OrderRequest) -> OrderAck:
+    def create_order(self, req: OrderRequest, handoff=None) -> OrderAck:
+        """`handoff`: the order's last check, run by the transport after it has connected and before it writes (see
+        `https_transport`). Without one (Stage B), the order is written as before."""
         if self.key_role != keyscope.EXECUTION:
             raise PermitError("this client holds the data key, which never writes")
         if self._permit is None:
@@ -397,8 +429,9 @@ class KalshiClient:
         body = order_body(req, self.subaccount)
         validate_order_body(body)
         try:
-            status, data = self._call("POST", ORDERS_PATH, body=body)
-        except PermitError:
+            status, data = (self._call("POST", ORDERS_PATH, body=body, handoff=handoff) if handoff is not None
+                            else self._call("POST", ORDERS_PATH, body=body))
+        except (PermitError, NotSent):
             raise
         except OfflineError as e:
             raise Rejected(str(e)) from e                  # nothing left this machine
@@ -575,8 +608,16 @@ class TwoKeyClient:
     def open_write_gate(self, stage_a: dict | None, now_ms: int | None = None):
         self.execution.open_write_gate(stage_a, now_ms)
 
-    def create_order(self, req: OrderRequest) -> OrderAck:
-        return self.execution.create_order(req)
+    def create_order(self, req: OrderRequest, handoff=None) -> OrderAck:
+        return self.execution.create_order(req, handoff=handoff) if handoff is not None else self.execution.create_order(req)
+
+    def since_balance_read_s(self) -> float | None:
+        """Seconds since either key last asked the balance, on the clients' clock, or None if neither has. Kalshi's
+        balance has its own limit, one request a second at the Basic tier with no burst, and whether it counts per key
+        or per account is not documented: the pilot treats it as the account's, shared by both keys
+        (`request_budget.BALANCE_SHARED_ACROSS_KEYS`)."""
+        seen = [t for t in (self.data.balance_read_at, self.execution.balance_read_at) if t is not None]
+        return None if not seen else self.execution._clock() - max(seen)
 
     def execution_read(self) -> Decimal:
         return self.execution.get_balance()

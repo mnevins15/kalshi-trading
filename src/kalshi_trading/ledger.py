@@ -241,6 +241,25 @@ class Ledger:
                 raise LedgerError(f"intent {intent_id} not found")
             self.journal("intent_update", {"intent_id": intent_id, **fields})
 
+    def mark_unsent(self, intent_id: str, *, detail: str, block: dict, halt: str | None = None) -> None:
+        """An order PROVEN not sent (its last check refused it at the transport, `modes/handoff.py`), in ONE transaction:
+        the intent becomes UNSENT with nothing charged (its reservation released), the signal is recorded as blocked,
+        and a fault halts the ledger. A crash leaves all of it or none of it (then the intent is still SENT, which the
+        recovery reconciles read-only, as any order that may have gone)."""
+        with self.tx() as db:
+            row = db.execute("SELECT status FROM intents WHERE intent_id=?", (intent_id,)).fetchone()
+            if row is None or row["status"] not in (RESERVED, SENT):
+                raise LedgerError(f"intent {intent_id} is not an order about to be written ({row['status'] if row else 'absent'})")
+            fields = dict(status=UNSENT, filled_count="0", actual_cost="0", actual_fee="0", charged="0", terminal_ts=self.now(), detail=detail)
+            db.execute(f"UPDATE intents SET {','.join(f'{k}=?' for k in fields)} WHERE intent_id=?", [*fields.values(), intent_id])
+            self.journal("intent_update", {"intent_id": intent_id, **fields})
+            db.execute("INSERT INTO blocked(ts,run_id,ticker,side,decision_ts,reason,detail) VALUES(?,?,?,?,?,?,?)",
+                       (self.now(), block["run_id"], block["ticker"], block["side"], block["decision_ts"], block["reason"], block.get("detail", "")))
+            if halt:
+                if not self.get_meta("halt"):
+                    db.execute("INSERT INTO meta(k,v) VALUES('halt',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (halt,))
+                self.journal("halt", {"reason": halt})
+
     def intent(self, intent_id):
         return self.db.execute("SELECT * FROM intents WHERE intent_id=?", (intent_id,)).fetchone()
 

@@ -34,6 +34,30 @@ class AmbiguousSubmit(ExchangeError):
     """Outcome unknown (timeout, disconnect, 5xx). The order may or may not exist."""
 
 
+class NotSent(ExchangeError):
+    """PROVEN not sent: the order's last check at the transport refused it (`modes/handoff.py`), or the connection to
+    the exchange could not be opened, before one byte of the request was written. The order does not exist; its
+    reservation can be released at once. `refusal` is the check's own refusal, when it was one; `halt` says whether
+    the reason is a fault that halts the ledger (a feed break, a voided key binding) or not (late, STOP)."""
+
+    def __init__(self, why: str, *, refusal=None, halt: bool = True):
+        super().__init__(why)
+        self.refusal, self.halt = refusal, halt
+
+
+def hand_over(handoff) -> None:
+    """Run an order's last check, where the order is about to be written. Its refusal becomes `NotSent`: nothing of the
+    order has left this process."""
+    if handoff is None:
+        return
+    try:
+        handoff()
+    except NotSent:
+        raise
+    except Exception as e:  # noqa: BLE001 - whatever the check could not prove, the order is not sent
+        raise NotSent(f"refused at the handoff: {e}", refusal=e, halt=getattr(e, "halt", True)) from e
+
+
 @dataclass(frozen=True)
 class OrderRequest:
     ticker: str
@@ -144,8 +168,10 @@ class MockExchange:
         self.markets[ticker] = MarketInfo(m.ticker, status, m.category, m.series, m.title, m.ticks, m.close_ts, m.result)
 
     # ---- write -----------------------------------------------------------------
-    def create_order(self, req: OrderRequest) -> OrderAck:
-        """IOC only. Unfilled remainder is canceled immediately."""
+    def create_order(self, req: OrderRequest, handoff=None) -> OrderAck:
+        """IOC only. Unfilled remainder is canceled immediately. `handoff`: the order's last check, run before the order
+        reaches the book (where a real transport runs it: connected, nothing written); its refusal raises `NotSent`."""
+        hand_over(handoff)
         self.create_calls += 1
         fault = self.inject.pop(0) if self.inject else None
         if fault == "disconnect_before":

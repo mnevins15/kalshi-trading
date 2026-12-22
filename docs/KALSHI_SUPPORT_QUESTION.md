@@ -8,6 +8,12 @@ freely; it deliberately says nothing about the strategy, the research or the tes
 evidence. Nothing in this engine treats them as answered: the BTC modes stay blocked on the release, and the pilot
 on a fee rule that is verified for its series.
 
+**Later on 22 December 2026, owner-reported:** Kalshi approved the use of the BRTI channel that was asked about.
+Recorded as the owner's report; no reply is held in this repository. Kept separate, and still open: the KXBTC15M fee
+row (question 6), the channel's actual entitlement on the account, its field semantics and its timing (questions
+2 to 5), which the shadow run must measure. Nothing in the engine changed on this report, and no request is
+authorized by it.
+
 ## Why ask at all
 
 The engine's BTC modes need the CF Benchmarks Bitcoin Real-Time Index (BRTI) once a second: it sets each

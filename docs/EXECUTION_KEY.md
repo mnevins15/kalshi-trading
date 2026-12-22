@@ -276,7 +276,11 @@ locally: 67 passed, none skipped. CI prints the versions it actually ran.
   permissive exchange changes nothing.
 * The server's data key: the owner reported on 22 December 2026 that its Stage A, refreshed on the installed
   4b567bd, passed with the read scope, no subaccount lock and zero writes attempted. That is evidence for the data
-  key only. No execution key exists yet, and nothing of the two-key binding has met the exchange.
+  key only.
+* Later the same day the owner reported registering the execution key and that both production Stage A checks
+  passed on the installed 4b567bd. Recorded as the owner's report, for that key and account at that time: no record
+  of it is in this repository, and a check older than 24 hours no longer opens the write gate. Nothing of the
+  pilot's two-key binding has met the exchange.
 * The pilot's split (§9) has met no host: its request sequences, its guard and its process boundaries are tested on
   stand-ins only.
 
@@ -328,7 +332,7 @@ feed fault: the pilot stops for good, and the mended connection does not start i
 What a key list would have shown between orders is shown instead by the first request that key makes: a deleted or
 refused key is answered 401 or 403.
 
-**What blocks, as tested** (`tests/test_pilot_keys.py`, 37 tests against the strict stand-in; `tests/test_pilot_live.py`,
+**What blocks, as tested** (`tests/test_pilot_keys.py`, 38 tests against the strict stand-in; `tests/test_pilot_live.py`,
 the armed process on fakes):
 * a client with one key, a subaccount other than 0, the same key twice, another environment;
 * in the records: a missing (null) lock, a boolean, a lock other than 0, a broader or narrower scope, a data key with
@@ -349,22 +353,68 @@ the armed process on fakes):
 * a binding that fails at the arm revokes the authorization, so only a new preview can follow. Re-checking the same
   keys during the run changes nothing.
 
-**Timing.** The 300 ms safeguard is judged when the second is decided, before any request (`pilot_run.MarketRun._sink`),
-and is unchanged. The local check opens one local SQLite file and makes no request. The market's first order is
-preceded by two more requests (the key list, the own read), so it leaves later than the others. That is send
-latency, recorded in the pilot's report, and it does not touch the 300 ms decision check. Orders go out from the
-thread that decides seconds, so a second decided while an order is in flight can be late and is then blocked and
-recorded (unchanged).
+**Timing: two checks, and a latch** (since 22 December 2026). The 300 ms decision check is unchanged: judged when
+the second is decided, before any request (`pilot_run.MarketRun._sink`). Every pilot order now also has a LAST check
+(`modes/handoff.py`), made inside the transport with the connection open and nothing written yet, after the six
+reads, the first order's proof, the reservation, the durable SENT marker and the signature
+(`kalshi_client.https_transport`). It refuses, in this order: STOP; a market-data connection that broke inside the
+market's life; the hub's health at that instant; the market's validity (its life, the 5 pm policy, the permit's
+ticker); the authorization (pilot stopped, ledger halted, permit); the key guard's local half; and, last, more than
+`HANDOFF_CEILING_MS` (300, provisional) after the scheduled second, on the run's monotonic timeline. A refusal is
+proven unsent: in one transaction the intent becomes UNSENT with nothing charged and the signal is recorded
+(`handoff_<kind>`); a fault halts, STOP and lateness do not. Nothing waits to send a stale order. Once anything is
+written, a failure stays UNKNOWN, is reconciled read-only by the data key and is never resent. Each order keeps apart
+its decision's lateness, its handoff time, its acknowledgment (`ack_ts`) and its reconciled fills; the run's report
+counts decisions on time at their second but late at the handoff. Research's one second to arrival is a simulation
+assumption, used only by the replay and the paper ledger.
 
-**Request budget.** Each order: 6 GETs by the data key before it, 1 POST by the execution key, 2 GETs after it
-(more for further pages of fills, and up to 2 more if the order is not yet final: 0.5 s and 1 s later). The first
-order adds 2. Background: one listing every 15 s, a ladder listing (with pages) every minute, one candle request per
-market. Recorded here: on Basic, the balance has its own limit of one request a second. The pilot therefore never
-asks the balance twice at one moment: the execution key's own read is the account check's balance read. The open
-part of research's operations handoff says 200 request tokens a second are documented at Basic (its own reader paced
-itself at 80), and that candles cost 50 tokens. **Not recorded in this repository:** the token cost of an ordinary
-read and of an order at Basic, and whether the balance limit counts per key or per account. Read them on Kalshi's
-rate-limits page before the pilot. Any 429 halts, and nothing is retried.
+Each end of a market-data connection is noted on the hub's **break latch** by the reader's own thread when it sees it
+(`live.BreakLatch`, `pump.Reader._emit`). A break inside the market's life, however soon mended, stops the pilot at
+its next second and refuses any order at its handoff; later healthy seconds do not erase it. It also makes a shadow
+market with any in-market break unclean for the eight-market gate.
+
+A first order refused at its handoff sent nothing, so the next attempt is again the first and is proven again from
+the exchange. The proof asks the balance, which is never asked within 1 second of either key's last balance request
+(`pilot_keys.BALANCE_SPACING_MS`): such a signal is blocked as `not_yet` and recorded, not a fault, and a later one
+makes the proof. An arm less than 2 seconds before the market opens (`pilot.ARM_LEAD_MIN_MS`, provisional) is
+refused before any request.
+
+**Revocation: which requests show it.** The five-second watchdog reads local files only, so by itself it cannot see
+a key revoked on the website. A revoked **data key** shows at its next signed request: the listing poll (every 15 s),
+the ladder listing (every 60 s), a candle request, a WebSocket reopening (401/403), or the six reads before an order;
+at worst the first of those six reads fails, and the order is blocked before anything is reserved. Whether Kalshi
+closes an open WebSocket of a revoked key is unknown. A revoked **execution key** signs only its balance proofs and
+its orders, so between orders nothing shows it, which is harmless: it sends nothing then. At worst one POST is
+answered 401 or 403: it is rejected (nothing bought), the binding is void and the pilot stops for good.
+
+**Requests and limits** (`modes/request_budget.py`; Kalshi's rate-limits page, read 22 December 2026). Documented
+for Basic: Read 200 tokens a second with a bucket of 600, Write 100 a second with a bucket of 100, most requests 10
+tokens, and the balance on its own limit of one request a second with no burst. Assumed, the stricter way: all
+buckets are the account's, shared by both keys, and a candle request costs 50 tokens (research's handoff). The pilot
+makes 12 requests at the preview, 9 at the arm, 1 when its engine starts, 6 before every order (8 before the
+market's first), the POST, 2 after it (more while an order is not final), and 2 at the end; plus a listing every
+15 s, a ladder listing every minute and 2 candle requests after the close. On a fake Basic account an order every
+second for a whole market never empties a bucket (Read stays above 400 tokens), and the balance is asked twice, at
+the arm and at the first order. Any 429 halts; nothing is retried. Not verified: the costs at
+`GET /account/endpoint_costs`, and whether the buckets are per key or per account.
+
+**The first bottleneck is time, not tokens.** Each read opens a new HTTPS connection, one after another in one
+thread. The modelled time from the scheduled second to the handoff (decision 30 ms, server 5 ms a read, commits
+4 ms, signature 2 ms; all assumed):
+
+| round trip | later order | first order | later / first with connection reuse |
+|---|---|---|---|
+| 2 ms | 106 ms | 128 ms | 78 / 92 ms |
+| 5 ms | 166 ms | 206 ms | 96 / 116 ms |
+| 10 ms | 266 ms | 336 ms (late) | 126 / 156 ms |
+| 15 ms | 366 ms (late) | 466 ms (late) | 156 / 196 ms |
+| 25 ms | 566 ms (late) | 726 ms (late) | 216 / 276 ms |
+
+Within 300 ms: later orders up to an 11 ms round trip, the first order up to 8 ms; with connection reuse (not
+built), 39 and 28 ms. The input is the server's own measurement: Stage A's "GET round-trip ms" median is about
+three round trips plus the server's time, so a median up to about 38 ms fits later orders and up to about 29 ms the
+first. Late orders are refused at the handoff, never sent late. The next bottleneck is the reconciliation's waits
+(0.5 s, then 1 s) in the same thread, which can make the next second's decision late; that is blocked and recorded.
 
 **Which processes can read which key** (the server, as `deploy/` installs it):
 

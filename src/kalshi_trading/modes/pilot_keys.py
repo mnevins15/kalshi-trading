@@ -32,13 +32,18 @@ import os
 
 from .. import keyscope
 from .. import ledger as L
-from ..engine import PermitError
+from ..engine import NotYet, PermitError
 from . import prodcheck, prodread
 
 SUBACCOUNT = 0                         # the primary subaccount, the one the execution key is locked to: the pilot's only one
 MOMENTS = ("preview", "arm", "first_order")
 BINDING = prodcheck.BINDING            # both keys as the exchange lists them: fingerprints, scopes, locks
 STOPPED = "key_binding"                # the pilot's stop reason when the binding fails after the arm
+# Kalshi's balance request has its own limit: one a second at the Basic tier, its bucket holding one second (no burst)
+# (https://docs.kalshi.com/getting_started/rate_limits). Whether it counts per key or per account is not documented:
+# ASSUMED per account, shared by both keys, until shown otherwise. The first order's proof asks the balance; it is not
+# asked within this spacing of the last balance request of either key (`request_budget`).
+BALANCE_SPACING_MS = 1_000
 
 
 class BindingRefused(PermitError):
@@ -178,8 +183,11 @@ class Guard:
         self.api, self.state_dir, self.local, self.kw = api, state_dir, local, kw
         self.journal = journal or (lambda kind, payload: None)
         self.void: str | None = None
-        self.first_order_proven = False
+        self.first_order_proven = False      # a proof made for the market's first order
+        self.first_order_written = False     # an order since that proof may have left the process (the engine says)
         self.local_checks = 0
+        self.proofs = 0
+        self.not_yet = 0                     # signals blocked because the proof could not be made inside the balance limit
         for client in (api.data, api.execution):
             client.observers.append(self.saw)
 
@@ -208,14 +216,30 @@ class Guard:
             raise BindingRefused(self.void)
 
     def __call__(self, sig) -> None:
-        """`Engine.pre_send`."""
+        """`Engine.pre_send`. Until an order of the market may have left the process, every attempt is the market's
+        first order and is proven in full: an attempt the last check refused (late, STOP, `modes/handoff.py`) sent
+        nothing, so the next attempt is proven again. The proof is never skipped; when it cannot be made now without
+        breaking the balance limit, this signal is blocked (`NotYet`, recorded, not a fault) and a later one makes it."""
         self.check()
-        if self.first_order_proven:
+        if self.first_order_written:
             return
+        since = getattr(self.api, "since_balance_read_s", None)
+        gap = since() if since is not None else None
+        if gap is not None and round(gap * 1000) < BALANCE_SPACING_MS:
+            self.not_yet += 1
+            raise NotYet(f"the first order's proof asks the balance, which was asked {max(0, round(gap * 1000))} ms ago; Kalshi allows one "
+                         f"balance request a second (taken as shared by both keys): this signal is blocked, a later one makes the proof")
         try:
             proof = prove(self.api, self.local, moment="first_order")
         except BindingRefused as e:
             self.void = self.void or str(e)
             raise
         self.first_order_proven = True
+        self.proofs += 1
         self.journal("key_binding_proven", dict(proof, ticker=sig.ticker, decision_ts=sig.decision_ts))
+
+    def written(self) -> None:
+        """The engine: the order just proven may have left the process (an answer of any kind, or none). Every later
+        order is protected by the local half and the order's last check alone, as before."""
+        if self.first_order_proven:
+            self.first_order_written = True

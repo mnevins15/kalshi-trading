@@ -30,6 +30,8 @@ import os
 import urllib.parse
 from decimal import Decimal
 
+from kalshi_trading.exchange import hand_over
+
 PREFIX = "/trade-api/v2"
 HOST = "external-api.kalshi.com"
 ABSENT = object()                    # a key whose list entry has no `subaccount` field at all
@@ -102,8 +104,12 @@ class StrictKalshi:
         return [(m, p) for k, m, p, *_ in self.log if k == kid]
 
     # ---- the transport ------------------------------------------------------------------------------------------
-    def __call__(self, method, host, path, headers, body):
+    takes_handoff = True              # as `kalshi_client.https_transport`: an order's last check runs before it is written
+
+    def __call__(self, method, host, path, headers, body, handoff=None):
         assert host == HOST, host
+        if handoff is not None:
+            hand_over(handoff)        # NotSent: nothing reaches the exchange, nothing is logged as a request
         url = urllib.parse.urlsplit(path)
         route, query = url.path, dict(urllib.parse.parse_qsl(url.query, keep_blank_values=True))
         kid = headers.get("KALSHI-ACCESS-KEY")

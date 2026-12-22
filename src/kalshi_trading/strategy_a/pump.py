@@ -167,11 +167,14 @@ class Reader(_Source):
 
     BACKOFF = RECONNECT
     _UNSET = object()
+    BREAKS = ("closed", "failed", "refused", "gave_up")     # noted on the hub's break latch at once (`live.BreakLatch`)
 
     def __init__(self, name, index, inbox, clock, opener, *, stable_ms: int = STABLE_MS, poll_s: float = POLL_S, stale_after_ms=_UNSET,
                  app_ping=_UNSET, reconnect_marker=_UNSET, ping_every_ms: int | None = sources.PROTOCOL_PING_EVERY_MS,
-                 pong_within_ms: int = sources.PROTOCOL_PONG_WITHIN_MS, app_ping_every_ms: int = sources.APP_PING_EVERY_MS, rand=random.random, **kw):
+                 pong_within_ms: int = sources.PROTOCOL_PONG_WITHIN_MS, app_ping_every_ms: int = sources.APP_PING_EVERY_MS, rand=random.random,
+                 latch=None, **kw):
         super().__init__(name, index, inbox, clock, **kw)
+        self.latch = latch
         self.opener, self.stable_ns, self.poll_s = opener, stable_ms * MS, poll_s
         k = sources.keepalive(name)
         stale = k["stale_after_ms"] if stale_after_ms is self._UNSET else stale_after_ms
@@ -187,6 +190,13 @@ class Reader(_Source):
         self._live = False                               # a connection is up
         self._why = None                                 # why the pump asked for it to end
         self._out: queue.SimpleQueue = queue.SimpleQueue()    # (connection, text) to send
+
+    def _emit(self, kind: str, payload=None):
+        """As `_Source._emit`; an end of the connection (any but the run's own end) is first noted on the break latch,
+        from this thread, at this moment: an order's last check sees it before the pump has routed it."""
+        if self.latch is not None and kind in self.BREAKS and not (kind == "closed" and payload == "stopped"):
+            self.latch.trip(self.source, self.clock.now_ns(), kind, payload)
+        return super()._emit(kind, payload)
 
     def pause_s(self, failures: int) -> float:
         """The wait before attempt number `failures` + 1 after `failures` in a row: doubling to its cap, then jittered."""
@@ -386,6 +396,7 @@ class Pump:
         return src
 
     def add_reader(self, name: str, opener, *, stream: str | None = None, handler=None, **kw) -> Reader:
+        kw.setdefault("latch", getattr(self.hub, "latch", None))
         return self._add(Reader(name, len(self.sources), self.inbox, self.clock, opener, **kw), stream, handler)
 
     def add_poller(self, name: str, fetch, interval_ms: int, *, stream: str | None = None, handler=None, **kw) -> Poller:

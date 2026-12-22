@@ -8,9 +8,11 @@ Nothing leaves the process. `status` makes a side answer a call with an HTTP sta
 refused, 429 rate limited), told to the observers first, as the real client tells them of every answer."""
 from __future__ import annotations
 
+import time
+
 from kalshi_trading import keyscope
 from kalshi_trading.engine import PermitError, WritePermit
-from kalshi_trading.exchange import ExchangeError, Rejected
+from kalshi_trading.exchange import ExchangeError, NotSent, Rejected, hand_over
 from kalshi_trading.kalshi_client import RateLimited, TwoKeyClient
 
 DATA_CALLS = frozenset({"ws_headers", "markets_text", "candles_text", "get_market", "get_order", "find_order_by_client_id",
@@ -29,12 +31,18 @@ class Side:
         self._permit = None
         self.gate = None
         self.data_key_id = None
+        # As the real client: when this key last asked the balance, on the clients' clock (seconds).
+        self.balance_read_at = None
+        clock = getattr(world, "clock", None)
+        self._clock = (lambda: clock() / 1000) if clock is not None else time.time
 
     def _call(self, name, fn, *a, **k):
         self.log.append((self.key_role, name))
         if name not in (EXECUTION_CALLS if self.key_role == keyscope.EXECUTION else DATA_CALLS):
             raise PermitError(f"the {self.key_role} key does not sign {name}")
         method = "POST" if name == "create_order" else "GET"
+        if name == "get_balance":
+            self.balance_read_at = self._clock()
         st = None if name in LOCAL else self.status.get(name)
         if st is not None:
             for look in self.observers:
@@ -116,13 +124,22 @@ class Side:
             self.gate = dict(stage_a)
         return self._call("open_write_gate", gate)
 
-    def create_order(self, req):
-        def send():
+    def create_order(self, req, handoff=None):
+        """As the real client: signed, then the transport opens its connection and runs the order's last check
+        (`handoff`) before it writes. A refusal there is NotSent: logged as `create_order_not_sent`, never as an order."""
+        def check():
             if self._permit is None or self.gate is None:
                 raise PermitError("no write permit bound, or the write gate is closed")
             self._permit.check(self.env, self.account, req.ticker, count_use=False)
-            return self.ex.create_order(req)
-        return self._call("create_order", send)
+        if handoff is None:
+            return self._call("create_order", lambda: (check(), self.ex.create_order(req))[1])
+        check()
+        try:
+            hand_over(handoff)
+        except NotSent:
+            self.log.append((self.key_role, "create_order_not_sent"))
+            raise
+        return self._call("create_order", lambda: self.ex.create_order(req))
 
 
 def pair(ex, world, log, *, data_key="mock-data-key", exec_key="mock-exec-key", data_account="acct-data", exec_account="acct-1",

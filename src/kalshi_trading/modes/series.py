@@ -409,7 +409,7 @@ class SeriesRun:
                        safeguard_blocks_by_reason=_tally(b["why"] for b in r["safeguard_blocks"]),
                        safeguard_blocks_by_kind=_tally(b["kind"] for b in r["safeguard_blocks"]),
                        frozen_minus_pilot_by_cause={cause: _per(row) for cause, row in r["measurement"]["frozen_minus_pilot_by_cause"].items()},
-                       feed_faults=r["feed_faults"][:5],
+                       feed_faults=r["feed_faults"][:5], connection_break_in_market=r.get("connection_break_in_market"), handoff=r.get("handoff"),
                        unhealthy_seconds_in_market=r["unhealthy_seconds_in_market"], frozen_ledger=r["frozen_ledger"],
                        paper_vs_frozen_on_the_same_orders=r["paper_vs_frozen_on_the_same_orders"], paper_stopped=r["paper_stopped"],
                        frozen=_per(r["measurement"]["frozen"]), pilot=_per(r["measurement"]["pilot"]),

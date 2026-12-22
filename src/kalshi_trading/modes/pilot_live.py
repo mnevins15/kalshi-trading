@@ -62,7 +62,7 @@ from .. import ledger as L
 from ..fees import FeeScheduleMissing
 from ..importer import REAL_MONEY
 from ..strategy_a import ladder, sources, wsclient
-from . import backfill, pilot, pilot_keys, pilot_run, prodcheck, series, shadow, shadow_run
+from . import backfill, handoff, pilot, pilot_keys, pilot_run, prodcheck, series, shadow, shadow_run
 
 HEALTHY_MARKETS = 8                         # the paper-phase shadow run's last eight reported markets (two hours) must all be clean, and
 #                                             they must be eight CONSECUTIVE quarter-hours: a market not reported, one the 5 pm policy
@@ -115,7 +115,7 @@ class PilotSeriesRun(series.SeriesRun):
     CAN_SEND_ORDERS = True
     ACTUAL_LABEL = "actual"
 
-    def __init__(self, *, ticker: str, actual_for, on_reported=None, actual_label: str | None = None, **kw):
+    def __init__(self, *, ticker: str, actual_for, on_reported=None, actual_label: str | None = None, handoff_for=None, **kw):
         super().__init__(**kw)
         if self.phase != "paper":
             raise ValueError("the pilot's run is a paper-phase run with an actual ledger beside it")
@@ -123,6 +123,8 @@ class PilotSeriesRun(series.SeriesRun):
         if actual_label:
             self.ACTUAL_LABEL = actual_label
         self.actual = None
+        # `(market, hub, clock) -> handoff.Handoff`: the actual orders' last check at the transport (`modes/handoff.py`)
+        self.handoff_for, self.handoff = handoff_for, None
 
     def _paper(self, market: dict, listed: dict):
         if market["ticker"] != self.ticker:
@@ -131,9 +133,12 @@ class PilotSeriesRun(series.SeriesRun):
 
     def _market_run(self, strategy, market: dict, paper):
         self.actual = self.actual_for(strategy)                  # refuses by raising: the run then ends, and the pilot with it
+        if self.handoff_for is not None:
+            self.handoff = self.handoff_for(market, self.hub, self.clock)
+            self.actual.engine.handoff = self.handoff            # every actual order: checked last at the transport
         return pilot_run.MarketRun(strategy=strategy, market=market, paper=paper, actual=self.actual, clock=self.clock, hub=self.hub,
                                    control_ledger=self.control_ledger, parity_verified=self.parity_verified, shadow_permit=self.permit,
-                                   frozen_sim=None, extra_safeguard=self.ladder_block)
+                                   frozen_sim=None, extra_safeguard=self.ladder_block, handoff=self.handoff)
 
     def _report(self, ticker: str, e: dict, frozen) -> None:
         super()._report(ticker, e, frozen)
@@ -316,6 +321,16 @@ def _refuse(blockers: list[str]) -> None:
         raise pilot.PilotBlocked("pilot blocked:\n  - " + "\n  - ".join(blockers))
 
 
+def _refuse_late_arm(stored: dict, now_ms: int) -> None:
+    """Too late to arm: less than `pilot.ARM_LEAD_MIN_MS` before the market opens. Asks nothing of the exchange."""
+    lead = stored["end_ts"] - pilot.MARKET_LIFE_MS - now_ms
+    if lead < pilot.ARM_LEAD_MIN_MS:
+        raise pilot.PilotBlocked(f"too late to arm: the market opens in {max(lead, 0)} ms, and the arm must begin at least "
+                                 f"{pilot.ARM_LEAD_MIN_MS} ms before it (its proof and the first order's each ask the balance, one "
+                                 "request a second; the arm's requests and the sources' openings follow). Nothing was asked; this "
+                                 "authorization stays unused until it expires")
+
+
 def _offline_gates(control, artifacts_dir: str, ev: dict) -> None:
     """Every gate that needs no network, BEFORE anything connects: while one is unmet nothing here touches a host. The
     account is judged afterwards, from the exchange (`account_blockers`); `pilot.preview` and `pilot.arm` check all
@@ -467,7 +482,7 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
     os.makedirs(state_dir, exist_ok=True)
     lock = open(os.path.join(state_dir, "shadow.lock"), "a+")
     control = led = None
-    state: dict = {"permit": None, "session": None, "result": None, "rep": None, "why": None, "guard": None, "local": None}
+    state: dict = {"permit": None, "session": None, "result": None, "rep": None, "why": None, "guard": None, "local": None, "handoff": None}
     try:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -491,6 +506,7 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
         stored = json.loads(row["preview"])
         if stored.get("rehearsal") or approval.strip() != pilot.phrase(run_id, row["preview_hash"]):
             raise pilot.PilotBlocked("approval does not match this exact preview")
+        _refuse_late_arm(stored, led.now())                      # before any request; again at the arm itself
         _refuse(excluded_since_the_eight(ev["shadow"], stored["end_ts"]))     # the market's close, as previewed: before anything connects
         api = connect_api()
         local = _two_keys(state_dir, api, kw, until_ms=stored["end_ts"])   # both keys, both records: refused before any request
@@ -519,6 +535,12 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
             if t == ticker:
                 state["result"] = r
 
+        def handoff_for(market, hub, clock):
+            state["handoff"] = handoff.Handoff(clock=clock, stop_file=stop_file, ledger=led, permit=state["permit"], env=api.env,
+                                               account=api.account, ticker=ticker, open_ms=market["open_ts"], close_ms=market["close_ts"],
+                                               guard=state["guard"], health=lambda now_ms: hub.status(now_ms), latch=hub.latch)
+            return state["handoff"]
+
         def on_reported(rep):
             state["rep"] = rep
             _stop(led, "market_closed")                          # the market is over: whatever had not stopped the pilot, this does
@@ -529,6 +551,11 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
             # ARMED HERE, once: everything local is in place (the strategy process, the spot record, the assembly) and
             # the sources are about to be attached. Every gate is checked again; the two keys' binding is proven again,
             # from the exchange; then the authorization is consumed. A binding that cannot be proven revokes it.
+            try:
+                _refuse_late_arm(stored, led.now())              # the strategy process and the assembly took their time
+            except pilot.PilotBlocked:
+                led.revoke_authorizations()                      # nothing was asked of the exchange; a new preview is needed
+                raise
             try:
                 again = pilot_keys.records(state_dir, api, until_ms=stored["end_ts"], **kw)
                 _same_as_previewed(stored, again)
@@ -590,7 +617,8 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
             status = series.live_run(permit=window, control_path=control_path, shadow_ledger=None, earliest_minute_s=_history_from(state_dir),
                                      artifacts_dir=artifacts_dir, state_dir=state_dir, api=shadow.ReadOnlyApi(data), fees=fees, halt=halt,
                                      repo_root=repo_root, on_ready=on_ready, run_class=PilotSeriesRun, folder=FOLDER, use=REAL_MONEY,
-                                     run_kw=dict(ticker=ticker, actual_for=actual_for, on_reported=on_reported, detail=on_detail), **fakes)
+                                     run_kw=dict(ticker=ticker, actual_for=actual_for, on_reported=on_reported, detail=on_detail,
+                                                 handoff_for=handoff_for), **fakes)
         except shadow.ShadowBlocked:
             if state["permit"] is None or led.now() < window.end_ts:
                 raise                                            # refused for another reason: a fault, not the window's end
@@ -639,7 +667,8 @@ def _close(state_dir: str, led: L.Ledger, api, state: dict, run_id: str, ticker:
                orders_sent=len([i for i in led.intents() if i["status"] not in (L.UNSENT,)]), blocked_signals=len(led.blocked()),
                budgets={b["scope"]: dict(cap=b["cap"], charged=b["charged"]) for b in recon["budgets"]},
                reconciled=recon["reconciled"], reconciliation=reconcile.render(recon), ledger=led.path,
-               counts=status.get("counts"), feed=status.get("feed"), disclaimer=measure.DISCLAIMER)
+               counts=status.get("counts"), feed=status.get("feed"), disclaimer=measure.DISCLAIMER,
+               handoff=state["handoff"].summary() if state.get("handoff") is not None else None)
     if r is not None:
         out.update(measurement=_plain(r["measurement"]), measurement_text=measure.render(r["measurement"]), frozen_ledger=r["frozen_ledger"],
                    paper_stopped=r["paper_stopped"], actual_stopped=r["actual_stopped"], safeguard_blocks=len(r["safeguard_blocks"]),
