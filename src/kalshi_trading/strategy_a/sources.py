@@ -67,7 +67,9 @@ SOURCES = {
         "carries": "BTC option trades with the venue's own per-trade implied volatility and index price; block and RFQ trades excluded",
         "rights": "BLOCKED: Deribit does not serve US persons and its terms restrict market data to personal use without written approval. "
                   "Live use is an owner decision that has not been made; no authorised alternative with the same fields is confirmed",
-        "status": "normalizer built and tested on synthetic rows; no connection code is enabled",
+        "status": "normalizer, live record and adapter (`strategy_a/deribit.py`: stream, bounded history, start-up, reconnection, "
+                  "expiry check) built and tested on fake connections and synthetic rows only; the adapter is DISABLED, its host blocked, "
+                  "and no mode, command or service attaches it",
     },
     "coinbase_candles": {
         "stream": None, "transport": "rest", "host": "api.exchange.coinbase.com", "path": "/products/BTC-USD/candles", "auth": "none",

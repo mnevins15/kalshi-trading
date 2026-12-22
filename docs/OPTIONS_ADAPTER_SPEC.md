@@ -1,7 +1,7 @@
 # Options input: specification for a compliant adapter, and where the data could lawfully come from
 
-Status 2026-12-21. **A specification. No adapter for a live options source exists, none is enabled, and nothing
-was connected, bought or asked of anyone.** The research side confirmed that Deribit was read as history only;
+Status 2026-12-22. **A specification, and one DISABLED adapter for Deribit (§5c) tested on fake transports only.
+None is enabled, and nothing was connected, bought or asked of anyone.** The research side confirmed that Deribit was read as history only;
 this engine has never met a Deribit host and refuses to (`live.open_source`, `sources.BLOCKED_HOSTS`). Statements
 about vendors and terms below are from search summaries of public pages: the build session's network could not
 open the pages themselves, so every one of them is to be confirmed with the vendor before it is relied on.
@@ -9,6 +9,10 @@ open the pages themselves, so every one of them is to be confirmed with the vend
 Owner's instruction of 21 December 2026, kept by this document: do not assume live access is permitted, do not
 connect to Deribit, keep the frozen strategy blocked from live execution until this input is resolved, and never
 let the realized-variance value stand in for it silently.
+
+**22 December 2026, owner-reported:** Deribit permits building and trying the adapter, with its access
+restrictions respected. No request to Deribit is authorized in this repository's work so far; the adapter is built
+and tested on fake transports only, behind disabled controls (§5c).
 
 ## 1. What the frozen rule reads
 
@@ -111,6 +115,8 @@ Today (all tested):
   allowed to fall back silently to its realized-variance value" until a trade record has been handed over, and
   `live.safeguards` blocks every signal while that lasts. A paper pilot stops on it; nothing is bought.
 * No setting unblocks any of this. There is no configuration key for an options source.
+* The Deribit adapter of §5c exists and is disabled: `strategy_a.deribit.ENABLED` is False, its `attach` and
+  `opener` refuse before anything is opened or asked, no caller attaches it, and its host stays blocked.
 
 "Resolved" will mean all four of the following, and the last is a code change that is reviewed, tested and
 deployed like any other, never a switch:
@@ -199,8 +205,9 @@ affected, the distribution of `receipt − stamp`, history queries and their fai
 
 ## 5a. Research's day reader (S2): the rule, closed in specification only
 
-Research supplied the rule, sanitized, on 22 December 2026. It is written as an executable specification,
-`src/kalshi_trading/option_days.py`, and checked on a made-up history in `tests/test_option_days.py`.
+Research supplied the rule, sanitized, on 22 December 2026, and then its exact reference semantics the same day. It
+is written as an executable specification, `src/kalshi_trading/option_days.py`, and checked on a made-up history in
+`tests/test_option_days.py`. It is used for offline parity tests only.
 
 **Not an adapter.** Nothing calls it except those tests. It names no host and opens nothing. No Deribit request was
 made, and no adapter is enabled.
@@ -211,31 +218,32 @@ made, and no adapter is enabled.
 | Overflow | a page with `has_more` true is discarded; its window is split at m = (a + b) // 2 into [a, m], then [m + 1, b]; only final pages are kept |
 | A millisecond that overflows | the day is aborted and nothing of it is written |
 | Stepping | the next window begins at b + 1, so windows meet exactly and cover the day |
-| Rows | a row stamped outside its window is rejected; within a window the last copy of each `trade_id` wins |
+| Rows | a row stamped outside its window, a missing, null or non-numeric timestamp, or a row without a `trade_id` field fails the day, and nothing of it is written |
+| Copies | de-duplicated by the text of `trade_id` over the original window and its split halves, the later copy winning; none across disjoint original windows or days |
 | Order | by timestamp, `trade_seq`, `trade_id`; distinct trades of one millisecond are all kept |
 | Empty answers | accepted, so an empty response alone establishes no coverage (section 2 still applies) |
-| Width | 20 minutes first; then adapted toward 500 trades, the factor held between 0.25 and 4 and the width between 1 minute and 6 hours |
+| Width | 1,200,000 ms first; b = min(a + span − 1, the day's last ms); with n = max(trades kept, 1), the next span is int(min(21,600,000, max(60,000, span × min(4.0, max(0.25, 500 / n))))), floating point then truncated. Research's checks hold: 1,200,000 with 2,000 or 600 trades gives 300,000 or 1,000,000; 100,000 with 900 gives 60,000; 1,234,567 with 501 gives 1,232,102 |
 | Requests | 1,000 trades a page, ascending; currency BTC, kind option (P7 of `OPS_HANDOFF_COMPARISON.md`) |
-| Retries | network errors, HTTP 429 and 5xx: seven attempts in all; waits doubling from 0.5 s, capped at 30 s, then a 30 % jitter; at least 0.25 s between request starts. Any other answer stops the day |
+| Retries | network errors, HTTP 429 and 5xx: up to 7 attempts a page; after failed attempt k the wait is min(30, 0.5 × 2^(k−1)) × (0.7 + 0.6 U), U a fresh `random.random()`; request starts at least 0.25 s apart. Any other non-200 answer, or a body that cannot be read, fails the day |
 
-Where the supplied text leaves a choice, the specification states its reading. **These readings stay provisional
-until research supplies the exact reference semantics** (owner, 22 December 2026). Each has a name in
-`option_days.PROVISIONAL`, and a test checks that every name appears in this section:
+**Two quirks of the reference** (`option_days.QUIRKS`), reproduced so that research's record can be compared, counted
+on every day that meets them, and **never inherited by the live record**, which refuses both (section 5b; a test shows
+the two side by side):
 
-* **Jitter sampling.** The owner confirmed that a factor range of 0.7 to 1.3 is consistent with the handoff. How the
-  factor is drawn is still a reading: uniformly, from the caller's random number, applied after the 30 s cap. That is
-  the collector's own form for its reconnection jitter. With seven attempts the cap never binds: the longest wait is
-  16 s × 1.3.
-* **Empty-window width.** For a window that kept no trade, the width factor is 4, its upper bound.
-* **Rounding.** The new width is rounded down to a millisecond.
-* **De-duplication boundary.** "Within a window" covers the final pages of that window's splits. A `trade_id` that
-  turns up in two windows is kept in both and counted.
-* **Malformed rows.** A row without a usable timestamp or `trade_id` is rejected and counted. A 200 page that cannot
-  be read stops the day.
+* **null trade_id**: a `trade_id` present but null becomes the text "None"; two such rows of one window are one trade.
+* **missing trade_seq**: a row without `trade_seq` sorts as zero.
 
-None of these choices changes which trades a day holds when the venue answers consistently. The windows only cut the
-day into requests. They matter when the venue answers inconsistently, and that is where the live checks of section 5b
-take over: none of these readings loosens a live check.
+**Still this file's readings**, where the supplied text says nothing, and **provisional** until research says
+otherwise (`option_days.PROVISIONAL`; a test checks that every name appears in this section):
+
+* **Unreadable body**: not JSON, no result object, `trades` not a list, or `has_more` not true or false.
+* **Numeric timestamp**: a JSON number, integer or float; a boolean is not.
+* **Null trade_seq**: present but null, it sorts as zero, like a missing one.
+* **Out of range**: outside the window of the page that returned the row (the split half asked).
+
+None of this changes which trades a day holds when the venue answers consistently. The windows only cut the day into
+requests. The rules matter when the venue answers inconsistently, and that is where the live checks of section 5b
+take over: no reading of the reference loosens a live check.
 
 **Added by this engine:** a day inside the protected window is refused before anything is asked.
 
@@ -248,8 +256,8 @@ venue's history is complete, that a US address is served, or that use is permitt
 Section 5a is the **historical reference**: how research's reader built the record that the rule was fitted on.
 Whether a live record of trades can be relied on is a different question. This engine answers it in
 `src/kalshi_trading/option_record.py`, also an executable specification checked on made-up trades
-(`tests/test_option_record.py`). Nothing calls it except those tests: it names no host, opens nothing, and enables no
-adapter. No Deribit request was made. Neither file imports the other.
+(`tests/test_option_record.py`). Its one caller outside the tests is the disabled adapter of §5c: it names no host
+and opens nothing itself. No Deribit request was made. Neither file imports the other.
 
 **Where a copy could be weighted twice.** `LiveChain.add_option_trades` weights every row it is handed. So the record
 hands each execution over at most once, ever, and only once a clean history answer holds it: the history is the
@@ -259,10 +267,10 @@ keeps every row.
 | Check | The live record's rule |
 |---|---|
 | Identity | one trade is one (currency, `trade_id`), unique per currency as Deribit documents; one (instrument, `trade_seq`) is one `trade_id`, the sequence being per instrument |
-| Identical copies | equal in every field the rule reads and in `trade_seq`: one execution, whether repeated by a reconnect, an overlapping request, another window, or the stream and the history. Counted, handed over once |
+| Identical copies | equal in every compared field (`COMPARED`: the fields the rule reads, `trade_seq` and the price) after `normal()`, which treats as equal only an absent field and a null one, and an integer and the float of its value: one execution, whether repeated by a reconnect, an overlapping request, another window, or the stream and the history. Counted, handed over once. Any other difference, another precision included, is a conflict until real data shows it harmless |
 | Conflicting duplicates | two copies of one trade that differ, or two `trade_id`s with one (instrument, `trade_seq`): a fault |
 | Out-of-window rows | a row stamped outside the window of its answer: a fault, and nothing of that answer joins the record |
-| Invalid essential fields | timestamp, `trade_id`, instrument (research's pattern), `iv`, `index_price`, `amount` (finite numbers), direction, `trade_seq`, and each block id absent, null or non-empty text. Empty text would count as a block id in the frozen screen, which tests for a missing value. On either route: a fault. A stream row more than a second in the future is invalid too |
+| Invalid essential fields | timestamp, `trade_id`, instrument (research's pattern), `iv`, `index_price`, `amount` (finite numbers), `iv` in percent (a positive `iv` below 1 is a fraction in the wrong units: the frozen code divides by 100), direction, `trade_seq`, `block_trade_id` absent, null or non-empty text, and `block_rfq_id` absent, null or an integer (research's reader stored the first as text and coerced the second to an integer; a text `block_rfq_id` would have become missing there, making the trade a screen trade). Empty text would count as a block id in the frozen screen, which tests for a missing value. On either route: a fault. A stream row more than a second in the future is invalid too |
 | Missing from the record | a screen trade that the stream brought and that a clean answer covering its stamp does not hold: a fault |
 | Failed query | a fault at once, not at the next grid time |
 | Change to the record | an answer that drops or alters a trade the record holds: a fault that only a fresh start clears, since the strategy has already weighted the trade |
@@ -277,9 +285,11 @@ branch is for a complete record with too few trades, not for a record in doubt (
 
 **Resolution comes from the record only**, never from the stream and never from the passage of time. A fault is
 resolved by clean history answers that arrived after it and cover the stamps it put in doubt. A fault about one
-trade also needs such an answer to hold that trade. `to_reread()` lists the windows to read again. A change to a
-trade already handed over cannot be resolved this way, and neither can an invalid stream row without a `trade_id`:
-only a fresh start (a new record loaded from the history) clears those.
+trade also needs such an answer to hold that trade. `to_reread()` lists the windows to read again. A stream row
+without a usable `trade_id` is bounded by its own stamp: a clean answer received after it and covering that stamp
+resolves it. A change to a trade already handed over cannot be resolved this way, and neither can a stream row with
+neither a usable `trade_id` nor a usable stamp: only a fresh start (a new record loaded from the history) clears
+those. A reconnection alone resolves nothing.
 
 **Delayed block publication.** A Block RFQ trade can be published hours after its stamp (section 2). A block trade
 that arrives after its window was confirmed, by the stream or by a later answer, changes no value of the rule: the
@@ -290,16 +300,65 @@ clean answer holds it, and is then added and counted as late. A screen trade tha
 window is added and counted as late, as section 5 already said. **A block id that appears on a trade first seen
 without one, or that changes, is a conflicting duplicate**: the block id decides whether the trade is in a fit.
 
-**Where the reference and the live record differ, by design.** On the same copies (two different copies of one
-trade, a row outside its window, a row without a `trade_id`), the reference keeps the last copy, rejects and counts
-the other two, and returns the day. The live record refuses to choose: the answer is not clean, three faults stand,
-and nothing is handed over. A test shows both on one set of copies.
+**Where the reference and the live record differ, by design.** Two different copies of one trade: the reference
+keeps the later, the live record refuses to choose. A null `trade_id` or a missing `trade_seq`: the reference keeps
+the row (its quirks), the live record refuses it. A row outside its window: the reference fails the whole day, the
+live record blocks until the window is read cleanly again. A test shows each pair on the same copies.
 
-**Provisional (this engine's choices, unverified on any real feed):** which fields are compared (price and fields
-the rule does not read are not); the hour without a trade; the one-second limit on future stamps; that a stream row
-without a `trade_id` needs a fresh start; that an (instrument, `trade_seq`) names one trade, which is Deribit's
-documented meaning but has not been seen on its data. Not checked here, and left to the adapter of section 5: an
+**Provisional (this engine's choices, unverified on any real feed):** which fields are compared, and which
+differences `normal()` treats as harmless; the iv threshold of 1 percent; the hour without a trade (and the hour of
+BTC chain silence it implies); the one-second limit on future stamps; that only a row with neither a usable
+`trade_id` nor a usable stamp needs a fresh start; that an (instrument, `trade_seq`) names one trade, which is
+Deribit's documented meaning but has not been seen on its data. Breaks in an instrument's `trade_seq` are not
+treated as missing trades: whether the numbers are contiguous is not documented here. Not checked here, and left to the adapter of section 5: an
 `index_price` within 5 % of the engine's own index, and an amount that is a multiple of the venue's lot.
+
+## 5c. The Deribit adapter, built and disabled
+
+`src/kalshi_trading/strategy_a/deribit.py`, tested in `tests/test_deribit.py` with fake connections and a fake
+history only (and, where the private handoff is present, `tests/test_deribit_private.py`). **Disabled**:
+`ENABLED = False` is a constant changed only by a reviewed change, and nothing reads it from a setting; `attach` and
+`opener` refuse first; no mode, command, service or startup path attaches it; `www.deribit.com` stays blocked.
+
+* **Routes.** The stream: one connection subscribed to `trades.option.BTC.100ms` (the owner's proposal) with a
+  heartbeat, read by the existing runner; its messages go to the adapter alone. The history:
+  `public/get_last_trades_by_currency_and_time`, cut into windows of at most an hour, each halved while it has more,
+  at most 600 requests a read, starts 0.25 s apart, one attempt each, the release read afresh before every request,
+  and no window that touches the protected window. A 429 ends the history poller, as every rate limit does here.
+* **Lookback, from the frozen code.** A value at grid time g reads usable screen trades stamped in (g − w, g − 60 s],
+  w = 90 minutes, widened to 6 and 24 hours (`WINDOWS_MIN`, `MARGIN_MS`); a decision at second t reads the last
+  grid time at or before t, so its newest trade is 60 to 360 s old. The record starts 24 hours before the first
+  grid time it serves (`lookback`, `first_grid`), and no value is served earlier.
+* **Start-up.** The stream is subscribed first; what it brings during the load waits in the record. The history is
+  then read from the record's start to now, resumed from the record's edge after a failure. The record reconciles
+  the overlap: each execution is handed over once.
+* **Each grid time.** 30 s before g (PROVISIONAL), the history is asked for every trade to g − 60 s. A trade reaches
+  the rule only when a clean answer holds it, stamped with that answer's receipt; exchange time and local receipt are
+  kept apart. A trade stamped at g − 60 s is in the value at g; one stamped a millisecond later is not. If the answer
+  comes after g, the seconds before it are blocked, never decided again.
+* **Reconnection and doubt.** A reconnection alone is never enough: what the stream may have missed (from 60 s before
+  it ended to its new subscription) is read again, and the input is blocked until a clean answer received after the
+  new subscription covers it. An unreadable stream message is treated the same way.
+* **Expiries.** The instrument list is read once at start-up, for this check alone. An expiry with an instrument
+  created before the record's start, not yet seen in the record and nearer than the second expiry the record would
+  pick, blocks: research's record may list it from older trades. Reading back for those trades is **not built**:
+  it is a blocker of the adapter, not a gap it fills.
+* **What it never does.** It never decides a second again, never uses a quote, a mark or the venue's own volatility
+  for a trade's `iv`, and never lets the realized-variance value stand in for a missing or doubtful record.
+* **Parity.** On identical eligible inputs (the handoff's scenario), the option trades go through the adapter and
+  the run's decisions equal research's reference exactly (private test).
+* **The Ohio check** (`ohio_verdict`), separate, read-only, after release and with the owner's written permission,
+  **not run**: from what a run observed it returns exactly one of unreachable, reachable (the host answered, nothing
+  else established), restricted (401, 403, 451, an error naming a restriction, or a refused subscription), empty
+  (readable 200 pages with no trade: shows the host answered, nothing about coverage or permission), incomplete
+  (trades, but a record fault, an uncovered interval, no stream delivery, or a trade later than 60 s) and usable
+  (a technical fact about one run, not a permission or an acceptance).
+* **Unverified.** The venue's documentation could not be read from the build session (its host did not resolve);
+  only search summaries were seen. The WebSocket path, the JSON-RPC shapes of subscribe, heartbeat and notification,
+  the history's count limit and bound semantics, the instrument list's method and fields, and whether both block ids
+  appear on the stream are all to be read and met before anything is enabled. PROVISIONAL settings: the heartbeat,
+  the 30 s lead, the 30 s settling of every window's end, the 60 s stream lag, the re-read waits, the request limit
+  and the window length.
 
 ## 6. Acceptance of a route, before the model may be armed on it
 

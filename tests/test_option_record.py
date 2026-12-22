@@ -131,17 +131,17 @@ def test_a_change_to_a_trade_already_handed_over_can_only_be_cleared_by_a_fresh_
     r = rec()
     x = trade(T0 - 10 * MIN, 1)
     assert r.answer(START, T0 - 6 * MIN, [x], T0 - 5 * MIN - 30_000) and len(r.take()) == 1
-    r.stream(1, [dict(x, block_rfq_id="RFQ-77")], T0 - 4 * MIN)                # a block id on a trade first held without one
+    r.stream(1, [dict(x, block_rfq_id=77)], T0 - 4 * MIN)                # a block id on a trade first held without one
     assert "differs from an earlier copy of trade 20000001" in r.health(T0 - 4 * MIN).reason
     for when in (T0 - 2 * MIN, T0 - MIN):                                        # the history now says block trade, twice
-        assert not r.answer(T0 - 12 * MIN, T0 - 3 * MIN, [dict(x, block_rfq_id="RFQ-77")], when)
+        assert not r.answer(T0 - 12 * MIN, T0 - 3 * MIN, [dict(x, block_rfq_id=77)], when)
     h = r.health(T0)
     assert "the history changed trade 20000001" in [f.why for f in r.open_faults()][-1] and "fresh start" in h.reason
     assert r.to_reread() == [(T0 - 10 * MIN, T0 - 10 * MIN)]                    # the stream fault could still be re-read; this one not
     assert r.take() == [] and [t for t in r.held.values()][0].get("block_rfq_id") is None
     # a fresh start: a new record loaded from the history alone
     fresh = rec()
-    assert fresh.answer(START, T0 - 60_000, [dict(x, block_rfq_id="RFQ-77")], T0 - 30_000)
+    assert fresh.answer(START, T0 - 60_000, [dict(x, block_rfq_id=77)], T0 - 30_000)
     assert fresh.health(T0 + 10).ok and len(fresh.take()) == 1
 
 
@@ -160,7 +160,8 @@ BAD = [("timestamp", dict(timestamp="1801000000000")), ("timestamp", dict(timest
        ("instrument_name", dict(instrument_name="ETH-26FEB27-3000-C")), ("instrument_name", dict(instrument_name="BTC-30FEB27-90000-C")),
        ("iv", dict(iv=None)), ("iv", dict(iv=float("nan"))), ("index_price", dict(index_price="97012.5")),
        ("amount", dict(amount=float("inf"))), ("direction", dict(direction="long")), ("trade_seq", dict(trade_seq=3.0)),
-       ("block_trade_id", dict(block_trade_id="")), ("block_rfq_id", dict(block_rfq_id=12))]
+       ("block_trade_id", dict(block_trade_id="")), ("block_trade_id", dict(block_trade_id=12)),
+       ("block_rfq_id", dict(block_rfq_id="RFQ-12")), ("block_rfq_id", dict(block_rfq_id=True)), ("block_rfq_id", dict(block_rfq_id=12.5))]
 
 
 @pytest.mark.parametrize("field,change", BAD, ids=[f"{f}={c[f]!r}" for f, c in BAD])
@@ -180,10 +181,74 @@ def test_an_invalid_essential_field_blocks_until_resolved_whichever_route_brough
     assert f"an invalid {field}" in r.health(T0 - 10 * MIN + 200).reason
     assert r.answer(START, T0 - 6 * MIN, [good], T0 - 5 * MIN)
     assert ids(r.take()) == ["20000001"]
-    if field == "trade_id":                                                     # no later answer can be matched with it
-        assert "fresh start" in r.health(T0 - 5 * MIN).reason
-    else:
-        assert r.health(T0 - 5 * MIN).ok
+    assert r.health(T0 - 5 * MIN).ok              # a row without a usable id is bounded by its stamp: a clean re-read of it clears it
+
+
+def test_a_stream_row_without_a_usable_id_is_recovered_by_reading_its_stamp_again_or_needs_a_fresh_start_without_one():
+    r = rec()
+    r.stream(1, [dict(trade(T0 - 10 * MIN, 1), trade_id=None)], T0 - 10 * MIN + 100)
+    assert "an invalid trade_id" in r.health(T0 - 10 * MIN + 200).reason and "fresh start" not in r.health(T0).reason
+    assert r.to_reread() == [(T0 - 10 * MIN, T0 - 10 * MIN)]                    # the interval to verify: its own stamp
+    assert r.answer(START, T0 - 11 * MIN, [], T0 - 9 * MIN) and not r.health(T0 - 9 * MIN).ok   # an answer that does not cover it
+    assert r.answer(T0 - 11 * MIN + 1, T0 - 6 * MIN, [trade(T0 - 10 * MIN, 1)], T0 - 5 * MIN)
+    assert r.health(T0 - 5 * MIN).ok and ids(r.take()) == ["20000001"]
+    # a reconnection alone (a new connection's copies) does not clear it: only a clean answer received after the fault
+    r = rec()
+    assert r.answer(START, T0 - 6 * MIN, [trade(T0 - 10 * MIN, 1)], T0 - 5 * MIN - 30_000) and len(r.take()) == 1
+    r.stream(1, [dict(trade(T0 - 9 * MIN, 2), trade_id="")], T0 - 5 * MIN)
+    r.stream(2, [trade(T0 - 9 * MIN, 2)], T0 - 5 * MIN + 10)                   # connection 2 brings it with its id
+    assert not r.health(T0 - 5 * MIN + 20).ok
+    assert r.answer(START, T0 - 4 * MIN, [trade(T0 - 10 * MIN, 1), trade(T0 - 9 * MIN, 2)], T0 - 3 * MIN)
+    assert r.health(T0 - 3 * MIN).ok and ids(r.take()) == ["20000002"]
+    # neither a usable id nor a usable stamp: the interval cannot be bounded, and only a fresh start clears it
+    r = rec()
+    r.stream(1, [dict(trade(T0 - 10 * MIN, 1), trade_id=None, timestamp="soon")], T0 - 10 * MIN + 100)
+    assert r.to_reread() == [] and "fresh start" in r.health(T0).reason
+    assert r.answer(START, T0 - 6 * MIN, [trade(T0 - 10 * MIN, 1)], T0 - 5 * MIN) and not r.health(T0 - 5 * MIN).ok
+
+
+def test_the_price_is_compared_and_only_differences_known_to_be_harmless_are_not_conflicts():
+    x = trade(T0 - 10 * MIN, 1)
+    same = [dict(x, iv=52.5, price=0.0525), dict(x, amount=0.1), dict(x, block_rfq_id=None)]   # identical, and null = absent
+    for y in same:
+        assert orec.compared(x) == orec.compared(y)
+    assert orec.compared(dict(x, index_price=97012)) == orec.compared(dict(x, index_price=97012.0))   # an integer and its float
+    for change in (dict(price=0.053), dict(price=None), dict(price="0.0525"), dict(iv=52.50001), dict(amount=True),
+                   dict(direction="sell"), dict(instrument_name="BTC-26FEB27-90000-P"), dict(trade_seq=2), dict(block_trade_id="B-1")):
+        assert orec.compared(x) != orec.compared(dict(x, **change)), change
+    r = rec()
+    r.stream(1, [x], T0 - 10 * MIN + 100)
+    r.stream(2, [dict(x, price=0.053)], T0 - 10 * MIN + 200)                    # the same execution at another price
+    assert "differs from an earlier copy of trade 20000001" in r.health(T0).reason
+    r = rec()
+    assert not r.answer(START, T0 - 6 * MIN, [x, dict(x, price=0.053)], T0 - 5 * MIN)
+    assert "two different copies" in r.health(T0 - 5 * MIN).reason and r.take() == []
+    assert "price" in orec.COMPARED
+
+
+def test_the_iv_must_be_in_percent_as_the_frozen_code_reads_it():
+    # e018.options.load_trades divides the venue's iv by 100: an iv of 0.52 would be read as half a percent
+    assert orec.invalid(trade(T0, 1, iv=0.52)) == "iv (below 1: a fraction, not percent)"
+    assert orec.invalid(trade(T0, 1, iv=52.0)) is None and orec.invalid(trade(T0, 1, iv=1.0)) is None
+    assert orec.invalid(trade(T0, 1, iv=0)) is None and orec.invalid(trade(T0, 1, iv=-3.0)) is None   # the frozen screen leaves these out
+    r = rec()
+    assert not r.answer(START, T0 - 6 * MIN, [trade(T0 - 10 * MIN, 1, iv=0.52)], T0 - 5 * MIN)
+    assert "a fraction, not percent" in r.health(T0 - 5 * MIN).reason
+
+
+def test_a_block_trade_is_validated_and_its_sequence_checked_before_the_frozen_screen_leaves_it_out():
+    blk = trade(T0 - 20 * MIN, 7, seq=500, block_trade_id="BLOCK-1")
+    screen = trade(T0 - 30 * MIN, 1, seq=500)                                   # one (instrument, trade_seq) for two trade_ids
+    r = rec()
+    assert not r.answer(START, T0 - 6 * MIN, [screen, blk], T0 - 5 * MIN)
+    assert "two trades with one sequence number" in r.health(T0 - 5 * MIN).reason and r.take() == []
+    r = rec()
+    assert r.answer(START, T0 - 25 * MIN, [screen], T0 - 24 * MIN) and len(r.take()) == 1
+    r.stream(1, [blk], T0 - 20 * MIN + 50)
+    assert "with the sequence number of another trade" in r.health(T0 - 20 * MIN + 100).reason
+    r = rec()
+    r.stream(1, [dict(blk, direction="long")], T0 - 20 * MIN + 50)               # an invalid field on a block trade blocks too
+    assert "an invalid direction" in r.health(T0 - 20 * MIN + 100).reason
 
 
 def test_a_valid_row_the_frozen_screen_leaves_out_is_not_a_fault():
@@ -251,7 +316,7 @@ def test_a_block_trade_published_hours_late_is_counted_changes_nothing_and_is_no
     r = rec(T0 - 6 * 60 * MIN)
     fill = [trade(T0 - 6 * 60 * MIN + i * 10 * MIN, 100 + i) for i in range(36)]  # one screen trade every ten minutes
     assert r.answer(T0 - 6 * 60 * MIN, T0 - 6 * MIN, fill, T0 - 5 * MIN - 30_000) and len(r.take()) == 36
-    rfq = trade(T0 - 4 * 60 * MIN + 7, 1, block_rfq_id="RFQ-1", inst="BTC-26FEB27-100000-C")   # stamped 4 hours ago, published now
+    rfq = trade(T0 - 4 * 60 * MIN + 7, 1, block_rfq_id=1, inst="BTC-26FEB27-100000-C")   # stamped 4 hours ago, published now
     r.stream(1, [rfq], T0 - 5 * MIN)
     assert r.health(T0 - 5 * MIN).ok and r.counts["block trades published after their window was confirmed"] == 1
     assert "screen trades added after their window was confirmed (late)" not in r.counts
@@ -328,33 +393,47 @@ def test_a_protected_stamp_is_refused_before_anything_of_its_batch_is_kept():
 def test_the_reference_and_the_live_record_read_the_same_copies_differently_by_design():
     day = int(datetime(2027, 2, 1, tzinfo=timezone.utc).timestamp()) * 1000
     first = (day, day + 20 * MIN - 1)
-    copies = [trade(day + 1000, 1), dict(trade(day + 1000, 1), iv=60.0),       # two different copies of one trade
-              trade(day + 20 * MIN, 99),                                         # one millisecond after the window
-              dict(trade(day + 3000, 3), trade_id=None)]                         # no trade_id
 
-    def ask(q):
-        rows = copies if (q["start_timestamp"], q["end_timestamp"]) == first else []
-        return 200, json.dumps({"result": {"trades": rows, "has_more": False}})
-    t = [1000.0]
-    ref = od.read_day(day, ask, sleep=lambda s: None, now=lambda: t[0], rand=lambda: 0.5)
-    # research's rule: the last copy wins, the stray and the id-less row are rejected and counted, the day stands
-    assert [(x["trade_id"], x["iv"]) for x in ref.trades] == [("20000001", 60.0)]
-    assert ref.rejected == {"outside its window": 1, "no trade_id": 1} and ref.copies_replaced == 1
-    # the live record refuses to choose: the answer is not clean, nothing is handed over
-    r = orec.Record(day)
-    assert not r.answer(*first, copies, first[1] + 30_000)
-    assert r.take() == [] and r.held == {} and len(r.open_faults()) == 3
-    assert {f.why.split(" in the history")[0].split(",")[0] for f in r.open_faults()} == {
-        "two different copies of trade 20000001", f"a row stamped {day + 20 * MIN}", "an invalid trade_id"}
+    def reference(rows):
+        def ask(q):
+            got = rows if (q["start_timestamp"], q["end_timestamp"]) == first else []
+            return 200, json.dumps({"result": {"trades": got, "has_more": False}})
+        t = [1000.0]
+        return od.read_day(day, ask, sleep=lambda s: None, now=lambda: t[0], rand=lambda: 0.5)
+
+    def live_record(rows):
+        r = orec.Record(day)
+        return r, r.answer(*first, rows, first[1] + 30_000)
+    # two different copies of one trade: research keeps the later one; the live record refuses to choose
+    copies = [trade(day + 1000, 1), dict(trade(day + 1000, 1), iv=60.0)]
+    assert [(x["trade_id"], x["iv"]) for x in reference(copies).trades] == [("20000001", 60.0)]
+    r, clean = live_record(copies)
+    assert not clean and r.take() == [] and "two different copies of trade 20000001" in r.open_faults()[0].why
+    # a null trade_id: research keys it "None" and keeps it; the live record refuses it
+    nid = [dict(trade(day + 3000, 3), trade_id=None)]
+    ref = reference(nid)
+    assert len(ref.trades) == 1 and ref.quirks == {"null trade_id": 1}
+    r, clean = live_record(nid)
+    assert not clean and "an invalid trade_id" in r.open_faults()[0].why
+    # a missing trade_seq: research sorts it as zero; the live record refuses it
+    nseq = [{k: v for k, v in trade(day + 4000, 4).items() if k != "trade_seq"}]
+    assert reference(nseq).quirks == {"missing trade_seq": 1}
+    r, clean = live_record(nseq)
+    assert not clean and "an invalid trade_seq" in r.open_faults()[0].why
+    # a row stamped outside its window: research fails the whole day; the live record blocks until a clean re-read
+    with pytest.raises(od.DayAborted, match="outside its window"):
+        reference([trade(day + 20 * MIN, 99)])
+    r, clean = live_record([trade(day + 20 * MIN, 99)])
+    assert not clean and r.to_reread() == [(day, day + 20 * MIN)]
 
 
-def test_the_reference_s_provisional_readings_are_named_and_shown_as_provisional():
-    assert set(od.PROVISIONAL) == {"jitter sampling", "empty-window width", "rounding", "malformed rows", "de-duplication boundary"}
-    assert od.JITTER == (0.7, 1.3)
+def test_the_reference_s_remaining_readings_are_named_and_shown_as_provisional():
+    assert set(od.PROVISIONAL) == {"unreadable body", "numeric timestamp", "null trade_seq", "out of range"}
+    assert od.JITTER == (0.7, 1.3) and od.retry_wait_s(1, lambda: 1.0) == pytest.approx(0.65)   # (0.7 + 0.6 U), research's literal 0.6
     spec = (pathlib.Path(__file__).parents[1] / "docs" / "OPTIONS_ADAPTER_SPEC.md").read_text()
     section = spec.split("## 5a.", 1)[1].split("\n## ", 1)[0]
     assert "provisional" in section.lower()
-    for k in od.PROVISIONAL:
+    for k in list(od.PROVISIONAL) + list(od.QUIRKS):
         assert k in section.lower(), k
 
 
@@ -362,12 +441,16 @@ def _imports(src: str, name: str) -> bool:
     return bool(re.search(rf"^\s*(from\s+[\w.]*\b{name}\b\s+import|import\s+[\w.]*\b{name}\b|from\s+[\w.]+\s+import\s+[^\n]*\b{name}\b)", src, re.M))
 
 
-def test_the_record_is_a_specification_only_and_neither_file_imports_the_other():
+def test_the_record_opens_nothing_neither_file_imports_the_other_and_only_the_disabled_adapter_uses_it():
     src = open(orec.__file__).read()
     assert not re.search(r"^\s*(import|from)\s+(socket|ssl|http|urllib|requests|asyncio|websockets)\b", src, re.M)
     assert "deribit.com" not in src
     assert not _imports(src, "option_days") and not _imports(open(od.__file__).read(), "option_record")
     root = os.path.dirname(orec.__file__)
-    users = [os.path.join(d, f) for d, _, fs in os.walk(root) for f in fs if f.endswith(".py") and f != "option_record.py"
-             and _imports(open(os.path.join(d, f)).read(), "option_record")]
-    assert users == []
+    users = [os.path.relpath(os.path.join(d, f), root) for d, _, fs in os.walk(root) for f in fs if f.endswith(".py") and f != "option_record.py"
+             and re.search(r"\boption_record\b", open(os.path.join(d, f)).read()) and re.search(r"^\s*(from|import)\s", open(os.path.join(d, f)).read(), re.M)
+             and re.search(r"^\s*from\s+\.\.?\s+import\s+[^\n]*\boption_record\b|^\s*from\s+[\w.]*\s+import\s+[^\n]*\boption_record\b|^\s*import\s+[\w.]*\boption_record\b",
+                          open(os.path.join(d, f)).read(), re.M)]
+    assert users == [os.path.join("strategy_a", "deribit.py")]
+    from kalshi_trading.strategy_a import deribit
+    assert deribit.ENABLED is False

@@ -7,14 +7,14 @@ stays unresolved (`docs/OPTIONS_ADAPTER_SPEC.md`, section 4). The point of this 
 reader cut a day into requests) in a form that can be checked, so that a future, permitted adapter can be compared
 with research's record request by request.
 
-THE RULE, as research supplied it, sanitized, on 22 December 2026:
+THE RULE, as research first supplied it, sanitized, on 22 December 2026 (its row rule was later made exact: below):
 
 * Integer UTC milliseconds and inclusive windows [a, b]. A day is [start, start + 86,399,999].
 * A page that says `has_more` is true is discarded, and its window is split at m = (a + b) // 2 into [a, m] and then
   [m + 1, b]. Only final pages are kept. If a window of a single millisecond still says `has_more`, the day is aborted
   and nothing of it is written.
 * The next window begins at b + 1.
-* A row stamped outside its window is rejected.
+* A row stamped outside its window is rejected (made exact below: it fails the day).
 * Within a window, the last copy of each `trade_id` wins.
 * The day is sorted by timestamp, `trade_seq` and `trade_id`. Distinct trades in the same millisecond are all kept.
 * The reader accepts an empty answer, so an empty response alone establishes no coverage.
@@ -25,22 +25,34 @@ THE RULE, as research supplied it, sanitized, on 22 December 2026:
   at 30 s, and are then jittered by 30 %. At least 0.25 s passes between the starts of two requests. Any other
   answer stops the day.
 
-WHERE THE SUPPLIED TEXT LEAVES A CHOICE, this file states its reading (never a guess about research's record). These
-readings stay PROVISIONAL until research supplies the exact reference semantics (owner, 22 December 2026); `PROVISIONAL`
-below names each. The owner confirmed that a jitter factor range of 0.7 to 1.3 is consistent with the handoff. How the
-factor is drawn from that range is not confirmed.
+THE EXACT REFERENCE, as research supplied it on 22 December 2026 (a second, closer handoff), and as this file now
+reproduces it. It replaces the earlier provisional readings:
 
-* "30 % jitter" is read as a factor drawn uniformly from 0.7 to 1.3, the form of the collector's reconnection jitter.
-* For a window with no trade, 500 / 0 has no value. The factor's upper bound, 4, is used (500 / max(n, 1) gives the
-  same).
-* The new width is rounded down to a whole millisecond.
-* "The window's trades" are the trades the window kept, after rejection and de-duplication.
-* "Within a window" means the window as the day steps through it, across the final pages of its splits. A
-  `trade_id` that turns up in two windows is kept in both, as the rule says, and counted.
-* A row without a usable timestamp or `trade_id` is rejected, and counted with its reason.
-* A 200 page that cannot be read (not JSON, no `result`, no list of trades, or a `has_more` that is not true or
-  false) stops the day.
-* `trade_id` is compared as the venue writes it (text).
+* The span starts at 1,200,000 ms. b = min(a + span - 1, the day's last millisecond); the next window starts at b + 1.
+  With n = max(the trades the window kept, 1), the next span is
+  int(min(21,600,000, max(60,000, span * min(4.0, max(0.25, 500 / n))))): floating point, then truncated. An empty
+  window and a window of one trade quadruple the span, up to the cap.
+* A page with has_more true is discarded and its window split at mid = (a + b) // 2 into [a, mid] and then [mid + 1, b].
+  A window of one millisecond that still has more fails the day.
+* De-duplication is by the string of trade_id over the original window and its split halves, the later copy winning.
+  There is no de-duplication across disjoint original windows, or across days.
+* The day is sorted by timestamp, trade_seq, trade_id.
+* Network errors, 429 and 5xx only: up to 7 attempts a page. After failed attempt k (from 1) the wait is
+  min(30, 0.5 * 2 ** (k - 1)) * (0.7 + 0.6 * U) seconds, U a fresh random.random() draw. Request starts are at least
+  0.25 s apart.
+* Any other non-200 answer, an unreadable body, a row stamped outside its window, a missing, null or non-numeric
+  timestamp, and a row without a trade_id field fail the day, and nothing of it is written.
+* The reference accepts empty results.
+
+TWO QUIRKS OF THE REFERENCE, reproduced here only so that research's record can be compared request by request, and
+never inherited by the live record (`option_record.py` refuses both, and the tests show the difference):
+
+* A trade_id that is present but null becomes the text "None" (and two such rows of one window are one trade).
+* A missing trade_seq sorts as zero.
+
+STILL THIS FILE'S READING where the supplied text says nothing (`PROVISIONAL`): what makes a body unreadable; that a
+timestamp is "numeric" when it is a JSON number (a boolean is not); how a null (present) trade_seq sorts; that "out of
+range" is outside the window of the page that returned the row.
 
 KEPT APART FROM THE LIVE CHECKS. This file is the historical reference only. Whether a live record of trades can be
 relied on is decided by `option_record.py`, which imports nothing from here. No reading here loosens a check there.
@@ -76,14 +88,18 @@ METHOD = "public/get_last_trades_by_currency_and_time"
 CURRENCY, KIND = "BTC", "option"
 
 
-# The readings above that stay provisional until research supplies the exact reference semantics.
+# What the supplied reference does not say, and this file reads (everything else above is research's own rule).
 PROVISIONAL = {
-    "jitter sampling": "a factor drawn uniformly from [0.7, 1.3) with the caller's rand(), applied after the 30 s cap",
-    "empty-window width": "a window that kept no trade widens by the factor's upper bound, 4",
-    "rounding": "the new width is rounded down to a whole millisecond",
-    "malformed rows": "a row without a usable timestamp or trade_id is rejected and counted; a 200 page that cannot be read stops the day",
-    "de-duplication boundary": "the last copy of a trade_id wins within a window, across the final pages of its splits; "
-                               "a trade_id in two windows is kept in both and counted",
+    "unreadable body": "not JSON, no result object, trades not a list, or has_more not true or false: the day fails",
+    "numeric timestamp": "a JSON number (an integer or a float, not a boolean); anything else fails the day",
+    "null trade_seq": "a trade_seq that is present but null sorts as zero, like a missing one",
+    "out of range": "a row stamped outside the window of the page that returned it (the split half asked, not only the "
+                    "original window) fails the day",
+}
+# The reference's own quirks (research, 22 December 2026): reproduced here, refused by the live record.
+QUIRKS = {
+    "null trade_id": 'a trade_id present but null is the text "None"',
+    "missing trade_seq": "a row without trade_seq sorts as zero",
 }
 
 
@@ -100,9 +116,9 @@ class Day:
     requests: list = field(default_factory=list)         # every request: (a, b, attempt, outcome)
     pages_discarded: int = 0                             # pages that said has_more
     empty_windows: list = field(default_factory=list)    # final pages with no trade: (a, b). No coverage is established by them
-    rejected: dict = field(default_factory=dict)         # reason -> rows
     copies_replaced: int = 0                             # a later copy of a trade_id within its window replaced an earlier one
     ids_in_more_than_one_window: int = 0
+    quirks: dict = field(default_factory=dict)           # rows on which a quirk of the reference decided (`QUIRKS`), counted
     coverage_established: bool = False                   # never by this reader alone: an empty answer is accepted
 
     def empty_ms(self) -> int:
@@ -135,9 +151,9 @@ def request(a: int, b: int) -> dict:
 
 
 def retry_wait_s(failed: int, rand) -> float:
-    """The wait after the `failed`-th failed attempt (1, 2, ...): 0.5 s doubling, capped at 30 s, then jittered."""
-    base = min(WAIT_CAP_S, WAIT_FIRST_S * 2 ** (int(failed) - 1))
-    return base * (JITTER[0] + (JITTER[1] - JITTER[0]) * rand())
+    """The wait after failed attempt `failed` (1, 2, ...), exactly as research wrote it:
+    min(30, 0.5 * 2 ** (k - 1)) * (0.7 + 0.6 * U), U a fresh draw of `rand` (research: random.random())."""
+    return min(30, 0.5 * 2 ** (int(failed) - 1)) * (0.7 + 0.6 * rand())
 
 
 def _retryable(status: int) -> bool:
@@ -195,7 +211,7 @@ def read_day(start_ms: int, ask, *, sleep, now, rand) -> Day:
             sleep(retry_wait_s(attempt, rand))
         raise AssertionError("unreachable")
 
-    seen: set = set()
+    seen: set = set()                                    # ids kept by earlier windows: counted, never removed (no de-duplication across windows)
     rows: list = []
     width = FIRST_WIDTH_MS
     while a <= end:
@@ -214,20 +230,23 @@ def read_day(start_ms: int, ask, *, sleep, now, rand) -> Day:
             if not trades:
                 day.empty_windows.append((x, y))
             for r in trades:
-                ts = r.get("timestamp") if isinstance(r, dict) else None
-                tid = r.get("trade_id") if isinstance(r, dict) else None
-                if not isinstance(ts, int) or isinstance(ts, bool):
-                    why = "no timestamp"
-                elif not x <= ts <= y:
-                    why = "outside its window"
-                elif tid is None or tid == "":
-                    why = "no trade_id"
-                else:
-                    if tid in kept:
-                        day.copies_replaced += 1
-                    kept[tid] = r                        # the last copy wins
-                    continue
-                day.rejected[why] = day.rejected.get(why, 0) + 1
+                if not isinstance(r, dict):
+                    raise DayAborted(f"[{x}, {y}]: a trade that is not an object; the day is not written")
+                ts = r.get("timestamp")
+                if not _number(ts):
+                    raise DayAborted(f"[{x}, {y}]: a trade with a missing, null or non-numeric timestamp; the day is not written")
+                if not x <= ts <= y:
+                    raise DayAborted(f"[{x}, {y}]: a trade stamped {ts}, outside its window; the day is not written")
+                if "trade_id" not in r:
+                    raise DayAborted(f"[{x}, {y}]: a trade without a trade_id field; the day is not written")
+                if r["trade_id"] is None:
+                    day.quirks["null trade_id"] = day.quirks.get("null trade_id", 0) + 1
+                if "trade_seq" not in r:
+                    day.quirks["missing trade_seq"] = day.quirks.get("missing trade_seq", 0) + 1
+                tid = str(r["trade_id"])                 # research's key: the text of the id ("None" for a null one)
+                if tid in kept:
+                    day.copies_replaced += 1
+                kept[tid] = r                            # the later copy wins
         day.windows.append((a, b, len(kept)))
         for tid in kept:
             if tid in seen:
@@ -236,6 +255,15 @@ def read_day(start_ms: int, ask, *, sleep, now, rand) -> Day:
         rows.extend(kept.values())
         width = next_width(width, len(kept))
         a = b + 1
-    day.trades = sorted(rows, key=lambda r: (r["timestamp"], r.get("trade_seq") if isinstance(r.get("trade_seq"), int) else -1,
-                                             str(r["trade_id"])))
+    day.trades = sorted(rows, key=_order)
     return day
+
+
+def _number(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _order(r: dict) -> tuple:
+    """Research's order: timestamp, trade_seq (a missing one as zero), the text of trade_id."""
+    seq = r.get("trade_seq")
+    return (r["timestamp"], 0 if seq is None else seq, str(r["trade_id"]))

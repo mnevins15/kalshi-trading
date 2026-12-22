@@ -109,17 +109,49 @@ def test_a_single_millisecond_that_still_overflows_aborts_the_day_and_nothing_is
     assert v.asked[-1]["start_timestamp"] == v.asked[-1]["end_timestamp"] == DAY + 7 * MIN
 
 
-def test_rows_outside_their_window_are_rejected_and_the_last_copy_of_a_trade_id_wins_within_a_window():
-    rows = [trade(DAY + 1000, 1), trade(DAY + 2000, 2)]
-    v = Venue(rows)
+def test_the_later_copy_of_a_trade_id_wins_over_the_original_window_and_its_split_halves():
     first = (DAY, DAY + 20 * MIN - 1)
-    v.extra[first] = [trade(DAY + 20 * MIN, 99),                                       # stamped one millisecond after the window
-                      trade(DAY - 1, 98),                                              # and one before it
-                      dict(trade(DAY + 1000, 1), iv=60.0),                             # a second copy of trade 1: the last wins
-                      {"trade_id": "x"}, dict(trade(DAY + 3000, 3), trade_id=None)]
+    m = (first[0] + first[1]) // 2
+    rows = [trade(DAY + 1000 + i, i) for i in range(600)] + [trade(m + 1 + i, 1000 + i) for i in range(600)]   # more than a page: split once
+    v = Venue(rows)
+    v.extra[(first[0], m)] = [dict(trade(DAY + 1000, 0), iv=60.0)]          # a second copy of trade 0 in the first half: the later wins
+    v.extra[(m + 1, first[1])] = [dict(trade(m + 9, 0), iv=61.0)]           # and a third in the second half, stamped there: it wins over both
     day, _ = read(v)
-    assert [(t["trade_id"], t["iv"]) for t in day.trades] == [("10000001", 60.0), ("10000002", 52.5)]
-    assert day.rejected == {"outside its window": 2, "no timestamp": 1, "no trade_id": 1} and day.copies_replaced == 1
+    ours = [t for t in day.trades if t["trade_id"] == "10000000"]
+    assert [(t["timestamp"], t["iv"]) for t in ours] == [(m + 9, 61.0)] and day.copies_replaced == 2
+    assert day.pages_discarded == 1 and len(day.trades) == 1200
+
+
+@pytest.mark.parametrize("row,why", [
+    (trade(DAY + 20 * MIN, 99), "outside its window"),                      # one millisecond after the window
+    (trade(DAY - 1, 98), "outside its window"),                             # and one before it
+    ({"trade_id": "x"}, "missing, null or non-numeric timestamp"),
+    (dict(trade(DAY + 3000, 3), timestamp=None), "missing, null or non-numeric timestamp"),
+    (dict(trade(DAY + 3000, 3), timestamp=str(DAY + 3000)), "missing, null or non-numeric timestamp"),
+    (dict(trade(DAY + 3000, 3), timestamp=True), "missing, null or non-numeric timestamp"),
+    ({k: v for k, v in trade(DAY + 3000, 3).items() if k != "trade_id"}, "without a trade_id field"),
+    ("a text", "not an object")], ids=["after", "before", "no stamp", "null stamp", "text stamp", "boolean stamp", "no trade_id", "not an object"])
+def test_research_s_reference_fails_the_whole_day_on_a_bad_row_and_writes_nothing(row, why):
+    v = Venue([trade(DAY + 1000, 1)])
+    v.extra[(DAY, DAY + 20 * MIN - 1)] = [row]
+    with pytest.raises(od.DayAborted, match=why):
+        read(v)
+    assert len(v.asked) == 1                                                # nothing more is asked, and no Day is returned
+
+
+def test_the_reference_s_two_quirks_are_reproduced_only_here_and_counted():
+    # research, 22 December 2026: a null trade_id becomes the text "None" (two such rows of one window are one
+    # trade), and a missing trade_seq sorts as zero. The live record refuses both (test_option_record).
+    first = (DAY, DAY + 20 * MIN - 1)
+    no_seq = {k: v for k, v in trade(DAY + 5000, 7, seq=3).items() if k != "trade_seq"}
+    v = Venue([trade(DAY + 5000, 6, seq=1), trade(DAY + 5000, 8, seq=-1)])
+    v.extra[first] = [dict(trade(DAY + 2000, 2), trade_id=None), dict(trade(DAY + 3000, 3), trade_id=None), no_seq]
+    day, _ = read(v)
+    nones = [t for t in day.trades if t["trade_id"] is None]
+    assert len(nones) == 1 and nones[0]["timestamp"] == DAY + 3000 and day.copies_replaced == 1      # one "None", the later copy
+    assert [t.get("trade_seq") for t in day.trades if t["timestamp"] == DAY + 5000] == [-1, None, 1]   # sorted as 0, between -1 and 1
+    assert day.quirks == {"null trade_id": 2, "missing trade_seq": 1}
+    assert set(od.QUIRKS) == {"null trade_id", "missing trade_seq"}
 
 
 def test_a_trade_id_in_two_windows_is_kept_in_both_and_counted():
@@ -146,6 +178,18 @@ def test_empty_pages_are_accepted_but_establish_no_coverage_and_the_window_widen
     assert day.empty_windows == [(a, b) for a, b, _ in day.windows] and day.empty_ms() == od.DAY_MS
     # an empty answer is an answer: it is not retried, and it is not read as "no trades" by anything but this count
     assert len(day.requests) == 6 and all(r[3] == "final: 0 row(s)" for r in day.requests)
+
+
+def test_research_s_own_span_checks():
+    # research's exact rule: int(min(21,600,000, max(60,000, span * min(4.0, max(0.25, 500 / max(kept, 1)))))), floating point then truncated
+    assert od.FIRST_WIDTH_MS == 1_200_000
+    assert od.next_width(1_200_000, 2000) == 300_000 and od.next_width(1_200_000, 600) == 1_000_000
+    assert od.next_width(100_000, 900) == 60_000 and od.next_width(1_234_567, 501) == 1_232_102
+    assert od.next_width(1_200_000, 0) == od.next_width(1_200_000, 1) == 4_800_000                    # empty and one-trade windows quadruple
+    assert od.next_width(19_000_000, 0) == 21_600_000                                                 # up to the cap
+    for span in (60_000, 1_200_000, 1_234_567, 21_600_000):
+        for n in (0, 1, 7, 499, 500, 501, 999, 2000, 10**6):
+            assert od.next_width(span, n) == int(min(21_600_000, max(60_000, span * min(4.0, max(0.25, 500 / max(n, 1))))))
 
 
 def test_the_width_is_adapted_toward_500_trades_within_its_bounds():

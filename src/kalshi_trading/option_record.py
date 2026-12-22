@@ -1,8 +1,9 @@
 """Live integrity checks for the options input, as an executable SPECIFICATION. Standard library only.
 
-NOT AN ADAPTER. Nothing here opens a connection, names a host, or is called by any mode, command, service or startup
-path: only `tests/test_option_record.py` calls it. Deribit stays blocked (`strategy_a.sources.BLOCKED_HOSTS`), the
-options input stays unresolved (`docs/OPTIONS_ADAPTER_SPEC.md`, section 4) and no adapter is enabled.
+NOT AN ADAPTER. Nothing here opens a connection or names a host. Its one caller outside the tests is the DISABLED
+Deribit adapter (`strategy_a/deribit.py`), which no mode, command, service or startup path enables. Deribit stays
+blocked (`strategy_a.sources.BLOCKED_HOSTS`) and the options input stays unresolved (`docs/OPTIONS_ADAPTER_SPEC.md`,
+section 4).
 
 KEPT APART FROM THE HISTORICAL REFERENCE, on purpose. `option_days.py` reproduces how research's reader cut a day into
 requests, provisional readings included. This file decides whether a live record of trades can be relied on. Neither
@@ -27,8 +28,11 @@ WHAT IT GIVES.
 THE RULES. They are this engine's, not research's: the registered rule never saw a live stream.
 * Identity. One trade is one (currency, trade_id): Deribit documents trade_id as unique per currency. trade_seq is
   per instrument: one (instrument, trade_seq) is one trade_id.
-* Identical copies are one execution. Copies are identical when every field the frozen rule reads, and trade_seq, are
-  equal. The later copies are counted and never handed over again, whether they come from a reconnect, an overlapping
+* Identical copies are one execution. Copies are identical when every compared field (`COMPARED`: the fields the
+  frozen rule reads, trade_seq and the price) is equal after `normal()`. `normal()` treats as equal only differences
+  known to be harmless: an absent field and a null one, an integer and a float of the same value. Every other
+  difference (another precision of iv, index or price; text where a number is expected) is a conflict until real data
+  shows otherwise. The later copies are counted and never handed over again, whether they come from a reconnect, an overlapping
   request, another window, or one route after the other.
 * A fault stops reliance on the whole input from the moment it is seen until it is resolved. S3 then has no value, so
   no signal is computed, and the realized-variance value is never used in its place. The faults:
@@ -58,12 +62,18 @@ THE RULES. They are this engine's, not research's: the registered rule never saw
     - timestamp: an integer of milliseconds;
     - trade_id: text or an integer, not empty;
     - instrument_name: a BTC option by research's own pattern (`strategy_a.sources.deribit_trade_row`);
-    - iv, index_price and amount: finite numbers;
+    - iv, index_price and amount: finite numbers; iv in PERCENT: a positive iv below 1 is refused as a fraction in the
+      wrong units (`IV_MIN_PERCENT`, PROVISIONAL); an iv of 0 is valid, and the frozen screen leaves the trade out;
     - direction: "buy" or "sell";
     - trade_seq: an integer;
-    - each block id: absent, null or non-empty text. Empty text would count as a block id in the frozen screen,
-      which tests for a missing value.
-  A stream row more than a second in the future is invalid too. Whether a valid row is usable (iv, index, strike
+    - block_trade_id: absent, null or non-empty text (text in research's record). Empty text would count as a block
+      id in the frozen screen, which tests for a missing value;
+    - block_rfq_id: absent, null or an integer (an integer in research's record: its reader coerced the field to
+      numbers, so a text id there would have become missing and the trade a screen trade). Text is refused.
+  A stream row more than a second in the future is invalid too.
+* A stream row without a usable trade_id is matched with nothing, so its interval is what is re-read: with a valid
+  stamp, the fault is resolved by a clean answer, received after it, that covers that stamp. With no valid stamp
+  either, its interval cannot be bounded, and only a fresh start clears it. Whether a valid row is usable (iv, index, strike
   and amount positive, stamped before its expiry) is the frozen rule's own screen, and is left to it.
 * An empty answer is not an answer of "no trades" (spec, section 2). An hour or more of confirmed history that a fit
   can read and that holds no trade makes the input unavailable, however finely the hour was cut into requests.
@@ -71,8 +81,9 @@ THE RULES. They are this engine's, not research's: the registered rule never saw
   history window that touches it and a record that would start inside it.
 
 PROVISIONAL: these are this engine's choices, to be confirmed on real data.
-* Which fields are compared (`COMPARED`).
-* That a stream row with no usable trade_id needs a fresh start.
+* Which fields are compared (`COMPARED`), and which differences `normal()` treats as harmless.
+* That a stream row with neither a usable trade_id nor a usable stamp needs a fresh start.
+* That a positive iv below 1 percent is in the wrong units.
 * The one-second limit on future stamps, and the hour without a trade.
 * That an (instrument, trade_seq) names one trade. That is Deribit's documented meaning, not yet seen on its data.
 """
@@ -90,8 +101,10 @@ MARGIN_MS = 60_000           # the fit at g reads trades stamped at or before g 
 FIT_REACH_MS = 24 * 3_600_000  # and none stamped at or before g - 24 h, the widest window of a fit
 EMPTY_MS = 3_600_000         # an hour of confirmed history without any trade is read as unavailable (PROVISIONAL: the hour)
 FUTURE_MS = 1_000
-# The fields that decide the ten columns the frozen rule reads, and trade_seq. Price and the rest are not compared.
-COMPARED = ("timestamp", "trade_seq", "instrument_name", "iv", "index_price", "amount", "direction", "block_trade_id", "block_rfq_id")
+IV_MIN_PERCENT = 1.0         # a positive iv below this is a fraction, not percent (PROVISIONAL)
+# The fields that decide the ten columns the frozen rule reads, trade_seq and the price (the owner, 22 December 2026).
+COMPARED = ("timestamp", "trade_seq", "instrument_name", "iv", "index_price", "amount", "direction", "block_trade_id", "block_rfq_id",
+            "price")
 BLOCK_IDS = ("block_trade_id", "block_rfq_id")
 
 
@@ -118,21 +131,35 @@ def invalid(row) -> str | None:
         v = row.get(k)
         if not (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)):
             return k
+    if 0 < row["iv"] < IV_MIN_PERCENT:
+        return "iv (below 1: a fraction, not percent)"
     if row.get("direction") not in ("buy", "sell"):
         return "direction"
     if not _int(row.get("trade_seq")):
         return "trade_seq"
-    for k in BLOCK_IDS:
-        v = row.get(k)
-        if not (v is None or (isinstance(v, str) and v)):
-            return k
+    v = row.get("block_trade_id")                   # text in research's record (astype "string")
+    if not (v is None or (isinstance(v, str) and v)):
+        return "block_trade_id"
+    v = row.get("block_rfq_id")                     # an integer in research's record (to_numeric, Int64): text is refused
+    if not (v is None or _int(v)):
+        return "block_rfq_id"
     return None
+
+
+def normal(v):
+    """A compared value with the differences known to be harmless taken out: absent and null are both None, and an
+    integer equals the float of the same value (Python's own equality). Nothing else is normalized."""
+    if isinstance(v, bool):
+        return ("bool", v)                           # never equal to 0 or 1
+    if isinstance(v, int):
+        return float(v) if abs(v) < 2 ** 53 else v
+    return v
 
 
 def compared(row) -> tuple:
     """What two copies must share to be one execution. An absent block id and a null one are the same (both are
     missing to the frozen screen)."""
-    return tuple(row.get(k) for k in COMPARED)
+    return tuple(normal(row.get(k)) for k in COMPARED)
 
 
 def is_block(row) -> bool:
@@ -182,9 +209,10 @@ class Record:
             k = self._key(r)
             if why:
                 self._count("invalid rows")
-                # a stamp that is itself in doubt says nothing about where the trade lies
+                # a stamp that is itself in doubt says nothing about where the trade lies; a row with neither a usable id
+                # nor a usable stamp cannot be bounded, and only a fresh start clears it
                 ts = r["timestamp"] if not why.startswith(("timestamp", "trade (")) else None
-                self._fault(f"a stream row on connection {conn} with an invalid {why}", ts, ts, trade=k, fresh_start=k is None)
+                self._fault(f"a stream row on connection {conn} with an invalid {why}", ts, ts, trade=k, fresh_start=k is None and ts is None)
                 continue
             ts = r["timestamp"]
             held, first = self.held.get(k), self.pending.get(k)

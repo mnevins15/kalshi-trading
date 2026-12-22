@@ -39,7 +39,7 @@ from .. import fivepm, guards, measure
 from ..engine import Health
 from ..fees import FeeScheduleMissing
 from ..money import TickTable
-from ..strategy_a import ladder, live, pump, roll, sources, store
+from ..strategy_a import deribit, ladder, live, pump, roll, sources, store
 from . import pilot_run, shadow
 
 NS, MS = 1_000_000_000, 1_000_000
@@ -524,6 +524,7 @@ class Assembly:
         self.subs: dict = {}
         self.builder = self.store = self.backfill = self.ladder = self.quotes = self.ladder_feed = None
         self.coverage = self.ladder_store = self.backcheck = self.ladder_reader = None
+        self.options = None                                      # the options adapter, when one is attached (none is: `deribit.ENABLED`)
         self.five_pm: fivepm.Policy | None = None
         self.status_path: str | None = None
         self._status_s = 0
@@ -533,6 +534,8 @@ class Assembly:
         if self.five_pm is not None:                             # counts only: no study value, no event or strike named
             out["five_pm_exclusion"] = dict(self.five_pm.report(), fifteen_minute_markets_seen_excluded_by_the_series=self.run.series.excluded,
                                             ladder_records_not_held=None if self.ladder is None else self.ladder.protected_records)
+        if self.options is not None:
+            out["options_input"] = self.options.report()
         if self.builder is not None:
             out["spot_minutes_from_the_stream"] = self.builder.report()
         if self.store is not None:
@@ -560,7 +563,8 @@ class Assembly:
 def assemble(run: SeriesRun, clock, *, openers: dict, fetchers: dict, ladder_series: str | None = None, minute_store: store.MinuteStore | None = None,
              earliest_minute_s: int | None = None, listing_ms: int = 15_000, ladder_listing_ms: int = 60_000, candles_ms: int = 2_000,
              status_path: str | None = None, lag_ms: int = 300, listing_silence_ms: int | None = None,
-             ladder_store: ladder.QuoteStore | None = None, ladder_candles_ms: int = 20_000, policy: fivepm.Policy | None = None) -> Assembly:
+             ladder_store: ladder.QuoteStore | None = None, ladder_candles_ms: int = 20_000, policy: fivepm.Policy | None = None,
+             options: dict | None = None) -> Assembly:
     """Attach the sources of a series run to a pump. `openers` maps a WebSocket source's name to its opener: for the
     three venues the opener itself, for "kalshi" and "kalshi_hourly" a function that is given the list of tickers the
     connection must name when it opens and returns the opener; None in a test that plays the source's thread
@@ -574,9 +578,15 @@ def assemble(run: SeriesRun, clock, *, openers: dict, fetchers: dict, ladder_ser
     passes its screen in the source's own thread before anything else sees it, the subscribers withhold its names,
     the 15-minute series never takes in a market it excludes, and the ladder never holds a protected event. `policy`
     is the one the fetchers were given (the live run's); without one a new one is made for `ladder_series` (KXBTCD
-    when none is named), so that a rehearsal of a made-up ladder series is held to it the same way."""
+    when none is named), so that a rehearsal of a made-up ladder series is held to it the same way.
+
+    THE OPTIONS INPUT (`options`: the keyword arguments of `deribit.attach`) is attached first, so that a refusal
+    leaves nothing attached. DISABLED: `deribit.attach` refuses while `deribit.ENABLED` is False, and no caller passes
+    `options`. Without it the hub's options check stays unhealthy and every signal is blocked."""
     p = pump.Pump(run, clock, lag_ms=lag_ms)
     a = Assembly(run, p)
+    if options is not None:
+        a.options = deribit.attach(p, run.hub, **options)
     a.status_path = status_path
     hub, series = run.hub, run.series
     policy = a.five_pm = run.five_pm = policy if policy is not None else fivepm.Policy(ladder_series or fivepm.LADDER_SERIES)
