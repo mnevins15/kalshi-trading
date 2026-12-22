@@ -88,6 +88,22 @@ KALSHI_MARKET_CHANNELS = ("orderbook_delta", "trade")     # what the rule reads 
 KALSHI_INDEX_COMMAND = {"channels": ["cfbenchmarks_value"], "index_ids": ["BRTI"]}
 
 
+# ---- what the owner kept PROVISIONALLY on 22 December 2026, and what no real feed has yet shown ----------------------
+# Four choices of this engine's connection handling, (a) to (d) of docs/OPS_HANDOFF_COMPARISON.md §8. The owner kept
+# them as they are, provisionally. Each is UNVERIFIED ON REAL FEEDS: only scripted connections in tests have met them,
+# and nothing here has met a host. A change to any of them is a reviewed change; none is loosened automatically.
+PROVISIONAL_CONNECTION_LIMITS = {
+    "(a) market-data-only freshness": "only market data (`is_data`) shows that a connection is current; pings, pongs, "
+                                      "heartbeats and command answers keep it open and never make it fresh",
+    "(b) fresh books after a break": "every book in doubt must have a fresh snapshot within 10 s (`roll.RESNAP_WITHIN_MS`), "
+                                     "and at most 3 requests on one connection (`roll.MAX_RESNAPS`); else the connection ends",
+    "(c) the failure cutoff": "30 attempts in a row without a lasting connection (`pump.MAX_FAILURES`), about 13 minutes: "
+                              "the source then stops and a person decides",
+    "(d) refused ticker additions": "a refused command of several markets is asked again one market at a time, and only a "
+                                    "market refused alone counts (`roll.Subscriber`); while it is wanted, the feed is unhealthy",
+}
+UNVERIFIED = "unverified on real feeds: met only by scripted connections in tests"
+
 # ---- keeping a connection alive, and knowing when it has gone quiet (D6, D7, D8 of docs/OPS_HANDOFF_COMPARISON.md) ----
 # The research collector's own settings (operational handoff section 3.1 and 3.2; `live/feeds.py`: `VENUES`,
 # `KalshiSettings.stale_after_s`, `SETTLED_AFTER_S`, `pause_before_reconnect`, and `websockets.connect(ping_interval=20,
@@ -98,7 +114,8 @@ APP_PING_EVERY_MS = 30_000           # a venue's own keep-alive text, where it h
 SETTLED_AFTER_MS = 60_000            # a connection that lived longer than this is replaced at once when it ends
 KEEPALIVE = {
     # stale_after_ms: no MARKET DATA (`is_data`) for this long closes the connection. Pings, pongs, a venue's heartbeat
-    # and the answers to commands keep a connection open; they never show that its data is current.
+    # and the answers to commands keep a connection open; they never show that its data is current. That reading is
+    # PROVISIONAL and unverified on real feeds ((a) of `PROVISIONAL_CONNECTION_LIMITS`).
     "kalshi": {"stale_after_ms": 20_000, "ping": None, "reconnect_marker": None},
     # The hourly ladder carries only the books of the strikes held, and a book that does not change sends nothing:
     # silence there is not staleness (Kalshi: "treat the connection as idle only when neither messages nor Pings

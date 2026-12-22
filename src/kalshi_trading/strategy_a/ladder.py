@@ -146,8 +146,10 @@ class Coverage:
     def at_minute_end(self, end_s: int, quotes: dict) -> None:
         """`quotes` is every book known at the minute's last instant."""
         sub = self.sub
+        refused = getattr(sub, "refused", None) if sub is not None else None
         self.minutes[end_s] = {"quotes": dict(quotes), "wanted": frozenset(sub.wanted) if sub is not None else None,
                                "confirmed": frozenset(sub.ever.get(roll.BOOK, ())) if sub is not None else None,
+                               "refused": frozenset(refused.get(roll.BOOK, ())) if isinstance(refused, dict) else frozenset(),
                                "connection": sub.gen if sub is not None else 0}
         self.counts["minute_ends_read"] += 1
         self.counts["books_known_at_a_minute_end"] += len(quotes)
@@ -175,6 +177,8 @@ class Coverage:
             return "no connection to the hourly ladder"
         if minute["wanted"] is not None and ticker not in minute["wanted"]:
             return "not among the strikes held"
+        if ticker in minute.get("refused", ()):
+            return "refused by the exchange on this connection"
         if minute["confirmed"] is not None and ticker not in minute["confirmed"]:
             return "subscription not confirmed"
         return "no book snapshot on this connection yet"

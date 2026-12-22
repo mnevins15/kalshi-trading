@@ -21,7 +21,10 @@ an empty `orderbook_snapshot` for it and removes it from the subscription."
 One subscription per channel per connection, always ("a connection holds at most one subscription to each channel").
 If the exchange refuses a command that adds several markets, each of them is asked for again in a command of its own,
 one at a time, so that one refused name does not cost the rest (D13; the handoff: "subscribe per market so one refusal
-does not cost the rest"). Only a market refused on its own counts as refused.
+does not cost the rest"). Only a market refused on its own counts as refused. A market refused alone is not asked for
+again on that connection; while it is still wanted, `check` keeps the feed unhealthy, which blocks every decision
+that reads it, and no book of it is ever made up (a missing book is never an empty one). PROVISIONAL (owner, 22
+December 2026) and unverified on real feeds: (d) of `sources.PROVISIONAL_CONNECTION_LIMITS`.
 
 After a break in the numbering of any subscription of the connection, every book of the connection is in doubt. The
 subscriber asks, on the same connection, for fresh whole books of every market of the book subscription that is still
@@ -62,6 +65,8 @@ LISTED_AHEAD_S = 3600               # and how far ahead: the collector's own bou
 REPLY_TIMEOUT_MS = 10_000           # a subscription command unanswered for this long is a fault
 RESNAP_WITHIN_MS = 10_000           # after a break, every book in doubt must have a fresh snapshot within this, or the connection ends
 MAX_RESNAPS = 3                     # requests for fresh books on one connection; a break after that ends the connection
+#                                     Both PROVISIONAL (owner, 22 December 2026) and unverified on real feeds: (b) of
+#                                     `sources.PROVISIONAL_CONNECTION_LIMITS`
 OPEN_AFTER_CLOSE_S = 5              # a market counts as open for a fresh book until this long after its close (the collector's rule)
 ENVELOPE = re.compile(r'^\{\s*"type"\s*:\s*"([a-z_0-9]+)"\s*,\s*"sid"\s*:\s*(\d+)\s*,\s*"seq"\s*:\s*(\d+)\s*[,}]')
 LADDER_AROUND = 8                   # strikes held each side of a level; the rule reads five each side of the strike

@@ -68,7 +68,8 @@ MAX_STEP_MS = 250                # how far the machine's wall clock may move awa
 RECONNECT = Backoff(base_ms=2_000, cap_ms=30_000)    # 2, 4, 8, 16, 30, 30 ... s before the jitter (the research collector's)
 JITTER = (0.7, 0.6)              # each wait is multiplied by 0.7 + 0.6 x a uniform random number in [0, 1)
 POLL_BACKOFF = Backoff(base_ms=500, cap_ms=60_000)  # a poller's (REST) waits after a failure: unchanged by D8
-MAX_FAILURES = 30                # attempts in a row without a lasting connection before a source gives up (about 13 minutes)
+MAX_FAILURES = 30                # attempts in a row without a lasting connection before a source gives up (about 13 minutes):
+#                                  PROVISIONAL (owner, 22 December 2026), unverified on real feeds ((c) of `sources.PROVISIONAL_CONNECTION_LIMITS`)
 STABLE_MS = sources.SETTLED_AFTER_MS  # a connection that lived longer than this is replaced at once and clears the count
 POLL_S = 0.1                     # a reader looks this often for something to send or a request to end its connection
 # Error codes of Kalshi's WebSocket that say the connection or a subscription broke, not that the request was wrong

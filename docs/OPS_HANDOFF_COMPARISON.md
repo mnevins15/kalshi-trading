@@ -384,9 +384,29 @@ profile rests on.
 | Healthy shadow markets before the pilot | 8 (the last within the hour) | `pilot_live.HEALTHY_MARKETS`, `HEALTHY_WITHIN_S` |
 | Ladder differences accepted | 0 | `pilot_live.LADDER_DIFFERENCES_ACCEPTED` (new) |
 | Minutes without a candle accepted in a day | 60 | `store.ABSENT_DAY_MOST` |
+| (a) What shows a connection is current | market data only: pings, pongs, heartbeats and command answers never do | `sources.is_data`, `sources.KEEPALIVE` |
+| (b) Fresh books after a break | all within 10 s, at most 3 requests on one connection | `roll.RESNAP_WITHIN_MS`, `roll.MAX_RESNAPS` |
+| (c) Failure cutoff | 30 attempts in a row (about 13 minutes), then a person decides | `pump.MAX_FAILURES` |
+| (d) Refused ticker additions | asked again one market at a time; only a market refused alone counts | `roll.Subscriber` |
 
 None of these is part of the rule, and none changes the registered evaluation. Each is the owner's to set, and
 raising one is a reviewed change.
+
+**(a) to (d), the owner's decision of 22 December 2026: kept provisionally.** Each is **unverified on real
+feeds**: only scripted connections in tests have met them (`sources.PROVISIONAL_CONNECTION_LIMITS`). Two consequences
+are tested (`tests/test_connections.py`):
+
+* **A required ticker that is unavailable blocks the decisions that depend on it.** A 15-minute market or an hourly
+  strike refused alone is not asked for again on that connection. While it is wanted, the feed is unhealthy and every
+  decision that reads it is blocked. The hourly ladder has no row for a strike without a known book, never an empty
+  one. A read of the rule's window that misses one has the reason "refused by the exchange on this connection", and
+  the order decided on it is blocked by the ladder safeguard. The health check covers more than the dependent
+  decisions: one refused wanted market on a Kalshi connection blocks every decision of the strategy process while it
+  is wanted. That is stricter than required, and it is the owner's to narrow, if ever.
+* **Recovery covers every affected permitted market, and never a protected event.** After a break, the request for
+  fresh books names every open, confirmed market of the connection that the 5 pm policy allows. When that fails, the
+  new connection names only markets the policy allows, and so does a second break on it. No command, on any path,
+  names a protected or excluded market.
 
 ## 9. File by file
 

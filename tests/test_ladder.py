@@ -212,6 +212,29 @@ def test_why_a_strike_had_no_book_is_named_from_the_subscription(tmp_path):
     assert len(v["unknown"]) == 10 and set(v["unknown"].values()) == {"no connection to the hourly ladder"} and r.hub.slow[-1][1] == E * 1000
 
 
+def test_a_strike_the_exchange_refused_is_named_so_and_blocks_the_order_that_read_it(tmp_path):
+    """A required strike that is unavailable: wanted, refused alone on this connection (D13), so it never has a book.
+    It is never read as an empty book: the read is not whole, the reason says the exchange refused it, and the order
+    decided on that read is blocked by the execution safeguard."""
+    sub = types.SimpleNamespace(wanted={tk(k) for k in STRIKES}, ever={roll.BOOK: {tk(k) for k in STRIKES if k != 50000}},
+                                refused={roll.BOOK: {tk(50000)}}, gen=1)
+    r = Rig(sub=sub)
+    r.books(E - 5, [k for k in STRIKES if k != 50000])
+    r.run(E - 5, E)
+    v = r.judge(A, E + 1, 50100.0)
+    assert v["whole"] is False and v["unknown"] == {tk(50000): "refused by the exchange on this connection"}
+    assert r.hub.slow[-1][1] == E * 1000 and tk(50000) not in r.hub.rows() and len(r.hub.rows()) == 12   # no row of it, empty or otherwise
+    kind, why = ladder.Coverage.block(v)
+    assert kind == live.SAFEGUARD_KINDS["ladder"] and why.endswith("1 of the rule's 10 strikes had no known book (refused by the exchange on this connection)")
+    # 50000 carried at last and 52000 refused instead, a strike outside the rule's window: this read is whole and the
+    # safeguard has nothing to say. (The subscriber's own health still blocks every decision while 52000 is wanted.)
+    sub.refused[roll.BOOK], sub.ever[roll.BOOK] = {tk(52000)}, {tk(k) for k in STRIKES if k != 52000}
+    r.books(E + 30, [50000])
+    r.run(E + 1, E + 60)
+    v = r.judge(A, E + 61, 50100.0)
+    assert v["whole"] is True and v["unknown"] == {} and ladder.Coverage.block(v) is None
+
+
 def test_an_empty_or_one_sided_book_is_known_and_is_written_as_the_candles_write_it():
     r = Rig()
     r.books(E - 5, STRIKES[:9])

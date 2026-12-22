@@ -124,6 +124,22 @@ def test_the_hub_counts_only_market_data_as_fresh():
     assert hub.status((T0 + 8) * 1000).reason.startswith("coinbase: silent for 8000 ms")
 
 
+def test_the_four_provisional_limits_are_recorded_as_unverified_with_the_values_in_force():
+    """(a) to (d), kept provisionally by the owner on 22 December 2026: recorded where they are set and in the
+    comparison, each as unverified on real feeds, with the values the code uses."""
+    import pathlib
+    lim = sources.PROVISIONAL_CONNECTION_LIMITS
+    assert list(lim) == ["(a) market-data-only freshness", "(b) fresh books after a break", "(c) the failure cutoff", "(d) refused ticker additions"]
+    assert (roll.RESNAP_WITHIN_MS, roll.MAX_RESNAPS, pump.MAX_FAILURES) == (10_000, 3, 30)
+    assert "within 10 s" in lim["(b) fresh books after a break"] and "at most 3 requests" in lim["(b) fresh books after a break"]
+    assert "30 attempts in a row" in lim["(c) the failure cutoff"] and "one market at a time" in lim["(d) refused ticker additions"]
+    assert sources.UNVERIFIED.startswith("unverified on real feeds")
+    doc = (pathlib.Path(__file__).parents[1] / "docs" / "OPS_HANDOFF_COMPARISON.md").read_text()
+    assert "kept provisionally" in doc and "**unverified on real\nfeeds**" in doc
+    for key in ("(a) What shows a connection is current", "(b) Fresh books after a break", "(c) Failure cutoff", "(d) Refused ticker additions"):
+        assert f"| {key} |" in doc
+
+
 # ------------------------------------------------------------------------------------------ D8: reconnection
 def test_bitstamp_asking_for_a_new_connection_ends_this_one_and_a_settled_one_is_replaced_at_once():
     clock = Hand()
@@ -259,6 +275,68 @@ def test_a_closed_market_and_one_the_5_pm_policy_protects_are_never_named_in_a_r
         sources.market_snapshot(5, [B, protected], 1)            # and the command itself refuses one, whoever asks
 
 
+def test_every_recovery_path_names_each_affected_permitted_market_and_never_a_protected_or_excluded_one():
+    """The 15-minute connection under the 5 pm policy, through every recovery path in turn: a break and the request
+    for fresh books on the same connection; that request not answered in full within 10 s, so a new connection; and a
+    second break on the new one. Each request names exactly the permitted open markets whose books are in doubt, and
+    no command on any path names a protected event's market or an excluded market, though both are wanted."""
+    protected = "KXBTCD-27JAN0517-T50000"                        # 17:00 New York on 5 January 2027: a protected event's strike
+    excluded = "KXBTC15M-27JAN051630-30"                         # a 15-minute market closing 21:30 UTC that day: excluded
+    pol = fivepm.Policy()
+    pol.series_listing(json.dumps({"markets": [{"ticker": excluded, "close_time": "2027-01-05T21:30:00Z"}]}))   # learned from the listing
+    p, run, clock, sub = rig()
+    sub.policy = pol
+    every = []                                                   # every command sent, on every connection
+
+    def took():
+        out = sent(p, "kalshi")
+        every.extend(out)
+        return out
+    booked(p, clock, sub, [A, B, C])
+    sub.want([A, B, C, protected, excluded])                     # the listing shows them; the policy withholds them
+    assert sub.tickers() == [A, B, C] and pol.counts["subscription_names_withheld"] == 2
+    go(p, clock, T0 + 2)
+    assert took() == []
+    # 1. a break: fresh books of every permitted open market, on the same connection
+    put(p, "kalshi", (T0 + 2) * NS + 100 * MS, payload=change(5))              # number 4 never came
+    go(p, clock, T0 + 3)
+    (first,) = took()
+    assert first["params"] == {"sids": [5], "action": "get_snapshot", "market_tickers": [A, B, C]} and sub.in_doubt(T0 + 3) == [A, B, C]
+    put(p, "kalshi", (T0 + 3) * NS + 100 * MS, payload=snap(6, A))            # only A's comes back
+    for s_ in range(T0 + 4, T0 + 13):
+        go(p, clock, s_)
+        assert [e for e in p.log if e["what"] == "dropped"] == [], s_          # not before 10 s
+    go(p, clock, T0 + 13)
+    # 2. not all within 10 s: the connection is ended, and the new one names only what the policy allows
+    dropped = [e for e in p.log if e["what"] == "dropped"]
+    assert len(dropped) == 1 and dropped[0]["detail"].startswith("2 of 3 books had no fresh snapshot 10000 ms after a break")
+    down(p, "kalshi", (T0 + 13) * NS + 100 * MS)
+    go(p, clock, T0 + 14)
+    sub.want([A, B, C, protected, excluded])
+    opening = sources.subscriptions("kalshi", tickers=sub.tickers())          # what `live.open_source` sends as the connection opens
+    assert [c["params"].get("market_tickers") for c in opening] == [None, [A, B, C], [A, B, C]]
+    with pytest.raises(fivepm.Excluded):
+        sources.subscriptions("kalshi", tickers=[A, protected])                # and the command itself refuses a protected name
+    every.extend(opening)
+    booked(p, clock, sub, [A, B, C], gen=2, at_s=T0 + 15)
+    sub.want([A, B, C, protected, excluded])
+    go(p, clock, T0 + 17)
+    assert run.health.ok and took() == []
+    # 3. a second break, on the new connection: the same permitted markets, once more
+    put(p, "kalshi", (T0 + 17) * NS + 100 * MS, payload=change(5), gen=2)
+    go(p, clock, T0 + 18)
+    (second,) = took()
+    assert second["params"]["market_tickers"] == [A, B, C] and second["_connection"] == 2
+    for n, t in enumerate([A, B, C]):
+        put(p, "kalshi", (T0 + 18) * NS + (100 + n) * MS, payload=snap(6 + n, t), gen=2)
+    go(p, clock, T0 + 19)
+    assert run.health.ok and [r["result"] for r in sub.recoveries] == [
+        "the connection was ended: 2 of 3 books had no fresh snapshot 10000 ms after a break in the numbering", "fresh books on the same connection"]
+    text = json.dumps(every)
+    assert protected not in text and excluded not in text and "KXBTCD" not in text
+    assert {t for c in every for t in c["params"].get("market_tickers") or []} == {A, B, C}
+
+
 def test_fresh_books_that_do_not_come_within_10_s_end_the_connection_once_and_a_new_one_mends_the_feed():
     p, run, clock, sub = rig()
     n = booked(p, clock, sub, [A, B])
@@ -373,6 +451,67 @@ def test_the_ladder_keeps_its_connection_on_a_break_and_its_books_return_with_th
     assert set(quotes.books) == {"SYNLAD-H1-T2"} and quotes.quote("SYNLAD-H1-T1") is None        # a missing book is never an empty one
 
 
+def test_the_ladders_recovery_on_every_path_names_only_its_permitted_strikes():
+    """The same three paths on the hourly ladder's connection: a break, its request unanswered for 10 s, a new
+    connection, and a second break on it. The protected event's strike is wanted (the listing shows it) and is never
+    named, and the books in doubt are never shown as empty ones."""
+    protected = "KXBTCD-27JAN0517-T50000"
+    strikes = ["SYNLAD-H1-T1", "SYNLAD-H1-T2"]
+    clock, run = Hand(), Recorder()
+    p = pump.Pump(run, clock)
+    sub = roll.Subscriber(p, "kalshi_hourly", ("orderbook_delta",), first_id=1000)
+    sub.policy = fivepm.Policy()
+    sub.close_of = {**dict.fromkeys(strikes, T0 + 3600), protected: fivepm.protected_closes(1_799_000_000, 1_800_000_000)[0]}.get
+    quotes = live.HourlyQuotes()
+    feed = pump.LadderFeed(p, "kalshi_hourly", quotes)
+    feed.recovery = sub
+
+    def on_hourly(raw, stamp, number):
+        sub.on_message(raw, stamp, number)
+        feed(raw, stamp, number)
+    p.add_reader("kalshi_hourly", None, handler=on_hourly)
+    p.before_tick.append(lambda s: sub.service(s * 1000))
+    assert p.round() == 0
+    every = []
+
+    def took():
+        out = sent(p, "kalshi_hourly")
+        every.extend(out)
+        return out
+
+    def opened(gen, at_s):
+        sub.want([*strikes, protected])
+        assert sub.tickers() == strikes
+        every.extend(sources.subscriptions("kalshi_hourly", tickers=sub.tickers()))   # the opening command, as `live.open_source` sends it
+        up(p, "kalshi_hourly", at_s * NS + 1, tickers=sub.tickers(), gen=gen)
+        put(p, "kalshi_hourly", at_s * NS + 2, payload=subscribed(1, BOOK, 1), gen=gen)
+        for n, t in enumerate(strikes):
+            put(p, "kalshi_hourly", at_s * NS + 3 + n, payload=snap(n + 1, t, sid=1), gen=gen)
+        go(p, clock, at_s + 1)
+        quotes.advance((at_s + 1) * NS)
+        assert set(quotes.books) == set(strikes)
+    opened(1, T0)
+    put(p, "kalshi_hourly", (T0 + 1) * NS + 100 * MS, payload=change(4, "SYNLAD-H1-T1", sid=1))          # number 3 lost
+    go(p, clock, T0 + 2)
+    (first,) = took()
+    assert first["params"] == {"sids": [1], "action": "get_snapshot", "market_tickers": strikes}
+    quotes.advance((T0 + 2) * NS)
+    assert quotes.books == {} and quotes.quote("SYNLAD-H1-T1") is None        # in doubt: no book at all, never an empty one
+    for s_ in range(T0 + 3, T0 + 13):
+        go(p, clock, s_)
+    assert len([e for e in p.log if e["what"] == "dropped"]) == 1             # unanswered for 10 s: a new connection
+    down(p, "kalshi_hourly", (T0 + 12) * NS + 100 * MS)
+    go(p, clock, T0 + 13)
+    opened(2, T0 + 14)
+    put(p, "kalshi_hourly", (T0 + 15) * NS + 100 * MS, payload=change(4, "SYNLAD-H1-T2", sid=1), gen=2)
+    go(p, clock, T0 + 16)
+    (second,) = took()
+    assert second["params"]["market_tickers"] == strikes and second["_connection"] == 2
+    text = json.dumps(every)
+    assert protected not in text and "KXBTCD" not in text and every[0]["params"]["market_tickers"] == strikes
+    assert sub.policy.counts["subscription_names_withheld"] >= 2
+
+
 # ------------------------------------------------------------------------------------------ D13: one refusal does not cost the rest
 def test_a_refused_addition_of_several_markets_is_asked_again_one_by_one_and_only_the_refused_one_counts():
     p, run, clock, sub = rig()
@@ -400,6 +539,93 @@ def test_a_refused_addition_of_several_markets_is_asked_again_one_by_one_and_onl
     go(p, clock, T0 + 6)
     assert run.health.ok
     assert all(c["cmd"] == "subscribe" and len(c["params"]["channels"]) == 1 for c in first + again)
+
+
+def test_a_required_market_refused_alone_blocks_every_decision_while_it_is_wanted_and_is_asked_again_only_on_a_new_connection():
+    """(d), kept provisionally on 22 December 2026: a required market that the exchange will not carry is never read
+    as an empty book. While it is wanted the feed is unhealthy, so the feed safeguard blocks the decisions that read
+    it (and, the hub's check being one for the whole strategy process, every other decision too)."""
+    from decimal import Decimal
+
+    from kalshi_trading.strategy import Decision
+    p, run, clock, sub = rig()
+    booked(p, clock, sub, [A])
+    sub.want([A, B])
+    go(p, clock, T0 + 2)
+    book_cmd, trade_cmd = sent(p, "kalshi")
+    assert book_cmd["params"]["market_tickers"] == [B]                          # B alone: its refusal is its own
+    put(p, "kalshi", (T0 + 2) * NS + 100 * MS, payload=error(book_cmd["id"], 11, "Invalid parameter"))
+    put(p, "kalshi", (T0 + 2) * NS + 200 * MS, payload=ok(trade_cmd["id"], 6, 1, [A, B]))
+    go(p, clock, T0 + 3)
+    assert sub.refused[BOOK] == {B} and not run.health.ok
+    assert run.health.reason == "kalshi: a subscription command was refused (code 11: Invalid parameter)"
+    for ticker in (B, A):                                                       # B's own decision, and one of a market carried whole
+        d = Decision((T0 + 3) * 1000, ticker, {}, None, "yes", Decimal(1), Decimal("0.55"), Decimal("0.60"), {"seen_from_open": True})
+        out, blocked = live.safeguards(d, now_ms=d.ts + 10, health=run.health)
+        assert out.side is None and out.count is None and blocked["kind"] == live.SAFEGUARD_KINDS["feed"] and "was refused (code 11" in blocked["why"]
+    mirror = live.BookMirror()                                                  # what the frozen pass would rebuild from what arrived
+    for raw in run.raws():
+        mirror.on_raw(raw)
+    assert A in mirror.books and B not in mirror.books                          # no book of B at all: never an empty one
+    sub.want([A])
+    go(p, clock, T0 + 4)
+    assert run.health.ok
+    sub.want([A, B])                                                            # wanted again on the same connection
+    go(p, clock, T0 + 5)
+    assert sent(p, "kalshi") == [] and not run.health.ok                        # not asked again on it, and unhealthy again
+    down(p, "kalshi", (T0 + 5) * NS + 100 * MS)
+    go(p, clock, T0 + 6)
+    assert sources.subscriptions("kalshi", tickers=sub.tickers())[1]["params"]["market_tickers"] == [A, B]   # a new connection asks again
+    booked(p, clock, sub, [A, B], gen=2, at_s=T0 + 7)
+    assert run.health.ok and sub.refused[BOOK] == set()
+
+
+def test_a_required_strike_refused_alone_keeps_the_ladder_unhealthy_and_has_no_quote_while_the_others_keep_theirs():
+    clock, run = Hand(), Recorder()
+    p = pump.Pump(run, clock)
+    sub = roll.Subscriber(p, "kalshi_hourly", ("orderbook_delta",), first_id=1000)
+    quotes = live.HourlyQuotes()
+    feed = pump.LadderFeed(p, "kalshi_hourly", quotes)
+    feed.recovery = sub
+    strikes = ["SYNLAD-H1-T1", "SYNLAD-H1-T2", "SYNLAD-H1-T3"]
+    sub.close_of = dict.fromkeys(strikes, T0 + 3600).get
+
+    def on_hourly(raw, stamp, number):
+        sub.on_message(raw, stamp, number)
+        feed(raw, stamp, number)
+    p.add_reader("kalshi_hourly", None, handler=on_hourly)
+    p.before_tick.append(lambda s: sub.service(s * 1000))
+    assert p.round() == 0
+    sub.want(strikes)
+    up(p, "kalshi_hourly", BASE + 1, tickers=sub.tickers())
+    put(p, "kalshi_hourly", BASE + 2, payload=error(1, 11, "Invalid parameter"))          # the opening command, naming all three, refused whole
+    go(p, clock, T0 + 1)
+    seq = 0                                                                     # the book subscription's own numbering (sid 1)
+    for n, t in enumerate(strikes):                                             # asked again one at a time; T2 refused alone
+        (cmd,) = sent(p, "kalshi_hourly")
+        assert cmd["params"]["market_tickers"] == [t]
+        at = (T0 + 1 + n) * NS
+        if t == "SYNLAD-H1-T2":
+            put(p, "kalshi_hourly", at + 100 * MS, payload=error(cmd["id"], 11, "Invalid parameter"))
+        elif seq == 0:
+            put(p, "kalshi_hourly", at + 100 * MS, payload=subscribed(cmd["id"], BOOK, 1))
+        else:
+            seq += 1
+            put(p, "kalshi_hourly", at + 100 * MS, payload=ok(cmd["id"], 1, seq, [t]))     # an answer numbered in its subscription
+        if t != "SYNLAD-H1-T2":
+            seq += 1
+            put(p, "kalshi_hourly", at + 200 * MS, payload=snap(seq, t, sid=1))
+        go(p, clock, T0 + 2 + n)
+    assert feed.breaks == 0 and sub.breaks == 0                                 # numbered whole: no book was in doubt
+    quotes.advance((T0 + 4) * NS)
+    assert sub.refused[BOOK] == {"SYNLAD-H1-T2"} and sub.ever[BOOK] == {"SYNLAD-H1-T1", "SYNLAD-H1-T3"}
+    assert set(quotes.books) == {"SYNLAD-H1-T1", "SYNLAD-H1-T3"} and quotes.quote("SYNLAD-H1-T2") is None
+    h = sub.check((T0 + 4) * 1000)
+    assert not h.ok and h.reason == "kalshi_hourly: a subscription command was refused (code 11: Invalid parameter)"
+    assert sent(p, "kalshi_hourly") == []                                       # not asked again on this connection
+    assert "SYNLAD-H1-T2" in sub.wanted                                         # and what `ladder.Coverage` reads names it refused
+    sub.want(["SYNLAD-H1-T1", "SYNLAD-H1-T3"])
+    assert sub.check((T0 + 4) * 1000).ok
 
 
 def test_an_error_that_answers_no_command_of_the_subscriber_keeps_the_connection_unhealthy():
