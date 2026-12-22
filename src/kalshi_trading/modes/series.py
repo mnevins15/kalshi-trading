@@ -35,7 +35,7 @@ import threading
 from collections import deque
 from decimal import Decimal
 
-from .. import guards, measure
+from .. import fivepm, guards, measure
 from ..engine import Health
 from ..fees import FeeScheduleMissing
 from ..money import TickTable
@@ -205,6 +205,9 @@ class SeriesRun:
                 raise shadow.ShadowBlocked(f"the authorization on record is for the {permit.phase} phase, not {phase}")
             permit.require_live(clock())
             guards.require_release(control_ledger)               # raises NotReleased while the window is sealed
+            if getattr(permit, "five_pm_policy", None) != fivepm.POLICY:
+                raise shadow.ShadowBlocked("the authorization on record was not previewed with the 5 pm policy now in force "
+                                           f"({fivepm.POLICY}): preview and authorize again")
             if not parity_verified:
                 raise shadow.ShadowBlocked("reference parity is not verified for the pinned model")
         if phase == "paper" and (state_dir is None or fees is None or ticks_of is None or sim is None):
@@ -231,6 +234,7 @@ class SeriesRun:
         self.last_health = None
         self.after: list = []                                    # each `second -> None`, once the second is decided (status, upkeep)
         self.ladder = None                                       # `ladder.Coverage`, attached with the hourly ladder (`assemble`)
+        self.five_pm: fivepm.Policy | None = None                # the 5 pm policy, attached with the sources (`assemble`): counts only
         self.ladder_reads: dict = {}                             # market -> its verdict on the minute this second's row read
         if phase == "observe" and hub.options_required:
             raise ValueError("the observe phase records no decision and takes a hub that does not ask for the options input")
@@ -520,11 +524,15 @@ class Assembly:
         self.subs: dict = {}
         self.builder = self.store = self.backfill = self.ladder = self.quotes = self.ladder_feed = None
         self.coverage = self.ladder_store = self.backcheck = self.ladder_reader = None
+        self.five_pm: fivepm.Policy | None = None
         self.status_path: str | None = None
         self._status_s = 0
 
     def status(self) -> dict:
         out = dict(self.run.report(), pump=self.pump.report(), subscriptions={k: v.report() for k, v in self.subs.items()})
+        if self.five_pm is not None:                             # counts only: no study value, no event or strike named
+            out["five_pm_exclusion"] = dict(self.five_pm.report(), fifteen_minute_markets_seen_excluded_by_the_series=self.run.series.excluded,
+                                            ladder_records_not_held=None if self.ladder is None else self.ladder.protected_records)
         if self.builder is not None:
             out["spot_minutes_from_the_stream"] = self.builder.report()
         if self.store is not None:
@@ -552,7 +560,7 @@ class Assembly:
 def assemble(run: SeriesRun, clock, *, openers: dict, fetchers: dict, ladder_series: str | None = None, minute_store: store.MinuteStore | None = None,
              earliest_minute_s: int | None = None, listing_ms: int = 15_000, ladder_listing_ms: int = 60_000, candles_ms: int = 2_000,
              status_path: str | None = None, lag_ms: int = 300, listing_silence_ms: int | None = None,
-             ladder_store: ladder.QuoteStore | None = None, ladder_candles_ms: int = 20_000) -> Assembly:
+             ladder_store: ladder.QuoteStore | None = None, ladder_candles_ms: int = 20_000, policy: fivepm.Policy | None = None) -> Assembly:
     """Attach the sources of a series run to a pump. `openers` maps a WebSocket source's name to its opener: for the
     three venues the opener itself, for "kalshi" and "kalshi_hourly" a function that is given the list of tickers the
     connection must name when it opens and returns the opener; None in a test that plays the source's thread
@@ -560,15 +568,23 @@ def assemble(run: SeriesRun, clock, *, openers: dict, fetchers: dict, ladder_ser
     `fetch` (the ones given are attached). Only sources named are attached: a run without a ladder, venues or a spot
     record is a smaller run, and the hub's own silence rules say what is missing. With a `ladder_store` the hourly
     ladder's reads are kept on disk, and with "kalshi_hourly_candles" as well the candles the exchange publishes for
-    them are fetched after each market's close, for comparison only."""
+    them are fetched after each market's close, for comparison only.
+
+    THE 5 PM POLICY (`fivepm.py`) is attached to every Kalshi source here, always: each of their messages and answers
+    passes its screen in the source's own thread before anything else sees it, the subscribers withhold its names,
+    the 15-minute series never takes in a market it excludes, and the ladder never holds a protected event. `policy`
+    is the one the fetchers were given (the live run's); without one a new one is made for `ladder_series` (KXBTCD
+    when none is named), so that a rehearsal of a made-up ladder series is held to it the same way."""
     p = pump.Pump(run, clock, lag_ms=lag_ms)
     a = Assembly(run, p)
     a.status_path = status_path
     hub, series = run.hub, run.series
+    policy = a.five_pm = run.five_pm = policy if policy is not None else fivepm.Policy(ladder_series or fivepm.LADDER_SERIES)
     listing_silence_ms = 4 * listing_ms if listing_silence_ms is None else listing_silence_ms
 
     # the 15-minute series: its connection's subscriptions follow the listing
     sub = a.subs["kalshi"] = roll.Subscriber(p, "kalshi", sources.KALSHI_MARKET_CHANNELS)
+    sub.policy = policy
     series.sub = sub
     levels = {"index": None}
 
@@ -582,10 +598,12 @@ def assemble(run: SeriesRun, clock, *, openers: dict, fetchers: dict, ladder_ser
         """An opener is made with the list its connection must name when it opens: `openers[name](tickers)`."""
         return openers[name](tickers) if openers.get(name) is not None else None
     p.add_reader("kalshi", made("kalshi", sub.tickers), stream="kalshi", handler=on_kalshi)
+    p.screen("kalshi", policy.message)
     hub.checks.append(sub.check)
     p.before_tick.append(lambda s: sub.service(s * 1000))
     if "kalshi_rest" in fetchers:
         p.add_poller("kalshi_rest", fetchers["kalshi_rest"], listing_ms, handler=run.on_listing)
+        p.screen("kalshi_rest", policy.series_listing)
 
         def listing_heard(now_ms: int) -> Health:                # without the listing the next market is never subscribed
             if series.last_ms is None:
@@ -619,7 +637,8 @@ def assemble(run: SeriesRun, clock, *, openers: dict, fetchers: dict, ladder_ser
     # the hourly ladder: its own connection, its own listing, strikes held around the strike and the index
     if ladder_series is not None:
         sub_h = a.subs["kalshi_hourly"] = roll.Subscriber(p, "kalshi_hourly", ("orderbook_delta",), first_id=1000)
-        a.ladder = roll.Ladder(ladder_series, sub_h)
+        sub_h.policy = policy
+        a.ladder = roll.Ladder(ladder_series, sub_h, policy=policy)
         a.quotes = live.HourlyQuotes()
         a.ladder_feed = pump.LadderFeed(p, "kalshi_hourly", a.quotes)
         seen = {"version": -1}
@@ -650,11 +669,15 @@ def assemble(run: SeriesRun, clock, *, openers: dict, fetchers: dict, ladder_ser
             a.ladder.update(second, [m["close_s"] for m in coming] + [quarter, quarter + 900], strikes + used + [levels["index"]])
             sub_h.service(second * 1000)
         p.add_reader("kalshi_hourly", made("kalshi_hourly", sub_h.tickers), stream=None, handler=on_hourly)
+        p.screen("kalshi_hourly", policy.message)
         hub.checks.append(sub_h.check)
         if "kalshi_hourly_rest" in fetchers:
             p.add_poller("kalshi_hourly_rest", fetchers["kalshi_hourly_rest"], ladder_listing_ms, handler=on_ladder_listing)
+            p.screen("kalshi_hourly_rest", policy.ladder_listing)
         a.on_ladder_listing = on_ladder_listing
         a.ladder_store = ladder_store
+        if ladder_store is not None:
+            ladder_store.policy = policy
         a.coverage = run.ladder = ladder.Coverage(a.ladder, sub_h, store=ladder_store)
         a.ladder_reader = ladder.Reader(hub, a.quotes, a.ladder, coverage=a.coverage, store=ladder_store, feed=a.ladder_feed)
         p.before_tick.append(follow)
@@ -670,6 +693,7 @@ def assemble(run: SeriesRun, clock, *, openers: dict, fetchers: dict, ladder_ser
             run.sink = sink
             if "kalshi_hourly_candles" in fetchers:
                 p.add_poller("kalshi_hourly_candles", fetchers["kalshi_hourly_candles"], ladder_candles_ms, handler=a.backcheck.on_answer)
+                p.screen("kalshi_hourly_candles", policy.candles)
                 p.before_tick.append(a.backcheck.plan)
     run.after.append(a.write_status)
     return a
@@ -831,7 +855,8 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
                                        control_ledger=control, parity_verified=verified, sim=sim,
                                        sink=MarketLog(os.path.join(folder, f"{permit.run_id}.markets.jsonl")), **(run_kw or {}))
         minutes = store.MinuteStore(os.path.join(state_dir, "spot-minutes.db"))
-        quotes = ladder.QuoteStore(os.path.join(folder, "ladder.db"))
+        five_pm = fivepm.Policy(shadow.LADDER_SERIES)            # the 5 pm policy: requests built around it, answers filtered by it first
+        quotes = ladder.QuoteStore(os.path.join(folder, "ladder.db"), policy=five_pm)
         earliest = earliest_minute_s if earliest_minute_s is not None or shadow_ledger is None else shadow_ledger.get_meta("candle_history_from_s")
         earliest = -(-int(ack["ts"]) // 1000) if earliest is None else int(earliest)
         handed = reload_minutes(core, minutes, clock() // 1000)
@@ -840,12 +865,12 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
         openers = {"kalshi": lambda tickers: live.opener("kalshi", control_path, tickers=tickers, headers=api.ws_headers, connect=connect, check=check),
                    "kalshi_hourly": lambda tickers: live.opener("kalshi_hourly", control_path, tickers=tickers, headers=api.ws_headers, connect=connect, check=check),
                    **{name: live.opener(name, control_path, connect=connect, check=check) for name in ("coinbase", "kraken", "bitstamp")}}
-        fetchers = {"kalshi_rest": live.listing_fetch(control_path, api, lambda: series.query(clock() // 1000), check=check),
-                    "kalshi_hourly_rest": live.listing_fetch(control_path, api, lambda: ladder_query(clock() // 1000), check=check, pages=True),
-                    "kalshi_hourly_candles": live.ladder_candle_fetch(control_path, api, lambda: holder["a"].backcheck.request(), check=check),
+        fetchers = {"kalshi_rest": live.listing_fetch(control_path, api, lambda: series.query(clock() // 1000), check=check, policy=five_pm),
+                    "kalshi_hourly_rest": live.listing_fetch(control_path, api, lambda: ladder_query(clock() // 1000), check=check, pages=True, policy=five_pm),
+                    "kalshi_hourly_candles": live.ladder_candle_fetch(control_path, api, lambda: holder["a"].backcheck.request(), check=check, policy=five_pm),
                     "coinbase_candles": live.candle_fetch(control_path, lambda: holder["a"].backfill.request(), earliest_s=earliest, get=get, check=check)}
         a = holder["a"] = assemble(run, clock, openers=openers, fetchers=fetchers, ladder_series=shadow.LADDER_SERIES, minute_store=minutes,
-                                   earliest_minute_s=earliest, status_path=os.path.join(folder, "status.json"), ladder_store=quotes)
+                                   earliest_minute_s=earliest, status_path=os.path.join(folder, "status.json"), ladder_store=quotes, policy=five_pm)
         a.spot_minutes_handed_over_at_start = handed
         if on_ready is not None:
             on_ready(a)

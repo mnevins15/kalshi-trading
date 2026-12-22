@@ -110,6 +110,10 @@ class Play:
 
     def put(self, name: str, stamp: int, payload=None, *, kind: str = "raw", gen: int = 1, wall: int | None = None) -> None:
         src = self.pump.sources[name]
+        if kind == "raw":
+            payload = src.screened(payload)              # as the source's own thread does: the 5 pm policy's screen first
+            if payload is None:
+                return
         src._count += 1
         self.pump.inbox.put((stamp, src.index, src._count, kind, name, gen, payload, stamp if wall is None else wall))
 

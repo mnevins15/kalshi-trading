@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import re
 
+from .. import fivepm
+
 KALSHI_WS_HOST = "external-api-ws.kalshi.com"
 KALSHI_WS_PATH = "/trade-api/ws/v2"
 
@@ -85,7 +87,7 @@ KALSHI_MARKET_CHANNELS = ("orderbook_delta", "trade")     # what the rule reads 
 KALSHI_INDEX_COMMAND = {"channels": ["cfbenchmarks_value"], "index_ids": ["BRTI"]}
 
 
-def market_subscribe(channel: str, tickers, cmd_id: int) -> dict:
+def market_subscribe(channel: str, tickers, cmd_id: int, *, policy=None) -> dict:
     """The `subscribe` for one market channel. The first one on a connection CREATES its one subscription to that
     channel; the same command sent again with other tickers ADDS those markets to it ("A `subscribe` naming a channel
     you are already subscribed to ... is applied to the existing `sid`: on channels with a market filter it adds the
@@ -104,6 +106,9 @@ def market_subscribe(channel: str, tickers, cmd_id: int) -> dict:
     tickers = [str(t) for t in tickers]
     if not tickers:
         raise ValueError(f"{channel}: a market subscription needs at least one market ticker")
+    fivepm.refuse_tickers(tickers)                       # the 5 pm policy: never a protected event's strike (`fivepm.py`)
+    if policy is not None:
+        fivepm.refuse_tickers(tickers, policy=policy)    # ... nor, in a rehearsal, one of its made-up ladder series
     params = {"channels": [channel], "market_tickers": tickers}
     if channel == "orderbook_delta":
         params["use_yes_price"] = False

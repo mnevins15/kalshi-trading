@@ -465,9 +465,15 @@ means the bytes equal a file of the approved model package.
        of the 5 pm event's books; (c) run normally.
    * **Until then,** a release acknowledgment should not be taken as enough for a BTC run on those days. Nothing BTC
      can run before 30 December in any case.
+   * **Answered on 22 December 2026 (option 4A).** Research supplied a sanitized rule, and the guard is now in code:
+     see `docs/FIVE_PM_EXCLUSION.md`. The block is [2026-12-16, 2027-03-10) UTC. The protected event is the KXBTCD
+     event closing at 17:00 New York (22:00 UTC) on each close date from 16 December to 9 March. Strategy A's
+     markets closing 21:15 to 22:00 UTC on those days are excluded whole.
 2. **S2 (optional): how research's Deribit day reader steps from one window to the next.** These are two numerals
    in the masked `day()`. They are needed only to close O2 beyond "as far as the code shows". They do not affect
    this engine, which has no Deribit reader.
+   * **Answered on 22 December 2026.** The sanitized rule is written into `docs/OPTIONS_ADAPTER_SPEC.md` and
+     checked by synthetic tests only. No Deribit request is made, and no adapter is enabled.
 3. **Decisions:**
    * **The ladder tolerance (D1).** Keep it at 0, or set a number after the first comparisons.
    * **Connection handling (D5 to D8, D13).** Align it with the collector before the first observe run, or keep it
@@ -488,9 +494,9 @@ Recorded for the later BTC work. **Nothing in the code changed for them in this 
   exclusions and their buffers (§6). Under those assumptions 4 March 2027 is the earliest full calculation.
 * **S1 and S2** have been requested separately. Until S1 is resolved, the 5 pm overlap is **blocked before any
   affected subscription or data use**: advance listing, recording and later comparison included. No automatic
-  realized-only substitution. No masked content is opened. *Not yet enforced in code:* today the engine's only date
-  guard is the protected window, and every BTC mode is held by the release gate. Before any BTC subscription, a
-  guard must refuse the affected events until S1 is answered. This is a BTC-pilot blocker.
+  realized-only substitution. No masked content is opened. *Superseded on 22 December 2026:* S1 was answered
+  (option 4A) and its guard is now in code before any BTC observation (`docs/FIVE_PM_EXCLUSION.md`). S2 was
+  answered and closed in the specification.
 * **Before the first observe run, D5 to D8 and D13** must be addressed, in a separate change:
   * invalidation on sequence gaps;
   * explicit snapshot recovery, with a bounded reconnect fallback;

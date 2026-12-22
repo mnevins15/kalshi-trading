@@ -98,8 +98,23 @@ class _Source(threading.Thread):
         self._wait = wait or self._halt.wait             # wait(seconds) -> True when asked to stop
         self._count = 0
         self.gen = 0                                     # this source's own count of its connections
+        self.screen = None                               # fn(text) -> text or None (`Pump.screen`), applied to every message here
+        self.screened_out = 0
+
+    def screened(self, text):
+        """`text` as the screen lets it go on, or None when it is discarded (counted): nothing else ever sees it."""
+        if self.screen is None or text is None:
+            return text
+        out = self.screen(text)
+        if out is None:
+            self.screened_out += 1
+        return out
 
     def _emit(self, kind: str, payload=None) -> None:
+        if kind == "raw":
+            payload = self.screened(payload)
+            if payload is None:
+                return
         self._count += 1
         self.inbox.put((self.clock.now_ns(), self.index, self._count, kind, self.source, self.gen, payload, self.clock.wall_ns()))
 
@@ -379,6 +394,13 @@ class Pump:
                 self.log.append({"ts": self.clock.now_ns() // MS, "source": name, "what": "dropped" if asked else "drop not needed",
                                  "connection": number, "detail": why})
 
+    def screen(self, name: str, fn) -> None:
+        """`fn(raw)` sees every message or answer of source `name` in that source's own thread, the moment it is
+        received, before it enters the inbox: the text it returns (the same, or a part of it) goes on, and None
+        discards it. Nothing else of the engine ever sees a discarded text, and it is neither recorded nor logged. A
+        screen is a filter of what may be read (the 5 pm policy, `fivepm.py`). Set before the sources start."""
+        self.sources[name].screen = fn
+
     def watch(self, name: str, fn) -> None:
         """`fn(kind, connection, payload, stamp)` for every "connected" and "closed" of source `name`, in stamp order with
         its messages. `connection` is the source's own count, the one `send` and `reconnect` take; `stamp` is the
@@ -426,7 +448,8 @@ class Pump:
             self.stop()
 
     def report(self) -> dict:
-        return dict(self.counts, worst_handoff_ms=self.worst_handoff_ns / MS, ended=dict(self.ended), connections=dict(self.hub.conn),
+        return dict(self.counts, messages_screened_out=sum(s.screened_out for s in self.sources.values()),
+                    worst_handoff_ms=self.worst_handoff_ns / MS, ended=dict(self.ended), connections=dict(self.hub.conn),
                     reconnections=dict(self.hub.reconnects), clock_stepped_ms=self.clock.stepped_ms(), numbering_breaks=len(self.hub.gaps),
                     events=list(self.log)[-50:])
 

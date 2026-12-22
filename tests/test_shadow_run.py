@@ -14,7 +14,7 @@ import pytest
 from test_series import BTC, Approved, FakeWorld, jan
 from test_shadow_auth import World
 
-from kalshi_trading import cli, guards
+from kalshi_trading import cli, fivepm, guards
 from kalshi_trading import ledger as L
 from kalshi_trading.modes import series, shadow, shadow_run
 from kalshi_trading.modes import series_rehearsal as sr
@@ -99,7 +99,11 @@ def test_the_armed_run_begins_once_observes_read_only_and_stops_cleanly(tmp_path
     assert s["shadow_run"]["phase"] == "observe" and s["a_process_has_begun_it"] is True and s["ended"] is None and s["can_send_orders"] is False
     assert s["last_status_written"]["stopped"] is True and s["last_status_written"]["counts"]["markets_begun"] == 1
     assert s["last_status_written"]["connections"]["ended"] == {} and s["spot_record"]["minutes"] > 0
-    assert shadow_run.report(state) == {"markets": 0, "run_id": s["shadow_run"]["run_id"], "runs_with_reports_on_disk": [], "can_send_orders": False}
+    rep = shadow_run.report(state)
+    five = rep.pop("five_pm_exclusion")                                         # the 5 pm policy, and the process's own counts of it
+    assert rep == {"markets": 0, "run_id": s["shadow_run"]["run_id"], "runs_with_reports_on_disk": [], "can_send_orders": False}
+    assert five["policy"] == fivepm.POLICY and five["registered_block_utc"] == ["2026-12-16T00:00:00Z", "2027-03-10T00:00:00Z"]
+    assert five["counts_in_the_last_status_written"] == {k: 0 for k in fivepm.COUNTS} == s["last_status_written"]["five_pm_exclusion"]["counts"]
     # The same run is not begun a second time: its authorization did not say it may resume, so it is over.
     with pytest.raises(shadow.ShadowBlocked, match="did not allow resuming after a restart; it is ended"):
         go(w, fw, state, calls=calls)

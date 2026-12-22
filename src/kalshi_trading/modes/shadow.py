@@ -24,7 +24,7 @@ import json
 import uuid
 from dataclasses import asdict, dataclass
 
-from .. import guards
+from .. import fivepm, guards
 from .. import ledger as L
 from ..engine import PermitError
 from ..strategy import approval_scope, approved_pin
@@ -73,6 +73,7 @@ class ShadowPermit:
     model_pin: str
     resume_after_restart: bool = False
     phase: str = "paper"
+    five_pm_policy: str | None = None    # the 5 pm policy the owner was shown (`fivepm.POLICY`); a run refuses any other, or none
 
     CAN_SEND_ORDERS = False
 
@@ -176,6 +177,7 @@ def preview(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, env:
              inputs=sorted(INPUTS), model_pin=f"{pin['version']} outer={pin['outer_sha256'][:16]}", approval_scope=r["approval_scope"],
              window_end_ts=int(end_ts), resume_after_restart=bool(resume_after_restart),
              exposure="the observed interval is recorded as exposed for future research; shadow results never feed a registered test",
+             five_pm_exclusion=fivepm.scope(now // 1000, int(end_ts) // 1000),
              expires_ts=now + ARM_WITHIN_MS)
     if phase == "observe":
         ack_s = -(-int(guards.require_release(control_ledger)["ts"]) // 1000)
@@ -210,6 +212,8 @@ def arm(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, run_id: 
     stored = json.loads(row["preview"])
     if approval.strip() != phrase(run_id, row["preview_hash"]) or _hash(stored) != row["preview_hash"]:
         raise ShadowBlocked("approval does not match this exact preview")
+    if (stored.get("five_pm_exclusion") or {}).get("policy") != fivepm.POLICY:
+        raise ShadowBlocked(f"this preview did not show the 5 pm policy now in force ({fivepm.POLICY}): preview again")
     require_ready(control_ledger, artifacts_dir, feed_status, phase=stored.get("phase", "paper"))
     try:
         shadow_ledger.consume_authorization(run_id=run_id, kind=KIND, preview_hash=row["preview_hash"], account=account, env=env)
@@ -217,7 +221,7 @@ def arm(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, run_id: 
         raise ShadowBlocked(str(e)) from e
     now = shadow_ledger.now()
     permit = ShadowPermit(run_id, env, account, stored["series"], now, stored["window_end_ts"], stored["model_pin"],
-                          stored["resume_after_restart"], stored.get("phase", "paper"))
+                          stored["resume_after_restart"], stored.get("phase", "paper"), stored["five_pm_exclusion"]["policy"])
     shadow_ledger.set_meta("shadow_run", json.dumps(asdict(permit), sort_keys=True))
     if stored.get("candle_history_from_s") is not None:
         shadow_ledger.set_meta("candle_history_from_s", int(stored["candle_history_from_s"]))
@@ -254,5 +258,8 @@ def resume(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, feed_sta
     if not permit.resume_after_restart:
         end(shadow_ledger, "restart (the authorization did not allow resuming)")
         raise ShadowBlocked("the shadow authorization did not allow resuming after a restart; it is ended")
+    if permit.five_pm_policy != fivepm.POLICY:
+        end(shadow_ledger, "restart (the authorization predates the 5 pm policy now in force)")
+        raise ShadowBlocked(f"the shadow authorization was not previewed with the 5 pm policy now in force ({fivepm.POLICY}); it is ended")
     require_ready(control_ledger, artifacts_dir, feed_status, phase=permit.phase)
     return permit

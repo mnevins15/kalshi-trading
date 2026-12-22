@@ -14,7 +14,7 @@ from decimal import Decimal as D
 import pytest
 
 import test_series as ts
-from kalshi_trading import cli, guards, keyscope, safety
+from kalshi_trading import cli, fivepm, guards, keyscope, safety
 from kalshi_trading import importer as im
 from kalshi_trading import ledger as L
 from kalshi_trading.engine import Health
@@ -83,7 +83,7 @@ def ladder_record(state: str, rows: list, *, not_fetched=(), candles=None, quote
 def shadow_record(state: str, rows: list, *, with_ladder: bool = True, **ladder_kw) -> None:
     os.makedirs(os.path.join(state, "shadow"), exist_ok=True)
     led = L.Ledger(os.path.join(state, "shadow.db"))
-    permit = shadow.ShadowPermit("shadow-x", "prod", "acct-1", "KXBTC15M", jan(0) * 1000, jan(23) * 1000, "pin", True, "paper")
+    permit = shadow.ShadowPermit("shadow-x", "prod", "acct-1", "KXBTC15M", jan(0) * 1000, jan(23) * 1000, "pin", True, "paper", fivepm.POLICY)
     led.set_meta("shadow_run", json.dumps(dataclasses.asdict(permit)))               # as `shadow.arm` leaves it
     led.close()
     with open(os.path.join(state, "shadow", "shadow-x.markets.jsonl"), "w") as fh:

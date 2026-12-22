@@ -182,7 +182,7 @@ def candle_fetch(control_path: str, want, *, earliest_s: int, get=https_get, che
     return fetch
 
 
-def listing_fetch(control_path: str, api, query, *, check=None, pages: bool = False):
+def listing_fetch(control_path: str, api, query, *, check=None, pages: bool = False, policy=None):
     """`fetch()` for a poller of a Kalshi listing (`pump.Poller`): the 15-minute series, or the hourly ladder with
     `pages=True` (its listing may take several requests and must be whole, `roll.paged`). `api` is a read-only view of
     the exchange client (`modes.shadow.ReadOnlyApi`); `query()` gives the filters for this moment. The gates of
@@ -191,9 +191,23 @@ def listing_fetch(control_path: str, api, query, *, check=None, pages: bool = Fa
     a market that closed inside it is not asked for. An UPPER bound inside the window is never moved (moving it to
     the window's end would widen the request across the whole window): the request is refused. With the clock right,
     an upper bound is an hour or two after a moment after the release, so this happens only with a clock weeks
-    wrong."""
+    wrong.
+
+    With a `policy` (`fivepm.Policy`, always given by the series run): a listing of the hourly series is asked as
+    several requests whose close-time bounds leave out every protected 5 pm instant, and every page is filtered the
+    moment the client returns it, before anything else (the pager included) reads it: protected records are taken
+    out, Strategy A's excluded 15-minute markets are taken out of its own series' listing, and an answer that cannot
+    be told apart safely is discarded whole and counted as a failed read."""
     from . import roll
     floor_s = guards.PROTECTED_END_MS // 1000
+
+    def screened(text: str, q: dict) -> str:
+        if policy is None:
+            return text
+        out = policy.ladder_listing(text) if str(q.get("series_ticker")) == policy.ladder_series else policy.series_listing(text)
+        if out is None:
+            raise ExchangeError("5 pm policy: a listing answer could not be classified safely; it was discarded unread")
+        return out
 
     def fetch() -> str:
         shown = _Ack(_released(control_path, check))
@@ -203,13 +217,24 @@ def listing_fetch(control_path: str, api, query, *, check=None, pages: bool = Fa
                                         "widen the request across the window, so nothing is asked (is the clock right?)")
         if q.get("min_close_ts") is not None and guards.is_protected_ts(int(q["min_close_ts"]) * 1000):
             q["min_close_ts"] = floor_s
-        if pages:
-            return roll.paged(lambda one: api.markets_text(one, control_ledger=shown), q)
-        return api.markets_text(q, control_ledger=shown)
+        asks = [q] if policy is None else policy.narrow(q)
+        if not pages:
+            if len(asks) != 1:
+                raise ExchangeError("a one-page listing cannot be split around the protected instants")
+            return screened(api.markets_text(asks[0], control_ledger=shown), asks[0])
+        if len(asks) == 1:
+            return roll.paged(lambda one: screened(api.markets_text(one, control_ledger=shown), one), asks[0])
+        seen, out = set(), []
+        for one in asks:
+            for m in json.loads(roll.paged(lambda x: screened(api.markets_text(x, control_ledger=shown), x), one))["markets"]:
+                if m.get("ticker") not in seen:
+                    seen.add(m.get("ticker"))
+                    out.append(m)
+        return json.dumps({"markets": out}, separators=(",", ":"))
     return fetch
 
 
-def ladder_candle_fetch(control_path: str, api, want, *, check=None):
+def ladder_candle_fetch(control_path: str, api, want, *, check=None, policy=None):
     """`fetch()` for the poller of the hourly ladder's PUBLISHED candles (`pump.Poller`). `want()` gives what is due,
     {"market", "tickers", "start_ts", "end_ts", "round"} (`ladder.Backcheck.request`), or None. The answer is the text
     `{"asked": {...}, "answer": <the exchange's own JSON>}`, or `{}` when nothing was due. The gates of `_released`
@@ -222,6 +247,8 @@ def ladder_candle_fetch(control_path: str, api, want, *, check=None):
         asked = want()
         if asked is None:
             return "{}"
+        if policy is not None and any(policy.names_protected(t) for t in asked["tickers"]):
+            raise guards.IsolationError("5 pm policy: a protected strike's candles are never asked for")
         text = api.candles_text(asked["tickers"], asked["start_ts"], asked["end_ts"], control_ledger=shown)
         try:
             answer = json.loads(text)

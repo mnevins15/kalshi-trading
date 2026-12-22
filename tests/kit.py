@@ -57,6 +57,10 @@ class Recorder:
 def put(p, name, stamp, kind="raw", payload=None, gen=1):
     """What a source's thread would put in the inbox, with a stamp of the test's choosing."""
     src = p.sources[name]
+    if kind == "raw":
+        payload = src.screened(payload)                  # as the source's own thread does (the 5 pm policy's screen)
+        if payload is None:
+            return
     src._count += 1
     p.inbox.put((stamp, src.index, src._count, kind, name, gen, payload, stamp))
 

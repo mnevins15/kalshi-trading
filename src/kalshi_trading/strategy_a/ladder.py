@@ -49,7 +49,7 @@ import os
 import sqlite3
 from decimal import Decimal, InvalidOperation
 
-from .. import guards
+from .. import fivepm, guards
 from . import live, roll
 
 NS, MS = 1_000_000_000, 1_000_000
@@ -214,6 +214,9 @@ class Coverage:
     def on_row(self, row: dict) -> dict | None:
         hour_s, minute_end_s, k = row.get("hourly_close_s"), row.get("minute_read_end_s"), row.get("strike_from_the_frame")
         if hour_s is None or minute_end_s is None or k is None:
+            return None
+        if fivepm.protected_close(hour_s):                       # the 5 pm policy: a protected hour is never read (no such row is expected)
+            self.counts["rows_of_a_protected_hour_not_read"] = self.counts.get("rows_of_a_protected_hour_not_read", 0) + 1
             return None
         market = row["ticker"]
         key = (market, minute_end_s, hour_s, k, self.listing.version)
@@ -380,8 +383,9 @@ class QuoteStore:
     (once a minute, and at `close`): a crash loses at most the last minute of a measurement record, never anything an
     order depends on. Rows older than `keep_days` are dropped once an hour. Roughly 30 MB a day of running."""
 
-    def __init__(self, path: str, *, readonly: bool = False, keep_days: int = KEEP_DAYS):
+    def __init__(self, path: str, *, readonly: bool = False, keep_days: int = KEEP_DAYS, policy=None):
         self.path, self.readonly, self.keep_s = path, readonly, keep_days * 86_400
+        self.policy = policy if policy is not None else fivepm.DEFAULT    # the 5 pm policy: a protected strike is never written here
         if readonly:
             self.db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         else:
@@ -401,12 +405,18 @@ class QuoteStore:
         self.db.close()
 
     # ---- writing ---------------------------------------------------------------------------------
+    def _not_protected(self, *names) -> None:
+        if any(self.policy.names_protected(n) for n in names if n):
+            raise fivepm.Excluded("5 pm policy: a protected event's strike is never written to the ladder's record")
+
     def put_quotes(self, end_s: int, quotes: dict, conn: int | None) -> None:
         _allowed(end_s, "a ladder quote")
+        self._not_protected(*quotes)
         self.db.executemany("INSERT OR IGNORE INTO quotes VALUES (?,?,?,?,?,?)", [(t, int(end_s), q[0], q[1], q[2], conn) for t, q in quotes.items()])
 
     def put_trail(self, ticker: str, end_s: int, trail: list, left_out: int) -> None:
         _allowed(end_s, "a ladder quote")
+        self._not_protected(ticker)
         self.db.execute("INSERT OR IGNORE INTO trails VALUES (?,?,?,?)", (ticker, int(end_s), json.dumps(trail, separators=(",", ":")), int(left_out)))
 
     def put_read(self, v: dict, *, strikes: dict | None = None, version: int = 0) -> None:
@@ -414,6 +424,9 @@ class QuoteStore:
         that hour as it stood then (kept as last seen): what a later comparison needs to say which strikes a complete
         listing gives, and to choose between two events closing together as the frozen code does."""
         _allowed(v["minute"], "a ladder read")
+        if fivepm.protected_close(v["hour"]):
+            raise fivepm.Excluded("5 pm policy: a read of a protected hour is never written to the ladder's record")
+        self._not_protected(v.get("event"), *(t for t, _ in v.get("read") or ()), *(strikes or {}))
         self.db.execute("INSERT OR IGNORE INTO reads VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                         (v["market"], v["minute"], float(v["strike"]), v["hour"], v["event"], json.dumps(v["read"], separators=(",", ":")), v["below"],
                          int(v["whole"]), json.dumps(v["unknown"], separators=(",", ":"), sort_keys=True), v["problem"],
@@ -450,7 +463,8 @@ class QuoteStore:
             except (KeyError, TypeError, ValueError):
                 out["unreadable"] += 1
                 continue
-            if guards.is_protected_ts(end_s * 1000) or guards.is_protected_ts(end_s * 1000 - 59_999) or guards.ticker_in_protected_window(ticker):
+            if (guards.is_protected_ts(end_s * 1000) or guards.is_protected_ts(end_s * 1000 - 59_999) or guards.ticker_in_protected_window(ticker)
+                    or self.policy.names_protected(ticker)):
                 out["refused_as_protected"] += 1
                 continue
             raw = json.dumps(c, separators=(",", ":"), sort_keys=True)
@@ -595,7 +609,8 @@ class Backcheck:
                 self.counts["markets_without_a_read"] += 1
                 continue
             first, last = min(r["end_s"] for r in reads), max(r["end_s"] for r in reads)
-            if _protected_range(first - 120, last + 60) or any(guards.ticker_in_protected_window(t) for t in tickers):
+            if (_protected_range(first - 120, last + 60) or any(guards.ticker_in_protected_window(t) for t in tickers)
+                    or any(self.store.policy.names_protected(t) for t in tickers) or any(fivepm.protected_close(r["hour_s"]) for r in reads)):
                 self.store.settle(market, "the protected window: never asked")
                 self.counts["markets_never_asked_as_protected"] += 1
                 continue

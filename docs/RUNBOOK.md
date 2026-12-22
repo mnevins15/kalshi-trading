@@ -191,6 +191,21 @@ nothing. December 8-28 data never enters this repo, before or after release: no 
 inside the protected window is used, no candle of it is asked for or stored, and no clock inside
 it is decided on.
 
+**The 5 pm exclusion (S1, option 4A), always in force** (`docs/FIVE_PM_EXCLUSION.md`):
+
+* **What is protected:** on each New York close date from 2026-12-16 to 2027-03-09, the KXBTCD event closing at
+  17:00 New York (22:00 UTC), from its discovery on. Nothing of it is listed, subscribed, quoted, stored, logged,
+  compared or replayed. A listing is asked around it, and an answer that holds it anyway is filtered before
+  anything reads it.
+* **What Strategy A loses:** its markets closing at 21:15, 21:30, 21:45 and 22:00 UTC on those days are excluded
+  whole. Nothing stands in their place.
+* **Where it is shown:** every shadow and pilot preview shows the policy, and how many markets it removes from the
+  window. An authorization made without it cannot arm, resume or run.
+* **What is recorded:** counts only (`five_pm_exclusion` in `shadow status` and `shadow report`), never an event,
+  a strike or a value.
+* **The pilot gate:** the excluded hour breaks the eight-consecutive-market run. Eight consecutive clean markets
+  after it (22:15 to 00:00 UTC) meet the gate again.
+
 Shadow is one long read-only run over the KXBTC15M series, market after market, in one of two
 phases. Each phase has its own authorization, and neither can send an order.
 
@@ -500,7 +515,7 @@ the registered evaluation, and they are yours to change (`modes/pilot_live.py`):
 
 | Gate | What it reads | Default |
 |---|---|---|
-| inputs ready, healthy shadow | the paper-phase shadow run's own market reports | its last 8 markets (two hours), the latest closed within the last hour, each with a result, seen from its open, every second on a healthy feed, eligible seconds, a frozen ledger, no fault, and the hourly ladder read whole in every second that was judged |
+| inputs ready, healthy shadow | the paper-phase shadow run's own market reports | its last 8 markets (two hours), eight consecutive quarter-hours by close time (a market not reported, one the 5 pm policy excludes included, breaks the run), the latest closed within the last hour, each with a result, seen from its open, every second on a healthy feed, eligible seconds, a frozen ledger, no fault, and the hourly ladder read whole in every second that was judged |
 | hourly ladder compared | `shadow/ladder.db`: the same 8 markets' ladder reads against the candles the exchange published afterwards | the comparison exists for each of them, no strike handed to the rule lacks a published candle or a published quote, and no quote differs from the published candle (`LADDER_DIFFERENCES_ACCEPTED` = 0, provisional; the counts are in the preview, and the tolerance is yours to set) |
 | safety tests | the record `kt safety-check` leaves | passing, for the engine source and test files exactly as they are on disk |
 | account reconciled | every ledger of the state folder, then the exchange | none unresolved or halted; the balance readable; the market flat with no resting order |

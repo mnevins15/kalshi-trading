@@ -30,6 +30,7 @@ import re
 from datetime import datetime
 from decimal import Decimal
 
+from .. import fivepm
 from ..engine import Health
 from ..exchange import ExchangeError
 from . import sources
@@ -127,6 +128,7 @@ class Subscriber:
         self.first_snapshot_ms: list[int] = []          # asked -> first book snapshot, per market and connection
         self.no_snapshot = 0                            # markets a connection carried to its end without one
         self.gen = None
+        self.policy = None                              # `fivepm.Policy`: names it withholds are never wanted, never asked for
         self._reset(None)
         pump.watch(source, self.on_event)
 
@@ -169,7 +171,10 @@ class Subscriber:
             self._reset(None)
 
     def want(self, tickers) -> None:
-        self.wanted = tuple(sorted({str(t) for t in tickers}))
+        tickers = {str(t) for t in tickers}
+        if self.policy is not None:
+            tickers = set(self.policy.names(sorted(tickers)))
+        self.wanted = tuple(sorted(tickers))
         self._sync()
 
     def _fault(self, what: str, **more) -> None:
@@ -185,7 +190,7 @@ class Subscriber:
             need = [t for t in self.wanted if t not in self.ever[channel] and t not in self.refused[channel]]
             if not need:
                 continue
-            cmd = sources.market_subscribe(channel, need, self.next_id)
+            cmd = sources.market_subscribe(channel, need, self.next_id, policy=self.policy)
             if self.pump.send(self.source, self.gen, json.dumps(cmd)):
                 now = self._now_ms()
                 self.flying[cmd["id"]] = (channel, tuple(need), now)
@@ -302,6 +307,7 @@ class Series:
         self.markets: dict[str, dict] = {}
         self.fresh: list[str] = []                       # tickers listed for the first time, for whoever runs the markets to collect
         self.listings = self.unparsed = self.more_pages = self.other_series = 0
+        self.excluded = 0                                # markets the 5 pm policy excludes, seen here all the same (never taken in)
         self.last_ms: int | None = None
 
     def query(self, now_s: int) -> dict:
@@ -325,6 +331,9 @@ class Series:
         for m in markets:
             if not m["ticker"].startswith(self.series + "-"):
                 self.other_series += 1
+                continue
+            if fivepm.market_excluded(m["close_s"]):     # the 5 pm policy: no subscription, no run, no decision, nothing in its place
+                self.excluded += 1
                 continue
             old = self.markets.get(m["ticker"])
             if old is None:
@@ -370,18 +379,26 @@ class Ladder:
     closing at the hours in question: which of two events closing together is the hour's ladder stays the frozen
     code's decision (`e021.ladder.listing_table`), made from the listing handed to it unfiltered."""
 
-    def __init__(self, series: str, sub: Subscriber | None = None, *, around: int = LADDER_AROUND, lead_s: int = LADDER_LEAD_S, keep_s: int = LADDER_KEEP_S):
+    def __init__(self, series: str, sub: Subscriber | None = None, *, around: int = LADDER_AROUND, lead_s: int = LADDER_LEAD_S, keep_s: int = LADDER_KEEP_S,
+                 policy=None):
         self.series, self.sub, self.around, self.lead_s, self.keep_s = series, sub, around, lead_s, keep_s
+        self.policy = policy if policy is not None else fivepm.Policy(series)       # the 5 pm policy, for this ladder's own series
         self.strikes: dict[str, dict] = {}               # ticker -> event, strike, open_s, close_s and the listing's own row
         self.listings = self.unparsed = 0
+        self.protected_records = 0                       # records of a protected event that reached here all the same: never held
         self.version = 0                                 # counts changes of what is listed
         self.last_ms: int | None = None
 
     def query(self, now_s: int) -> dict:
         """Every market of the ladder's series closing from the hour that has begun to two hours on: the hour's own
-        event, the next one, and whatever else closes at those instants."""
+        event, the next one, and whatever else closes at those instants. The listing's fetcher asks for it around the
+        protected 5 pm instants (`fivepm.Policy.narrow`); `queries` gives the requests themselves."""
         hour = int(now_s) // 3600 * 3600
         return {"series_ticker": self.series, "min_close_ts": hour, "max_close_ts": hour + 7200, "limit": 1000}
+
+    def queries(self, now_s: int) -> list[dict]:
+        """The requests actually sent for `query(now_s)`: none of their close-time bounds holds a protected instant."""
+        return self.policy.narrow(self.query(now_s))
 
     def _key(self) -> dict:
         return {t: (m["event"], m["strike"], m["open_s"], m["close_s"]) for t, m in self.strikes.items()}
@@ -399,6 +416,9 @@ class Ladder:
         before = self._key()
         for m in rows:
             if not isinstance(m, dict) or not str(m.get("ticker", "")).startswith(self.series + "-"):
+                continue
+            if self.policy.ladder_record(m) is not False:  # protected, or not to be told apart: never held, never handed on
+                self.protected_records += 1
                 continue
             open_s, close_s = epoch_s(m.get("open_time")), epoch_s(m.get("close_time"))
             try:
@@ -429,7 +449,7 @@ class Ladder:
         at the minute read"; a strike about to open is held ahead of that minute. So the window is taken twice, among
         the strikes open now and among those open within `lead_s`, and both are held: whichever the rule's own
         count turns out to be, its ten are inside."""
-        hours = {-(-int(c) // 3600) * 3600 for c in closes}
+        hours = {h for h in (-(-int(c) // 3600) * 3600 for c in closes) if not fivepm.protected_close(h)}   # never a protected hour
         out = set()
         for horizon in (now_s, now_s + self.lead_s):
             by_event: dict[str, list] = {}

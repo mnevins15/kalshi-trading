@@ -51,14 +51,17 @@ import uuid
 from dataclasses import dataclass
 from decimal import Decimal
 
-from .. import guards, measure, reconcile
+from .. import fivepm, guards, measure, reconcile
 from .. import ledger as L
 from ..fees import FeeScheduleMissing
 from ..importer import REAL_MONEY
 from ..strategy_a import ladder
 from . import backfill, pilot, pilot_run, prodcheck, prodread, series, shadow, shadow_run
 
-HEALTHY_MARKETS = 8                         # the paper-phase shadow run's last eight reported markets (two hours) must all be clean
+HEALTHY_MARKETS = 8                         # the paper-phase shadow run's last eight reported markets (two hours) must all be clean, and
+#                                             they must be eight CONSECUTIVE quarter-hours: a market not reported, one the 5 pm policy
+#                                             excludes included, breaks the run, and eight clean ones after it are asked for again
+QUARTER_MS = 900_000
 HEALTHY_WITHIN_S = 3600                     # and the latest of them must have closed within the last hour
 LADDER_DIFFERENCES_ACCEPTED = 0             # strikes handed to the rule whose minute-end quote may differ from the published candle. The live
 #                                             ladder REPLACES research's input (candles read a day later), so every difference is a different
@@ -85,6 +88,7 @@ class PilotWindow:
     end_ts: int
     series: str = pilot.SERIES
     phase: str = "paper"
+    five_pm_policy: str | None = None    # the 5 pm policy the owner's preview showed (`fivepm.POLICY`); the run refuses any other
 
     def require_live(self, now_ms: int, ticker: str | None = None) -> None:
         if not self.start_ts <= now_ms < self.end_ts:
@@ -211,9 +215,15 @@ def shadow_evidence(state_dir: str, now_s: int) -> dict:
     rows = [m for m in rep.get("each_market") or [] if m.get("phase") == "paper"]
     if not rows:
         return dict(healthy=False, blockers=None, feed_status=None, run_id=rep.get("run_id"), markets_read=0)
+    rows.sort(key=lambda m: m["close_ts"])
     last, why = rows[-HEALTHY_MARKETS:], []
     if len(last) < HEALTHY_MARKETS:
         why.append(f"the paper-phase run {rep['run_id']} has reported {len(last)} market(s); {HEALTHY_MARKETS} clean ones in a row are asked for")
+    breaks = [b["close_ts"] - a["close_ts"] for a, b in zip(last, last[1:]) if b["close_ts"] - a["close_ts"] != QUARTER_MS]
+    if breaks:                                   # no market stands in for one that was not reported: an excluded hour is a gap, not a pass
+        why.append(f"the last {len(last)} markets reported are not consecutive quarter-hours ({len(breaks)} break(s), the longest "
+                   f"{max(breaks) // 1000} s): a market not reported, one the 5 pm policy excludes included, breaks the run; "
+                   f"{HEALTHY_MARKETS} consecutive clean ones are asked for after it")
     age = now_s - last[-1]["close_ts"] // 1000
     if age > HEALTHY_WITHIN_S:
         why.append(f"the last market the paper-phase run reported closed {age} s ago (more than {HEALTHY_WITHIN_S})")
@@ -337,6 +347,7 @@ def preview(*, state_dir: str, artifacts_dir: str, connect_api, fees, ticker: st
     if not ticker.startswith(pilot.SERIES + "-"):
         raise pilot.PilotBlocked(f"the pilot only trades one owner-approved future {pilot.SERIES} market")
     guards.assert_ticker_allowed(ticker)                         # a protected-window market is refused before anything is asked about it
+    pilot.refuse_excluded_name(ticker)                           # so is a market the 5 pm policy may exclude, by the time in its name
     kw = {"clock": clock} if clock is not None else {}
     control = L.Ledger(os.path.join(state_dir, "control.db"), **kw)
     led = None
@@ -347,6 +358,8 @@ def preview(*, state_dir: str, artifacts_dir: str, connect_api, fees, ticker: st
         stage_a = _stage_a(state_dir, api, kw)
         _refuse([f"account: {why}" for why in account_blockers(api, state_dir)])
         m = api.get_market(ticker)
+        if m.close_ts is not None and fivepm.market_excluded(m.close_ts // 1000):
+            raise pilot.PilotBlocked(pilot.FIVE_PM_REFUSAL)
         try:
             rule = fees.rule_for_market(m, env=api.env)
         except FeeScheduleMissing as e:
@@ -421,7 +434,8 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
         stage_a = _stage_a(state_dir, api, kw)
         _refuse([f"account: {why}" for why in account_blockers(api, state_dir)])
         ticker = stored["ticker"]
-        window = PilotWindow(run_id, api.env, api.account, ticker, led.now(), stored["end_ts"] + READ_ON_S * 1000)
+        window = PilotWindow(run_id, api.env, api.account, ticker, led.now(), stored["end_ts"] + READ_ON_S * 1000,
+                             five_pm_policy=(stored.get("five_pm_exclusion") or {}).get("policy"))
 
         def actual_for(strategy):
             if state["session"] is None:

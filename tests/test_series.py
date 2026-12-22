@@ -16,7 +16,7 @@ from decimal import Decimal
 import pytest
 from kit import MS, NS, T0, iso, listing
 
-from kalshi_trading import guards
+from kalshi_trading import fivepm, guards
 from kalshi_trading import ledger as L
 from kalshi_trading.modes import series, shadow, standin
 from kalshi_trading.modes import series_rehearsal as sr
@@ -217,8 +217,8 @@ def control_file(tmp_path, *, released=True) -> str:
     return path
 
 
-def permit_for(phase="observe", *, start_s=None, end_s=None):
-    return shadow.ShadowPermit("shadow-test", "prod", "acct-1", "KXBTC15M", (start_s or jan(14)) * 1000, (end_s or jan(18)) * 1000, "pin", False, phase)
+def permit_for(phase="observe", *, start_s=None, end_s=None, five_pm=fivepm.POLICY):
+    return shadow.ShadowPermit("shadow-test", "prod", "acct-1", "KXBTC15M", (start_s or jan(14)) * 1000, (end_s or jan(18)) * 1000, "pin", False, phase, five_pm)
 
 
 def test_a_btc_series_needs_this_phases_authorization_the_release_parity_and_the_approved_strategy(tmp_path):
@@ -233,6 +233,9 @@ def test_a_btc_series_needs_this_phases_authorization_the_release_parity_and_the
         return series.SeriesRun(**{**args, **kw})
     run = make()                                                                  # every gate met
     assert run.run_id == "shadow-test"
+    for other in (None, "an earlier policy"):                                     # an authorization not previewed with the 5 pm policy now in force
+        with pytest.raises(shadow.ShadowBlocked, match="5 pm policy now in force"):
+            make(permit=permit_for(five_pm=other))
     with pytest.raises(guards.IsolationError, match="needs a shadow authorization"):
         make(permit=None)
     with pytest.raises(shadow.ShadowBlocked, match="approved Strategy A"):

@@ -41,7 +41,7 @@ import urllib.parse
 from datetime import datetime
 from decimal import Decimal
 
-from . import CODE_ROOT, guards, keyscope
+from . import CODE_ROOT, fivepm, guards, keyscope
 from .engine import PermitError, WritePermit
 from .exchange import (AmbiguousSubmit, ExchangeError, Fill, MarketInfo, OfflineError, OrderAck, OrderRequest, OrderState,
                        RateLimited, Rejected)
@@ -335,6 +335,7 @@ class KalshiClient:
         for k in ("min_close_ts", "max_close_ts"):
             if query.get(k) is not None:
                 guards.assert_ts_allowed(int(query[k]) * 1000, f"listing filter {k}")
+        fivepm.refuse_request(query)                     # the 5 pm policy: no protected event named, none within the bounds
         if any(guards.is_crypto_ticker(t) for t in named):
             guards.require_release(control_ledger)           # raises NotReleased while the window is sealed
         try:
@@ -363,6 +364,7 @@ class KalshiClient:
             raise PermitError("candles: the range is empty or asks for more than 10,000 candle periods")
         for t in tickers:
             guards.assert_ticker_allowed(t)
+        fivepm.refuse_tickers(tickers)                   # the 5 pm policy: never a later candle request for a protected strike
         if (start_ts - 60) * 1000 < guards.PROTECTED_END_MS and end_ts * 1000 >= guards.PROTECTED_START_MS:
             raise guards.IsolationError("candles: the range touches the protected December 2026 window; nothing is asked")
         if any(guards.is_crypto_ticker(t) for t in tickers):
@@ -485,6 +487,7 @@ class KalshiClient:
         return out, d.get("cursor") or None
 
     def get_market(self, ticker: str) -> MarketInfo:
+        fivepm.refuse_tickers([ticker])                  # the 5 pm policy: a protected event's market is never read
         m = self._get(f"/markets/{urllib.parse.quote(ticker, safe='')}").get("market")
         if not m:
             raise ExchangeError(f"market {ticker} not found")

@@ -19,7 +19,7 @@ import os
 import signal
 import threading
 
-from .. import guards
+from .. import fivepm, guards
 from .. import ledger as L
 from . import series, shadow
 
@@ -168,7 +168,7 @@ def status(state_dir: str, now_s: int) -> dict:
     last = _last_status(state_dir)
     if last is not None:
         out["last_status_written"] = {k: last.get(k) for k in ("run_id", "phase", "at_s", "stopped", "counts", "feed", "markets_running", "markets_left_unreported",
-                                                                "strategy_process", "contract_check", "paper", "what_this_is") if k in last}
+                                                                "strategy_process", "contract_check", "paper", "what_this_is", "five_pm_exclusion") if k in last}
         p = last.get("pump") or {}
         out["last_status_written"]["connections"] = {k: p.get(k) for k in ("connections", "reconnections", "ended", "late_seconds", "late_handoffs",
                                                                           "numbering_breaks", "worst_handoff_ms") if k in p}
@@ -202,6 +202,8 @@ def report(state_dir: str, run_id: str | None = None, *, markets: bool = False) 
         raise ValueError("a run id is letters, digits, '-' and '_'")
     rows = series.read_markets(os.path.join(folder, f"{run_id}.markets.jsonl"))
     out = dict(series.summarize(rows), run_id=run_id, runs_with_reports_on_disk=on_disk, can_send_orders=False)
+    last = _last_status(state_dir)                               # the 5 pm policy and, from the process's last status, its counts only
+    out["five_pm_exclusion"] = dict(fivepm.statement(), counts_in_the_last_status_written=((last or {}).get("five_pm_exclusion") or {}).get("counts"))
     if markets:
         out["each_market"] = rows
     return out

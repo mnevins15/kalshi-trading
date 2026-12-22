@@ -20,7 +20,7 @@ import json
 import uuid
 from decimal import Decimal
 
-from .. import guards, safety
+from .. import fivepm, guards, safety
 from .. import ledger as L
 from ..engine import Engine, WritePermit
 from ..importer import REAL_MONEY
@@ -83,6 +83,15 @@ def phrase(run_id: str, preview_hash: str) -> str:
 
 
 NOT_YET_OPEN = "initialized"            # the exchange's word for a market that is listed and has not opened
+FIVE_PM_REFUSAL = ("5 pm policy (S1): this market closes at 21:15, 21:30, 21:45 or 22:00 UTC on a date of the registered block, so the "
+                   "rule would read a protected event; it is excluded whole: no decision, no order, nothing in its place")
+
+
+def refuse_excluded_name(ticker: str) -> None:
+    """Before anything is asked about a market: refused when the time in its name, read as New York time or as UTC,
+    may be an excluded close (the exchange's close time is checked again once it is read)."""
+    if fivepm.DEFAULT.market_named_excluded(ticker):
+        raise PilotBlocked(FIVE_PM_REFUSAL)
 
 
 def _check_market(api, pilot_ledger: L.Ledger, ticker: str, *, not_yet_open: bool = False):
@@ -91,6 +100,8 @@ def _check_market(api, pilot_ledger: L.Ledger, ticker: str, *, not_yet_open: boo
     m = api.get_market(ticker)
     if m.close_ts is None or m.close_ts <= pilot_ledger.now():
         raise PilotBlocked("market is not an open, future market")
+    if fivepm.market_excluded(m.close_ts // 1000):
+        raise PilotBlocked(FIVE_PM_REFUSAL)
     if not_yet_open and m.status != NOT_YET_OPEN:
         raise PilotBlocked(f"the market must be listed and not yet open (the exchange says {m.status!r}): the rule acts only on a "
                            "market seen from its open, so the pilot is armed before it")
@@ -115,6 +126,7 @@ def preview(api, control_ledger, pilot_ledger: L.Ledger, artifacts_dir: str, *, 
     elif not ticker.startswith(SERIES + "-"):
         raise PilotBlocked(f"the pilot only trades one owner-approved future {SERIES} market")
     guards.assert_ticker_allowed(ticker)                       # protected-window markets are refused forever
+    refuse_excluded_name(ticker)                               # the 5 pm policy, before anything is asked about the market
     if not rehearsal:
         blockers = gates(control_ledger, artifacts_dir, feed_status=feed_status, account_reconciled=account_reconciled,
                          stage_b_passed=stage_b_passed, shadow_blockers=shadow_blockers, history_blockers=history_blockers)
@@ -128,6 +140,7 @@ def preview(api, control_ledger, pilot_ledger: L.Ledger, artifacts_dir: str, *, 
              stop_conditions="first cap, expiry, fault (a restart included) or market close", auto_roll=False,
              required_margin_after_expected_fees=str(REQUIRED_MARGIN), sizing="fixed: 1 contract (Kelly disabled)",
              end_ts=min(end_ts, m.close_ts), model_pin=model_pin or approved_pin(artifacts_dir),
+             five_pm_exclusion=dict(fivepm.statement(), this_market="not excluded: its close was checked against the policy"),
              expires_ts=pilot_ledger.now() + ARM_WITHIN_MS)
     h = _hash(p)
     pilot_ledger.create_authorization(run_id=run_id, kind=KIND, preview_hash=h, account=account, env=api.env,
@@ -146,6 +159,9 @@ def arm(api, control_ledger, pilot_ledger: L.Ledger, artifacts_dir: str, *, run_
     stored = json.loads(row["preview"])
     if approval.strip() != phrase(run_id, row["preview_hash"]) or _hash(stored) != row["preview_hash"]:
         raise PilotBlocked("approval does not match this exact preview")
+    if (stored.get("five_pm_exclusion") or {}).get("policy") != fivepm.POLICY:
+        raise PilotBlocked(f"this preview did not show the 5 pm policy now in force ({fivepm.POLICY}): preview again")
+    refuse_excluded_name(stored["ticker"])
     if stored["rehearsal"]:
         if api.env != "mock" or guards.is_crypto_ticker(stored["ticker"]):
             raise PilotBlocked("a rehearsal authorization can never arm a real exchange or a crypto market")
