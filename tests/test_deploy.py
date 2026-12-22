@@ -691,7 +691,8 @@ def test_only_the_owners_own_commands_can_load_the_execution_key():
     services cannot see its folder; the offline runner hides it; root's key tool runs on root's files with an empty
     environment."""
     wrapper = open(os.path.join(DEPLOY, "bin", "kt")).read()
-    assert "if [ -r /etc/kt/exec/env ]; then . /etc/kt/exec/env; fi" in wrapper
+    assert "KT_EXEC_ENV_FILE=/etc/kt/exec/env; export KT_EXEC_ENV_FILE" in wrapper     # named only: the engine reads it for its commands alone
+    assert ". /etc/kt/exec/env" not in wrapper and "/etc/kt/exec/env;" in wrapper
     assert "-p InaccessiblePaths=-/etc/kt/exec" in open(os.path.join(DEPLOY, "bin", "kt-offline")).read()
     for name in ("kt.service", "kt-shadow.service"):
         assert unit(name)["Service"]["InaccessiblePaths"] == ["-/etc/kt/exec"], name

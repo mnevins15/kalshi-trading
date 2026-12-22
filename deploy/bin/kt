@@ -1,10 +1,11 @@
 #!/bin/sh
 # /usr/local/bin/kt on the server: the engine's command line, run as the service user `kt` with the server's
-# configuration. Credentials are read from /etc/kt/env when the owner has installed them (sudo kt-set-key), and the
-# execution key's settings from /etc/kt/exec/env (sudo kt-exec-key): only Stage B's commands load that key.
+# configuration. The data key's settings are read from /etc/kt/env when the owner has installed them (sudo kt-set-key).
+# The execution key's settings (sudo kt-exec-key) are NOT read here: the wrapper only names their file, and the engine
+# reads it for the commands that use that key alone (`cli.execution_settings`); every other command runs without them.
 #
 # Commands that run the frozen strategy code need no network and are refused here; use `sudo kt-offline ...`.
-run='set -a; if [ -r /etc/kt/env ]; then . /etc/kt/env; fi; if [ -r /etc/kt/exec/env ]; then . /etc/kt/exec/env; fi; set +a; cd /var/lib/kt && exec /opt/kalshi-trading/.venv/bin/kt --config /etc/kt/local.toml "$@"'
+run='set -a; if [ -r /etc/kt/env ]; then . /etc/kt/env; fi; set +a; KT_EXEC_ENV_FILE=/etc/kt/exec/env; export KT_EXEC_ENV_FILE; cd /var/lib/kt && exec /opt/kalshi-trading/.venv/bin/kt --config /etc/kt/local.toml "$@"'
 if [ "$(id -un)" = kt ]; then
     exec /bin/sh -c "$run" kt "$@"
 fi

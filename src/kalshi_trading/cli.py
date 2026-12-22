@@ -14,11 +14,13 @@ import argparse
 import glob
 import json
 import os
+import re
 import sys
 import tomllib
 from decimal import Decimal
 
 from . import guards, importer, reconcile
+from .engine import PermitError
 from .fees import FeeBook
 from .ledger import Ledger, LedgerError, is_ledger
 
@@ -1196,9 +1198,66 @@ def parser() -> argparse.ArgumentParser:
     return ap
 
 
+# ----------------------------------------------------------------------------------- the execution key's settings
+EXEC_SETTINGS_FILE = "KT_EXEC_ENV_FILE"   # set by deploy/bin/kt: the PATH of /etc/kt/exec/env, never what it holds
+EXEC_SETTING = {"KALSHI_PROD_EXEC_KEY_ID": re.compile(r"[A-Za-z0-9-]{1,64}"),
+                "KALSHI_PROD_EXEC_PRIVATE_KEY_FILE": re.compile(r"/[A-Za-z0-9._/-]{1,255}")}
+
+
+def needs_execution_settings(a) -> bool:
+    """The commands that use the execution key, and only they, are given its two settings (its id and the path of its
+    file, never the key): Stage A of that key, Stage B's preview and execute, the pilot's preview and run, and the two
+    owner commands that name a ledger bound to its account (they load no key material: `execution_signs=False`)."""
+    if a.cmd == "prod":
+        return getattr(a, "key", "data") == "execution"
+    if a.cmd == "prodcheck":
+        return a.pc_cmd in ("preview", "execute")
+    if a.cmd == "pilot":
+        return a.pl_cmd in ("preview", "run")
+    if a.cmd in ("rebind", "resolve-unknown"):
+        return getattr(a, "key", "data") == "execution"
+    return False
+
+
+def execution_settings(a, environ=os.environ) -> list[str]:
+    """Before anything else runs. Every other command runs with the two settings taken out of its environment, so
+    nothing it calls can find the execution key. The commands that use it read them, on the server, from the file the
+    wrapper names (and never reads itself): exactly the two lines `kt-exec-key` writes, or nothing at all. Returns
+    the names set."""
+    names = tuple(EXEC_SETTING)
+    path = environ.pop(EXEC_SETTINGS_FILE, None)
+    if not needs_execution_settings(a):
+        for n in names:
+            environ.pop(n, None)
+        return []
+    if path is None:                                             # not the server: the environment as given
+        return []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read(4096)
+    except FileNotFoundError:                                    # no execution key installed: the command says so
+        return []
+    except OSError as e:
+        raise PermitError(f"the execution key's settings ({path}) cannot be read: {type(e).__name__}")
+    got: dict[str, str] = {}
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        name, eq, value = line.partition("=")
+        if not eq or name not in EXEC_SETTING or not EXEC_SETTING[name].fullmatch(value) or name in got:
+            raise PermitError(f"{path} holds a line that is not one of the execution key's two settings, written as kt-exec-key "
+                              "writes them: nothing of it is used (sudo kt-exec-key status)")
+        got[name] = value
+    if set(got) != set(names):
+        raise PermitError(f"{path} does not hold both of the execution key's settings: nothing of it is used (sudo kt-exec-key status)")
+    environ.update(got)
+    return sorted(got)
+
+
 def main(argv=None):
     a = parser().parse_args(argv)
     try:
+        execution_settings(a)
         cfg = _cfg(a.config)
         if cfg.get("strategy_socket"):                 # the server: the strategy runs in its own sandboxed unit
             from .strategy_a import client

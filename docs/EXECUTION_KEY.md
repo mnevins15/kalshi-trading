@@ -428,18 +428,66 @@ first. Late orders are refused at the handoff, never sent late. The next bottlen
 | feed threads inside `kt pilot run` | the data client only | **no reference** to the execution client (tested), but the same process memory: not isolated by the operating system |
 | `kt resolve-unknown`, `kt rebind` with `--key execution` | loads it (all reads) | **not loaded**: its id names the ledger's account (tested) |
 | Stage A of the execution key, Stage B's preview and execute | loads it | loads it |
+| every other `kt` command (`status`, `reconcile`, `fees`, `disarm`, `recover`, `shadow …`, `warmup …`, data-key Stage A, …) | as configured | **settings not given**: removed from its environment before it runs (tested) |
 
-The `kt` wrapper reads `/etc/kt/exec/env` (the key's id and file path, not the key) for every command. Each command
-opens the key file only when it signs with that key. What is NOT done, and is your decision: true operating-system
-isolation of the execution key from the pilot's own feed threads. That needs a separate signing process holding the
-key alone. A smaller step is a wrapper that reads `/etc/kt/exec/env` only for the commands in the table that load it.
+**Since 22 December 2026 the wrapper no longer reads `/etc/kt/exec/env`.** It only names the file
+(`KT_EXEC_ENV_FILE`). The engine reads it for the commands in the table that use the execution key, and accepts
+exactly the two lines `kt-exec-key` writes; anything else in it is refused and nothing of it used
+(`cli.execution_settings`, `tests/test_exec_settings.py`, which also runs the wrapper's own shell text). Each of those
+commands still opens the key file only when it signs.
+
+**What remains open to the same user.** The engine user `kt` owns the key file (600) and can read the settings file
+(640 root:kt). The two always-on services run as `kt` but cannot see `/etc/kt/exec` (`InaccessiblePaths`, tested
+under systemd in CI). Outside those sandboxes, any process running as `kt` can read both files by their permissions:
+every `kt` command typed through the wrapper, `sudo -u kt` shells, and `kt pilot run`, whose feed threads share the
+process that holds the key. The wrapper change removes the settings from commands that do not need them. It does not
+stop a process running as `kt` from opening the files. Operating-system isolation (below) is required before a real
+BTC pilot (the owner, 22 December 2026).
+
+### The isolated order sender: design, not built
+
+* **Its own user and unit.** A new user `kt-exec`, the only one that can read `/etc/kt/exec` (directory 750
+  root:kt-exec, key 600 kt-exec). The engine user `kt` loses read access to the key by file permissions, not only by
+  sandbox. A unit `kt-exec-sender@<run>.service`, not enabled at boot, no `Restart=`, started by the pilot's arm and
+  stopped at the market's end, at STOP, at a fault or at disarm. No always-on execution access.
+* **It sends; it never signs for anyone.** The pilot process sends one order request over a Unix socket in
+  `/run/kt-exec/` (owner kt-exec, group kt, mode 660; the peer's uid checked with `SO_PEERCRED`). The request holds
+  run id, intent id, client order id, ticker, side, count, the YES-perspective limit, the decision second and the
+  monotonic handoff deadline. The sender validates it against the approved arm itself: the exact market and close,
+  count 1, the limit not worse than the economic limit on the market's ticks, the documented IOC body and nothing else.
+  It then journals and reserves in its own ledger, checks STOP and the deadline, signs and sends the POST, and returns
+  only the outcome. There is no "sign this" request, and no signature or signed header ever leaves it.
+* **Its own protections.** It holds its own budget ledger ($5 per market and $5 for the pilot, including fees, never
+  reset on restart), so a pilot process that misbehaves cannot spend more. It refuses a repeated intent or client order
+  id. After an uncertain outcome it records UNKNOWN, refuses everything else on that market and never resends. It
+  proves the binding itself at its start and before the market's first order (both keys, `pilot_keys.prove`; it may
+  read the data key too). On start it needs a fresh arm token; a restart comes up disarmed.
+* **What stays in the pilot process.** Market data, the rule, the decision checks, the data-key reads and
+  reconciliation. Reconciliation also reads the sender's journal, read-only. CLOCK_MONOTONIC is one clock for the whole
+  machine, so the deadline means the same in both processes.
+
+Tests to write with it:
+
+1. Under systemd: the pilot unit, `kt.service` and `kt-shadow.service` cannot read the key; the sender can (CI job
+   `systemd-sandbox`, extended).
+2. A request for another market, side, count or run, or with a worse limit or an extra body field: refused without
+   signing.
+3. The response schema carries the outcome only; no request type returns a signature (a fuzzed request set).
+4. An order that would pass a cap by a fraction of a cent, across a sender restart: refused.
+5. A repeated intent or client order id, or a request replayed after a restart: refused.
+6. STOP set, or the deadline passed, between the request and the POST: not sent, and the ledger and budget agree.
+7. A lost acknowledgement after the POST: UNKNOWN, later requests refused, nothing resent.
+8. A changed key id, scope, lock or account, or a 401 or 403: the binding is void and nothing more is sent.
+9. Lifecycle: no start without a fresh arm token; it exits at the market's end; a restart is disarmed; it is never
+   enabled at boot.
+10. A connection from another uid: refused.
+11. Timing: the extra hop measured against the 300 ms handoff ceiling on the fake transport.
 
 ## 10. Your decisions
 
 * Which route: `register` (preferred, documented fields) or the website, only if its form offers exactly read, trade
   and subaccount 0.
 * Before Stage B: re-read the four pages of §1.
-* For the pilot, later: whether the execution key must be isolated from the pilot's own feed threads by the
-  operating system (a separate signing process holding the key alone), or whether the separation by reference
-  tested here suffices for a $5 pilot; and whether `deploy/bin/kt` should read `/etc/kt/exec/env` only for the
-  commands that load the key (§9). Neither is built.
+* Decided on 22 December 2026: operating-system isolation of the execution key is required before a real BTC pilot,
+  and the wrapper reads the execution settings only for the commands that use them (built, §9). The isolated
+  sender of §9 is designed, not built.
