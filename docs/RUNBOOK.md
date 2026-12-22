@@ -486,7 +486,9 @@ KXBTC15M fee rule; no Stage B. Nothing in this build can meet those for you.
 ```
 kt --config $CFG safety-check                 # offline: the failure-injection tests for the code on disk, recorded for the gate
 kt --config $CFG pilot gates                  # every unmet precondition (files only)
-kt --config $CFG pilot preview --ticker <one listed, NOT YET OPEN KXBTC15M market>     # read-only
+kt --config $CFG prod read-check --ticker <an unrelated, non-crypto market> --key data        # read-only: Stage A of the data key
+kt --config $CFG prod read-check --ticker <an unrelated, non-crypto market> --key execution   # read-only: Stage A of the execution key
+kt --config $CFG pilot preview --ticker <one listed, NOT YET OPEN KXBTC15M market>     # read-only; both keys
 kt --config $CFG pilot run --run-id <id> --approve "ARM <id> <hash>"                   # MOVES MONEY: arms and runs, once
 kt --config $CFG pilot report                 # files only
 ```
@@ -507,10 +509,21 @@ kt --config $CFG pilot report                 # files only
 * **The process keeps reading after the pilot stops**, until the market's result is listed (or fifteen minutes
   after its close), so that it can reconcile and write the three-ledger report. The STOP switch, `kt disarm` and
   a signal end it at once; settlement is then read later, read-only.
-* **Orders are sent one at a time from the thread that decides seconds** (about seven requests each). A second
-  decided while an order is in flight is late, the rule's 300 ms safeguard blocks its signal, and the block is
-  recorded. That is an execution effect of this pilot; the report shows it against the frozen and paper ledgers.
+* **Orders are sent one at a time from the thread that decides seconds** (each: six reads by the data key, the
+  order, and at least two reads after it; the market's first order two more, the key list and the execution key's
+  own read). A second decided while an order is in flight is late, the rule's 300 ms safeguard blocks its signal,
+  and the block is recorded. That is an execution effect of this pilot; the report shows it against the frozen and
+  paper ledgers.
 * Run it where a dropped connection does not end it by accident: `tmux new -s pilot` first, then the command.
+* **Two keys** (`docs/EXECUTION_KEY.md` §9). `pilot preview` and `pilot run` load both. The data key reads
+  everything: the market data, the account, the key list, the reconciliation and the settlement. The execution key
+  signs its own balance read at the preview, at the arm and before the market's first order, and the orders, and
+  nothing else. Both Stage A records must be passing, of these keys, within 24 hours, and still within 24 hours at
+  the market's close: run them shortly before the preview. A Stage A record of other keys after the preview means
+  a new preview. Any 401 or 403 to either key during the run, a newer record of other keys, or one that has grown
+  stale ends the pilot for good. A pilot that ended unresolved is followed up read-only with
+  `kt resolve-unknown --db state/pilot.db --key execution …`; that command never loads the execution key's private
+  half. Never run `prod read-check` while the pilot runs: it is not needed, and it spends requests.
 
 What the gates read. These are defaults chosen in the code, kept as PRELIMINARY ENGINEERING SETTINGS on the owner's
 instruction of 21 December 2026 (`MAPPING.md`, section 6a): they hold back a preview, they never change the rule or
@@ -522,7 +535,7 @@ the registered evaluation, and they are yours to change (`modes/pilot_live.py`):
 | hourly ladder compared | `shadow/ladder.db`: the same 8 markets' ladder reads against the candles the exchange published afterwards | the comparison exists for each of them, no strike handed to the rule lacks a published candle or a published quote, and no quote differs from the published candle (`LADDER_DIFFERENCES_ACCEPTED` = 0, provisional; the counts are in the preview, and the tolerance is yours to set) |
 | safety tests | the record `kt safety-check` leaves | passing, for the engine source and test files exactly as they are on disk |
 | account reconciled | every ledger of the state folder, then the exchange | none unresolved or halted; the balance readable; the market flat with no resting order |
-| Stage A | `kt prod read-check --key execution` | passing, the execution key's exact scopes, same key and subaccount, within 24 hours |
+| Stage A | `kt prod read-check --key data`, then `--key execution` | both passing, of these two keys, for this environment; the data key read-only and unlocked, the execution key exactly read and write::trade with the integer lock 0, proven with this data key; the identity pinned; within 24 hours, and still within 24 hours at the market's close. Then the exchange's key list and the execution key's own read must agree with both records, at the preview, the arm and the first order |
 | Stage B | the check ledger | a reconciled real fill on record |
 | fee rule | the configured schedule and the exchange's own fee model for the market | a `verified` KXBTC15M row whose multiplier equals what the exchange reports; membership confirmed |
 

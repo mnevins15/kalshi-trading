@@ -75,11 +75,12 @@ def _fees(cfg):
     return FeeBook.from_config(cfg["fees"], cfg["fee_schedule"])
 
 
-def _connect(cfg, env, role="data"):
-    """A client holding ONE key. Everything reads with the data key (read scopes only); only Stage B's preview and
-    execute, and an owner's explicit `--key execution`, load the execution key (`keyscope.py`)."""
+def _connect(cfg, env, role="data", **kw):
+    """A client holding ONE key. Everything reads with the data key (read scopes only); only the commands that sign with
+    the execution key load it: Stage A of that key, Stage B's preview and execute, and the pilot's preview and run
+    (`keyscope.py`, `modes/pilot_keys.py`). `kw`: `execution_signs=False` for a read-only command on its ledger."""
     from . import kalshi_client
-    return kalshi_client.connect(env, subaccount=int(cfg["account"].get("subaccount", 0)), role=role)
+    return kalshi_client.connect(env, subaccount=int(cfg["account"].get("subaccount", 0)), role=role, **kw)
 
 
 def _stop_file(cfg):
@@ -440,7 +441,7 @@ def cmd_rebind(a, cfg):
     if a.confirm != "REBIND":
         print("refused: pass --confirm REBIND. This revokes every outstanding authorization on the ledger.")
         return 2
-    api = _connect(cfg, a.env, role=a.key)
+    api = _connect(cfg, a.env, role=a.key, **({"execution_signs": False} if a.key == "execution" else {}))   # names the account; reads nothing
     led = Ledger(a.db, writer=True)
     old = led.rebind(f"{a.env}|{api.account}", a.by)
     print(f"ledger re-bound from {old} to {a.env}|{api.account}; all authorizations revoked; nothing is armed")
@@ -454,7 +455,9 @@ def cmd_resolve_unknown(a, cfg):
     if env not in ("demo", "prod"):
         print(f"refused: ledger is bound to {env!r}; only demo/production ledgers can be resolved against an exchange")
         return 2
-    api = _connect(cfg, env, role=a.key)    # read-only use: no permit is bound, so no write is possible
+    # Read-only use: no permit is bound, so no write is possible. With `--key execution` every read is still the data
+    # key's (`TwoKeyClient`), and the execution key's private half is not even loaded.
+    api = _connect(cfg, env, role=a.key, **({"execution_signs": False} if a.key == "execution" else {}))
     _p(resolution.resolve_unknown_absent(led, api, a.intent, evidence=a.evidence, by=a.by, account=api.account))
     print("reservation released. The halt is still in place; clear it separately with `kt clear-halt`.")
     return 0
@@ -908,7 +911,10 @@ def _pilot_live(a, cfg) -> int:
         _p(pilot_live.report(cfg["state_dir"], a.run_id))
         return 0
     enabled = bool(cfg["pilot"].get("enabled"))
-    common = dict(state_dir=cfg["state_dir"], artifacts_dir=cfg["artifacts_dir"], connect_api=lambda: _connect(cfg, "prod"), fees=_fees(cfg), enabled=enabled)
+    # Both keys: the read-only data key for the market data and every read, the execution key for the orders alone
+    # (`modes/pilot_keys.py`). Loaded only after every offline gate has passed.
+    common = dict(state_dir=cfg["state_dir"], artifacts_dir=cfg["artifacts_dir"], connect_api=lambda: _connect(cfg, "prod", role="execution"),
+                  fees=_fees(cfg), enabled=enabled)
     if a.pl_cmd == "preview":
         p = pilot_live.preview(ticker=a.ticker, **common)
         _p(p)
@@ -1028,7 +1034,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--db", required=True)
     s.add_argument("--env", required=True, choices=["demo", "prod"])
     s.add_argument("--key", choices=("data", "execution"), default="data",
-                   help="the key whose account the ledger is bound to: execution for prodcheck.db (Stage B), data otherwise")
+                   help="the key whose account the ledger is bound to: execution for prodcheck.db (Stage B) and pilot.db (the BTC pilot), data otherwise")
     s.add_argument("--by", required=True)
     s.add_argument("--confirm", default="")
     s.set_defaults(fn=cmd_rebind)
@@ -1038,7 +1044,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--evidence", required=True, help="what you checked on the exchange, where and when")
     s.add_argument("--by", required=True)
     s.add_argument("--key", choices=("data", "execution"), default="data",
-                   help="read with the key the ledger is bound to: execution for prodcheck.db (Stage B); reads only either way")
+                   help="the key whose account the ledger is bound to: execution for prodcheck.db (Stage B) and pilot.db (the BTC pilot). Every read is signed by the read-only data key either way; the execution key signs nothing here")
     s.set_defaults(fn=cmd_resolve_unknown)
     s = sub.add_parser("fees", help="show expected fee vs worst case vs reservation for an order (offline)")
     for n in ("ticker", "count", "limit"):

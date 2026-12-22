@@ -33,7 +33,13 @@ What the gates read. These are defaults chosen here; the owner may change them (
   safety tests                   `kt safety-check` for the code as it is on disk (`safety.py`)
   account reconciled             no ledger of the state folder unresolved or halted, the balance readable, the market
                                  flat with no resting order
-  Stage A, Stage B               the records of `kt prod read-check` (24 hours) and of the reconciled real-money check
+  Stage A, Stage B               the records of `kt prod read-check` of BOTH keys (24 hours, lasting until the market's
+                                 close) and of the reconciled real-money check
+  the two keys                   `pilot_keys.py`: the read-only data key signs all market data and every read, the
+                                 reconciliation and every follow-up included; the execution key signs its own balance
+                                 read and this market's orders only. Their binding is proven at the preview, at the arm
+                                 and immediately before the market's first order; every later order and every 5 seconds
+                                 it is checked locally, without a request
 
 Orders are sent from the thread that decides seconds, one at a time, each with its reads before and after. A second
 decided while an order is in flight is decided late; the rule's own safeguard then blocks its signal (more than 300
@@ -56,7 +62,7 @@ from .. import ledger as L
 from ..fees import FeeScheduleMissing
 from ..importer import REAL_MONEY
 from ..strategy_a import ladder
-from . import backfill, pilot, pilot_run, prodcheck, prodread, series, shadow, shadow_run
+from . import backfill, pilot, pilot_keys, pilot_run, prodcheck, series, shadow, shadow_run
 
 HEALTHY_MARKETS = 8                         # the paper-phase shadow run's last eight reported markets (two hours) must all be clean, and
 #                                             they must be eight CONSECUTIVE quarter-hours: a market not reported, one the 5 pm policy
@@ -256,8 +262,11 @@ def evidence(state_dir: str, now_s: int) -> dict:
                 gate_kw=dict(feed_status=ev["feed_status"], shadow_blockers=ev["blockers"], stage_b_passed=stage_b, history_blockers=hist["blockers"]))
 
 
-def account_blockers(api, state_dir: str) -> list[str]:
-    """Why the account does not count as reconciled. Reads only."""
+def account_blockers(api, state_dir: str, *, read_balance: bool = True) -> list[str]:
+    """Why the account does not count as reconciled. Reads only. `read_balance=False`: the caller's next request is
+    the execution key's own balance read of the same subaccount (`pilot_keys.prove`), which refuses if the balance
+    cannot be read; the balance is then asked once, not twice within the same second (on the Basic tier the balance
+    has its own limit of one request a second, and whether it counts per key or per account is not documented)."""
     out = []
     for path in sorted(glob.glob(os.path.join(state_dir, "*.db"))):
         name, led = os.path.basename(path), None
@@ -274,10 +283,11 @@ def account_blockers(api, state_dir: str) -> list[str]:
         finally:
             if led is not None:
                 led.close()
-    try:
-        api.get_balance()
-    except Exception as e:  # noqa: BLE001
-        out.append(f"the balance could not be read ({type(e).__name__})")
+    if read_balance:
+        try:
+            api.get_balance()
+        except Exception as e:  # noqa: BLE001
+            out.append(f"the balance could not be read ({type(e).__name__})")
     return out
 
 
@@ -293,22 +303,28 @@ def _offline_gates(control, artifacts_dir: str, ev: dict) -> None:
     _refuse(pilot.gates(control, artifacts_dir, account_reconciled=True, **ev["gate_kw"]))
 
 
-def _stage_a(state_dir: str, api, kw: dict) -> dict:
-    if getattr(api, "key_role", None) != "execution":
-        # The pilot sends orders, and orders need the execution key (`keyscope.py`). Its market data and its orders still
-        # run on ONE client here; until they are split onto the two keys, a pilot on the data key stops at this line.
-        raise pilot.PilotBlocked("stage A: the pilot's client holds the data key, and orders need the execution key; the pilot "
-                                 "does not yet keep its market data and its orders on two keys (docs/EXECUTION_KEY.md, section 6)")
-    path = os.path.join(state_dir, "prodcheck.db")
-    if not os.path.exists(path):
-        raise pilot.PilotBlocked("stage A: no read-only production check is on record (`kt prod read-check`)")
-    led = L.Ledger(path, readonly=True, **kw)
+def _two_keys(state_dir: str, api, kw: dict, *, until_ms: int | None = None) -> dict:
+    """The local half of the two keys' binding (`pilot_keys.records`), before any request: a client holding both keys,
+    both Stage A records, the pinned identity. Refusals are the pilot's."""
     try:
-        return prodread.require_stage_a(led, env=api.env, account=api.account)
-    except prodread.StageARequired as e:
-        raise pilot.PilotBlocked(f"stage A: {e}") from e
-    finally:
-        led.close()
+        return pilot_keys.records(state_dir, api, until_ms=until_ms, **kw)
+    except pilot_keys.BindingRefused as e:
+        raise pilot.PilotBlocked(f"key binding: {e}") from e
+
+
+def _prove(api, local: dict, moment: str) -> dict:
+    try:
+        return pilot_keys.prove(api, local, moment=moment)
+    except pilot_keys.BindingRefused as e:
+        raise pilot.PilotBlocked(f"key binding: {e}") from e
+
+
+def _same_as_previewed(stored: dict, local: dict) -> None:
+    """Local: the keys on record now are the ones the owner's preview showed (and its approval phrase covers)."""
+    shown = stored.get("key_binding") or {}
+    if shown.get("binding") != local["binding"] or shown.get("account_identity") != local["account_identity"]:
+        raise pilot.PilotBlocked("key binding: the keys, their scopes or locks, or the account's identity are not the ones this preview "
+                                 "showed (a key was rotated or re-checked since): preview again")
 
 
 def _history_from(state_dir: str) -> int | None:
@@ -355,8 +371,8 @@ def preview(*, state_dir: str, artifacts_dir: str, connect_api, fees, ticker: st
         ev = evidence(state_dir, control.now() // 1000)
         _offline_gates(control, artifacts_dir, ev)
         api = connect_api()
-        stage_a = _stage_a(state_dir, api, kw)
-        _refuse([f"account: {why}" for why in account_blockers(api, state_dir)])
+        local = _two_keys(state_dir, api, kw)                    # both keys and both Stage A records, before any request
+        _refuse([f"account: {why}" for why in account_blockers(api, state_dir, read_balance=False)])   # the proof below reads it
         m = api.get_market(ticker)
         if m.close_ts is not None and fivepm.market_excluded(m.close_ts // 1000):
             raise pilot.PilotBlocked(pilot.FIVE_PM_REFUSAL)
@@ -364,6 +380,12 @@ def preview(*, state_dir: str, artifacts_dir: str, connect_api, fees, ticker: st
             rule = fees.rule_for_market(m, env=api.env)
         except FeeScheduleMissing as e:
             raise pilot.PilotBlocked(f"fee rule: {e}") from e
+        if m.close_ts is not None:
+            try:
+                pilot_keys.lasts_until(local, m.close_ts)        # no order of this market may come after either record expires
+            except pilot_keys.BindingRefused as e:
+                raise pilot.PilotBlocked(f"key binding: {e}") from e
+        _prove(api, local, "preview")                            # the data key's key list, the execution key's own read, the identity
         led = L.Ledger(os.path.join(state_dir, "pilot.db"), **kw)
         extra = dict(
             what_it_does="REAL MONEY. `kt pilot run` with the phrase below arms the pinned rule on this one market: at most one contract per "
@@ -378,7 +400,7 @@ def preview(*, state_dir: str, artifacts_dir: str, connect_api, fees, ticker: st
             spot_history=None if ev["history"] is None else
             f"{ev['history']['days_on_hand']} of the {ev['history']['days_the_clock_reads']} whole days the frozen clock reads are on hand "
             f"({ev['history']['first_day']} to {ev['history']['last_day']}); minutes the venue has no candle for: {ev['history']['minutes_the_venue_has_no_candle_for']}",
-            stage_a_ts=stage_a["ts"], shadow_evidence=f"{ev['shadow']['markets_read']} markets of {ev['shadow']['run_id']}, to {ev['shadow'].get('last_market')}",
+            key_binding=pilot_keys.shown(local), shadow_evidence=f"{ev['shadow']['markets_read']} markets of {ev['shadow']['run_id']}, to {ev['shadow'].get('last_market')}",
             # the measured comparison, for the owner to judge; any difference beyond LADDER_DIFFERENCES_ACCEPTED (none) is also a blocker
             hourly_ladder_against_published_candles=ev["shadow"].get("hourly_ladder_against_published_candles"))
         p = pilot.preview(api, control, led, artifacts_dir, ticker=ticker, account=api.account, end_ts=m.close_ts, account_reconciled=True,
@@ -406,7 +428,7 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
     os.makedirs(state_dir, exist_ok=True)
     lock = open(os.path.join(state_dir, "shadow.lock"), "a+")
     control = led = None
-    state: dict = {"permit": None, "session": None, "result": None, "rep": None, "why": None}
+    state: dict = {"permit": None, "session": None, "result": None, "rep": None, "why": None, "guard": None, "local": None}
     try:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -431,8 +453,14 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
         if stored.get("rehearsal") or approval.strip() != pilot.phrase(run_id, row["preview_hash"]):
             raise pilot.PilotBlocked("approval does not match this exact preview")
         api = connect_api()
-        stage_a = _stage_a(state_dir, api, kw)
-        _refuse([f"account: {why}" for why in account_blockers(api, state_dir)])
+        local = _two_keys(state_dir, api, kw, until_ms=stored["end_ts"])   # both keys, both records: refused before any request
+        data = api.data                                          # the only client the sources ever get: the read-only data key
+        _same_as_previewed(stored, local)
+        try:                                                     # a used, revoked or expired authorization asks nothing of the exchange
+            led.authorization_usable(run_id=run_id, kind=pilot.KIND, preview_hash=row["preview_hash"], account=api.account, env=api.env)
+        except L.AuthorizationError as e:
+            raise pilot.PilotBlocked(str(e)) from e
+        _refuse([f"account: {why}" for why in account_blockers(api, state_dir, read_balance=False)])   # the arm's proof reads it
         ticker = stored["ticker"]
         window = PilotWindow(run_id, api.env, api.account, ticker, led.now(), stored["end_ts"] + READ_ON_S * 1000,
                              five_pm_policy=(stored.get("five_pm_exclusion") or {}).get("policy"))
@@ -443,7 +471,8 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
                 if isinstance(want, dict) and isinstance(got, dict) and got.get("outer_sha256") != want.get("outer_sha256"):
                     raise pilot.PilotBlocked("the strategy process runs another model than the one previewed")
                 state["session"] = pilot.session(api, led, fees, state["permit"], stored, stop_file=stop_file, model_pin=strategy.MODEL_PIN,
-                                                 required_margin=strategy.required_margin)
+                                                 required_margin=strategy.required_margin, expected_user_id=state["local"]["user_id"],
+                                                 pre_send=state["guard"])
             return state["session"]
 
         def on_detail(t, r, run):
@@ -458,13 +487,28 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
 
         def on_ready(a):
             # ARMED HERE, once: everything local is in place (the strategy process, the spot record, the assembly) and
-            # the sources are about to be attached. Every gate is checked again; the authorization is consumed.
+            # the sources are about to be attached. Every gate is checked again; the two keys' binding is proven again,
+            # from the exchange; then the authorization is consumed. A binding that cannot be proven revokes it.
+            try:
+                again = pilot_keys.records(state_dir, api, until_ms=stored["end_ts"], **kw)
+                _same_as_previewed(stored, again)
+                proof = pilot_keys.prove(api, again, moment="arm")
+            except (pilot_keys.BindingRefused, pilot.PilotBlocked) as e:
+                led.revoke_authorizations()                      # single use: a new preview proves everything again
+                with led.tx():
+                    led.journal("key_binding_refused", {"run_id": run_id, "moment": "arm", "why": str(e)[:300]})
+                raise pilot.PilotBlocked(f"key binding: {e}".replace("key binding: key binding: ", "key binding: ")) from e
             permit, _ = pilot.arm(api, control, led, artifacts_dir, run_id=run_id, approval=approval, account=api.account,
                                   account_reconciled=True, **ev["gate_kw"])
-            state["permit"] = permit
-            if hasattr(api, "bind_permit"):
-                api.bind_permit(permit)
-                api.open_write_gate(stage_a, led.now())          # a passing read-only check of this key within 24 hours
+            state["permit"], state["local"] = permit, again
+            api.bind_permit(permit)
+            api.open_write_gate(again["execution"], led.now())   # the execution key's own passing Stage A, within 24 hours
+
+            def journal(kind, payload):
+                with led.tx():
+                    led.journal(kind, payload)
+            state["guard"] = pilot_keys.Guard(api, state_dir, again, journal=journal, **kw)
+            journal("key_binding_proven", dict(proof, run_id=run_id))
             led.journal("pilot_process_started", {"run_id": run_id, "ticker": ticker})
             say(json.dumps(dict(pilot_run=run_id, ticker=ticker, armed=True, env=api.env, until_ts=stored["end_ts"], can_send_orders=True), sort_keys=True))
 
@@ -478,6 +522,12 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
                     state["why"] = "the STOP switch was set"
                 elif stopped in ("disarm", "restart"):           # `kt disarm`, or a service start, from another process
                     state["why"] = f"the pilot was stopped from outside ({stopped})"
+                else:
+                    try:
+                        state["guard"].check()                   # local: both Stage A records, no 401 or 403 seen; no request
+                    except pilot_keys.BindingRefused as e:
+                        _stop(led, pilot_keys.STOPPED)
+                        state["why"] = f"key binding: {e}"[:300]
                 if state["why"]:
                     halt.set()
             a.run.after.append(watch)
@@ -497,7 +547,7 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
         status: dict = {}
         try:
             status = series.live_run(permit=window, control_path=control_path, shadow_ledger=None, earliest_minute_s=_history_from(state_dir),
-                                     artifacts_dir=artifacts_dir, state_dir=state_dir, api=shadow.ReadOnlyApi(api), fees=fees, halt=halt,
+                                     artifacts_dir=artifacts_dir, state_dir=state_dir, api=shadow.ReadOnlyApi(data), fees=fees, halt=halt,
                                      repo_root=repo_root, on_ready=on_ready, run_class=PilotSeriesRun, folder=FOLDER, use=REAL_MONEY,
                                      run_kw=dict(ticker=ticker, actual_for=actual_for, on_reported=on_reported, detail=on_detail), **fakes)
         except shadow.ShadowBlocked:

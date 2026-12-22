@@ -239,6 +239,9 @@ class KalshiClient:
         self.subaccount = int(subaccount)
         self.requests_made = 0
         self._write_gate: dict | None = None        # a passing Stage A record; None = writes refused
+        # Called with (key role, method, path, HTTP status) after every answer. They only look: the pilot's key guard
+        # notes a 401 or 403 here, and the next order is then refused before it is reserved (`modes/pilot_keys.py`).
+        self.observers: list = []
 
     @property
     def key_id(self) -> str:
@@ -292,6 +295,8 @@ class KalshiClient:
         full = path + ("?" + urllib.parse.urlencode({k: v for k, v in (query or {}).items() if v is not None}) if query else "")
         self.requests_made += 1
         status, data = self._transport(method, self.host, full, headers, raw)
+        for look in self.observers:
+            look(self.key_role, method, path, status)
         return status, data
 
     def ws_headers(self) -> dict:
@@ -618,9 +623,16 @@ class TwoKeyClient:
         return self.data.get_settlement(ticker)
 
 
-def connect(env: str, repo_root: str | None = None, subaccount: int = 0, role: str = keyscope.DATA):
+def _signs_nothing(message: bytes) -> str:
+    raise PermitError("this command only reads: the execution key's private half was not loaded, and it signs nothing here")
+
+
+def connect(env: str, repo_root: str | None = None, subaccount: int = 0, role: str = keyscope.DATA, *, execution_signs: bool = True):
     """A client for `role`. "data": the data key alone. "execution": a `TwoKeyClient`, the execution key AND the data
-    key (both must be installed: the data key is how the execution key's scopes, lock and account are proven)."""
+    key (both must be installed: the data key is how the execution key's scopes, lock and account are proven).
+    `execution_signs=False`: for commands that only read a ledger bound to the execution key's account (`kt
+    resolve-unknown`, `kt rebind`): every read is the data key's anyway, so the execution key's private half is not
+    even loaded; its id names the account."""
     if role == keyscope.EXECUTION:
         missing, dc, ec = [], None, None             # say everything that is missing, the execution key first
         try:
@@ -635,7 +647,7 @@ def connect(env: str, repo_root: str | None = None, subaccount: int = 0, role: s
         if missing:
             raise PermitError("; and ".join(missing))
         data = KalshiClient(env, dc.account, dc.key_id, dc.signer(), subaccount=dc.subaccount, key_role=keyscope.DATA)
-        execution = KalshiClient(env, ec.account, ec.key_id, ec.signer(), subaccount=ec.subaccount,
+        execution = KalshiClient(env, ec.account, ec.key_id, ec.signer() if execution_signs else _signs_nothing, subaccount=ec.subaccount,
                                  key_role=keyscope.EXECUTION, data_key_id=dc.key_id)
         return TwoKeyClient(data, execution)
     creds = Credentials.from_environment(env, repo_root, subaccount, role=role)

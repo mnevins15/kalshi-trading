@@ -14,15 +14,16 @@ from decimal import Decimal as D
 import pytest
 
 import test_series as ts
+import twokeys
 from kalshi_trading import cli, fivepm, guards, keyscope, safety
 from kalshi_trading import importer as im
 from kalshi_trading import ledger as L
 from kalshi_trading.engine import Health
 from kalshi_trading.exchange import MockExchange
 from kalshi_trading.fees import FeeBook, FeeSchedule
-from kalshi_trading.modes import backfill, pilot, pilot_live, prodcheck, prodread, series, shadow, standin
+from kalshi_trading.modes import backfill, pilot, pilot_keys, pilot_live, prodcheck, prodread, series, shadow, standin
 from kalshi_trading.money import TickTable
-from kalshi_trading.strategy_a import ladder, roll, store
+from kalshi_trading.strategy_a import ladder, roll, sources, store
 from kit import listing
 
 BTC, jan = ts.BTC, ts.jan
@@ -314,26 +315,22 @@ def test_rejections_a_rate_limit_and_a_partial_fill(tmp_path):
 
 
 # ------------------------------------------------------------------------------------------ the armed process, on fakes
-class FakeProd(MockExchange):
-    """Stands where the production client stands: `env` says prod, so the engine, the permit and the fee book treat
-    it as production. It is the in-process mock; nothing leaves the test."""
-    env, account = "prod", "acct-1"
-
-    def __init__(self, world, **kw):
-        super().__init__(**kw)
-        self.world, self.bound, self.gate = world, None, None
-
-    def ws_headers(self):
-        return self.world.ws_headers()
-
-    def markets_text(self, query, *, control_ledger=None):
-        return self.world.markets_text(query, control_ledger=control_ledger)
-
-    def bind_permit(self, permit):
-        self.bound = permit
-
-    def open_write_gate(self, stage_a, now_ms=None):
-        self.gate = stage_a
+def stage_a_records(path: str, clock, *, data_key="mock-data-key", exec_key="mock-exec-key", data_account="acct-data", exec_account="acct-1",
+                    identity="mock-user", **over) -> None:
+    """Both keys' passing Stage A, as `kt prod read-check --key data` and then `--key execution` leave them in the check
+    ledger, and the account's identity pinned there (from Stage B's order, read by the data key). `over` replaces fields
+    of the execution key's record."""
+    check = L.Ledger(path, clock=clock)
+    dfp, efp = keyscope.fingerprint(data_key), keyscope.fingerprint(exec_key)
+    common = dict(passed=True, env="prod", ts=clock(), writes_attempted=0)
+    check.set_meta(prodread.META_KEY + ":data", json.dumps(dict(common, account=data_account, key_role="data", key_fingerprint=dfp, key_scopes=["read"],
+                                                                key_subaccount_lock=None, same_account_as=[])))
+    check.set_meta(prodread.META_KEY + ":execution", json.dumps(dict(dict(
+        common, account=exec_account, key_role="execution", key_fingerprint=efp, key_scopes=["read", "write::trade"], key_subaccount_lock=0,
+        same_account_as=[dfp], execution_read=True, data_key_fingerprint=dfp, data_key_scopes=["read"], data_key_lock="absent", subaccount=0), **over)))
+    if identity:
+        check.set_meta("exchange_user_id", identity)
+    check.close()
 
 
 class PilotWorld(ts.FakeWorld):
@@ -357,14 +354,13 @@ class PilotWorld(ts.FakeWorld):
         control = L.Ledger(self.control, clock=self.clock)
         safety.run(control, runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="9 passed\n", stderr=""))
         control.close()
-        check = L.Ledger(os.path.join(self.state, "prodcheck.db"), clock=self.clock)
-        check.set_meta(prodread.META_KEY + ":execution", json.dumps({"passed": True, "env": "prod", "account": "acct-1", "ts": self.clock(),
-                                                                     "key_role": "execution", "key_scopes": ["read", "write::trade"], "key_fingerprint": keyscope.fingerprint("mock-exec-key"),
-                                                                     "key_subaccount_lock": 0, "execution_read": True,
-                                                                     "data_key_fingerprint": keyscope.fingerprint("mock-data-key")}))
-        check.close()
-        self.ex = FakeProd(self, cash=D("100"), clock=self.clock)
+        stage_a_records(os.path.join(self.state, "prodcheck.db"), self.clock)
+        # The exchange's state; the pilot reaches it only through the two keys' clients (`twokeys.pair`, the real TwoKeyClient).
+        self.ex = MockExchange(cash=D("100"), clock=self.clock, user_id="mock-user")
         self.ex.add_market(BTC, series="KXBTC15M", ticks=TickTable.linear_cent(), close_ts=self.close_s * 1000, status=status)
+        self.calls: list = []                                                     # (key role, call): every call of either key, in order
+        self.status = {"data": {}, "execution": {}}                               # answers to inject, per key and call
+        self.exec_key, self.exec_account, self.one_key, self.api = "mock-exec-key", "acct-1", False, None
         self.fees = FeeBook([FeeSchedule("KXBTC15M", D("0.07"), "made up for this test", "2027-01-05", verified=verified_fee)],
                             membership="direct", membership_confirmed=True)
         self.connected = 0
@@ -379,7 +375,11 @@ class PilotWorld(ts.FakeWorld):
 
     def connect_api(self):
         self.connected += 1
-        return self.ex
+        self.api = twokeys.pair(self.ex, self, self.calls, exec_key=self.exec_key, exec_account=self.exec_account, status=self.status)
+        return self.api.data if self.one_key else self.api
+
+    def by(self, role: str, *, since: int = 0) -> list:
+        return [c for r, c in self.calls[since:] if r == role]
 
     def common(self, **kw):
         return dict(state_dir=self.state, artifacts_dir=self.art, connect_api=self.connect_api, fees=self.fees, enabled=True, **kw)
@@ -394,6 +394,7 @@ class PilotWorld(ts.FakeWorld):
             self.assembly = a
             a.run.hub.status = lambda now_ms: Health(True)                        # feed health has its own tests (above, and the hub's)
             self.ex.set_status(BTC, "active")                                    # the exchange opens the market; a real one does that itself
+            self.ex.set_book(BTC, yes_asks=[(D("0.50"), D("10"))])               # and has its own book (a mock one is shown none: two keys)
             if ready is not None:
                 ready(a)
             deadline = time.monotonic() + timeout_s
@@ -516,9 +517,8 @@ def test_the_preview_needs_stage_a_a_reconciled_account_a_verified_fee_rule_and_
                               ("one-key", {"passed": True, "ts_back": 0, "one_key": True}, "stage A: the execution key's Stage A on record predates the two-key binding")):
         w = PilotWorld(tmp_path / name)
         check = L.Ledger(os.path.join(w.state, "prodcheck.db"))
-        rec = {"passed": record["passed"], "env": "prod", "account": record.get("account", "acct-1"), "ts": w.clock() - record["ts_back"],
-               "key_role": "execution", "key_scopes": ["read", "write::trade"], "key_fingerprint": keyscope.fingerprint("mock-exec-key"),
-               "key_subaccount_lock": 0, "execution_read": True, "data_key_fingerprint": keyscope.fingerprint("mock-data-key")}
+        rec = json.loads(check.get_meta(prodread.META_KEY + ":execution"))
+        rec.update(passed=record["passed"], account=record.get("account", "acct-1"), ts=w.clock() - record["ts_back"])
         if "role" in record:
             rec.pop("key_role")
         if record.get("one_key"):                                   # made by the build before the two-key binding
@@ -530,10 +530,10 @@ def test_the_preview_needs_stage_a_a_reconciled_account_a_verified_fee_rule_and_
             w.preview()
         assert w.ex.create_calls == 0 and not os.path.exists(os.path.join(w.state, "pilot.db"))
     w = PilotWorld(tmp_path / "data-key")
-    w.ex.key_role = "data"                     # the CLI connects the pilot with the data key: orders need the execution key
-    with pytest.raises(pilot.PilotBlocked, match="stage A: the pilot's client holds the data key"):
+    w.one_key = True                           # a client holding the data key alone: the pilot needs both, and asks nothing
+    with pytest.raises(pilot.PilotBlocked, match="key binding: the pilot needs both keys, and this client holds the data key alone"):
         w.preview()
-    assert w.ex.create_calls == 0 and w.ex.api_key_reads == 0 and not os.path.exists(os.path.join(w.state, "pilot.db"))
+    assert w.ex.create_calls == 0 and w.calls == [] and not os.path.exists(os.path.join(w.state, "pilot.db"))
     w = PilotWorld(tmp_path / "halted")
     other = L.Ledger(os.path.join(w.state, "prodcheck.db"))
     other.halt("something unresolved")
@@ -559,7 +559,15 @@ def test_the_preview_needs_stage_a_a_reconciled_account_a_verified_fee_rule_and_
     assert p["per_market_cap"] == p["pilot_total_cap"] == "5.00" and p["max_contracts_per_second"] == "1" and p["auto_roll"] is False
     assert p["end_ts"] == w.close_s * 1000 and p["expires_ts"] - w.clock() <= 300_000 and p["approval_phrase"] == f"ARM {p['run_id']} {p['preview_hash'][:16]}"
     assert "REAL MONEY" in p["what_it_does"] and p["fee_rule"].startswith("KXBTC15M taker 0.07") and "options" in p["inputs_it_reads"]
-    assert w.ex.create_calls == 0 and w.ex.bound is None and w.sockets == []      # nothing was sent, bound or opened
+    assert w.ex.create_calls == 0 and w.api.execution._permit is None and w.sockets == []      # nothing was sent, bound or opened
+    # The two keys, as the preview showed and bound them: the execution key signed its own balance read and nothing else.
+    kb = p["key_binding"]
+    assert kb["binding"] == {"key_fingerprint": keyscope.fingerprint("mock-exec-key"), "key_scopes": ["read", "write::trade"], "key_subaccount_lock": 0,
+                             "data_key_fingerprint": keyscope.fingerprint("mock-data-key"), "data_key_scopes": ["read"], "data_key_lock": "absent"}
+    assert kb["subaccount"] == 0 and kb["account_identity"] == pilot_keys.fingerprint("mock-user") and "mock-user" not in json.dumps(p)
+    assert w.by("execution") == ["get_balance"]
+    # (one balance request: the execution key's own read is the account check's; the balance is never asked twice in a second)
+    assert w.by("data") == ["get_market", "list_api_keys", "account_identity", "get_market", "get_position", "resting_orders", "resting_orders"]
     led = w.ledger()
     assert led.get_meta("pilot_armed") is None and len(led.armed()) == 1
     led.close()
@@ -571,10 +579,10 @@ def test_the_armed_process_sends_its_markets_orders_through_the_engine_and_ends_
     # A wrong phrase, another key's client, a held lock and the STOP switch each refuse before anything is armed.
     with pytest.raises(pilot.PilotBlocked, match="approval does not match this exact preview"):
         w.start(p, lambda a: True, approval="ARM " + p["run_id"] + " 0000000000000000")
-    w.ex.account = "acct-2"
+    w.exec_account = "acct-2"                                                    # another execution key's binding: its Stage A is not on record
     with pytest.raises(pilot.PilotBlocked, match="stage A"):
         w.start(p, lambda a: True)
-    w.ex.account = "acct-1"
+    w.exec_account = "acct-1"
     with open(os.path.join(w.state, "shadow.lock"), "a+") as other:
         fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with pytest.raises(pilot.PilotBlocked, match="another process holds the sources"):
@@ -584,8 +592,9 @@ def test_the_armed_process_sends_its_markets_orders_through_the_engine_and_ends_
         w.start(p, lambda a: True)
     os.remove(os.path.join(w.state, "STOP"))
     led = w.ledger()
-    assert led.get_meta("pilot_armed") is None and w.ex.bound is None and w.sockets == [] and w.ex.create_calls == 0
+    assert led.get_meta("pilot_armed") is None and w.api.execution._permit is None and w.sockets == [] and w.ex.create_calls == 0
     led.close()
+    assert w.by("execution") == ["get_balance"]                                   # the preview's proof, and nothing since: every refusal asked nothing of it
 
     seen = {}
 
@@ -596,14 +605,23 @@ def test_the_armed_process_sends_its_markets_orders_through_the_engine_and_ends_
         run = e["run"]
         seen.update(decided=sum(1 for d, _ in run.loop.record if d.skip is None), late=len(run.safeguard_blocks), first_listed_after_open=e["listed_after_open"])
         return seen["decided"] >= 2 and a.run.counts["seconds"] >= 8
+    mark = len(w.calls)
     out = w.start(p, until)
     assert seen["first_listed_after_open"] is False and seen["decided"] == 2
     sent = out["orders_sent"]
     assert sent + seen["late"] == 2 and w.ex.create_calls == sent                 # each signal: sent once, or blocked as late and recorded
     assert out["ended"] == "stopped" and out["pilot_stopped"] == "process_ended" and out["market_reported"] is False
     assert out["reconciled"] and out["unresolved"] == [] and out["halted"] is None
-    assert w.ex.bound is not None and w.ex.bound.tickers == frozenset() and w.ex.bound.authorization_run_id == p["run_id"]   # bound once; covers nothing now
-    assert w.ex.gate["account"] == "acct-1"
+    bound = w.api.execution._permit
+    assert bound is not None and bound.tickers == frozenset() and bound.authorization_run_id == p["run_id"]   # bound once; covers nothing now
+    assert w.api.execution.gate["account"] == "acct-1" and w.api.execution.gate["key_role"] == "execution"
+    # Which key did what: the execution key, its own read at the arm and before the first order, the binding, the orders.
+    # The data key: everything else, the market data, the key list (twice: the arm, the first order) and the reconciliation.
+    ex_calls, data_calls = w.by("execution", since=mark), w.by("data", since=mark)
+    assert ex_calls == ["get_balance", "bind_permit", "open_write_gate", "get_balance"] + ["create_order"] * sent
+    assert data_calls.count("list_api_keys") == 2 and data_calls.count("ws_headers") == 2 and "create_order" not in data_calls
+    assert "get_balance" not in data_calls[:data_calls.index("list_api_keys")]   # the arm asks the balance once: the execution key's own read
+    assert {s.headers["KALSHI-ACCESS-KEY"] for s in w.sockets if s.host == sources.KALSHI_WS_HOST} == {"mock-data-key"}
     led = w.ledger()
     intents = led.intents()
     assert len(intents) == sent and all(i["ticker"] == BTC and i["mode"] == "pilot" and i["env"] == "prod" and i["status"] == L.FILLED for i in intents)
@@ -625,6 +643,82 @@ def test_the_armed_process_sends_its_markets_orders_through_the_engine_and_ends_
     assert w.ex.create_calls == sent
 
 
+def test_a_binding_changed_after_the_preview_arms_nothing_and_its_authorization_is_spent(tmp_path, gates_open):
+    """The keys are proven again at the arm, from the exchange. A key re-scoped since the preview: nothing is armed,
+    nothing is sent, no source is attached, and the authorization is revoked, so only a new preview can follow."""
+    w = PilotWorld(tmp_path)
+    p = w.preview()
+    w.ex.api_keys[0]["scopes"] = ["read", "write::trade", "write"]                # the execution key, broadened on the website
+    mark = len(w.calls)
+    with pytest.raises(pilot.PilotBlocked, match="key binding: arm: .*scope"):
+        w.start(p, lambda a: True)
+    assert w.by("execution", since=mark) == [] and w.ex.create_calls == 0 and w.sockets == []   # the data key's list refused it first
+    assert w.by("data", since=mark).count("list_api_keys") == 1                   # once: nothing retried, nothing broader tried
+    led = w.ledger()
+    assert led.get_meta("pilot_armed") is None and led.armed() == [] and "key_binding_refused" in [j["kind"] for j in led.db.execute("SELECT kind FROM journal")]
+    led.close()
+    w.ex.api_keys[0]["scopes"] = ["read", "write::trade"]                         # put right: still nothing, until a new preview
+    mark = len(w.calls)
+    with pytest.raises(pilot.PilotBlocked, match="authorization revoked"):
+        w.start(p, lambda a: True)
+    assert w.by("execution", since=mark) == [] and "list_api_keys" not in w.by("data", since=mark)
+
+
+def test_stage_a_records_of_other_keys_since_the_preview_refuse_the_run_before_any_request(tmp_path, gates_open):
+    w = PilotWorld(tmp_path)
+    p = w.preview()
+    # The owner rotated the execution key and checked the new one: the preview no longer describes the keys.
+    stage_a_records(os.path.join(w.state, "prodcheck.db"), w.clock, exec_key="mock-exec-key-2")
+    w.exec_key = "mock-exec-key-2"
+    mark = len(w.calls)
+    with pytest.raises(pilot.PilotBlocked, match="not the ones this preview showed .* preview again"):
+        w.start(p, lambda a: True)
+    assert w.calls[mark:] == [] and w.ex.create_calls == 0
+
+
+def test_a_401_or_403_seen_during_the_run_stops_the_pilot_for_good_before_any_order(tmp_path, gates_open):
+    """Any request of either key answered 401 or 403 (a listing poll, a candle check, an order) voids the binding: the
+    watchdog stops the pilot within 5 seconds, and any order before that is blocked before it is reserved."""
+    w = PilotWorld(tmp_path)
+    p = w.preview()
+
+    def refused(a):                                                               # as another thread's request would report it
+        for look in w.api.data.observers:
+            look("data", "GET", "/trade-api/v2/markets", 403)
+    mark = len(w.calls)
+    out = w.start(p, lambda a: False, ready=refused, timeout_s=20)
+    assert out["ended"].startswith("key binding: the exchange answered HTTP 403 to the data key") and out["pilot_stopped"] == pilot_keys.STOPPED
+    assert out["orders_sent"] == 0 and w.ex.create_calls == 0 and out["reconciled"]
+    assert w.by("execution", since=mark) == ["get_balance", "bind_permit", "open_write_gate"]         # the arm, and nothing after it
+    led = w.ledger()
+    assert led.get_meta("pilot_stopped") == "key_binding" and led.armed() == [] and led.intents() == []
+    led.close()
+    with pytest.raises(pilot.PilotBlocked, match="already been used"):
+        w.start(p, lambda a: True)
+
+
+def test_a_reconciliation_failure_in_the_live_pilot_resends_nothing_and_recovery_reads_with_the_data_key(tmp_path, gates_open):
+    w = PilotWorld(tmp_path)
+    p = w.preview()
+    mark = len(w.calls)
+
+    def fills_fail(a):
+        w.status["data"]["get_fills"] = 503
+    out = w.start(p, lambda a: False, ready=fills_fail, timeout_s=20)
+    assert out["ended"].startswith("fault: ExchangeError") and out["pilot_stopped"] == "fault" and w.ex.create_calls == 1
+    assert out["reconciled"] is False and any("reconciliation could not be completed" in n for n in out["notes"])
+    assert w.by("execution", since=mark) == ["get_balance", "bind_permit", "open_write_gate", "get_balance", "create_order"]
+    led = L.Ledger(os.path.join(w.state, "pilot.db"), writer=True, clock=w.clock)
+    assert [i["status"] for i in led.intents()] == [L.ACKED]
+    # Later, the fault gone: the service's recovery reads what the process left, read-only, with the data key.
+    del w.status["data"]["get_fills"]
+    mark = len(w.calls)
+    r = pilot.recover(w.connect_api(), led, w.fees, account="acct-1", stop_file=os.path.join(w.state, "STOP"))
+    assert r["unresolved"] == [] and [i["status"] for i in led.intents()] == [L.FILLED] and r["pilot_stopped"] == "fault"
+    assert w.by("execution", since=mark) == [] and w.ex.create_calls == 1
+    led.close()
+
+
 def test_a_fault_after_arming_leaves_the_pilot_stopped_and_a_restart_arms_nothing(tmp_path, gates_open, capsys):
     w = PilotWorld(tmp_path)
     p = w.preview()
@@ -633,7 +727,7 @@ def test_a_fault_after_arming_leaves_the_pilot_stopped_and_a_restart_arms_nothin
         raise RuntimeError("the process broke just after it was armed")
     out = w.start(p, lambda a: True, ready=crash)
     assert out["ended"].startswith("fault: RuntimeError") and out["pilot_stopped"] == "fault" and out["orders_sent"] == 0 and w.ex.create_calls == 0
-    assert w.ex.bound.tickers == frozenset()
+    assert w.api.execution._permit.tickers == frozenset()
     led = w.ledger()
     assert led.get_meta("pilot_armed") and led.armed() == [] and led.get_meta("pilot_stopped") == "fault"
     led.close()
@@ -653,7 +747,7 @@ def test_an_armed_pilot_whose_process_died_is_stopped_by_the_next_start(tmp_path
     p = w.preview()
     control, led = L.Ledger(w.control, clock=w.clock), L.Ledger(os.path.join(w.state, "pilot.db"), writer=True, clock=w.clock)
     kw = pilot_live.evidence(w.state, w.clock() // 1000)["gate_kw"]
-    permit, _ = pilot.arm(w.ex, control, led, w.art, run_id=p["run_id"], approval=p["approval_phrase"], account="acct-1", account_reconciled=True, **kw)
+    permit, _ = pilot.arm(w.connect_api(), control, led, w.art, run_id=p["run_id"], approval=p["approval_phrase"], account="acct-1", account_reconciled=True, **kw)
     assert permit.env == "prod" and permit.tickers == frozenset([BTC])
     led.close()                                                                   # ... and the process is gone
     control.close()
@@ -676,7 +770,7 @@ def test_the_commands_are_disabled_in_configuration_and_the_rehearsal_runs_offli
     cfg.write_text(f'state_dir = "{state}"\nartifacts_dir = "{tmp_path / "artifacts"}"\n')
     base = ["--config", str(cfg)]
     called = []
-    monkeypatch.setattr(cli, "_connect", lambda cfg, env: called.append(env))
+    monkeypatch.setattr(cli, "_connect", lambda cfg, env, **kw: called.append(env))
     assert cli.main(base + ["pilot", "preview", "--ticker", BTC]) == 2
     assert cli.main(base + ["pilot", "run", "--run-id", "pilot-x", "--approve", "ARM pilot-x 0000"]) == 2
     err = capsys.readouterr().err

@@ -186,14 +186,16 @@ def arm(api, control_ledger, pilot_ledger: L.Ledger, artifacts_dir: str, *, run_
 
 
 def session(api, pilot_ledger: L.Ledger, fees, permit: WritePermit, stored: dict, *, stop_file: str, model_pin: str,
-            required_margin: Decimal, expected_user_id: str | None = None) -> PilotSession:
-    """The capped session for an armed run: immutable budgets for the market and for the whole pilot."""
+            required_margin: Decimal, expected_user_id: str | None = None, pre_send=None) -> PilotSession:
+    """The capped session for an armed run: immutable budgets for the market and for the whole pilot. `pre_send`: the
+    key guard the live pilot gives its engine (`pilot_keys.Guard`); `expected_user_id`: the account's identity pinned
+    by the data key, which every order read must show."""
     if required_margin != REQUIRED_MARGIN:
         raise PilotBlocked(f"the strategy reports a minimum edge of {required_margin}, not {REQUIRED_MARGIN}; refusing to guess")
     run_id, ticker = stored["run_id"], stored["ticker"]
     engine = Engine(ledger=pilot_ledger, api=api, mode="pilot", account=stored["account"], fees=fees,
                     scopes={f"pilot:{run_id}": PILOT_TOTAL_CAP, f"market:{ticker}": PER_MARKET_CAP}, permit=permit,
-                    stop_file=stop_file, run_id=run_id, model_pin=model_pin, expected_user_id=expected_user_id)
+                    stop_file=stop_file, run_id=run_id, model_pin=model_pin, expected_user_id=expected_user_id, pre_send=pre_send)
     return PilotSession(engine, ticker, expiry_ts=stored["end_ts"], required_margin=required_margin)
 
 

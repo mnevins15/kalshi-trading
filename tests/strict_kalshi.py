@@ -75,6 +75,7 @@ class StrictKalshi:
                        "price_ranges": [{"start": "0.0000", "end": "1.0000", "step": "0.0100"}]}
         self.event = {"event_ticker": "KXHIGHNY-27JAN01", "series_ticker": "KXHIGHNY", "title": "NYC high temperature"}
         self.series = {"ticker": "KXHIGHNY", "category": "Climate and Weather", "fee_type": "quadratic", "fee_multiplier": 1}
+        self.more: dict[str, dict] = {}          # route -> payload: other markets, their events and series (`add_market`)
         self._n = 0
 
     # ---- the account -------------------------------------------------------------------------------------------
@@ -86,6 +87,12 @@ class StrictKalshi:
 
     def delete_key(self, kid):
         self.keys.pop(kid)
+
+    def add_market(self, market: dict, event: dict, series: dict):
+        """Another market, served as the first one is: `GET /markets/{ticker}`, its event and its series."""
+        self.more[f"/markets/{market['ticker']}"] = {"market": market}
+        self.more[f"/events/{event['event_ticker']}"] = {"event": event}
+        self.more[f"/series/{series['ticker']}"] = {"series": series}
 
     def website_order(self, ticker, *, status="resting", user=None, count="1.00"):
         """An order the owner placed on the website: no subaccount identity."""
@@ -164,6 +171,8 @@ class StrictKalshi:
             return 200, {"event": self.event}
         if r == f"/series/{self.series['ticker']}":
             return 200, {"series": self.series}
+        if r in self.more:
+            return 200, self.more[r]
         if r.startswith("/portfolio/"):
             sub = self._subaccount(k, query, default_all=r in ("/portfolio/orders", "/portfolio/fills", "/portfolio/settlements"))
             if sub == "bad":

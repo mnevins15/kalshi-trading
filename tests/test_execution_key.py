@@ -496,8 +496,8 @@ def test_commands_read_with_the_data_key_and_load_the_execution_key_only_for_sta
                    "[production]\nread_enabled = true\n[prodcheck]\nenabled = true\n")
     seen = []
 
-    def fake_connect(env, repo_root=None, subaccount=0, role="data"):
-        seen.append((env, role))
+    def fake_connect(env, repo_root=None, subaccount=0, role="data", *, execution_signs=True):
+        seen.append((env, role) if execution_signs else (env, role, "its private half not loaded"))
         raise PermitError(f"stopped here ({role})")
     monkeypatch.setattr(kc, "connect", fake_connect)
     base = ["--config", str(cfg)]
@@ -510,12 +510,37 @@ def test_commands_read_with_the_data_key_and_load_the_execution_key_only_for_sta
                  ["prodcheck", "execute", "--run-id", "pc-x", "--approve", "APPROVE pc-x 0"],
                  ["prodcheck", "status", "--order-id", "x"],
                  ["rebind", "--db", str(tmp_path / "bound.db"), "--env", "prod", "--by", "owner", "--confirm", "REBIND", "--key", "execution"],
-                 ["resolve-unknown", "--db", str(tmp_path / "bound.db"), "--intent", "i", "--evidence", "e", "--by", "owner"]):
+                 ["resolve-unknown", "--db", str(tmp_path / "bound.db"), "--intent", "i", "--evidence", "e", "--by", "owner"],
+                 ["resolve-unknown", "--db", str(tmp_path / "bound.db"), "--intent", "i", "--evidence", "e", "--by", "owner", "--key", "execution"]):
         assert cli.main(base + argv) == 2
+    # Read-only commands on a ledger bound to the execution key's account name it, and read with the data key: the
+    # execution key's private half is not loaded for them (the pilot's follow-up, Stage B's too).
     assert seen == [("prod", "data"), ("prod", "execution"), ("prod", "execution"), ("prod", "execution"), ("prod", "data"),
-                    ("prod", "execution"), ("prod", "data")]
+                    ("prod", "execution", "its private half not loaded"), ("prod", "data"), ("prod", "execution", "its private half not loaded")]
     with pytest.raises(SystemExit):
         cli.main(base + ["prod", "read-check", "--ticker", PC, "--key", "admin"])
+
+
+def test_a_read_only_command_on_the_execution_keys_ledger_never_loads_its_private_half(tmp_path, no_keys):
+    """`kt resolve-unknown` and `kt rebind` with `--key execution` (the pilot's follow-up, and Stage B's): the account is
+    named by the execution key's id, every read is the data key's, and the execution key's private file is not read
+    at all. Shown with a file that is not a key: loading it would fail."""
+    no_keys.setenv("KALSHI_PROD_KEY_ID", "data-key-id")
+    no_keys.setenv("KALSHI_PROD_PRIVATE_KEY_FILE", str(keyfile(tmp_path, "data.key")))
+    not_a_key = tmp_path / "exec.key"
+    not_a_key.write_text("not a private key at all\n")
+    os.chmod(not_a_key, 0o600)
+    no_keys.setenv("KALSHI_PROD_EXEC_KEY_ID", "exec-key-id")
+    no_keys.setenv("KALSHI_PROD_EXEC_PRIVATE_KEY_FILE", str(not_a_key))
+    with pytest.raises(ValueError):
+        kc.connect("prod", role="execution")                     # the commands that sign with it do read it
+    api = kc.connect("prod", role="execution", execution_signs=False)
+    assert api.account == f"prod-key-{keyscope.fingerprint('exec-key-id')}-sub0" and api.data_key_id == "data-key-id"
+    sent = []
+    api.data._transport = api.execution._transport = lambda *a: sent.append(a) or (200, b"{}")
+    with pytest.raises(PermitError, match="private half was not loaded"):
+        api.execution_read()                                     # it cannot sign even its own read
+    assert sent == [] and api.get_balance is not None
 
 
 def test_status_shows_each_keys_stage_a_and_the_older_record_apart(tmp_path, capsys):

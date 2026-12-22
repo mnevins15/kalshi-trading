@@ -102,7 +102,7 @@ class Outcome:
 class Engine:
     def __init__(self, *, ledger: L.Ledger, api, mode: str, account: str, fees: FeeBook, scopes: dict,
                  permit: WritePermit, stop_file: str, run_id: str, model_pin: str,
-                 reconcile_attempts: int = 3, sleep=None, expected_user_id: str | None = None):
+                 reconcile_attempts: int = 3, sleep=None, expected_user_id: str | None = None, pre_send=None):
         if not ledger.is_writer:
             raise L.SingleWriterError("engine requires the single-writer ledger handle")
         if mode not in MODE_ENVS or api.env not in MODE_ENVS[mode]:
@@ -119,6 +119,9 @@ class Engine:
         self.sleep = sleep or ((lambda s: None) if api.env == "mock" else time.sleep)
         self.dead = False
         self.expected_user_id = expected_user_id
+        # The last check before money is reserved for an order (the pilot's key binding, `modes/pilot_keys.Guard`).
+        # Whatever it raises blocks that order and halts the ledger; nothing is reserved, journalled as sent or sent.
+        self.pre_send = pre_send
         self._guard(self._init_ledger)
 
     def _init_ledger(self):
@@ -202,6 +205,11 @@ class Engine:
         drift = self._account_drift(sig.ticker)
         if drift:
             return self._block(sig, "external_activity_or_drift", drift, halt=True)
+        if self.pre_send is not None:
+            try:
+                self.pre_send(sig)
+            except Exception as e:  # noqa: BLE001 - what the check cannot prove blocks the order, before any reservation
+                return self._block(sig, "key_binding", f"{type(e).__name__}: {e}"[:400], halt=True)
 
         max_cost = count * wire.paid_limit
         intent_id = uuid.uuid4().hex

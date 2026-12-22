@@ -91,11 +91,20 @@ are under `/trade-api/v2`. "Sub 0" means the query names `subaccount=0`; "accoun
 | **Final checks** `kt prodcheck execute`, before the order | `GET /api_keys` again; the terms again; identity account-wide; market, event, series; positions sub 0; resting orders sub 0 and account-wide | `GET /portfolio/balance?subaccount=0` again |
 | **The order** | nothing | `POST /portfolio/events/orders`, once: IOC, taker_at_cross, body `subaccount: 0` |
 | **Reconciliation** | `GET /portfolio/orders/{id}`; fills by order id, sub 0; positions sub 0 | nothing |
-| **Follow-up** `kt prodcheck status --order-id` and **UNKNOWN resolution** `kt resolve-unknown --key execution` | the order, fills, positions, settlement; by client order id for an unknown outcome | nothing |
+| **Follow-up** `kt prodcheck status --order-id` and **UNKNOWN resolution** `kt resolve-unknown --key execution` | the order, fills, positions, settlement; by client order id for an unknown outcome | nothing; with `--key execution` its id names the ledger's account and its private half is not even loaded |
+| **Pilot preview** `kt pilot preview` (BTC, after every offline gate) | market, event, series; `GET /api_keys`; identity account-wide; market, event, series; positions sub 0; resting orders sub 0 and account-wide | `GET /portfolio/balance?subaccount=0` (after the list; it is also the account check's balance read) |
+| **Pilot arm** `kt pilot run`, once the strategy process and the sources are ready | `GET /api_keys`; identity account-wide; market, event, series; positions sub 0; resting orders sub 0 and account-wide; then the engine's identity read | `GET /portfolio/balance?subaccount=0`; then the permit is bound and the write gate opened, locally |
+| **Pilot market data**, the whole run | both Kalshi WebSocket openings (signed headers), the 15-minute listing every 15 s, the hourly ladder listing every minute, the ladder's candle check once per market | nothing: the sources are given the data key's client only |
+| **Pilot, before the market's first order** | market, event, series; positions sub 0; resting orders sub 0 and account-wide; `GET /api_keys` | `GET /portfolio/balance?subaccount=0` |
+| **Pilot, every later order** | market, event, series; positions sub 0; resting orders sub 0 and account-wide (no key list) | nothing before the order |
+| **Pilot order** | nothing | `POST /portfolio/events/orders`, at most one a second: IOC at the rule's limit, body `subaccount: 0` |
+| **Pilot reconciliation, settlement, report, follow-up** | the order, fills by order id, positions, settlement, balance; `kt resolve-unknown --db pilot.db --key execution` | nothing |
 
-The execution key signs its own balance read three times (Stage A, preview, final checks) and the order once. It
-signs nothing else, ever. Its client refuses any other request, and a WebSocket login, locally before signing:
-`kalshi_client.EXECUTION_REQUESTS`.
+For Stage B the execution key signs its own balance read three times (Stage A, preview, final checks) and the order
+once. For the pilot it signs that read at the preview, at the arm and before the market's first order, and the
+market's orders. It signs nothing else, ever. Its client refuses any other request, and a WebSocket login, locally
+before signing: `kalshi_client.EXECUTION_REQUESTS`. The pilot's sequences are asserted request by request against
+the strict stand-in in `tests/test_pilot_keys.py` (`TERMS`, `BINDING`, `IDENTITY`, `ORDER`).
 
 ## 3. How the account and the subaccount are proven
 
@@ -229,8 +238,8 @@ private key reaches the terminal or a request, and that only `kalshi-exec.key` a
 
 | CI job | runs | proves |
 |---|---|---|
-| `test` (minimal, unchanged in scope) | the whole suite **without** the live extras; the 67 tests that need `cryptography` skip | everything else; and that each test skipped there for want of `cryptography` is named in `tests/required/signing.txt` |
-| `signing` | dev and live lock files (hash-locked; cryptography 50.0.1); every test file named in `tests/required/signing.txt` | all 67 required tests pass; the job fails if one is skipped, failed or missing (`tests/required/check.py`) |
+| `test` (minimal, unchanged in scope) | the whole suite **without** the live extras; the 68 tests that need `cryptography` skip | everything else; and that each test skipped there for want of `cryptography` is named in `tests/required/signing.txt` |
+| `signing` | dev and live lock files (hash-locked; cryptography 50.0.1); every test file named in `tests/required/signing.txt` | all 68 required tests pass; the job fails if one is skipped, failed or missing (`tests/required/check.py`) |
 | `helper-ubuntu` | container `ubuntu:24.04`, `/usr/bin/python3` with the distribution's `python3-cryptography` and `python3-pytest` (versions printed); `tests/test_exec_key_helper.py` against the fake exchange | the helper as the server runs it; no test may skip |
 | `systemd-sandbox` | GitHub's ubuntu-24.04 machine (systemd as PID 1): `tests/systemd/key_isolation.sh` | under a real systemd, `kt.service`, `kt-shadow.service` and `kt-strategy@.service` cannot read or list `/etc/kt/exec` |
 
@@ -265,46 +274,112 @@ locally: 67 passed, none skipped. CI prints the versions it actually ran.
 * Nothing here has met a Kalshi host. Every check above is against stand-ins.
 * The seven "not stated" points of §1. The engine assumes the strict reading of each and fails closed, so a more
   permissive exchange changes nothing.
-* The server's existing data key has not been re-checked under the new binding. The next
-  `kt prod read-check --key data` after an update reads its scopes and lock. Its own check accepts no lock or a
-  lock to subaccount 0, but the execution binding accepts only no lock: a data key locked to 0 must be replaced by
-  an account-wide one before Stage B.
+* The server's data key: the owner reported on 22 December 2026 that its Stage A, refreshed on the installed
+  4b567bd, passed with the read scope, no subaccount lock and zero writes attempted. That is evidence for the data
+  key only. No execution key exists yet, and nothing of the two-key binding has met the exchange.
+* The pilot's split (§9) has met no host: its request sequences, its guard and its process boundaries are tested on
+  stand-ins only.
 
-## 9. The pilot (Stage C) is not split yet
+## 9. The pilot (Stage C) on the two keys
 
-The BTC pilot still connects with the data key alone. Its gate requires the execution key's Stage A for the
-connection's own account, so it stops there. The two-key client added here serves Stage B and its reconciliation
-only. It routes no WebSocket feed, and nothing in this change lets the pilot use the execution key. The pilot is
-blocked in any case by the protected window's release and its other gates.
+Built and tested on stand-ins on 22 December 2026 (`modes/pilot_keys.py`). Nothing of it has met a host, and the
+pilot stays blocked by the release, the options input, the model's real-money approval and its other gates.
 
-**What remains to split it** (recorded 22 December 2026; no code yet, and no BTC execution change in that round):
+**Which key does what.** The design is Stage B's (§2, §3), with one change to the plan written here earlier: the
+**reconciliation and every follow-up are the data key's**, as in Stage B, not the execution key's (the owner's
+decision of 22 December 2026). Nothing needed the execution key for them: the data key is account-wide, and the
+execution key, locked to subaccount 0, may not be allowed the account-wide reads at all. So:
 
-1. **Two clients in the pilot command.** `pilot_live.run` takes one `api` and gives it to everything. It must take
-   a data client and an execution client, each built from its own key file, and refuse to start if the two are the
-   same key, if either is in the wrong role, or if they name different environments.
-2. **Market data on the data key only.** `series.live_run` signs both Kalshi WebSocket openings (`api.ws_headers`),
-   the two listing polls, the market reads and the ladder's candle check with that one client. All of these move to
-   the data client. The execution client is never handed to a feed, a listing or a candle read.
-3. **Orders, preview, arm and reconciliation on the execution key.** `pilot.preview`, `pilot.arm`, the order
-   engine, `account_blockers` and the market's reconciliation run on the execution client. Wherever it has no
-   permission (an account-wide read such as `GET /api_keys` or `/account/limits`), the data key's answer is used,
-   with the binding below; nothing falls back to the other key silently.
-4. **The binding, before arming and again before each market.** The same proof as Stage B (§3): the data key's
-   listing shows the execution key with exactly read and `write::trade`, locked to subaccount 0, and the data key
-   with no lock; the execution key's own portfolio read answers; the account matches the identity pinned at the
-   first Stage A; both Stage A records are within 24 hours. A rotated key on either side voids the arm.
-5. **`_stage_a` in `pilot_live.py`** checks the execution key's record, and the data key's as well.
-6. **Tests on the strict mock** (`tests/strict_kalshi.py`): two keys; every feed and listing request signed by the
-   data key; every order signed by the execution key; an order attempted through the data client refused before
-   sending; a feed opened with the execution key refused; a rotation of either key mid-run stops the pilot, which is
-   not rearmed.
-7. **The service.** The pilot unit reads both key files; the shadow and observe units keep reading only the data
-   key (the systemd test of `tests/systemd/` is extended to show that).
+* `kt pilot preview` and `kt pilot run` connect with **both** keys (`kalshi_client.TwoKeyClient`), and only after
+  every offline gate has passed. A client holding one key is refused before any request.
+* The sources (both Kalshi WebSocket openings, the two listing polls, the ladder's candle check) get the **data
+  key's client only**, behind `shadow.ReadOnlyApi`. They hold no reference to the execution client.
+* The order engine gets the two-key client. Every read it makes (the market, the position and resting orders before
+  an order, the order and its fills after it, the settlement, the closing reconciliation) goes to the data key. Only
+  the order goes to the execution key.
 
-Until then the pilot stays blocked at this gate, as it is today.
+**The binding, at three moments, in Stage B's order.** At the preview, at the arm (just before the authorization is
+consumed) and immediately before the market's first order: the data key's key list shows both keys (the execution
+key exactly read and write::trade, locked to the integer 0; the data key read-only, unlocked; nothing the helper
+left), then the execution key makes its own balance read. At the preview and the arm the data key also reads the
+account's identity, which must equal the identity pinned in the check ledger. The order engine holds every order it
+reads to that identity too.
+
+**The local half, before any request.** At each moment, before every later order, and every 5 seconds from the
+watchdog: both Stage A records (`kt prod read-check --key data`, then `--key execution`) are present and passing,
+of these two keys, for this environment, within 24 hours and, at the preview and the arm, until the market's close.
+The execution key's record was proven with this same data key. The records show the same keys, scopes and locks the
+preview showed, and the approval phrase covers them: they are part of the preview's hash.
+
+**How later orders are protected.** No key list and no balance read for any order but the first (the owner's
+instruction). Instead, before each later order, the engine's `pre_send` hook (`pilot_keys.Guard`) checks the local
+half again. Both clients also report every answer to the guard. A 401 or 403 to either key, on any request (an
+order, a listing poll, a candle check), voids the binding. The next order is then blocked before anything is
+reserved, the ledger halts, the pilot stops for good, and the watchdog ends the process within 5 seconds. A newer
+Stage A record of other keys, scopes or locks, a failed one, one that has grown stale, or a check ledger that cannot
+be read voids it the same way.
+What a key list would have shown between orders is shown instead by the first request that key makes: a deleted or
+refused key is answered 401 or 403.
+
+**What blocks, as tested** (`tests/test_pilot_keys.py`, 37 tests against the strict stand-in; `tests/test_pilot_live.py`,
+the armed process on fakes):
+* a client with one key, a subaccount other than 0, the same key twice, another environment;
+* in the records: a missing (null) lock, a boolean, a lock other than 0, a broader or narrower scope, a data key with
+  a lock or with write scopes, a record of another key, another data key, a failed, stale or other-environment
+  record, a record expiring before the market closes, no pinned identity;
+* at the exchange: the lock absent, null or moved; `write`, `read::portfolio_balance` or `read` alone; the execution key
+  on another login; either key revoked; the list forbidden, missing or rate-limited (one attempt; the execution key
+  then signs nothing); a helper leftover; the execution key's own read refused, rate-limited, or answered 401
+  because its private half does not match; a changed identity;
+* after the arm: a permission change before the first order (blocked before anything is reserved); a rotation of
+  either key, or a failed Stage A, during the run; a 401 to an order (rejected, then the next order is blocked); a
+  403 to another thread's read; a 429 to the key list, the own read or the order; a lost acknowledgement (one POST,
+  unknown, found by the data key, never resent); fills that cannot be read (the order stays unresolved, nothing is
+  resent, the data key reconciles it later, read-only);
+* a binding that fails at the arm revokes the authorization, so only a new preview can follow. Re-checking the same
+  keys during the run changes nothing.
+
+**Timing.** The 300 ms safeguard is judged when the second is decided, before any request (`pilot_run.MarketRun._sink`),
+and is unchanged. The local check opens one local SQLite file and makes no request. The market's first order is
+preceded by two more requests (the key list, the own read), so it leaves later than the others. That is send
+latency, recorded in the pilot's report, and it does not touch the 300 ms decision check. Orders go out from the
+thread that decides seconds, so a second decided while an order is in flight can be late and is then blocked and
+recorded (unchanged).
+
+**Request budget.** Each order: 6 GETs by the data key before it, 1 POST by the execution key, 2 GETs after it
+(more for further pages of fills, and up to 2 more if the order is not yet final: 0.5 s and 1 s later). The first
+order adds 2. Background: one listing every 15 s, a ladder listing (with pages) every minute, one candle request per
+market. Recorded here: on Basic, the balance has its own limit of one request a second. The pilot therefore never
+asks the balance twice at one moment: the execution key's own read is the account check's balance read. The open
+part of research's operations handoff says 200 request tokens a second are documented at Basic (its own reader paced
+itself at 80), and that candles cost 50 tokens. **Not recorded in this repository:** the token cost of an ordinary
+read and of an order at Basic, and whether the balance limit counts per key or per account. Read them on Kalshi's
+rate-limits page before the pilot. Any 429 halts, and nothing is retried.
+
+**Which processes can read which key** (the server, as `deploy/` installs it):
+
+| process | data key | execution key |
+|---|---|---|
+| `kt.service` (always on) | as configured | **cannot**: `InaccessiblePaths=-/etc/kt/exec` (tested under a real systemd in CI, job `systemd-sandbox`) |
+| `kt-shadow.service` (shadow, observe, paper) | reads it | **cannot**: the same, tested the same way |
+| `kt-strategy@.service` (the frozen rule) | **cannot**: `/etc/kt` inaccessible, no network | **cannot** (tested) |
+| `sudo kt-offline …` (import, parity, rehearsal) | hidden | hidden |
+| `kt pilot preview`, `kt pilot run` (owner, SSH, `tmux`) | loads it | loads it: the only BTC path that does. Signs only its own balance read and this market's orders |
+| feed threads inside `kt pilot run` | the data client only | **no reference** to the execution client (tested), but the same process memory: not isolated by the operating system |
+| `kt resolve-unknown`, `kt rebind` with `--key execution` | loads it (all reads) | **not loaded**: its id names the ledger's account (tested) |
+| Stage A of the execution key, Stage B's preview and execute | loads it | loads it |
+
+The `kt` wrapper reads `/etc/kt/exec/env` (the key's id and file path, not the key) for every command. Each command
+opens the key file only when it signs with that key. What is NOT done, and is your decision: true operating-system
+isolation of the execution key from the pilot's own feed threads. That needs a separate signing process holding the
+key alone. A smaller step is a wrapper that reads `/etc/kt/exec/env` only for the commands in the table that load it.
 
 ## 10. Your decisions
 
 * Which route: `register` (preferred, documented fields) or the website, only if its form offers exactly read, trade
   and subaccount 0.
 * Before Stage B: re-read the four pages of §1.
+* For the pilot, later: whether the execution key must be isolated from the pilot's own feed threads by the
+  operating system (a separate signing process holding the key alone), or whether the separation by reference
+  tested here suffices for a $5 pilot; and whether `deploy/bin/kt` should read `/etc/kt/exec/env` only for the
+  commands that load the key (§9). Neither is built.
