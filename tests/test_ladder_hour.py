@@ -39,7 +39,8 @@ GRID = [45000 + 250 * i for i in range(41)]          # 45000 ... 55000
 LATE_OPEN = (51500, OPEN + 2850)                     # this strike of the 13:00 event opens at 12:47:30
 LATE_LISTED = (48750, OPEN + 1990)                   # this one was open all along; the listing poll shows it from 12:33:10
 DOWN = (OPEN + 1230, OPEN + 1270)                    # 12:20:30 to 12:21:10: no connection to the ladder
-BREAK_S = OPEN + 2219                                # 12:36:59: a message is lost; the new connection comes at 12:37:02
+BREAK_S = OPEN + 2219                                # 12:36:59: a message is lost. The engine asks for fresh books on the same connection;
+                                                     # this exchange does not send them, and the engine ends the connection ten seconds later
 LATE_CHANGE = (50000, OPEN + 420)                    # this strike's ask falls a cent just before 12:07:00, and the engine hears of it after
 # second of each market -> (side, limit, modelled value). In B the last two fall in the minute read without a
 # connection; in C the third falls in the seconds after the listing named a strike no book was held for; in D it
@@ -113,6 +114,7 @@ class Hourly:
                                               "open_s": LATE_OPEN[1] if (event, k) == (EV13, LATE_OPEN[0]) else open_s,
                                               "shown_s": LATE_LISTED[1] if (event, k) == (EV13, LATE_LISTED[0]) else 0}
         self.gen, self.seq, self.snapped, self.answered = 0, 0, set(), set()
+        self.drops = 0                                       # new connections the engine asked for
         self.sent = {"listings": 0, "snapshots": 0, "changes": 0, "candle_answers": 0, "candles": 0}
         self.wanted_at = {}                                  # second -> the strikes held then (a probe)
 
@@ -157,8 +159,11 @@ class Hourly:
         if s == DOWN[0] + 1:
             play.down("kalshi_hourly", base - 500 * MS, self.gen)
             self.snapped = set()
-        if s == DOWN[1] + 1 or s == BREAK_S + 3:
-            if s == BREAK_S + 3:
+        drops = sum(1 for e in self.a.pump.log if e["source"] == "kalshi_hourly" and e["what"] == "dropped")
+        asked = drops > self.drops                           # the engine asked for a new connection: this exchange gives one at once
+        self.drops = drops
+        if s == DOWN[1] + 1 or asked:
+            if asked:
                 play.down("kalshi_hourly", base - 501 * MS, self.gen, "dropped by the engine")
             self.gen, self.seq, self.snapped = self.gen + 1, 0, set()
             play.up("kalshi_hourly", base - 500 * MS, self.gen)
@@ -311,12 +316,22 @@ def test_a_whole_hour_of_the_ladder_is_read_recorded_and_compared(tmp_path):
     assert cov["why_not_whole"] == {"no connection to the hourly ladder": 1, "no book snapshot on this connection yet": 1}
     assert cov["states_of_the_books_read"] == {"two-sided": 750 - 20 - 11}
     heard = cov["the_ladders_connection_was_last_heard_before_a_minute_end"]
-    assert sum(heard.values()) == cov["minute_ends_read"] and heard["no connection"] == 1 and heard["nothing heard yet on this connection"] == 1
-    assert set(heard) == {"no connection", "nothing heard yet on this connection", "up to 1000 ms", "up to 5000 ms", "up to 15000 ms"}       # a quiet book is not a fault
+    assert sum(heard.values()) == cov["minute_ends_read"] and heard["no connection"] == 1
+    assert set(heard) == {"no connection", "up to 1000 ms", "up to 5000 ms", "up to 15000 ms"}       # a quiet book is not a fault
+    # D5: after the break the connection went on being heard; its books were in doubt, and fresh ones were asked for on it
+    asked = [c for c in r.play.commands if c["source"] == "kalshi_hourly" and c["cmd"]["cmd"] == "update_subscription"]
+    assert len(asked) == 1 and asked[0]["connection"] == 2 and asked[0]["cmd"]["params"]["action"] == "get_snapshot"
+    carried = set(r.play.named[("kalshi_hourly", 2)]) | {t for c in r.play.commands if c["source"] == "kalshi_hourly" and c["connection"] == 2
+                                                         and c["cmd"]["cmd"] == "subscribe" and c["at_ms"] < BREAK_S * 1000 for t in c["cmd"]["params"]["market_tickers"]}
+    assert sorted(asked[0]["cmd"]["params"]["market_tickers"]) == sorted(carried)        # every book the connection carried: all of them still open
+    rec = out["subscriptions"]["kalshi_hourly"]["recoveries"]
+    n = len(carried)
+    assert len(rec) == 1 and rec[0]["result"] == f"the connection was ended: {n} of {n} books had no fresh snapshot 10000 ms after a break in the numbering"
     assert lad["numbering_breaks"] == 1 and lad["connections_that_ended_with_books_held"] == 1 and lad["errors"] == []
     assert lad["reader"]["rows_kept_back_in_a_strikes_first_minute"] > 0 and lad["reader"]["books_held_ahead_of_their_open"] > 0
     came_up = [x["connection"] for x in r.a.pump.log if x["source"] == "kalshi_hourly" and x["what"] == "connected"]
     assert came_up == [1, 2, 3] and out["pump"]["reconnections_asked"] == 1 and out["subscriptions"]["kalshi_hourly"]["faults"] == []
+    assert [x["detail"].startswith(f"{n} of {n} books had no fresh snapshot") for x in r.a.pump.log if x["source"] == "kalshi_hourly" and x["what"] == "dropped"] == [True]
     # the published candles: each market's once two minutes after its close, and the first market's once more an hour after
     pub = lad["published_candles"]
     assert (pub["requests_planned"], pub["requests_answered"], pub["markets_given_up"], pub["candles_refused_as_protected"]) == (6, 6, 0, 0)

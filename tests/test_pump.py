@@ -236,7 +236,7 @@ def test_a_break_in_kalshi_numbering_ends_that_connection_and_health_returns_wit
     put(p, "kalshi", (T0 + 3) * NS + 300 * MS, payload=kmsg(1), gen=2)
     clock.at(T0 + 4, 10)
     p.round()
-    assert not run.health.ok and "wait for a snapshot" in run.health.reason      # a new connection alone proves nothing about the book
+    assert not run.health.ok and "waiting for fresh snapshots" in run.health.reason      # a new connection alone proves nothing about the book
     put(p, "kalshi", (T0 + 4) * NS + 100 * MS, payload=kmsg(2, "orderbook_snapshot", sent_ms=(T0 + 4) * 1000 + 100), gen=2)
     clock.at(T0 + 5, 10)
     p.round()
@@ -270,11 +270,16 @@ class FakeWs:
     """A scripted connection: strings are messages, a callable is a quiet moment in which it runs (the read then comes
     back empty, as a read with a timeout does), an exception is raised. When the script is used up the connection ends."""
 
-    def __init__(self, *script):
+    def __init__(self, *script, answers=True):
         self.script, self.closed, self.sent = list(script), False, []
+        self.pings, self.pongs, self.answers = 0, 0, answers           # a ping is answered at once unless told otherwise
 
     def send_text(self, text):
         self.sent.append(text)
+
+    def ping(self):
+        self.pings += 1
+        self.pongs += self.answers
 
     def recv(self, timeout=None):
         if not self.script:
@@ -291,8 +296,10 @@ class FakeWs:
         self.closed = True
 
 
-def reader(outcomes, clock=None, **kw):
-    """A Reader whose opener plays `outcomes` and whose waits are recorded; it stops when the script is used up."""
+def reader(outcomes, clock=None, name="kalshi", **kw):
+    """A Reader whose opener plays `outcomes` and whose waits are recorded; it stops when the script is used up. The
+    jitter's random number is fixed at 0.5 (a factor of exactly 1) unless `rand` is given, and the keep-alive is off
+    unless asked for (the tests of the keep-alive below turn it on)."""
     inbox, waits, opened = queue.Queue(), [], []
 
     def opener():
@@ -301,7 +308,10 @@ def reader(outcomes, clock=None, **kw):
         if isinstance(x, BaseException):
             raise x
         return x
-    r = pump.Reader("kalshi", 0, inbox, clock or Hand(), opener, wait=lambda s: waits.append(s) or not outcomes, **kw)
+    kw.setdefault("rand", lambda: 0.5)
+    for k in ("stale_after_ms", "app_ping", "reconnect_marker", "ping_every_ms"):
+        kw.setdefault(k, None)
+    r = pump.Reader(name, 0, inbox, clock or Hand(), opener, wait=lambda s: waits.append(s) or not outcomes, **kw)
     return r, inbox, waits, opened
 
 
@@ -314,24 +324,35 @@ def said(inbox):
 
 
 def test_a_reader_waits_longer_after_each_failure_up_to_a_cap_and_gives_up_after_its_bound():
+    """D8: the research collector's doubling wait, 2 to 30 s, jittered by 0.7 to 1.3; and this engine's own bound."""
     r, inbox, waits, opened = reader([OSError("down")] * 40, max_failures=12)
     r._loop()
-    assert len(opened) == 12 and waits == [0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0, 60.0, 60.0]
+    assert len(opened) == 12 and waits == [2.0, 4.0, 8.0, 16.0, 30.0, 30.0, 30.0, 30.0, 30.0, 30.0, 30.0]
     events = said(inbox)
     assert events[:-1] == [("failed", 0, "OSError")] * 12
     assert events[-1] == ("gave_up", 0, "12 attempts in a row without a lasting connection")
     minutes = sum(pump.RECONNECT.delay(n) for n in range(1, pump.MAX_FAILURES)) / 60_000
-    assert 20 < minutes < 30                                     # the default bound: about 23 minutes of trying, then it stops
+    assert 12 < minutes < 14                                     # the default bound: about 13 minutes of trying, then it stops
+    for rand, factor in ((0.0, 0.7), (0.999999, 1.3)):           # the jitter's ends: 1.4 s to 39 s, as the handoff gives them
+        r, _, waits, _ = reader([OSError()] * 6, max_failures=6, rand=lambda rand=rand: rand)
+        r._loop()
+        assert waits == pytest.approx([2.0 * factor, 4.0 * factor, 8.0 * factor, 16.0 * factor, 30.0 * factor], rel=1e-5)
+    jittered = [reader([OSError()] * 3, max_failures=3, rand=__import__("random").Random(seed).random) for seed in (1, 2)]
+    for r, *_ in jittered:
+        r._loop()
+    assert jittered[0][2] != jittered[1][2]                      # two readers do not wait in step
 
 
 def test_a_lasting_connection_clears_the_count_and_one_that_drops_at_once_does_not():
+    """D8: a connection that lived longer than 60 s is replaced at once (no wait at all); one that did not is not."""
     clock = Hand()
-    long = FakeWs("a", lambda: clock.at(T0 + 40), "b")           # up for 40 s
-    short1 = FakeWs(lambda: clock.at(T0 + 41), "c")              # up for 1 s
+    long = FakeWs("a", lambda: clock.at(T0 + 61), "b")           # up for 61 s
+    short1 = FakeWs(lambda: clock.at(T0 + 120), "c")             # up for 59 s: not settled
     short2 = FakeWs("d")
     r, inbox, waits, opened = reader([OSError(), OSError(), long, short1, short2], clock=clock)
     r._loop()
-    assert waits == [0.5, 1.0, 0.5, 1.0]                         # two failures; a lasting connection; then two short ones
+    assert waits == [2.0, 4.0, 2.0, 4.0]                         # two failures; a lasting connection, replaced at once; then two short ones
+    assert r.kept["replaced_at_once"] == 1
     assert said(inbox) == [("failed", 0, "OSError"), ("failed", 0, "OSError"), ("connected", 1, None), ("raw", 1, "a"), ("raw", 1, "b"),
                            ("closed", 1, "WsClosed: the connection ended"), ("connected", 2, None), ("raw", 2, "c"),
                            ("closed", 2, "WsClosed: the connection ended"), ("connected", 3, None), ("raw", 3, "d"),
@@ -362,7 +383,7 @@ def test_a_refusal_is_never_asked_again(tmp_path, monkeypatch):
     # a server-side error is not a refusal: it is tried again, after a wait
     r, inbox, waits, opened = reader([WsRefused("HTTP/1.1 503 Service Unavailable"), FakeWs("x")])
     r._loop()
-    assert waits == [0.5, 1.0] and [e[0] for e in said(inbox)] == ["failed", "connected", "raw", "closed"]
+    assert waits == [2.0, 4.0] and [e[0] for e in said(inbox)] == ["failed", "connected", "raw", "closed"]
     sealed.close()
     ok.close()
 
@@ -376,7 +397,7 @@ def test_a_source_never_ends_in_silence():
     r._loop()
     assert said(inbox) == [("connected", 1, None), ("raw", 1, "ok"), ("closed", 1, "unreadable message (UnicodeDecodeError)"),
                            ("connected", 2, None), ("raw", 2, "again"), ("closed", 2, "WsClosed: the connection ended")]
-    assert waits == [0.5, 1.0]
+    assert waits == [2.0, 4.0]
 
 
 def test_drop_ends_only_the_connection_it_names():
@@ -761,7 +782,7 @@ def test_a_break_in_the_ladder_numbering_discards_that_connection_and_asks_for_a
     p.round()
     quotes.advance((T0 + 4) * NS)
     assert quotes.minute_rows(T0 + 4) == [] and len(dropped) == 1 and feed.errors[0]["code"] == 26
-    assert p.log[-1]["what"] == "error from the exchange" and p.log[-1]["detail"] == "code 26: Too many markets"
+    assert p.log[-1]["what"] == "error from the exchange" and p.log[-1]["detail"] == "code 26: Too many markets (answer to command 1)"
 
 
 def test_a_ladder_connection_that_has_ended_leaves_no_book_behind_it():

@@ -334,14 +334,19 @@ def test_a_restart_inside_a_market_stops_that_markets_paper_pilot_and_the_next_m
 
 
 def test_a_break_in_the_numbering_stops_that_markets_paper_pilot_only_and_a_new_connection_mends_the_feed(tmp_path):
+    """D5: after the break the engine asks for B's book again on the same connection. This scenario's exchange does
+    not answer; its own new connection, ten seconds later, comes before the engine's bound would have ended the old one."""
     sc = standin.series_scenario(3, reconnect_s=900 + 300)                        # the exchange's side of a reconnection, 300 s into market B
     r, core = rehearsal(tmp_path, scenario=sc, script=LATE_SCRIPT)
     r.drop = {"kalshi": [(T0 + 900 + 290.3, T0 + 900 + 290.5)]}                   # one message of market B never arrives
     out = r.run_all()
     a, b, c = out["markets"]
-    assert out["pump"]["numbering_breaks"] == 1 and out["pump"]["reconnections_asked"] == 1 and out["pump"]["reconnections"] == {"kalshi": 1}
-    dropped = [e for e in out["pump"]["events"] if e["what"] == "dropped"]
-    assert len(dropped) == 1 and dropped[0]["detail"] == "numbering broke"        # the runner asked for a new connection itself
+    assert out["pump"]["numbering_breaks"] == 1 and out["pump"]["reconnections_asked"] == 0 and out["pump"]["reconnections"] == {"kalshi": 1}
+    assert [e for e in out["pump"]["events"] if e["what"] == "dropped"] == []      # the runner did not end the connection itself
+    asked = [(x["connection"], x["cmd"]) for x in out["subscription_commands"] if x["cmd"]["cmd"] == "update_subscription"]
+    assert asked == [(1, {"id": 102, "cmd": "update_subscription", "params": {"sids": [5], "action": "get_snapshot", "market_tickers": [B]}})]
+    rec = out["subscriptions"]["kalshi"]["recoveries"]
+    assert [(x["connection"], x["breaks"], x["requests"], x["books_awaited_at_the_end"], x["result"]) for x in rec] == [(1, 1, 1, 1, "the connection ended first")]
     assert b["paper_stopped"] == "fault" and b["feed_faults"][0]["reason"].startswith("kalshi: numbering broke on subscription 5")
     assert b["feed_faults"][0]["stopped"] == ["paper"] and 0 < b["unhealthy_seconds_in_market"] < 12          # until the new connection's snapshot
     assert b["orders_decided_by_the_rule"] == 6 and b["frozen_ledger"].startswith("6 orders")                 # the rule went on deciding,
@@ -350,8 +355,30 @@ def test_a_break_in_the_numbering_stops_that_markets_paper_pilot_only_and_a_new_
         assert m["paper_stopped"] is None and m["feed_faults"] == [] and m["pilot"]["contracts"] == "6" and m["unhealthy_seconds_in_market"] == 0
     # The new connection opened naming what was wanted then (B), and C was added on it when it was listed.
     second = [(x["cmd"]["id"], x["opening"], x["cmd"]["params"].get("market_tickers")) for x in out["subscription_commands"] if x["connection"] == 2]
-    assert second == [(1, True, None), (2, True, [B]), (3, True, [B]), (102, False, [C]), (103, False, [C])]
+    assert second == [(1, True, None), (2, True, [B]), (3, True, [B]), (103, False, [C]), (104, False, [C])]
     assert out["subscriptions"]["kalshi"]["faults"] == [] and out["feed"]["ok"] is True          # the feed is whole again
+
+
+def test_fresh_books_on_the_same_connection_mend_the_feed_and_never_rearm_the_paper_pilot(tmp_path):
+    """D5 on the exchange's documented answer: a whole book of the market asked for, numbered in its subscription. The
+    feed is healthy again within the second; the market's paper pilot stays stopped to its end (a break is a fault
+    even when it is mended), the rule's own ledger is untouched, and the next market is clean."""
+    r, core = rehearsal(tmp_path, script=LATE_SCRIPT)
+    r.play.resnap = True
+    r.drop = {"kalshi": [(T0 + 900 + 290.3, T0 + 900 + 290.5)]}
+    out = r.run_all()
+    a, b, c = out["markets"]
+    assert out["pump"]["numbering_breaks"] == 1 and out["pump"]["reconnections_asked"] == 0 and out["pump"]["reconnections"] == {}
+    assert [(x[0], x[1], x[2]) for x in r.play.resnapped] == [("kalshi", 1, B)]       # one fresh book, on the same connection
+    rec = out["subscriptions"]["kalshi"]["recoveries"]
+    assert [(x["connection"], x["requests"], x["markets_asked"], x["books_awaited_at_the_end"], x["result"]) for x in rec] == [
+        (1, 1, 1, 0, "fresh books on the same connection")] and 0 < rec[0]["ms"] < 1000
+    assert b["paper_stopped"] == "fault" and b["feed_faults"][0]["stopped"] == ["paper"] and len(b["feed_faults"]) == 1
+    assert b["unhealthy_seconds_in_market"] == 1                                  # healthy again from the next second,
+    assert b["pilot"]["contracts"] == "3" and b["orders_decided_by_the_rule"] == 6 and b["frozen_ledger"].startswith("6 orders")   # and still stopped
+    for m in (a, c):
+        assert m["paper_stopped"] is None and m["feed_faults"] == [] and m["pilot"]["contracts"] == "6" and m["unhealthy_seconds_in_market"] == 0
+    assert out["subscriptions"]["kalshi"]["faults"] == [] and out["feed"]["ok"] is True
 
 
 # ------------------------------------------------------------------------------------------ everything attached
@@ -486,6 +513,11 @@ class FakeWs:
             return self.q.get(timeout=min(timeout, 0.02))
         except queue.Empty:
             return None
+
+    pongs = 0
+
+    def ping(self):                                      # a protocol ping is answered at once
+        self.pongs += 1
 
     def close(self):
         self.closed = True

@@ -78,18 +78,20 @@ until each is measured.
 * **Connection handling: D5 to D8.** These cover what happens after a gap (D5), keep-alive messages (D6), silence
   limits (D7) and the reconnection schedule (D8). None changes what the rule reads; they change how soon a source
   is back. Whatever the transport does, the pilot halts after 5 s of silence on any source
-  (`live.PILOT_SILENCE_MS`).
+  (`live.PILOT_SILENCE_MS`). All four were brought in line with the collector on 22 December 2026 (§5), with the
+  differences named there.
 * **A fresh, confirmed empty side is not an unknown or stale book** (the owner's point). This is shown by
   `tests/test_pump.py::test_a_confirmed_empty_side_is_a_quote_and_a_book_never_seen_or_gone_stale_is_not`:
   * A snapshot with no YES bids is a known book. It gives bid 0.0000 and an ask from the NO side (0.6500),
     labelled "no bid". With both sides empty it gives 0.0000 and 1.0000, labelled "empty". A side emptied by
     changes stays known.
   * A change for a book never snapshotted on this connection gives no quote and no row.
-  * After a numbering break, every book is unknown and gives no row until the new connection's own snapshot.
+  * After a numbering break, every book is unknown and gives no row until its own fresh snapshot (asked for on the
+    same connection, D5, or the next connection's).
   * For orders, `BookMirror.asks` gives None for an unknown book, and an empty list for an empty side (nothing to
     buy).
   * A silent connection is never read as an empty book. The source becomes unhealthy: 5 s of silence halts the
-    pilot, and 30 s without a byte ends the connection.
+    pilot, and the venue's own limit without market data ends the connection (D7).
 * **U: research's candles.** What research's candles held for an empty side is unknown (P5).
 
 ### P3. BRTI boundaries: **V**; rounding and history **U**
@@ -258,15 +260,15 @@ until each is measured.
 | D2 | History gate | "An empty row costs seven days" (§4.3) | Counted whole days, and could pass with a minute without a candle inside the last seven days | The pilot could arm while the seven-day mean has no value | **Fixed.** The gate blocks and names when the mean returns (`backfill.history_evidence`, `MinuteStore.absent_in_the_longest_window`) |
 | D3 | Status label | | `seven_day_mean_whole_again_at` was one minute early | A label only | **Fixed** (`clock_study.py`) |
 | D4 | Candle request | 290 a request; `end` is the start of the last minute wanted (`coinbase.py`) | 299 a request; `end` is the last second of the range | The same candles if the venue reads `end` the way research's code assumes. A refusal of a non-minute `end` would be loud, not silent | **Documented** (`live.candle_fetch`). Not demonstrated: no request may be sent |
-| D5 | Gap in Kalshi's numbering | Asks for whole books on the same connection (`get_snapshot`), and advises keeping that (`SETTINGS_NOTES.md`) | Ends the connection; the new one subscribes afresh and gets snapshots | A few seconds more without that book. The pilot halts on any gap either way | **Flagged**; no change |
-| D6 | Keep-alive | Kraken `{"method":"ping"}` and Bitstamp `{"event":"bts:heartbeat"}` every 30 s; protocol pings every 20 s; Bitstamp's `bts:request_reconnect` drops the connection at once | Answers pings but sends none; does not act on `bts:request_reconnect` | A quiet connection might be closed by the venue. A requested reconnection waits until the venue closes the connection | **Flagged.** An engineering item before the first observe run |
-| D7 | Silence limits | Closes after 15 s (Coinbase), 20 s (Kraken, Kalshi) or 30 s (Bitstamp) | 30 s without a byte, for every connection. The pilot halts at 5 s, and the frozen test needs a book in the last 5 s | A source can be unhealthy for up to 30 s before a reconnection starts | **Flagged**; no change |
-| D8 | Reconnection | At once after a connection that lived over 60 s; otherwise doubling to 30 s, jittered ×0.7 to 1.3 | 0.5 s, doubling to 60 s, no jitter. A connection that lasted 30 s resets the count; gives up after 30 failures | Slower recovery, and no jitter | **Flagged**; no change |
+| D5 | Gap in Kalshi's numbering | Asks for whole books on the same connection (`get_snapshot`), and advises keeping that (`SETTINGS_NOTES.md`) | Ends the connection; the new one subscribes afresh and gets snapshots | A few seconds more without that book. The pilot halts on any gap either way | **Fixed** (22 December 2026). Every book of the connection is forgotten at once (`live.BookMirror`, `pump.LadderFeed`), and `get_snapshot` names every open market of the book subscription that the 5 pm policy allows (`roll.Subscriber`). Bounded where research was not: the connection ends if the books have not all come within 10 s, on a refused request, or after 3 requests on one connection. Health returns only with every book in doubt. The pilot stays stopped |
+| D6 | Keep-alive | Kraken `{"method":"ping"}` and Bitstamp `{"event":"bts:heartbeat"}` every 30 s; protocol pings every 20 s; Bitstamp's `bts:request_reconnect` drops the connection at once | Answers pings but sends none; does not act on `bts:request_reconnect` | A quiet connection might be closed by the venue. A requested reconnection waits until the venue closes the connection | **Fixed** (22 December 2026). The same texts, byte for byte, every 30 s (`sources.KEEPALIVE`); a protocol ping every 20 s, and the connection ends if its pong has not come within 20 s; `bts:request_reconnect` in a message's first 300 characters ends the connection at once (`pump.Reader`) |
+| D7 | Silence limits | Closes after 15 s (Coinbase), 20 s (Kraken, Kalshi) or 30 s (Bitstamp) | 30 s without a byte, for every connection. The pilot halts at 5 s, and the frozen test needs a book in the last 5 s | A source can be unhealthy for up to 30 s before a reconnection starts | **Fixed** (22 December 2026), with the research thresholds: 15 s Coinbase, 20 s Kraken, 30 s Bitstamp, 20 s Kalshi. **Stricter than research, for the owner's review:** research's watch counted every message, so a heartbeat or a pong kept its connection open; here only market data counts (`sources.is_data`, the same message types the frozen per-second pass reads), in the connection runner and in the hub's own silence rule. The hourly ladder's connection has none (a quiet book is not staleness). The pilot's 5 s halt is unchanged |
+| D8 | Reconnection | At once after a connection that lived over 60 s; otherwise doubling to 30 s, jittered ×0.7 to 1.3 | 0.5 s, doubling to 60 s, no jitter. A connection that lasted 30 s resets the count; gives up after 30 failures | Slower recovery, and no jitter | **Fixed** (22 December 2026): research's schedule. Kept from before: the bound of 30 attempts in a row (about 13 minutes), after which the source stops and a person decides; research retried forever |
 | D9 | Ladder input | Candles fetched a day or more later | Books at each minute's end | A replacement; equivalence is U | Measured after the release (the D1 gate) |
 | D10 | Option names | The `_OPTION` pattern, expiry at 08:00 UTC | A looser parser | A malformed name could have been accepted | **Fixed** (`sources.deribit_trade_row`) |
 | D11 | 15-minute listing | `limit=100`, `min_close_ts = now − 600`, `max_close_ts = now + 3600`: "Both bounds matter" | `min_close_ts = now − 900`, `limit=200`, no upper bound, one page | Markets far ahead could fill the page and push out the open one | **Fixed.** `max_close_ts = now + 3600` was added (`roll.Series.query`). An upper bound inside the protected window is now refused, never moved: moving it to the window's end would widen the request across the window (`live.listing_fetch`) |
 | D12 | Warm-up start | Backfill 63 days at once: "The first decision can follow within the hour" (§4.4) | Stores nothing of 7 to 29 December, ever | The seven-day mean waits until 6 January 2027, and the full history until 4 March 2027 (section 6) | The owner's restriction; **unchanged** |
-| D13 | Ladder subscriptions | One subscription per market, "so one refusal does not cost the rest" (§3.8) | One `subscribe` per channel naming every strike, with the names taken from the listing | One refused name could cost every strike of that command. The ladder then becomes unhealthy; nothing wrong is read | **Flagged**; no change |
+| D13 | Ladder subscriptions | One subscription per market, "so one refusal does not cost the rest" (§3.8) | One `subscribe` per channel naming every strike, with the names taken from the listing | One refused name could cost every strike of that command. The ladder then becomes unhealthy; nothing wrong is read | **Fixed** (22 December 2026), on both Kalshi connections, keeping one `orderbook_delta` subscription per connection: a refused command of several markets is asked again market by market, one command at a time, and only a market refused alone counts. It keeps the feed unhealthy while it is wanted; the books already held are kept (`roll.Subscriber`, `pump.LadderFeed`). An error that answers none of the subscriber's commands still marks the whole connection |
 
 ## 6. Warm-up after the release: exact UTC times
 
@@ -499,7 +501,8 @@ Recorded for the later BTC work. **Nothing in the code changed for them in this 
   realized-only substitution. No masked content is opened. *Superseded on 22 December 2026:* S1 was answered
   (option 4A) and its guard is now in code before any BTC observation (`docs/FIVE_PM_EXCLUSION.md`). S2 was
   answered and closed in the specification.
-* **Before the first observe run, D5 to D8 and D13** must be addressed, in a separate change:
+* **Before the first observe run, D5 to D8 and D13** must be addressed, in a separate change (*done on 22 December
+  2026, in a commit of its own; see the D5 to D8 and D13 rows of §5*):
   * invalidation on sequence gaps;
   * explicit snapshot recovery, with a bounded reconnect fallback;
   * venue-specific keep-alives, and Bitstamp's reconnect request handled;

@@ -22,22 +22,35 @@ rule's rolling windows have every row; the execution safeguards then block whate
 
 Reconnection (Kalshi Developer Agreement 4.3: retries back off and are bounded; Kalshi's WebSocket documentation:
 "The server can close the connection at any time. Reconnect with exponential backoff and subscribe again;
-subscriptions and `sid` values do not carry over to a new connection"). A reader that loses its connection waits
-0.5 s, 1 s, 2 s ... up to 60 s between attempts and gives up for good after `max_failures` attempts in a row without a
-connection that stayed up; from then on the feed is unhealthy until the process is restarted by its operator. A
-refusal is never retried: a sealed window, a blocked host, an ended authorization, KT_OFFLINE, or an HTTP 4xx answer to
-the opening request (bad credentials, forbidden, rate limited). The documentation would allow a 429 to be retried
-after a wait; this engine's own rule is that a rate limit halts.
+subscriptions and `sid` values do not carry over to a new connection"). The research collector's rule (operational
+handoff 3.1, D8 of docs/OPS_HANDOFF_COMPARISON.md): a connection that lived longer than 60 s is replaced at once; one
+that failed sooner is tried again after a doubling wait, 2, 4, 8, 16 and then 30 s, each jittered by a factor of 0.7
+to 1.3 (1.4 s to 39 s), so that a refusing venue is not hammered and readers do not reconnect in step. Unlike the
+collector, a reader gives up for good after `max_failures` attempts in a row without a connection that lasted; from
+then on the feed is unhealthy until the process is restarted by its operator. A refusal is never retried: a sealed
+window, a blocked host, an ended authorization, KT_OFFLINE, or an HTTP 4xx answer to the opening request (bad
+credentials, forbidden, rate limited). The documentation would allow a 429 to be retried after a wait; this engine's
+own rule is that a rate limit halts.
 
-After a break in the numbering the documentation offers a fresh snapshot on the same connection (`get_snapshot`, or
-unsubscribe and subscribe). This runner ends the connection instead: every new connection subscribes afresh and is
-sent snapshots, and the frozen passes already know what a new connection means.
+Keeping a connection alive (D6, D7; `sources.KEEPALIVE`). A reader sends a ping frame every 20 s and closes the
+connection when its pong has not come back within 20 s; it sends a venue's own keep-alive text every 30 s where the
+venue has one (Kraken, Bitstamp); it closes the connection when the venue asks for a reconnection (Bitstamp's
+`bts:request_reconnect`); and it closes a connection that has delivered no MARKET DATA (`sources.is_data`) for the
+venue's silence limit: 15 s Coinbase, 20 s Kraken and Kalshi, 30 s Bitstamp. Pings, pongs, heartbeats and the answers
+to commands keep a connection open; they never count as data, here or in the hub's own freshness test.
+
+After a break in Kalshi's numbering the connection is NOT ended at once where a `roll.Subscriber` follows it: the
+subscriber asks, on the same connection, for fresh whole books of every market of the subscription (`get_snapshot`,
+as the documentation offers and the research collector did), and ends the connection only if they have not all come
+within its bound (D5). The hub stays unhealthy from the break until they have. A source without such a subscriber
+has its connection ended, as before.
 """
 from __future__ import annotations
 
 import heapq
 import json
 import queue
+import random
 import threading
 import time
 from collections import deque
@@ -46,14 +59,17 @@ from .. import guards
 from ..engine import Health
 from ..exchange import ExchangeError, OfflineError, RateLimited
 from ..feeds import Backoff
+from . import sources
 from .wsclient import WsClosed, WsRefused
 
 NS, MS = 1_000_000_000, 1_000_000
 GRACE_MS = 10                    # after a second ends, how long the pump waits for readers to hand over what they stamped before it
 MAX_STEP_MS = 250                # how far the machine's wall clock may move away from the run's timeline
-RECONNECT = Backoff(base_ms=500, cap_ms=60_000)
-MAX_FAILURES = 30                # attempts in a row without a lasting connection before a source gives up (about 25 minutes)
-STABLE_MS = 30_000               # a connection that lasted this long clears the count of failures
+RECONNECT = Backoff(base_ms=2_000, cap_ms=30_000)    # 2, 4, 8, 16, 30, 30 ... s before the jitter (the research collector's)
+JITTER = (0.7, 0.6)              # each wait is multiplied by 0.7 + 0.6 x a uniform random number in [0, 1)
+POLL_BACKOFF = Backoff(base_ms=500, cap_ms=60_000)  # a poller's (REST) waits after a failure: unchanged by D8
+MAX_FAILURES = 30                # attempts in a row without a lasting connection before a source gives up (about 13 minutes)
+STABLE_MS = sources.SETTLED_AFTER_MS  # a connection that lived longer than this is replaced at once and clears the count
 POLL_S = 0.1                     # a reader looks this often for something to send or a request to end its connection
 # Error codes of Kalshi's WebSocket that say the connection or a subscription broke, not that the request was wrong
 # (10 channel error, 18 command timeout, 25 buffer overflow, 27 commands sent too fast): a new connection, subscribed
@@ -89,11 +105,13 @@ class _Source(threading.Thread):
     """One input's own thread. Everything it learns goes to the pump's inbox as
     (stamp, source index, count, kind, source, connection, payload, wall clock); it touches nothing else."""
 
-    def __init__(self, name: str, index: int, inbox: queue.Queue, clock, *, backoff: Backoff = RECONNECT,
+    BACKOFF = POLL_BACKOFF
+
+    def __init__(self, name: str, index: int, inbox: queue.Queue, clock, *, backoff: Backoff | None = None,
                  max_failures: int = MAX_FAILURES, wait=None):
         super().__init__(name=f"kt-feed-{name}", daemon=True)
         self.source, self.index, self.inbox, self.clock = name, index, inbox, clock
-        self.backoff, self.max_failures = backoff, max_failures
+        self.backoff, self.max_failures = backoff or self.BACKOFF, max_failures
         self._halt = threading.Event()
         self._wait = wait or self._halt.wait             # wait(seconds) -> True when asked to stop
         self._count = 0
@@ -110,13 +128,15 @@ class _Source(threading.Thread):
             self.screened_out += 1
         return out
 
-    def _emit(self, kind: str, payload=None) -> None:
+    def _emit(self, kind: str, payload=None):
+        """Hand one event to the pump. For a message, returns the text that went on (None when the screen discarded it)."""
         if kind == "raw":
             payload = self.screened(payload)
             if payload is None:
-                return
+                return None
         self._count += 1
         self.inbox.put((self.clock.now_ns(), self.index, self._count, kind, self.source, self.gen, payload, self.clock.wall_ns()))
+        return payload
 
     def run(self) -> None:
         try:
@@ -135,17 +155,64 @@ class _Source(threading.Thread):
 
 
 class Reader(_Source):
-    """A WebSocket source: connect, read, and connect again when the connection ends. This thread alone touches the
-    connection. What another thread wants of it (a command to send, an end to this connection) is left in a queue or a
-    flag and picked up between reads, at most `poll_s` later."""
+    """A WebSocket source: connect, read, keep the connection alive, and connect again when it ends. This thread alone
+    touches the connection. What another thread wants of it (a command to send, an end to this connection) is left in a
+    queue or a flag and picked up between reads, at most `poll_s` later.
 
-    def __init__(self, name, index, inbox, clock, opener, *, stable_ms: int = STABLE_MS, poll_s: float = POLL_S, **kw):
+    Keep-alive (`sources.KEEPALIVE`, given by the source's name unless set here): `ping_every_ms` and `pong_within_ms`
+    for the protocol's own ping, `app_ping` (a text) every `app_ping_every_ms`, `reconnect_marker` (a text by which the
+    venue asks for a new connection), and `stale_after_ms`, the longest a connection may go without market data
+    (`sources.is_data`); None turns each off. Each wait between attempts is jittered by `rand()` (`JITTER`)."""
+
+    BACKOFF = RECONNECT
+    _UNSET = object()
+
+    def __init__(self, name, index, inbox, clock, opener, *, stable_ms: int = STABLE_MS, poll_s: float = POLL_S, stale_after_ms=_UNSET,
+                 app_ping=_UNSET, reconnect_marker=_UNSET, ping_every_ms: int | None = sources.PROTOCOL_PING_EVERY_MS,
+                 pong_within_ms: int = sources.PROTOCOL_PONG_WITHIN_MS, app_ping_every_ms: int = sources.APP_PING_EVERY_MS, rand=random.random, **kw):
         super().__init__(name, index, inbox, clock, **kw)
         self.opener, self.stable_ns, self.poll_s = opener, stable_ms * MS, poll_s
+        k = sources.keepalive(name)
+        stale = k["stale_after_ms"] if stale_after_ms is self._UNSET else stale_after_ms
+        self.stale_ns = None if stale is None else stale * MS
+        self.app_ping = k["ping"] if app_ping is self._UNSET else app_ping
+        self.reconnect_marker = k["reconnect_marker"] if reconnect_marker is self._UNSET else reconnect_marker
+        self.ping_ns = None if ping_every_ms is None else ping_every_ms * MS
+        self.pong_ns, self.app_ping_ns = pong_within_ms * MS, app_ping_every_ms * MS
+        self.rand = rand
+        self.kept = {"protocol_pings": 0, "pongs_missed": 0, "app_pings": 0, "closed_for_silence": 0, "reconnections_asked_by_the_venue": 0,
+                     "replaced_at_once": 0}
         self._lock = threading.Lock()
         self._live = False                               # a connection is up
         self._why = None                                 # why the pump asked for it to end
         self._out: queue.SimpleQueue = queue.SimpleQueue()    # (connection, text) to send
+
+    def pause_s(self, failures: int) -> float:
+        """The wait before attempt number `failures` + 1 after `failures` in a row: doubling to its cap, then jittered."""
+        lo, width = JITTER
+        return self.backoff.delay(failures) / 1000 * (lo + width * self.rand())
+
+    def _keep(self, ws, now: int, state: dict) -> str | None:
+        """The keep-alive of one connection, between two reads. Returns why the connection must end, or None."""
+        if self.stale_ns is not None and now - state["data"] > self.stale_ns:
+            self.kept["closed_for_silence"] += 1
+            return f"no market data for {self.stale_ns // MS / 1000:g} s: the connection is closed as stale"
+        if state["pinged"] is not None:
+            if getattr(ws, "pongs", 0) > state["pinged"][1]:
+                state["pinged"] = None                   # answered
+            elif now - state["pinged"][0] > self.pong_ns:
+                self.kept["pongs_missed"] += 1
+                return f"no answer to a ping within {self.pong_ns // MS / 1000:g} s"
+        if self.ping_ns is not None and state["pinged"] is None and now >= state["next_ping"]:
+            before = getattr(ws, "pongs", 0)             # counted before the ping goes: an answer that comes at once still counts
+            ws.ping()
+            self.kept["protocol_pings"] += 1
+            state["pinged"], state["next_ping"] = (now, before), now + self.ping_ns
+        if self.app_ping is not None and now >= state["next_app"]:
+            ws.send_text(self.app_ping)                  # a fixed text of the venue's own (`sources.KEEPALIVE`), nothing else
+            self.kept["app_pings"] += 1
+            state["next_app"] = now + self.app_ping_ns
+        return None
 
     def _loop(self) -> None:
         failures = 0
@@ -154,7 +221,7 @@ class Reader(_Source):
                 if failures >= self.max_failures:
                     self._emit("gave_up", f"{failures} attempts in a row without a lasting connection")
                     return
-                if self._wait(self.backoff.delay(failures) / 1000):
+                if self._wait(self.pause_s(failures)):
                     return
             try:
                 ws = self.opener()
@@ -178,6 +245,7 @@ class Reader(_Source):
             up = self.clock.now_ns()
             self._emit("connected", getattr(ws, "subscribed", None))      # what the opening subscription named, if anything
             why = "stopped"
+            state = {"data": up, "pinged": None, "next_ping": up + (self.ping_ns or 0), "next_app": up + self.app_ping_ns}
             try:
                 while not self._halt.is_set():
                     if self._why is not None:            # the pump asked for this connection to end
@@ -185,8 +253,19 @@ class Reader(_Source):
                         break
                     self._flush(ws)
                     text = ws.recv(self.poll_s)
+                    now = self.clock.now_ns()
                     if text is not None:
-                        self._emit("raw", text)
+                        went = self._emit("raw", text)
+                        if went is not None and sources.is_data(self.source, went):
+                            state["data"] = now          # only market data that went on shows the connection is current
+                        if self.reconnect_marker is not None and self.reconnect_marker in text[:300]:
+                            self.kept["reconnections_asked_by_the_venue"] += 1
+                            why = "the venue asked for a new connection"
+                            break
+                    stop = self._keep(ws, now, state)
+                    if stop is not None:
+                        why = stop
+                        break
             except (OSError, WsClosed) as e:
                 why = f"{type(e).__name__}: {e}"
             except ValueError as e:                      # a message that is not text: the connection is not to be trusted
@@ -199,7 +278,11 @@ class Reader(_Source):
                 except OSError:
                     pass
             self._emit("closed", why)
-            failures = 0 if self.clock.now_ns() - up >= self.stable_ns else failures + 1
+            if self.clock.now_ns() - up > self.stable_ns:
+                failures = 0                             # it had settled: replaced at once
+                self.kept["replaced_at_once"] += 1
+            else:
+                failures += 1
 
     def _flush(self, ws) -> None:
         """Send what was queued for THIS connection; a text queued for an earlier one is dropped."""
@@ -291,6 +374,7 @@ class Pump:
         self.counts = {"messages": 0, "seconds": 0, "late_seconds": 0, "late_handoffs": 0, "reconnections_asked": 0}
         self.worst_handoff_ns = 0
         self._asked: set = set()
+        self.recovers: dict[str, object] = {}            # source -> the subscriber that asks for fresh books in place after a break (D5)
         self.hub.checks.append(self._health)
 
     # ---- assembly ----------------------------------------------------------------------------------
@@ -376,11 +460,15 @@ class Pump:
         return done
 
     def _mend(self) -> None:
-        """A break in Kalshi's numbering means messages were lost: that connection is ended, and the hub stays
-        unhealthy until a book snapshot arrives on the next one. An error message that says the connection or a
-        subscription broke (`PASSING_ERRORS`) is mended the same way; any other error is a refused request, which a
-        new connection would only repeat, so the feed stays unhealthy until an operator acts."""
+        """A break in Kalshi's numbering means messages were lost. Where a subscriber follows that source
+        (`recovers`), it asks for fresh books on the same connection and ends it only if they do not all come
+        (`roll.Subscriber`); the hub stays unhealthy until they have. Otherwise that connection is ended here, and the
+        hub stays unhealthy until a book snapshot arrives on the next one. An error message that says the connection
+        or a subscription broke (`PASSING_ERRORS`) ends the connection either way; any other error is a refused
+        request, which a new connection would only repeat, so it is left to whoever sent the request."""
         broken, why = self.hub.gap_conn, "numbering broke"
+        if broken is not None and any(number == broken and name in self.recovers for (name, _), number in self.conn.items()):
+            broken = None                                # recovered in place by its subscriber, or ended by it
         if broken is None or broken in self._asked:
             e = self.hub.errors[-1] if self.hub.errors else None
             if e is None or e["code"] not in PASSING_ERRORS or e["conn"] != self.hub.kalshi_conn or e["conn"] in self._asked:
@@ -449,6 +537,7 @@ class Pump:
 
     def report(self) -> dict:
         return dict(self.counts, messages_screened_out=sum(s.screened_out for s in self.sources.values()),
+                    keepalive={n: dict(s.kept) for n, s in self.sources.items() if isinstance(s, Reader)},
                     worst_handoff_ms=self.worst_handoff_ns / MS, ended=dict(self.ended), connections=dict(self.hub.conn),
                     reconnections=dict(self.hub.reconnects), clock_stepped_ms=self.clock.stepped_ms(), numbering_breaks=len(self.hub.gaps),
                     events=list(self.log)[-50:])
@@ -470,11 +559,17 @@ def minutes_from(hub, builder, store=None):
 
 class LadderFeed:
     """The handler of the hourly ladder's own connection. Its books are not the hub's concern, so the numbering of its
-    messages is checked here: after a break nothing more from that connection is believed, what it had built is
-    discarded, and a new connection is asked for. Until the next snapshot those strikes give no quote, and the rule
-    itself then gives no order ("no ladder value: no order"). An error message from the exchange discards the
-    connection's quotes in the same way. A new connection is asked for only where the error says the connection or a
-    subscription broke (`PASSING_ERRORS`); after any other error the same request would be refused again, so the
+    messages is checked here. After a break every book it had built is discarded at once: until each strike's next
+    snapshot it gives no quote, and the rule itself then gives no order ("no ladder value: no order"); a missing book
+    is never an empty one. Where a subscriber follows the connection (`recovery`, the assembly's `roll.Subscriber`),
+    that subscriber asks for fresh books on the same connection and ends it only if they do not all come (D5); the
+    messages that follow the break are believed again, and each book returns with its snapshot. Without one, nothing
+    more from that connection is believed and a new connection is asked for.
+
+    An error message from the exchange that answers a command of the subscriber's (it carries the command's `id`) is
+    the subscriber's to judge: a refused addition of a strike does not touch the books already held (D13). Any other
+    error discards the connection's quotes. A new connection is asked for only where the error says the connection or
+    a subscription broke (`PASSING_ERRORS`); after any other error the same request would be refused again, so the
     ladder stays without quotes until an operator acts.
 
     A connection that has ENDED tells nothing more either: what it had sent by then is applied, and from the moment
@@ -494,6 +589,7 @@ class LadderFeed:
         self.ended = 0                                           # connections that ended with books still held
         self.errors: list[dict] = []
         self.heard_ns: int | None = None
+        self.recovery = None                                     # the subscriber that recovers this connection in place, if any
         pump.watch(name, self.on_event)
 
     def on_event(self, kind: str, gen: int, payload, stamp: int | None = None) -> None:
@@ -512,6 +608,10 @@ class LadderFeed:
     def _distrust(self, conn: int, stamp: int) -> None:
         self.bad.add(conn)
         self.heard_ns = None
+        self._forget(conn, stamp)
+
+    def _forget(self, conn: int, stamp: int) -> None:
+        """Every book of the connection is unknown from `stamp` until its next snapshot; nothing it sent before is applied."""
         self.quotes.held = [h for h in self.quotes.held if h[1] != conn]
         self.quotes.reconnected(at_ns=stamp)
 
@@ -527,9 +627,12 @@ class LadderFeed:
             return
         if d.get("type") == "error":
             m = d.get("msg") if isinstance(d.get("msg"), dict) else {}
-            self.errors.append({"ts": stamp // MS, "connection": conn, "code": m.get("code"), "msg": str(m.get("msg"))[:200]})
+            cmd = d.get("id") if isinstance(d.get("id"), int) and not isinstance(d.get("id"), bool) else None
+            self.errors.append({"ts": stamp // MS, "connection": conn, "code": m.get("code"), "msg": str(m.get("msg"))[:200], "id": cmd})
             self.pump.log.append({"ts": stamp // MS, "source": self.name, "what": "error from the exchange", "connection": conn,
-                                  "detail": f"code {m.get('code')}: {str(m.get('msg'))[:200]}"})
+                                  "detail": f"code {m.get('code')}: {str(m.get('msg'))[:200]}" + ("" if cmd is None else f" (answer to command {cmd})")})
+            if self.recovery is not None and cmd is not None and m.get("code") not in PASSING_ERRORS:
+                return                                           # a refused command of the subscriber's: the books held are not touched
             self._distrust(conn, stamp)
             if m.get("code") in PASSING_ERRORS:
                 self.pump.reconnect(self.name, conn, f"error {m.get('code')} from the exchange on the hourly ladder: reconnecting")
@@ -540,7 +643,9 @@ class LadderFeed:
             self.seq[(conn, sid)] = seq
             if last is not None and seq != last + 1:
                 self.breaks += 1
-                self._distrust(conn, stamp)
-                self.pump.reconnect(self.name, conn, "numbering broke on the hourly ladder: reconnecting for fresh snapshots")
-                return
+                if self.recovery is None:
+                    self._distrust(conn, stamp)
+                    self.pump.reconnect(self.name, conn, "numbering broke on the hourly ladder: reconnecting for fresh snapshots")
+                    return
+                self._forget(conn, stamp)                        # the subscriber asks for fresh books on this connection
         self.quotes.hold(stamp, conn, raw)

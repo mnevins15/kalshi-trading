@@ -550,10 +550,10 @@ ends the pilot, `STATUS: RECONCILED`, and the paper pilot identical to the mock 
 |---|---|
 | a cap would be exceeded, expiry, market close | the pilot ends; expected |
 | restart of the process | the pilot ends for good; budgets do not reset; the frozen ledger of that market is reported as unavailable, not rebuilt from part of a stream |
-| a lost Kalshi message (a break in its numbering) | feed unhealthy from the break until a book snapshot arrives on a **later** connection; the pilot ends |
+| a lost Kalshi message (a break in its numbering) | every book of that connection is forgotten at once, and fresh snapshots of every open, permitted market are asked for on the same connection; the feed is unhealthy until they have all come. If they have not come within 10 s, if the request is refused, or after 3 requests on one connection, the connection is replaced and the next one's snapshots are awaited. The pilot ends on the break, and a recovery never restarts it |
 | any stream silent for 5 s (Kalshi, Coinbase, Kraken, Bitstamp) | a fault even when no signal is due; the pilot ends. This is **stricter than the frozen rule**, which would go on with two fresh venues: an execution safeguard, owner-adjustable (`live.PILOT_SILENCE_MS`) |
 | the index channel silent for 5 s while Kalshi's books still arrive | the same fault, on its own clock (`kalshi_index`). A key without access to the index gets an error message or simply no values: both end the run. Research would only skip those seconds |
-| an error message from the exchange on a market-data connection (a refused subscription) | feed unhealthy for as long as that connection is the current one; the pilot ends. The message's code and text are in the run's report (`errors`) |
+| an error message from the exchange on a market-data connection | an error answering no command of the engine: feed unhealthy for as long as that connection is the current one; the pilot ends. A refused addition of several markets is asked again market by market; a market refused on its own keeps the feed unhealthy while it is wanted (`isolated_refusals` and `faults` in the run's report). The message's code and text are in the run's report (`errors`) |
 | options input older than 10 minutes | every signal blocked; the pilot ends. There is no fallback to the realized-variance value |
 | clock drift beyond the monitor's limit | the pilot ends |
 | a decision made more than 300 ms after its second | that signal is blocked and recorded; **not** a fault |
@@ -563,7 +563,7 @@ ends the pilot, `STATUS: RECONCILED`, and the paper pilot identical to the mock 
 | ambiguous send | the order stays `UNKNOWN` with its money reserved; never resent; owner resolution only |
 | partial fill | booked at its actual cost; the rest is never chased |
 | the strategy process dies, hangs or answers nonsense | a fault; no decision follows |
-| a source gives up reconnecting, or is refused | feed unhealthy until the process is restarted by you; the pilot ends. A source gives up after 30 attempts in a row without a connection that lasted 30 seconds (waits of 0.5 s doubling to 60 s: about 23 minutes). A refusal is never asked again: a sealed window, a blocked host, an ended authorization, a bad key, a rate limit |
+| a source gives up reconnecting, or is refused | feed unhealthy until the process is restarted by you; the pilot ends. A source gives up after 30 attempts in a row without a connection that lasted 60 seconds (waits of 2 s doubling to 30 s, each ×0.7 to 1.3: about 13 minutes). A refusal is never asked again: a sealed window, a blocked host, an ended authorization, a bad key, a rate limit |
 | the server's clock is stepped more than 250 ms | feed unhealthy; the pilot ends. Decisions live on a timeline fixed when the run began, and a restart takes a new one |
 | the engine itself falls behind | every missed second is still decided, in order, and anything decided more than 300 ms late is blocked and recorded |
 
@@ -575,14 +575,22 @@ up to six one-contract orders (`MAPPING.md`, section 5). They are inside the cap
 **Connections.** Each source has its own thread that connects, reads and reconnects; one other thread hands
 every message to the strategy in the order of its receipt stamp and decides each second 10 ms after it
 ends. The run's report counts the reconnections, the messages handed over too late for their second
-(`late_handoffs`, with the worst delay) and the seconds decided late. A connection that ends after at least
-30 seconds is replaced at once, and that alone is not a fault: the strategy is told of the new connection and
+(`late_handoffs`, with the worst delay) and the seconds decided late. A connection that ends after more than
+60 seconds is replaced at once, and that alone is not a fault: the strategy is told of the new connection and
 waits for its snapshot, as research's record did. (The research collector's code notes that the venues dropped
 settled connections about ten times a day each in early December.) It becomes a fault only if the stream is
-not back within the 5 seconds above. A connection is given up as dead after
-30 seconds without a byte (Kalshi pings after 10 quiet seconds, so a healthy quiet connection is never
-dropped for that); the 5-second silence faults above act long before. This part is tested on scripted
-connections only; it has never been connected to a host.
+not back within the 5 seconds above.
+
+A connection is closed and replaced when it carries no market data for the research collector's limit: 15 s
+for Coinbase, 20 s for Kraken, 30 s for Bitstamp, 20 s for Kalshi's 15-minute connection (the hourly ladder's
+has none: a quiet book sends nothing, and its freshness is measured at each minute's end). Only market data
+counts: a ping, a pong, a heartbeat or an answer to a command never keeps a connection open, so the run's
+`keepalive` report can show many pings on a connection that is closed for silence. The engine sends a protocol
+ping every 20 s and closes a connection whose pong has not come within 20 s; it sends Kraken's and Bitstamp's own
+keep-alive messages every 30 s; and it replaces a Bitstamp connection at once when Bitstamp asks for that
+(`bts:request_reconnect`). A connection is also given up after 30 seconds without a byte. The 5-second silence
+faults above act long before any of these. This part is tested on scripted connections only; it has never been
+connected to a host.
 
 ## Fault reference
 

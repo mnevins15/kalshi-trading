@@ -585,6 +585,7 @@ def assemble(run: SeriesRun, clock, *, openers: dict, fetchers: dict, ladder_ser
     # the 15-minute series: its connection's subscriptions follow the listing
     sub = a.subs["kalshi"] = roll.Subscriber(p, "kalshi", sources.KALSHI_MARKET_CHANNELS)
     sub.policy = policy
+    sub.close_of = lambda t: (series.markets.get(t) or {}).get("close_s")      # which markets are still open, for fresh books after a break
     series.sub = sub
     levels = {"index": None}
 
@@ -639,8 +640,10 @@ def assemble(run: SeriesRun, clock, *, openers: dict, fetchers: dict, ladder_ser
         sub_h = a.subs["kalshi_hourly"] = roll.Subscriber(p, "kalshi_hourly", ("orderbook_delta",), first_id=1000)
         sub_h.policy = policy
         a.ladder = roll.Ladder(ladder_series, sub_h, policy=policy)
+        sub_h.close_of = lambda t: (a.ladder.strikes.get(t) or {}).get("close_s")
         a.quotes = live.HourlyQuotes()
         a.ladder_feed = pump.LadderFeed(p, "kalshi_hourly", a.quotes)
+        a.ladder_feed.recovery = sub_h                           # a break is recovered on the same connection, not by ending it (D5)
         seen = {"version": -1}
 
         def on_hourly(raw, stamp, number):

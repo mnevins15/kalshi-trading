@@ -12,6 +12,10 @@ A connection counts as dead after `read_timeout` seconds without a single byte. 
 seconds without a data message ("do not treat a missing Ping as a dead connection; treat the connection as idle only
 when neither messages nor Pings arrive"), so the limit must be well over 10 seconds or a quiet connection would be
 dropped for nothing. A ping counts as being heard from.
+
+`ping()` sends a ping frame of this side's own; `pongs` counts the pongs received. Whoever owns the connection decides
+how often to ping and how long a pong may take (`pump.Reader`, with the research collector's 20 s and 20 s). Neither a
+ping nor a pong is a message: `recv` never returns one, so neither can be taken for market data.
 """
 from __future__ import annotations
 
@@ -47,6 +51,8 @@ class WsClient:
         self.buf, self.at = bytearray(), 0                     # received bytes, and how far they have been used
         self._parts, self._kind = [], None                     # a message that is still arriving in fragments
         self.open = False
+        self.pongs = 0                                         # pong frames received: the answers to `ping`
+        self.pings = 0
         if sock is not None:                                   # an already-connected socket (tests)
             self.sock = sock
         else:
@@ -145,6 +151,11 @@ class WsClient:
     def send_text(self, text: str) -> None:
         self._send(0x1, text.encode())
 
+    def ping(self) -> None:
+        """A ping frame of our own (RFC 6455 5.5.2); its pong is counted in `pongs` when it arrives."""
+        self.pings += 1
+        self._send(0x9, str(self.pings).encode())
+
     def recv(self, timeout: float | None = None) -> str | None:
         """The next complete text message. With `timeout` (seconds): None when none became complete in that time, and
         whatever part of one has arrived is kept for the next call. Answers pings. Raises WsClosed on a close frame, an
@@ -169,6 +180,8 @@ class WsClient:
             fin, opcode, data = frame
             if opcode == 0x9:
                 self._send(0xA, data)
+            elif opcode == 0xA:
+                self.pongs += 1
             elif opcode == 0x8:
                 self.open = False
                 try:

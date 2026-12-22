@@ -296,7 +296,8 @@ class RawHub:
         self.gaps: list[dict] = []                               # every break in Kalshi's numbering; never cleared
         self.gap_conn: int | None = None                         # the connection whose numbering broke, until recovery
         self.errors: list[dict] = []                             # every error message the exchange sent; never cleared
-        self.error_conn: int | None = None                       # the connection that received the last one
+        self.error_conn: int | None = None                       # the connection that received the last one not accounted for
+        self.accounted: set = set()                              # (connection, command id) of errors a subscriber has judged
         self.kalshi_conn: int | None = None                      # the connection of the latest Kalshi message
         self.checks: list = []                                   # further health tests, each `now_ms -> Health` (the connection runner's)
 
@@ -314,7 +315,8 @@ class RawHub:
         recv_ns = max(recv_ns, self.last_recv_ns + 1)            # receipt stamps strictly increase: one timeline for every stream
         self.last_recv_ns = recv_ns
         wall_ns = recv_ns if wall_ns is None else wall_ns
-        self.last[stream] = recv_ns // 1_000_000
+        if sources.is_data(stream, raw):                         # a pong, a heartbeat or an answer never shows the data is current (D7)
+            self.last[stream] = recv_ns // 1_000_000
         conn = conn if conn is not None else self.conn.get(stream, 1)
         self.queue.append({"source": stream, "raw": raw, "recv_ns": recv_ns, "wall_ns": wall_ns, "conn": conn,
                            "recv_ts": recv_ns // 1_000_000, "seq": None})
@@ -323,9 +325,11 @@ class RawHub:
 
     def _kalshi(self, raw: str, recv_ns: int, wall_ns: int, conn: int) -> None:
         """Continuity of Kalshi's numbering and the clock offset. The frozen passes read the raw text themselves and
-        only COUNT a break in the numbering; for execution a break means messages were lost and the book is in
-        doubt, so the feed is unhealthy from the break until a book snapshot arrives on a LATER connection (the
-        transport must reconnect). Every break stays in `gaps`."""
+        only COUNT a break in the numbering; for execution a break means messages were lost and the books are in
+        doubt, so the feed is unhealthy from the break until either the connection's subscriber has received a fresh
+        snapshot of every book in doubt on the same connection (`recovered`, D5) or a book snapshot arrives on a LATER
+        connection. Every break stays in `gaps`, and the pilot stops on any of them inside a market's life whatever
+        follows (`modes/pilot_run.py`): recovery mends the feed, never a stopped pilot."""
         try:
             d = json.loads(raw)
         except ValueError:
@@ -338,7 +342,8 @@ class RawHub:
             self.last["kalshi_index"] = recv_ns // 1_000_000
         elif kind == "error":                                    # a command was refused: this connection is not what was asked for
             m = d.get("msg") if isinstance(d.get("msg"), dict) else {}
-            self.errors.append({"recv_ms": recv_ns // 1_000_000, "conn": conn, "code": m.get("code"), "msg": str(m.get("msg"))[:200]})
+            cmd = d.get("id") if type(d.get("id")) is int else None
+            self.errors.append({"recv_ms": recv_ns // 1_000_000, "conn": conn, "code": m.get("code"), "msg": str(m.get("msg"))[:200], "id": cmd})
             self.error_conn = conn
         if isinstance(sid, int) and isinstance(seq, int):
             last = self.kalshi_seq.get((conn, sid))
@@ -357,6 +362,27 @@ class RawHub:
     @staticmethod
     def gap_text(g: dict) -> str:
         return f"kalshi: numbering broke on subscription {g['sid']} (expected {g['expected']}, got {g['got']})"
+
+    def _open_errors(self, conn: int | None) -> list[dict]:
+        return [e for e in self.errors if e["conn"] == conn and (e["conn"], e.get("id")) not in self.accounted]
+
+    def account(self, conn: int, cmd_id: int) -> None:
+        """The subscriber that sent command `cmd_id` on connection `conn` has judged the error that answered it (a
+        refused market it now reports itself while the market is wanted, D13; a refused request for fresh books, which
+        ends the connection, D5). Only an error that answers one of its own commands can be accounted for: one without
+        a command (the connection's own), or answering another command (the index), keeps the connection unhealthy."""
+        self.accounted.add((conn, cmd_id))
+        if self.error_conn == conn and not self._open_errors(conn):
+            self.error_conn = None
+
+    def recovered(self, conn: int, breaks_seen: int) -> bool:
+        """The subscriber of connection `conn` has received a fresh snapshot of every book that the breaks in its
+        numbering left in doubt, on that same connection (D5). Health returns only if the hub has counted no break on
+        it that the subscriber has not seen."""
+        if self.gap_conn != conn or sum(1 for g in self.gaps if g["conn"] == conn) > breaks_seen:
+            return False
+        self.gap_conn = None
+        return True
 
     def on_slow(self, kind: str, recv_ms: int, **payload) -> None:
         """minutes | option_trades | ladder_listing | ladder_candles, with the second it was received."""
@@ -380,9 +406,9 @@ class RawHub:
             if now - last > limit:
                 return Health(False, f"{stream}: silent for {now - last} ms")
         if self.gap_conn is not None:
-            return Health(False, self.gap_text(self.gaps[-1]) + "; reconnect and wait for a snapshot")
+            return Health(False, self.gap_text(self.gaps[-1]) + "; waiting for fresh snapshots")
         if self.error_conn is not None and self.error_conn == self.kalshi_conn:
-            e = self.errors[-1]
+            e = (self._open_errors(self.error_conn) or self.errors)[-1]
             return Health(False, f"kalshi: the exchange answered a command with an error (code {e['code']}: {e['msg']})")
         if self.options_required and (self.options_ok_ms is None or now - self.options_ok_ms > self.options_max_age_ms):
             return Health(False, "options input not current: the model is not allowed to fall back silently to its realized-variance value")
@@ -542,7 +568,14 @@ class BookMirror:
     """The resting bids of each market it follows, rebuilt from the exchange's snapshot and delta messages on the
     present connection. The frozen rule never reads this (it parses the raw messages itself). It exists so that a
     paper exchange, or the mock standing in for the real one in a rehearsal, can be shown the book an order would
-    have met. Messages are held with their receipt stamps and applied only up to the instant asked for."""
+    have met. Messages are held with their receipt stamps and applied only up to the instant asked for.
+
+    A book is unknown from a new connection, or from a break in the numbering of ANY subscription of the connection,
+    until its next snapshot: the frozen simulation's own rule (`replay/causal.py`: "A market's book is unknown from a
+    reconnection or a gap in the numbering until its next snapshot"). After a break the engine asks for those
+    snapshots on the same connection (`roll.Subscriber`, D5)."""
+
+    CHECKS_NUMBERING = True                                      # False where the connection's own handler checks it first
 
     def __init__(self, tickers=None):
         self.tickers = None if tickers is None else set(tickers)
@@ -550,9 +583,12 @@ class BookMirror:
         self.held: list[tuple[int, int, str]] = []
         self.conn: int | None = None
         self.now_ns = 0                                          # the receipt stamp of the message being applied
+        self.seq: dict[int, int] = {}                            # subscription -> the last number applied on this connection
+        self.breaks = 0
 
     def reconnected(self) -> None:
         self.books.clear()
+        self.seq.clear()
 
     def hold(self, recv_ns: int, conn: int, raw: str) -> None:
         self.held.append((recv_ns, conn, raw))
@@ -576,6 +612,13 @@ class BookMirror:
         None otherwise (another kind of message, a market not followed, a delta for a book not known, a bad text)."""
         try:
             d = json.loads(raw, parse_float=str)
+            sid, seq = d.get("sid"), d.get("seq")
+            if self.CHECKS_NUMBERING and type(sid) is int and type(seq) is int:
+                last = self.seq.get(sid)
+                if last is not None and seq != last + 1:
+                    self.breaks += 1
+                    self.reconnected()                           # every book of the connection is unknown until its snapshot
+                self.seq[sid] = seq
             m = d.get("msg") or {}
             ticker = m.get("market_ticker")
             if self.tickers is not None and ticker not in self.tickers:
@@ -592,7 +635,7 @@ class BookMirror:
                 else:
                     level.pop(p, None)
                 return m
-        except (ValueError, KeyError, TypeError, ArithmeticError):
+        except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
             return None
         return None
 
@@ -639,6 +682,7 @@ class HourlyQuotes(BookMirror):
     made it, so that a later comparison can say when the book showed what a published candle shows."""
 
     TRAIL_KEEP_S = 150
+    CHECKS_NUMBERING = False         # `pump.LadderFeed` checks the hourly connection's numbering before a message is held, and says so here
 
     def __init__(self, tickers=None):
         super().__init__(tickers)

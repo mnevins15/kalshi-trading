@@ -277,6 +277,32 @@ connection's own account, so it stops there. The two-key client added here serve
 only. It routes no WebSocket feed, and nothing in this change lets the pilot use the execution key. The pilot is
 blocked in any case by the protected window's release and its other gates.
 
+**What remains to split it** (recorded 22 December 2026; no code yet, and no BTC execution change in that round):
+
+1. **Two clients in the pilot command.** `pilot_live.run` takes one `api` and gives it to everything. It must take
+   a data client and an execution client, each built from its own key file, and refuse to start if the two are the
+   same key, if either is in the wrong role, or if they name different environments.
+2. **Market data on the data key only.** `series.live_run` signs both Kalshi WebSocket openings (`api.ws_headers`),
+   the two listing polls, the market reads and the ladder's candle check with that one client. All of these move to
+   the data client. The execution client is never handed to a feed, a listing or a candle read.
+3. **Orders, preview, arm and reconciliation on the execution key.** `pilot.preview`, `pilot.arm`, the order
+   engine, `account_blockers` and the market's reconciliation run on the execution client. Wherever it has no
+   permission (an account-wide read such as `GET /api_keys` or `/account/limits`), the data key's answer is used,
+   with the binding below; nothing falls back to the other key silently.
+4. **The binding, before arming and again before each market.** The same proof as Stage B (§3): the data key's
+   listing shows the execution key with exactly read and `write::trade`, locked to subaccount 0, and the data key
+   with no lock; the execution key's own portfolio read answers; the account matches the identity pinned at the
+   first Stage A; both Stage A records are within 24 hours. A rotated key on either side voids the arm.
+5. **`_stage_a` in `pilot_live.py`** checks the execution key's record, and the data key's as well.
+6. **Tests on the strict mock** (`tests/strict_kalshi.py`): two keys; every feed and listing request signed by the
+   data key; every order signed by the execution key; an order attempted through the data client refused before
+   sending; a feed opened with the execution key refused; a rotation of either key mid-run stops the pilot, which is
+   not rearmed.
+7. **The service.** The pilot unit reads both key files; the shadow and observe units keep reading only the data
+   key (the systemd test of `tests/systemd/` is extended to show that).
+
+Until then the pilot stays blocked at this gate, as it is today.
+
 ## 10. Your decisions
 
 * Which route: `register` (preferred, documented fields) or the website, only if its form offers exactly read, trade

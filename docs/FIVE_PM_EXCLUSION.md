@@ -41,8 +41,13 @@ replays a protected event. Each check below sits at the earliest point that can 
    * Recognition: by the date and hour in the event's name, or as an event already found protected by its close
      time (those names are held in memory only).
    * The gap a discarded message leaves in the numbering is treated like any other gap: that connection's books
-     are distrusted and a new connection is asked for. A test shows the new connection opening without the
-     protected strike.
+     are forgotten and fresh snapshots are asked for on the same connection (D5). That request names only
+     permitted markets: a protected strike, or a 15-minute market that reads a protected hour, is never in it
+     (`roll.Subscriber.in_doubt`, and `sources.market_snapshot` refuses one outright). If the books do not come
+     within 10 s, a new connection is asked for. Tests show both: the books mended on the same connection, and a
+     new connection opening without the protected strike.
+   * Every other recovery path is held to the same rule: the one-by-one retry of a refused addition (D13), the
+     subscriptions of a new connection, and the listing polls.
 4. **Holders.**
    * The hourly ladder never holds a protected record and never wants a protected hour.
    * The subscribers withhold protected names.

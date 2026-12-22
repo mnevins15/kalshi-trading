@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import time
 import uuid
 from decimal import Decimal
@@ -34,6 +35,7 @@ STANDIN_LABEL = ("REHEARSAL of the read-only series run on MADE-UP messages with
 PRIMARY = "S3, one second (the registered primary accounting)"
 PRICE_UNIT = Decimal("0.0001")
 CHANNEL_OF = {"orderbook_snapshot": "orderbook_delta", "orderbook_delta": "orderbook_delta", "trade": "trade", live.INDEX_TYPE: "cfbenchmarks_value"}
+NUMBERED = re.compile(r'"sid"\s*:\s*(\d+)\s*,\s*"seq"\s*:\s*(\d+)')
 
 
 class PlayClock:
@@ -99,7 +101,13 @@ class Play:
     would have put in the pump's inbox is put there, with the stamp the caller gives it; a reader is marked as having
     a connection, so that the pump's `send` reaches its queue; and the commands found in that queue are answered as
     the exchange's documentation says it answers (`Answers`). The answers go straight to the subscriber and not into
-    the stream, so that the stream a scenario supplies is played exactly as it is."""
+    the stream, so that the stream a scenario supplies is played exactly as it is.
+
+    A request for fresh books after a break in the numbering (`get_snapshot`) is recorded and, by default, not
+    answered: the scenario's stream is played as it is, and the engine's own bound then ends the connection. With
+    `resnap` on, it is answered as the documentation says the exchange answers it: a whole book of each market named,
+    on the book subscription and numbered in it, from every message of the scenario (those a test kept from arriving
+    included); the scenario's later messages on that subscription are numbered on from there."""
 
     def __init__(self, a: Assembly, sids: dict | None = None):
         self.a, self.pump, self.sids = a, a.pump, sids or {}
@@ -107,13 +115,32 @@ class Play:
         self.named: dict = {}                            # (source, connection) -> the markets its opening commands named
         self.commands: list[dict] = []                   # every command a subscriber had sent, opening ones included
         self.silent: set = set()                         # sources whose commands the "exchange" does not answer (a test's fault)
+        self.resnap = False                              # answer requests for fresh books (see above)
+        self.truth = live.BookMirror()                   # the exchange's own books: every message of the scenario
+        self.truth.CHECKS_NUMBERING = False
+        self.shift: dict = {}                            # (source, connection, sid) -> how many numbers the answers took
+        self.last_seq: dict = {}                         # (source, connection, sid) -> the last number put
+        self.resnapped: list = []                        # (source, connection, ticker, stamp) of each fresh book sent
 
-    def put(self, name: str, stamp: int, payload=None, *, kind: str = "raw", gen: int = 1, wall: int | None = None) -> None:
+    def saw(self, name: str, raw) -> None:
+        """A message of the scenario, whether or not it is then kept from arriving: the exchange's books know it."""
+        if name == "kalshi" and isinstance(raw, str):
+            self.truth.on_raw(raw)
+
+    def put(self, name: str, stamp: int, payload=None, *, kind: str = "raw", gen: int = 1, wall: int | None = None, answer: bool = False) -> None:
+        """`answer`: a message of the exchange's own answer, numbered already (not shifted)."""
         src = self.pump.sources[name]
         if kind == "raw":
             payload = src.screened(payload)              # as the source's own thread does: the 5 pm policy's screen first
             if payload is None:
                 return
+            m = NUMBERED.search(payload[:240]) if isinstance(payload, str) else None
+            if m is not None:
+                key = (name, gen, int(m.group(1)))
+                shift = 0 if answer else self.shift.get(key, 0)
+                if shift:
+                    payload = payload[:m.start(2)] + str(int(m.group(2)) + shift) + payload[m.end(2):]
+                self.last_seq[key] = int(m.group(2)) + shift
         src._count += 1
         self.pump.inbox.put((stamp, src.index, src._count, kind, name, gen, payload, stamp if wall is None else wall))
 
@@ -156,6 +183,21 @@ class Play:
 
     def _reply(self, name: str, sub, cmd: dict, now_ns: int, number: int, opening: bool) -> None:
         self.commands.append({"source": name, "connection": sub.gen, "at_ms": now_ns // MS, "opening": opening, "cmd": cmd})
+        params = cmd.get("params") if isinstance(cmd.get("params"), dict) else {}
+        if cmd.get("cmd") == "update_subscription" and params.get("action") == "get_snapshot":
+            if self.resnap and name not in self.silent:
+                sid = (params.get("sids") or [None])[0]
+                for n, ticker in enumerate(params.get("market_tickers") or []):
+                    book = self.truth.books.get(ticker)
+                    if book is None or sid is None:
+                        continue
+                    key = (name, sub.gen, sid)
+                    seq = self.last_seq.get(key, 0) + 1
+                    msg = {"market_ticker": ticker, **{f"{side}_dollars_fp": [[f"{p:.4f}", f"{q:.2f}"] for p, q in sorted(book[side].items())] for side in ("yes", "no")}}
+                    self.put(name, now_ns + 1 + n, json.dumps({"type": "orderbook_snapshot", "sid": sid, "seq": seq, "msg": msg}), gen=sub.gen, answer=True)
+                    self.shift[key] = self.shift.get(key, 0) + 1         # the scenario's later messages are numbered on from it
+                    self.resnapped.append((name, sub.gen, ticker, now_ns + 1 + n))
+            return
         text = None if name in self.silent else self.answers[name][1].to(cmd)
         if text is not None:
             sub.on_message(text, now_ns, number)
@@ -242,6 +284,7 @@ class Rehearsal:
         while self.i < len(self.events) and self.events[self.i][0] <= now:
             stamp, _, _, name, conn, raw = self.events[self.i]
             self.i += 1
+            self.play.saw(name, raw)
             if any(a <= stamp / NS < b for a, b in self.drop.get(name, ())):
                 continue                                 # a feed interruption: the message never arrives
             if self.conn.get(name) != conn:              # the scenario numbers a new connection: the source's thread says so first

@@ -18,6 +18,17 @@ listed markets and returns `ok`"). The research record therefore already shows h
 frozen code was written on that record. Markets are never taken off: "When a market is determined, the server sends
 an empty `orderbook_snapshot` for it and removes it from the subscription."
 
+One subscription per channel per connection, always ("a connection holds at most one subscription to each channel").
+If the exchange refuses a command that adds several markets, each of them is asked for again in a command of its own,
+one at a time, so that one refused name does not cost the rest (D13; the handoff: "subscribe per market so one refusal
+does not cost the rest"). Only a market refused on its own counts as refused.
+
+After a break in the numbering of any subscription of the connection, every book of the connection is in doubt. The
+subscriber asks, on the same connection, for fresh whole books of every market of the book subscription that is still
+open and that the 5 pm policy allows (`update_subscription` with `get_snapshot`, D5), and ends the connection if they
+have not all come within `RESNAP_WITHIN_MS`, if the request is refused, or after `MAX_RESNAPS` requests on one
+connection. Until then the hub is unhealthy (`live.RawHub.gap_conn`); the books return one by one with their snapshots.
+
 Not known until a connection has met the host, and therefore measured, not assumed (`Subscriber.report`): how long
 after the answer the book snapshot of an added market arrives, and whether one arrives for a market that has not
 opened yet. Without a snapshot the frozen pass has no book for that market and the rule gives no order in it.
@@ -35,6 +46,8 @@ from ..engine import Health
 from ..exchange import ExchangeError
 from . import sources
 
+PASSING_CODES = frozenset({10, 18, 25, 27})   # the same as `pump.PASSING_ERRORS`: the connection or a subscription broke
+
 MS = 1_000_000
 REPLY = re.compile(r'"type"\s*:\s*"(?:ok|subscribed|unsubscribed|error)"')
 SNAPSHOT = re.compile(r'"type"\s*:\s*"orderbook_snapshot"')
@@ -47,6 +60,10 @@ LISTED_AHEAD_S = 3600               # and how far ahead: the collector's own bou
 #                                     matter: the listing is sorted latest first and capped"), so that markets far ahead never fill
 #                                     the answer and push out the one that is open
 REPLY_TIMEOUT_MS = 10_000           # a subscription command unanswered for this long is a fault
+RESNAP_WITHIN_MS = 10_000           # after a break, every book in doubt must have a fresh snapshot within this, or the connection ends
+MAX_RESNAPS = 3                     # requests for fresh books on one connection; a break after that ends the connection
+OPEN_AFTER_CLOSE_S = 5              # a market counts as open for a fresh book until this long after its close (the collector's rule)
+ENVELOPE = re.compile(r'^\{\s*"type"\s*:\s*"([a-z_0-9]+)"\s*,\s*"sid"\s*:\s*(\d+)\s*,\s*"seq"\s*:\s*(\d+)\s*[,}]')
 LADDER_AROUND = 8                   # strikes held each side of a level; the rule reads five each side of the strike
 LADDER_LEAD_S = 120                 # a strike is subscribed this long before the listing says it opens
 LADDER_KEEP_S = 3600                # hourly strikes stay in the listing handed to the rule this long after their close
@@ -118,19 +135,25 @@ class Subscriber:
     once on a connection is never asked for again on it (the exchange drops determined markets itself, and asking
     again for one could only be refused)."""
 
-    def __init__(self, pump, source: str, channels, *, reply_timeout_ms: int = REPLY_TIMEOUT_MS, first_id: int = 100):
+    def __init__(self, pump, source: str, channels, *, reply_timeout_ms: int = REPLY_TIMEOUT_MS, first_id: int = 100,
+                 resnap_within_ms: int = RESNAP_WITHIN_MS, max_resnaps: int = MAX_RESNAPS):
         self.pump, self.source, self.channels = pump, source, tuple(channels)
-        self.reply_timeout_ms = reply_timeout_ms
+        self.reply_timeout_ms, self.resnap_within_ms, self.max_resnaps = reply_timeout_ms, resnap_within_ms, max_resnaps
         self.wanted: tuple[str, ...] = ()               # replaced whole, never changed in place: another thread reads it
         self.next_id = first_id
         self.faults: list[dict] = []                    # every fault of every connection, for the report
         self.sent = 0
         self.first_snapshot_ms: list[int] = []          # asked -> first book snapshot, per market and connection
         self.no_snapshot = 0                            # markets a connection carried to its end without one
+        self.recoveries: list[dict] = []                # every break and what became of it, for the report (D5)
+        self.isolations: list[dict] = []                # every refused command of several markets, asked again one by one (D13)
         self.gen = None
         self.policy = None                              # `fivepm.Policy`: names it withholds are never wanted, never asked for
+        self.close_of = None                            # ticker -> its close (epoch s) or None: which markets are still open
         self._reset(None)
         pump.watch(source, self.on_event)
+        if BOOK in self.channels:
+            pump.recovers[source] = self                # breaks in its numbering are recovered here, not by ending the connection
 
     def _reset(self, gen: int | None) -> None:
         if self.gen is not None and BOOK in self.channels:
@@ -144,7 +167,15 @@ class Subscriber:
         self.asked_ms: dict[str, int] = {}
         self.snapshot_ms: dict[str, int] = {}
         self.fault: dict | None = None                  # the latest fault of THIS connection
+        self.mine: list[dict] = []                      # every fault of THIS connection
         self.asked_again = False
+        self.alone: dict[str, list] = {c: [] for c in self.channels}         # markets to ask for one at a time after a refusal (D13)
+        self.seq: dict[int, int] = {}                   # subscription -> the last number seen on this connection
+        self.breaks = 0                                 # breaks in the numbering seen on this connection
+        self.resnaps = 0                                # requests for fresh books sent on this connection
+        self.resnap_ids: set = set()
+        self.recovery: dict | None = None               # the break being recovered: since (ms), books awaited, request id
+        self.ending = False                             # this subscriber has asked for the connection to end: nothing more is asked on it
 
     # ---- read by the connecting thread
     def tickers(self) -> list[str]:
@@ -156,6 +187,8 @@ class Subscriber:
 
     def on_event(self, kind: str, gen: int, payload, stamp: int | None = None) -> None:
         if kind == "connected":
+            if self.recovery is not None:
+                self._end_recovery("the connection ended first")
             self._reset(gen)
             named = tuple(payload or ())
             now = self._now_ms() if stamp is None else stamp // MS       # the opening commands went out as the connection came up
@@ -168,6 +201,8 @@ class Subscriber:
                     self.asked_ms[t] = now
             self._sync()
         elif kind == "closed" and gen == self.gen:
+            if self.recovery is not None:
+                self._end_recovery("the connection ended first")
             self._reset(None)
 
     def want(self, tickers) -> None:
@@ -180,6 +215,7 @@ class Subscriber:
     def _fault(self, what: str, **more) -> None:
         self.fault = {"ts": self._now_ms(), "source": self.source, "connection": self.gen, "what": what, **more}
         self.faults.append(self.fault)
+        self.mine.append(self.fault)
 
     def _sync(self) -> None:
         if self.gen is None:
@@ -187,7 +223,13 @@ class Subscriber:
         for channel in self.channels:
             if any(c == channel for c, _, _ in self.flying.values()):
                 continue                                 # one command at a time per channel: its answer comes first
-            need = [t for t in self.wanted if t not in self.ever[channel] and t not in self.refused[channel]]
+            alone = self.alone[channel]
+            while alone and (alone[0] not in self.wanted or alone[0] in self.ever[channel] or alone[0] in self.refused[channel]):
+                alone.pop(0)
+            if alone:
+                need = [alone.pop(0)]                    # after a refusal of several: one market per command (D13)
+            else:
+                need = [t for t in self.wanted if t not in self.ever[channel] and t not in self.refused[channel]]
             if not need:
                 continue
             cmd = sources.market_subscribe(channel, need, self.next_id, policy=self.policy)
@@ -200,24 +242,48 @@ class Subscriber:
                 self.sent += 1
 
     def on_message(self, raw: str, stamp: int = 0, number: int = 0) -> None:
-        """Every message of the connection passes here; only book snapshots and the answers to commands are read."""
+        """Every message of the connection passes here: its numbering is checked, and book snapshots and the answers
+        to commands are read."""
         head = raw[:240]
+        env = ENVELOPE.match(head)
+        d = None
+        if env is not None:
+            sid, seq = int(env.group(2)), int(env.group(3))
+        elif '"seq"' in head or REPLY.search(head) is not None:
+            try:
+                d = json.loads(raw)
+            except ValueError:
+                return
+            if not isinstance(d, dict):
+                return
+            sid, seq = d.get("sid"), d.get("seq")
+        else:
+            sid = seq = None
+        if self.gen is not None and type(sid) is int and type(seq) is int:
+            last = self.seq.get(sid)
+            self.seq[sid] = seq
+            if last is not None and seq != last + 1:
+                self._broke(sid, last + 1, seq, stamp, number)
         if SNAPSHOT.search(head) is not None:
             m = TICKER.search(raw)
-            if m is not None and m.group(1) not in self.snapshot_ms and self.gen is not None:
-                self.snapshot_ms[m.group(1)] = stamp // MS
-                if m.group(1) in self.asked_ms:
-                    self.first_snapshot_ms.append(stamp // MS - self.asked_ms[m.group(1)])
+            if m is not None and self.gen is not None:
+                ticker = m.group(1)
+                if ticker not in self.snapshot_ms:
+                    if ticker in self.asked_ms:
+                        self.first_snapshot_ms.append(stamp // MS - self.asked_ms[ticker])
+                self.snapshot_ms[ticker] = stamp // MS
+                r = self.recovery
+                if r is not None and ticker in r["awaited"] and stamp >= r["since_ns"]:
+                    r["awaited"].discard(ticker)
+                    if not r["awaited"]:
+                        self._recovered(number, stamp)
             return
-        if REPLY.search(head) is None:
-            return
-        try:
-            d = json.loads(raw)
-        except ValueError:
-            return
-        if not isinstance(d, dict):
+        if d is None or REPLY.search(head) is None:
             return
         kind, msg, cmd_id = d.get("type"), d.get("msg"), d.get("id")
+        if type(cmd_id) is int and cmd_id in self.resnap_ids:
+            self._resnap_answer(kind, msg, cmd_id, number)
+            return
         flown = self.flying.pop(cmd_id, None) if isinstance(cmd_id, int) and not isinstance(cmd_id, bool) else None
         if kind == "subscribed":
             if isinstance(msg, dict) and msg.get("channel") in self.channels and isinstance(msg.get("sid"), int):
@@ -231,6 +297,10 @@ class Subscriber:
             listed = msg.get("market_tickers") if isinstance(msg, dict) else None
             if isinstance(listed, list):
                 self.listed[channel] = {str(t) for t in listed}
+                held = self.refused[channel] & self.listed[channel]
+                if held:                                 # the exchange's own list shows them in the subscription after all
+                    self.refused[channel] -= held
+                    self.ever[channel] |= held
             if flown is not None:
                 missing = [t for t in flown[1] if t not in self.listed[channel]] if isinstance(listed, list) else []
                 self.ever[channel].update(t for t in flown[1] if t not in missing)
@@ -240,8 +310,16 @@ class Subscriber:
         elif kind == "error":
             m = msg if isinstance(msg, dict) else {}
             if flown is not None:
-                self.refused[flown[0]].update(flown[1])
-                self._fault("a subscription command was refused", code=m.get("code"), msg=str(m.get("msg"))[:200], channel=flown[0], tickers=list(flown[1]))
+                code = m.get("code")
+                if code not in PASSING_CODES:
+                    self._account(number, cmd_id)        # judged here: unhealthy while a refused market is wanted
+                if len(flown[1]) > 1 and code not in PASSING_CODES:
+                    self.alone[flown[0]].extend(t for t in flown[1] if t not in self.alone[flown[0]])
+                    self.isolations.append({"ts": stamp // MS, "source": self.source, "connection": self.gen, "channel": flown[0],
+                                            "markets": len(flown[1]), "code": code, "msg": str(m.get("msg"))[:200]})
+                else:
+                    self.refused[flown[0]].update(flown[1])
+                    self._fault("a subscription command was refused", code=code, msg=str(m.get("msg"))[:200], channel=flown[0], tickers=list(flown[1]))
             elif cmd_id is None:
                 self._fault("error from the exchange", code=m.get("code"), msg=str(m.get("msg"))[:200])
             else:
@@ -256,6 +334,92 @@ class Subscriber:
             return
         self._sync()
 
+    # ---- a break in the numbering (D5)
+    def _hub(self):
+        """The hub, when this source is the one whose health it keeps (the 15-minute connection); None otherwise."""
+        return self.pump.hub if self.pump.routes.get(self.source, (None, None))[0] == "kalshi" else None
+
+    def _account(self, number: int, cmd_id) -> None:
+        hub = self._hub()
+        if hub is not None and type(cmd_id) is int:
+            hub.account(number, cmd_id)
+
+    def in_doubt(self, now_s: int) -> list[str]:
+        """The markets of the book subscription whose books a break leaves in doubt and that may be asked for again:
+        confirmed on this connection, still open (until `OPEN_AFTER_CLOSE_S` after the close), and allowed by the 5 pm
+        policy by the same tests that let them be subscribed (their close time; the policy's withheld names). A
+        protected or excluded market is never asked for, on any path; none can be in the subscription to begin with."""
+        out = []
+        for t in sorted(self.ever.get(BOOK, ())):
+            close = self.close_of(t) if self.close_of is not None else None
+            if close is not None:
+                if close <= now_s - OPEN_AFTER_CLOSE_S or fivepm.market_excluded(close) or fivepm.protected_close(close):
+                    continue
+            elif t not in self.wanted:
+                continue
+            out.append(t)
+        return list(self.policy.names(out)) if self.policy is not None else out
+
+    def _broke(self, sid: int, expected: int, got: int, stamp: int, number: int) -> None:
+        """A break in the numbering of subscription `sid`: ask for fresh books of every market in doubt."""
+        self.breaks += 1
+        if self.ending:
+            return                                       # the connection is being replaced: its books come with the next one
+        now_ms = stamp // MS
+        if self.recovery is None:
+            self.recovery = {"since_ns": stamp, "since_ms": now_ms, "connection": self.gen, "number": number, "breaks": 0, "requests": 0,
+                             "awaited": set(), "asked": 0}
+        r = self.recovery
+        r["breaks"] += 1
+        r["since_ns"] = stamp                            # a snapshot must come after the LAST break to count
+        tickers = self.in_doubt(stamp // 1_000_000_000)
+        known = {t for t in tickers if t in self.snapshot_ms}   # a book that was never known is not restored by waiting for it
+        r["awaited"], r["asked"] = set(known), len(tickers)
+        sid_book = self.sids.get(BOOK)
+        if self.resnaps >= self.max_resnaps:
+            self._give_up(f"numbering broke on subscription {sid} after {self.resnaps} requests for fresh books on this connection")
+            return
+        if tickers and sid_book is not None:
+            cmd = sources.market_snapshot(sid_book, tickers, self.next_id, policy=self.policy)
+            if self.pump.send(self.source, self.gen, json.dumps(cmd)):
+                self.resnap_ids.add(cmd["id"])
+                self.next_id += 1
+                self.resnaps += 1
+                self.sent += 1
+                r["requests"] += 1
+        if not r["awaited"]:                             # no open book known on this connection: there is nothing to wait for
+            self._recovered(number, stamp, "no open book known on this connection was in doubt" if not tickers else None)
+
+    def _resnap_answer(self, kind, msg, cmd_id: int, number: int) -> None:
+        if kind == "error":
+            m = msg if isinstance(msg, dict) else {}
+            self._account(number, cmd_id)
+            if self.recovery is not None:
+                self._give_up(f"the request for fresh books was refused (code {m.get('code')}: {str(m.get('msg'))[:200]})")
+
+    def _recovered(self, number: int, stamp: int, result: str | None = None) -> None:
+        r = self.recovery
+        hub = self._hub()
+        if hub is not None and not hub.recovered(number, self.breaks):
+            self._give_up("the hub counted a break in the numbering that this subscriber did not see")
+            return
+        self._end_recovery(result or "fresh books on the same connection", ms=stamp // MS - r["since_ms"])
+
+    def _give_up(self, why: str) -> None:
+        if self.gen is not None and not self.ending:
+            self.ending = True                           # asked once: the connection runner's own limits apply from here
+            self.pump.reconnect(self.source, self.gen, f"{why}: reconnecting for fresh snapshots")
+        self._end_recovery(f"the connection was ended: {why}")
+
+    def _end_recovery(self, result: str, ms: int | None = None) -> None:
+        r, self.recovery = self.recovery, None
+        if r is None:
+            return
+        self.recoveries.append({"source": self.source, "connection": r["connection"], "ts": r["since_ms"], "breaks": r["breaks"],
+                                "requests": r["requests"], "markets_asked": r["asked"], "books_awaited_at_the_end": len(r["awaited"]),
+                                "result": result, "ms": ms})
+        del self.recoveries[:-200]
+
     def missing(self) -> list[str]:
         """Wanted markets the exchange has not confirmed on the present connection, on every channel."""
         return [t for t in self.wanted if any(t not in self.ever[c] for c in self.channels)]
@@ -268,20 +432,31 @@ class Subscriber:
 
     def service(self, now_ms: int) -> None:
         """Once a second. A command the exchange has not answered in time gets a new connection, subscribed afresh,
-        once; the connection runner's own limits on reconnection apply."""
+        once; so do books still awaited `resnap_within_ms` after a break. The connection runner's own limits on
+        reconnection apply."""
+        r = self.recovery
+        if r is not None and now_ms - r["since_ms"] > self.resnap_within_ms:
+            self._give_up(f"{len(r['awaited'])} of {r['asked']} books had no fresh snapshot {self.resnap_within_ms} ms after a break in the numbering")
         late = self.unanswered(now_ms)
         if late is not None and self.gen is not None and not self.asked_again:
             self.asked_again = True
             self.pump.reconnect(self.source, self.gen, f"no answer to subscription command {late[0]} within {self.reply_timeout_ms} ms")
 
+    def refused_wanted(self) -> list[str]:
+        """Wanted markets the exchange refused on the present connection (on any channel)."""
+        return [t for t in self.wanted if any(t in self.refused[c] for c in self.channels)]
+
     def check(self, now_ms: int) -> Health:
-        """Unhealthy while a command of the present connection stands refused or has gone unanswered too long. A
+        """Unhealthy while the present connection has a fault of its own (an error that answers no command, an ended
+        subscription), while a market it refused is still wanted, or while a command has gone unanswered too long. A
+        market refused and no longer wanted no longer counts (D13): what is carried is known market by market. A
         missing connection is not judged here: the stream's own silence rule speaks for it."""
         if self.gen is None:
             return Health(True)
-        if self.fault is not None:
-            f = self.fault
-            return Health(False, f"{self.source}: {f['what']}" + (f" (code {f['code']}: {f['msg']})" if f.get("code") is not None else ""))
+        refused = set(self.refused_wanted())
+        for f in reversed(self.mine):
+            if f.get("tickers") is None or set(f["tickers"]) & refused:
+                return Health(False, f"{self.source}: {f['what']}" + (f" (code {f['code']}: {f['msg']})" if f.get("code") is not None else ""))
         late = self.unanswered(now_ms)
         if late is not None:
             return Health(False, f"{self.source}: no answer to a subscription command for {late[2]} ms ({late[1]})")
@@ -291,6 +466,7 @@ class Subscriber:
         waits = sorted(self.first_snapshot_ms)
         return dict(source=self.source, connection=self.gen, wanted=list(self.wanted), confirmed={c: sorted(self.ever[c]) for c in self.channels},
                     not_confirmed=self.missing(), waiting_for_an_answer=len(self.flying), commands_sent=self.sent, faults=list(self.faults),
+                    numbering_breaks_on_this_connection=self.breaks, recoveries=list(self.recoveries[-20:]), isolated_refusals=list(self.isolations[-20:]),
                     book_snapshots=dict(markets_with_one=len(waits), carried_to_the_end_without_one=self.no_snapshot,
                                         without_one_now=sorted(t for t in self.ever.get(BOOK, ()) if t not in self.snapshot_ms),
                                         ms_from_asking_to_the_first=dict(median=waits[len(waits) // 2], worst=waits[-1]) if waits else None))

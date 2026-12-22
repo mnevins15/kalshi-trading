@@ -326,13 +326,22 @@ class Ladder:
     """The exchange's side of the hourly ladder, made up: three events (closing 21:00, 22:00 and 23:00 UTC), whose
     names carry no date; the listing answers EVERY event whatever was asked, the protected one included and priced
     (an exchange that shows it ahead of time); a snapshot of every strike a connection has just been told it carries.
-    With `unasked_at`, the exchange also sends, once, a change of a protected strike no one asked for."""
+    With `unasked_at`, the exchange also sends, once, a change of a protected strike no one asked for. A request for
+    fresh books (`get_snapshot`) is answered with a snapshot of each strike it names, unless `resnap` is off; a new
+    connection is made when the engine asks for one."""
 
-    def __init__(self, r, *, unasked_at=None):
-        self.r, self.play, self.a, self.unasked_at = r, r.play, r.a, unasked_at
+    def __init__(self, r, *, unasked_at=None, resnap=True):
+        self.r, self.play, self.a, self.unasked_at, self.resnap = r, r.play, r.a, unasked_at, resnap
         self.strikes = {f"{ev}-T{k}": {"event": ev, "strike": k, "close_s": c, "open_s": o} for ev, (c, o) in EVENTS.items() for k in GRID}
         self.gen, self.seq, self.snapped = 0, 0, set()
         self.listings = 0
+        self.seen, self.drops = 0, 0                     # commands already answered; reconnections the engine asked for
+        self.asked: list = []                            # the markets each request for fresh books named
+        self.resnapped = 0
+
+    def book(self, t):
+        bid = D("0.90") - D("0.04") * GRID.index(self.strikes[t]["strike"])
+        return {"market_ticker": t, "yes_dollars_fp": [[f"{bid:.4f}", "10.00"]], "no_dollars_fp": [[f"{D(1) - bid - D('0.04'):.4f}", "10.00"]]}
 
     def listing(self):
         return json.dumps({"markets": [{"ticker": t, "event_ticker": m["event"], "floor_strike": m["strike"], "open_time": iso(m["open_s"]),
@@ -348,17 +357,24 @@ class Ladder:
         if s == r.first_s or s % 60 == 10:
             play.put("kalshi_hourly_rest", base - 850 * MS, self.listing())
             self.listings += 1
-        if self.unasked_at is not None and s == self.unasked_at + 3:            # the runner asked for a new connection after the gap
+        drops = sum(1 for e in self.a.pump.log if e["source"] == "kalshi_hourly" and e["what"] == "dropped")
+        if drops > self.drops:                                                  # the engine asked for a new connection
+            self.drops = drops
             play.down("kalshi_hourly", base - 501 * MS, self.gen, "dropped by the engine")
             self.gen, self.seq, self.snapped = self.gen + 1, 0, set()
             play.up("kalshi_hourly", base - 500 * MS, self.gen)
         sub = self.a.subs["kalshi_hourly"]
+        fresh = []
+        for c in play.commands[self.seen:]:
+            if c["source"] == "kalshi_hourly" and c["cmd"].get("cmd") == "update_subscription" and c["connection"] == self.gen:
+                self.asked.append(list(c["cmd"]["params"]["market_tickers"]))
+                fresh += c["cmd"]["params"]["market_tickers"] if self.resnap else []
+        self.seen = len(play.commands)
         if sub.gen == self.gen:
-            for n, t in enumerate(sorted(sub.ever["orderbook_delta"] - self.snapped)):
-                bid = D("0.90") - D("0.04") * GRID.index(self.strikes[t]["strike"])
-                out.append((base - 550 * MS + n, {"market_ticker": t, "yes_dollars_fp": [[f"{bid:.4f}", "10.00"]],
-                                                  "no_dollars_fp": [[f"{D(1) - bid - D('0.04'):.4f}", "10.00"]]}, "orderbook_snapshot"))
+            for n, t in enumerate(sorted(sub.ever["orderbook_delta"] - self.snapped) + fresh):
+                out.append((base - 550 * MS + n, self.book(t), "orderbook_snapshot"))
                 self.snapped.add(t)
+            self.resnapped += len(fresh)
         if s == self.unasked_at:
             out.append((base - 400 * MS, {"market_ticker": "SYNLAD-X22-T50000", "side": "yes", "price_dollars": "0.5000", "delta_fp": "1.00"}, "orderbook_delta"))
         if self.unasked_at is not None and s == self.unasked_at + 1 and self.snapped:   # the next message on that connection shows the gap
@@ -434,15 +450,50 @@ def test_an_affected_evening_runs_every_permitted_market_and_nothing_of_the_prot
     store.close()
 
 
-def test_an_unasked_message_of_the_protected_event_is_discarded_and_the_gap_it_leaves_is_mended_with_a_new_connection(tmp_path):
-    at = OPEN + 9000 - 3000                                                       # 21:40, inside the gap
+def test_an_unasked_message_of_the_protected_event_is_discarded_and_the_gap_it_leaves_is_mended_with_fresh_permitted_books(tmp_path):
+    """D5 under the 5 pm policy: the discarded message leaves a break in the numbering; the engine asks for fresh books
+    on the same connection, naming only strikes it carries and the policy allows, and the books return with them."""
+    at = OPEN + 9000 - 2400                                                       # 21:50, inside the gap: the 23:00 strikes are carried
     out, r, core, world, store, status = rehearse(tmp_path, unasked_at=at)
     five = out["five_pm_exclusion"]["counts"]
     assert five["messages_discarded"] == 1 and out["pump"]["messages_screened_out"] == 1
-    assert out["hourly_ladder"]["numbering_breaks"] >= 1                          # the gap was seen, as every gap is
-    assert any(e["source"] == "kalshi_hourly" and e["what"] == "dropped" for e in r.a.pump.log)      # and a new connection asked for
-    # the new connection opened naming only permitted strikes, and every snapshot after it was of one
-    assert world.gen == 2 and all("SYNLAD-X22" not in t for t in r.play.named[("kalshi_hourly", 2)])
+    assert out["hourly_ladder"]["numbering_breaks"] == 1                          # the gap was seen, as every gap is
+    assert not any(e["source"] == "kalshi_hourly" and e["what"] == "dropped" for e in r.a.pump.log) and world.gen == 1   # no new connection
+    assert len(world.asked) == 1 and world.asked[0] and world.resnapped == len(world.asked[0])
+    carried = set(r.play.named[("kalshi_hourly", 1)]) | {t for c in r.play.commands if c["source"] == "kalshi_hourly" and c["cmd"]["cmd"] == "subscribe"
+                                                         for t in c["cmd"]["params"].get("market_tickers") or []}
+    assert set(world.asked[0]) <= carried and all("SYNLAD-X22" not in t for t in world.asked[0])
+    rec = out["subscriptions"]["kalshi_hourly"]["recoveries"]
+    assert [(x["connection"], x["result"]) for x in rec] == [(1, "fresh books on the same connection")]
+    first_after = {m["ticker"]: m for m in out["markets"]}[MARKETS[8]]
+    assert first_after["inputs"]["seconds_the_ladder_read_was_whole"] == 897 and first_after["orders_decided_by_the_rule"] == 1
+    nothing_protected_anywhere(r, core, store, status, out)
+    store.close()
+
+
+def test_when_fresh_books_do_not_come_the_engine_asks_for_a_new_connection_that_names_only_permitted_strikes(tmp_path):
+    """D5's bound: the request is not answered, so the engine ends the connection 10 s after the break; the new one
+    opens naming only permitted strikes, and every snapshot after it is of one."""
+    at = OPEN + 9000 - 2400
+    state = tmp_path / "state"
+    store = ladder.QuoteStore(str(state / "shadow" / "ladder.db"))
+    core = EveningCore(SCRIPT)
+    status = str(tmp_path / "status.json")
+    r = sr.Rehearsal(evening(), core=core, view=lambda market: standin.ScriptedView(market, core), series=standin.SERIES, label="TEST", phase="paper",
+                     state_dir=str(state), sim=sr.InlineSim(core.worker), fees=sr._rehearsal_fees(standin.SERIES), ticks=TickTable.linear_cent(),
+                     also_readers=("kalshi_hourly",), also_pollers=("kalshi_hourly_rest", "kalshi_hourly_candles"), ladder_series="SYNLAD",
+                     ladder_store=store, status_path=status)
+    world = Ladder(r, unasked_at=at, resnap=False)
+    out = r.run_all(world, until_s=OPEN + 9000 + 200)
+    r.a.write_status(OPEN + 9000 + 200 + 10_000)
+    store.flush()
+    dropped = [e for e in r.a.pump.log if e["source"] == "kalshi_hourly" and e["what"] == "dropped"]
+    assert len(dropped) == 1 and "had no fresh snapshot 10000 ms after a break in the numbering" in dropped[0]["detail"]
+    assert 10_000 < dropped[0]["ts"] - (at + 1) * 1000 < 12_000                    # bounded: ten seconds after the break, not before
+    assert world.gen == 2 and world.resnapped == 0 and len(world.asked) == 1 and all("SYNLAD-X22" not in t for t in world.asked[0])
+    assert all("SYNLAD-X22" not in t for t in r.play.named[("kalshi_hourly", 2)])
+    rec = out["subscriptions"]["kalshi_hourly"]["recoveries"]
+    assert len(rec) == 1 and rec[0]["result"].startswith("the connection was ended: ")
     first_after = {m["ticker"]: m for m in out["markets"]}[MARKETS[8]]
     assert first_after["inputs"]["seconds_the_ladder_read_was_whole"] == 897 and first_after["orders_decided_by_the_rule"] == 1
     nothing_protected_anywhere(r, core, store, status, out)

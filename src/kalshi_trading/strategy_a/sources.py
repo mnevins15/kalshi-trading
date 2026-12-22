@@ -12,6 +12,7 @@ texts, shipped in the handoff as reference. This engine has sent none of them to
 """
 from __future__ import annotations
 
+import json
 import re
 
 from .. import fivepm
@@ -85,6 +86,81 @@ BLOCKED_HOSTS = {"www.deribit.com": SOURCES["deribit"]["rights"]}
 
 KALSHI_MARKET_CHANNELS = ("orderbook_delta", "trade")     # what the rule reads of a 15-minute market
 KALSHI_INDEX_COMMAND = {"channels": ["cfbenchmarks_value"], "index_ids": ["BRTI"]}
+
+
+# ---- keeping a connection alive, and knowing when it has gone quiet (D6, D7, D8 of docs/OPS_HANDOFF_COMPARISON.md) ----
+# The research collector's own settings (operational handoff section 3.1 and 3.2; `live/feeds.py`: `VENUES`,
+# `KalshiSettings.stale_after_s`, `SETTLED_AFTER_S`, `pause_before_reconnect`, and `websockets.connect(ping_interval=20,
+# ping_timeout=20)`), which have met the hosts. Engineering settings of the connection, not part of the rule.
+PROTOCOL_PING_EVERY_MS = 20_000      # a WebSocket ping frame this often ...
+PROTOCOL_PONG_WITHIN_MS = 20_000     # ... and the connection is closed if its pong has not come back within this
+APP_PING_EVERY_MS = 30_000           # a venue's own keep-alive text, where it has one
+SETTLED_AFTER_MS = 60_000            # a connection that lived longer than this is replaced at once when it ends
+KEEPALIVE = {
+    # stale_after_ms: no MARKET DATA (`is_data`) for this long closes the connection. Pings, pongs, a venue's heartbeat
+    # and the answers to commands keep a connection open; they never show that its data is current.
+    "kalshi": {"stale_after_ms": 20_000, "ping": None, "reconnect_marker": None},
+    # The hourly ladder carries only the books of the strikes held, and a book that does not change sends nothing:
+    # silence there is not staleness (Kalshi: "treat the connection as idle only when neither messages nor Pings
+    # arrive"). It has the transport's own limits only (the protocol pong above; 30 s without a byte, `wsclient`); how
+    # fresh its books were at each minute's end is measured from its last message (`ladder.Coverage`).
+    "kalshi_hourly": {"stale_after_ms": None, "ping": None, "reconnect_marker": None},
+    "coinbase": {"stale_after_ms": 15_000, "ping": None, "reconnect_marker": None},          # "the library's only" ping
+    "kraken": {"stale_after_ms": 20_000, "ping": {"method": "ping"}, "reconnect_marker": None},
+    "bitstamp": {"stale_after_ms": 30_000, "ping": {"event": "bts:heartbeat"}, "reconnect_marker": "bts:request_reconnect"},
+}
+
+# What counts as MARKET DATA on each stream, as the frozen per-second pass reads it (`replay/table.py`: `_coinbase`,
+# `_kraken`, `_bitstamp`; Kalshi's book, trade and index messages). Every other message (an answer to a command, a pong,
+# a heartbeat, a status notice, an error, a venue's history sent on subscribing) proves only that the connection is
+# open. Patterns are searched in the whole text: none of these values appears nested inside another message.
+_KALSHI_DATA = re.compile(r'"type"\s*:\s*"(?:orderbook_snapshot|orderbook_delta|trade|cfbenchmarks_value)"')
+_COINBASE_DATA = re.compile(r'"type"\s*:\s*"(?:l2update|match|snapshot)"')       # `last_match` is history from before the connection
+_BITSTAMP_DATA = re.compile(r'"event"\s*:\s*"(?:data|trade)"')
+_KRAKEN_TYPE = re.compile(r'"type"\s*:\s*"(snapshot|update)"')
+_KRAKEN_BOOK = re.compile(r'"channel"\s*:\s*"book"')
+_KRAKEN_TRADE = re.compile(r'"channel"\s*:\s*"trade"')
+
+
+def is_data(source: str, text: str) -> bool:
+    """True when `text` is market data of `source`; False for a keep-alive, an answer or a notice. A source without a
+    rule here (a REST answer) is data whole."""
+    if source in ("kalshi", "kalshi_hourly"):
+        return _KALSHI_DATA.search(text) is not None
+    if source == "coinbase":
+        return _COINBASE_DATA.search(text) is not None
+    if source == "bitstamp":
+        return _BITSTAMP_DATA.search(text) is not None
+    if source == "kraken":
+        if '"method"' in text:                           # pong and subscription answers carry a method; data never does
+            return False
+        t = _KRAKEN_TYPE.search(text)
+        if t is None:
+            return False
+        return _KRAKEN_BOOK.search(text) is not None or (t.group(1) == "update" and _KRAKEN_TRADE.search(text) is not None)
+    return True
+
+
+def keepalive(source: str) -> dict:
+    """The keep-alive settings of a WebSocket source; none for another. A venue's ping is the research collector's
+    own text, byte for byte (compact JSON: handoff `live/feeds.py`, `_j`)."""
+    k = KEEPALIVE.get(source, {"stale_after_ms": None, "ping": None, "reconnect_marker": None})
+    return dict(k, ping=None if k["ping"] is None else json.dumps(k["ping"], separators=(",", ":")))
+
+
+def market_snapshot(sid: int, tickers, cmd_id: int, *, policy=None) -> dict:
+    """Fresh whole books, on the connection that is up, for markets already in the book subscription `sid`: what
+    Kalshi's documentation offers after a break in the numbering ("ask for `get_snapshot`") and what the research
+    collector sent after one (handoff `live/feeds.py`, `KalshiFeed._snapshot_loop`; its audit connection sent the same
+    command every ten seconds, so the command has met the host). The 5 pm policy is checked here as everywhere: never a
+    protected event's strike (`fivepm.py`)."""
+    tickers = [str(t) for t in tickers]
+    if not tickers:
+        raise ValueError("get_snapshot: no market named")
+    fivepm.refuse_tickers(tickers)
+    if policy is not None:
+        fivepm.refuse_tickers(tickers, policy=policy)
+    return {"id": int(cmd_id), "cmd": "update_subscription", "params": {"sids": [int(sid)], "action": "get_snapshot", "market_tickers": tickers}}
 
 
 def market_subscribe(channel: str, tickers, cmd_id: int, *, policy=None) -> dict:
