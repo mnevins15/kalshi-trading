@@ -197,6 +197,46 @@ the window used, whether the value came from the option model; per day, trades r
 aside, stream trades confirmed by the history, trades the stream missed, late trades and the seconds they
 affected, the distribution of `receipt − stamp`, history queries and their failures.
 
+## 5a. Research's day reader (S2): the rule, closed in specification only
+
+Research supplied the rule, sanitized, on 22 December 2026. It is written as an executable specification,
+`src/kalshi_trading/option_days.py`, and checked on a made-up history in `tests/test_option_days.py`.
+
+**Not an adapter.** Nothing calls it except those tests. It names no host and opens nothing. No Deribit request was
+made, and no adapter is enabled.
+
+| Part | Research's rule |
+|---|---|
+| Units and windows | integer UTC milliseconds; inclusive windows [a, b]; a day is [start, start + 86,399,999] |
+| Overflow | a page with `has_more` true is discarded; its window is split at m = (a + b) // 2 into [a, m], then [m + 1, b]; only final pages are kept |
+| A millisecond that overflows | the day is aborted and nothing of it is written |
+| Stepping | the next window begins at b + 1, so windows meet exactly and cover the day |
+| Rows | a row stamped outside its window is rejected; within a window the last copy of each `trade_id` wins |
+| Order | by timestamp, `trade_seq`, `trade_id`; distinct trades of one millisecond are all kept |
+| Empty answers | accepted, so an empty response alone establishes no coverage (section 2 still applies) |
+| Width | 20 minutes first; then adapted toward 500 trades, the factor held between 0.25 and 4 and the width between 1 minute and 6 hours |
+| Requests | 1,000 trades a page, ascending; currency BTC, kind option (P7 of `OPS_HANDOFF_COMPARISON.md`) |
+| Retries | network errors, HTTP 429 and 5xx: seven attempts in all; waits doubling from 0.5 s, capped at 30 s, then a 30 % jitter; at least 0.25 s between request starts. Any other answer stops the day |
+
+Where the supplied text leaves a choice, the specification states its reading:
+
+* "30 % jitter" is read as a factor drawn uniformly from 0.7 to 1.3. That is the collector's own form for its
+  reconnection jitter. With seven attempts the cap never binds: the longest wait is 16 s × 1.3.
+* For an empty window, the width factor is 4, its upper bound. The new width is rounded down to a millisecond.
+* "Within a window" covers the final pages of that window's splits. A `trade_id` that turns up in two windows is
+  kept in both and counted.
+* A row without a usable timestamp or `trade_id` is rejected and counted. A 200 page that cannot be read stops the
+  day.
+
+None of these choices changes which trades a day holds when the venue answers consistently. The windows only cut the
+day into requests.
+
+**Added by this engine:** a day inside the protected window is refused before anything is asked.
+
+**What this closes and what it does not.** It closes how research cut a day into requests (the masked `day()` of P7),
+so a future adapter can be compared with research's record request by request. It does not establish that the
+venue's history is complete, that a US address is served, or that use is permitted.
+
 ## 6. Acceptance of a route, before the model may be armed on it
 
 Run after release, read-only, on the route's real data, and reported with every count:
@@ -246,7 +286,7 @@ second is a different rule that research never replayed after its correction (`R
 | # | Point | Who can close it |
 |---|---|---|
 | O1 | **Closed.** Research's reader (`e018/deribit.py`, `parse_instrument`) matches `^BTC-(\d{1,2})([A-Z]{3})(\d{2})-(\d+)-([CP])$` and takes **08:00 UTC** of the named day (`EXPIRY_HOUR_UTC = 8`). This engine reads names with the same pattern and hour (`sources.deribit_trade_row`; tested) | operational handoff, digest verified 21 December 2026 |
-| O2 | **Answered, as far as the reader's code shows.** Every trade the method returned was kept: windows read inclusively, halved while `has_more`, de-duplicated by `trade_id`, ordered by stamp, `trade_seq`, id; every field of section 1 kept, block, Block RFQ and combo trades included (the frozen screen leaves out the first two; combo legs count as screen trades, as in research). The block-trade endpoints were not read: the method's own rows carry the block ids. What the code cannot show: whether the venue's history holds every trade it executed, and how recent its newest trade is. An empty page was accepted silently, hence the rule of section 2 | the same; completeness of the venue's history only by the acceptance run of section 6 |
+| O2 | **Closed (S2, 22 December 2026) for how research read a day; section 5a.** Every trade the method returned was kept: windows read inclusively, halved while `has_more`, de-duplicated by `trade_id`, ordered by stamp, `trade_seq`, id; every field of section 1 kept, block, Block RFQ and combo trades included (the frozen screen leaves out the first two; combo legs count as screen trades, as in research). The block-trade endpoints were not read: the method's own rows carry the block ids. Still open: whether the venue's history holds every trade it executed, and how recent its newest trade is. An empty page was accepted silently, hence the rule of section 2 | research's sanitized rule; completeness of the venue's history only by the acceptance run of section 6 |
 | O3 | C1 to C4 for any route | the owner, with the vendor's written answer |
 | O4 | The measured delay of the chosen route, and the count of late trades | acceptance run, after release |
 | O5 | Cost | the owner; no quote was requested |

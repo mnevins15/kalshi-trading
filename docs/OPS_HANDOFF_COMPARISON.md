@@ -210,7 +210,9 @@ until each is measured.
     by time, sequence and id, and every trade returned was kept. An empty page was accepted silently.
   * Not read: the block-trade endpoints.
   * **M:** how a day is cut into windows sits in a masked block (`day()`), so whether consecutive windows meet
-    exactly is not shown.
+    exactly is not shown. *Answered on 22 December 2026 (S2, sanitized):* the next window begins at b + 1, so they
+    meet exactly. The whole rule is in `OPTIONS_ADAPTER_SPEC.md` §5a, checked on a made-up history only. The masked
+    block stays masked.
   * **U:** whether the venue's history is complete, and how recent it is.
   * Exclusions are the frozen code's own, applied after reading.
 * **Receipt time.**
