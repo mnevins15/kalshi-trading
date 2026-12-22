@@ -96,9 +96,62 @@ excluded hour could have passed for continuity.
   affected day the excluded hour is such a break. Excluded markets are never counted as healthy or as matched.
 * **Recovery condition:** eight consecutive clean markets after the break, closing 22:15, 22:30, … 00:00 UTC.
   * The latest of them must also have closed within the last hour, as before.
-  * The gate can therefore open from 00:00 UTC at the earliest, once the 00:00 market is reported.
+  * No market the policy excludes may lie between the last of the eight and the pilot's own market (since 22
+    December 2026; see the next section).
+  * The gate can therefore open once the 00:00 market is reported and its ladder compared. The first pilot market
+    after the gap is the one opening at 00:15 UTC.
 * **Ladder comparisons:** zero accepted discrepancies, as before.
 * **Not weakened:** the 300 ms and eight-market settings, the safety limits and every other gate are unchanged.
+
+### A gap closed on 22 December 2026 (a tightening)
+
+Until then the gate read only the last eight **reported** markets. Inside the excluded hour those are the eight
+before it: consecutive, clean, and the latest closed within the hour until 22:00. A pilot on the first market after
+the gap (closing 22:15, opening 22:00) could therefore have been previewed and armed between about 21:02 and 22:00,
+on the strength of the eight markets before the gap and without the eight after it. That was not the rule written
+above.
+
+The preview and the run now refuse a pilot market when a quarter-hour the policy excludes lies between the last of
+the eight and it (`pilot_live.excluded_since_the_eight`). The refusal gives a count only. Nothing else changes: the
+eight markets, their consecutiveness, the hour, the zero ladder differences and every other gate are as they were.
+
+### A synthetic timeline of an affected evening (UTC)
+
+The delays are made up (tested in `tests/test_fivepm.py`): each market's result is seen 60 s after its close, and
+its published candles are answered 130 s after it. On real feeds both are unknown.
+
+| Time (UTC) | What happens | The gate |
+|---|---|---|
+| 19:15 to 21:00 | Eight clean paper markets. | Met from 21:02:10, once the 21:00 market's ladder is compared. |
+| 21:15, 21:30, 21:45, 22:00 | The four excluded markets: never subscribed, never reported. | Each is refused as a pilot market. The shadow gate alone stays met until 22:00, but no pilot market may follow those eight across the gap. |
+| 22:15 to 23:45 | Seven paper markets rebuild the run. | Not met: the gap is among the last eight. |
+| 00:00 | The eighth market closes. | Not met until it is reported (here at 00:01:00, its result seen) and its ladder compared (here at 00:02:10). |
+| 00:02:10 | Eight consecutive clean markets, 22:15 to 00:00. | Met. |
+| 00:02:10 to 00:15:00 | Stop the shadow run (one process reads the feeds), preview, approve within five minutes, `kt pilot run`. It arms while the market is not yet open. | The market opening at 00:15 (closing 00:30) is the first that can be the pilot's. |
+| 00:15 to 01:00 | If that is missed, with the shadow run stopped and nothing more reported. | Met until 01:00:00, while the last of the eight is within the hour: the markets opening at 00:30, 00:45 and 01:00 remain. |
+
+**What this means on each affected evening:**
+
+* At least 13 consecutive markets can never be the pilot's: those closing 21:15 to 00:15.
+  * Four are excluded.
+  * Eight rebuild the run.
+  * The one closing 00:15 opens as the eighth closes, before the gate can be met.
+* The gate can be met in time. Everything it waits for comes before the next market's open:
+  * the eighth market's result, its frozen simulation and its report;
+  * its candle comparison (120 s after its close at the earliest);
+  * stopping the shadow run, the preview and the arm.
+* A delay past 00:15 moves the pilot to a later market, never to an earlier one. No gate is loosened to make room.
+
+**Unknown until real feeds:**
+
+* when a result appears in the listing (a market without a result within 15 minutes is not clean);
+* when the exchange publishes the candles;
+* whether the next market is listed before it opens (the pilot arms only on a market that is listed and not yet
+  open);
+* how long the pilot's process takes to start before the open.
+
+Research's Rule B, which the owner describes as a separate historical input-quality check, plays no part in this
+gate. It is never used to loosen live parity, and the live gate keeps zero accepted ladder differences.
 
 ## What a run starting in the gap does
 

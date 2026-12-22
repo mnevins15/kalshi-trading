@@ -204,7 +204,9 @@ it is decided on.
 * **What is recorded:** counts only (`five_pm_exclusion` in `shadow status` and `shadow report`), never an event,
   a strike or a value.
 * **The pilot gate:** the excluded hour breaks the eight-consecutive-market run. Eight consecutive clean markets
-  after it (22:15 to 00:00 UTC) meet the gate again.
+  after it (22:15 to 00:00 UTC) meet the gate again. A pilot market with an excluded quarter-hour between it and the
+  last of the eight is refused, so the first pilot market after the gap opens at 00:15 UTC at the earliest (the
+  timeline is in `docs/FIVE_PM_EXCLUSION.md`).
 
 Shadow is one long read-only run over the KXBTC15M series, market after market, in one of two
 phases. Each phase has its own authorization, and neither can send an order.
@@ -531,7 +533,7 @@ the registered evaluation, and they are yours to change (`modes/pilot_live.py`):
 
 | Gate | What it reads | Default |
 |---|---|---|
-| inputs ready, healthy shadow | the paper-phase shadow run's own market reports | its last 8 markets (two hours), eight consecutive quarter-hours by close time (a market not reported, one the 5 pm policy excludes included, breaks the run), the latest closed within the last hour, each with a result, seen from its open, every second on a healthy feed, eligible seconds, a frozen ledger, no fault, and the hourly ladder read whole in every second that was judged |
+| inputs ready, healthy shadow | the paper-phase shadow run's own market reports | its last 8 markets (two hours), eight consecutive quarter-hours by close time (a market not reported, one the 5 pm policy excludes included, breaks the run), no excluded quarter-hour between the last of them and the pilot's own market, the latest closed within the last hour, each with a result, seen from its open, every second on a healthy feed, eligible seconds, a frozen ledger, no fault, and the hourly ladder read whole in every second that was judged |
 | hourly ladder compared | `shadow/ladder.db`: the same 8 markets' ladder reads against the candles the exchange published afterwards | the comparison exists for each of them, no strike handed to the rule lacks a published candle or a published quote, and no quote differs from the published candle (`LADDER_DIFFERENCES_ACCEPTED` = 0, provisional; the counts are in the preview, and the tolerance is yours to set) |
 | safety tests | the record `kt safety-check` leaves | passing, for the engine source and test files exactly as they are on disk |
 | account reconciled | every ledger of the state folder, then the exchange | none unresolved or halted; the balance readable; the market flat with no resting order |

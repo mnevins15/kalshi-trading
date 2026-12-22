@@ -4,6 +4,10 @@
 it yet.** You send it, from the email address of your own Kalshi account, if and when you choose. Edit it
 freely; it deliberately says nothing about the strategy, the research or the test window.
 
+**22 December 2026: the owner will handle the request.** The questions of rights and fees stay open until there is
+evidence. Nothing in this engine treats them as answered: the BTC modes stay blocked on the release, and the pilot
+on a fee rule that is verified for its series.
+
 ## Why ask at all
 
 The engine's BTC modes need the CF Benchmarks Bitcoin Real-Time Index (BRTI) once a second: it sets each

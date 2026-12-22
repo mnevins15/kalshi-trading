@@ -531,6 +531,151 @@ def test_the_excluded_hour_breaks_the_eight_consecutive_market_gate_and_eight_co
     assert pilot_live.shadow_evidence(state, after[-1]["close_ts"] // 1000 + 60)["healthy"]
 
 
+def test_a_synthetic_timeline_of_the_first_eligible_pilot_after_an_excluded_hour(tmp_path):
+    """An affected evening (5 January 2027) on the gate's own functions, with made-up delays: each paper market's
+    result is seen 60 s after its close, when it is reported, and its published candles are answered 130 s after it,
+    when its ladder comparison exists. The four excluded markets; the eight paper markets that rebuild the run; the
+    wait for the eighth's result and comparison; the pilot's market, armed while not yet open, within five minutes of
+    its preview. Nothing here is a measurement: on real feeds every delay is unknown."""
+    from test_pilot_live import clean, shadow_record
+    state, Q, SEEN_S, COMPARED_S = str(tmp_path), 900, 60, 130
+    before = [clean(i, DAY + 19 * 3600 + Q * (i + 1)) for i in range(8)]          # 19:15 ... 21:00 UTC
+    after = [clean(10 + i, DAY + 22 * 3600 + Q * (i + 1)) for i in range(8)]      # 22:15 ... 00:00 UTC
+    gap = [DAY + 21 * 3600 + Q * (i + 1) for i in range(4)]                       # 21:15, 21:30, 21:45, 22:00: excluded, never reported
+    at = lambda h, m=0, sec=0: DAY + h * 3600 + m * 60 + sec                      # noqa: E731 - a time of the evening, UTC
+
+    def on_record(now, rows=before + after):
+        """The gate as it reads at `now`: what had been reported by then, and the comparisons answered by then."""
+        done = [m for m in rows if m["close_ts"] // 1000 + SEEN_S <= now]
+        shadow_record(state, done, not_fetched=tuple(m["ticker"] for m in done if m["close_ts"] // 1000 + COMPARED_S > now))
+        return pilot_live.shadow_evidence(state, now)
+
+    def pilot_market(close_s):
+        """The pilot's own market (closing `close_s`): may it follow the eight the gate read?"""
+        return pilot_live.excluded_since_the_eight(ev, close_s * 1000)
+
+    # Before the gap: the run is whole at 21:00 once its comparison is in (21:02:10), and the shadow gate alone stays met
+    # until 22:00 (the last closed within the hour) -- but no pilot market may follow those eight across the excluded hour.
+    ev = on_record(at(21, 1))
+    assert not ev["healthy"] and ev["blockers"] == [f"{before[-1]['ticker']}: its hourly ladder has not been compared with the exchange's published candles"]
+    for now in (at(21, 2, 10), at(21, 59, 59)):
+        ev = on_record(now)
+        assert ev["healthy"] and ev["last_close_ts"] == at(21) * 1000
+        assert all(fivepm.market_excluded(c) for c in gap)                         # the four are refused as pilot markets whatever the gate says
+        assert pilot_market(at(22, 15)) == [
+            "the 5 pm policy excludes 4 quarter-hour market(s) between the last of the 8 markets the gate read and this one: the excluded "
+            "hour breaks the run, and 8 consecutive clean markets after it are asked for"]
+        assert pilot_market(at(21)) == []                                         # a market before the gap is not concerned
+    assert not on_record(at(22, 0, 1))["healthy"]                                 # an hour after 21:00 the gate has closed anyway
+    # Rebuilding: after each of the first seven markets after the gap the run is broken (the gap is among the last eight).
+    for k, m in enumerate(after[:7], start=1):
+        ev = on_record(m["close_ts"] // 1000 + COMPARED_S)
+        assert not ev["healthy"] and any("not consecutive quarter-hours" in b for b in ev["blockers"]), k
+    # The eighth (closing 00:00): its result first, then its comparison. The gate opens at 00:02:10.
+    eighth = after[-1]["close_ts"] // 1000
+    assert eighth == at(24)
+    assert not on_record(eighth + SEEN_S - 1)["healthy"]                          # no result seen yet: the eighth is not reported
+    ev = on_record(eighth + SEEN_S)
+    assert ev["blockers"] == [f"{after[-1]['ticker']}: its hourly ladder has not been compared with the exchange's published candles"]
+    ev = on_record(eighth + COMPARED_S)
+    assert ev["healthy"] and ev["blockers"] == [] and ev["last_market"] == after[-1]["ticker"] and ev["markets_read"] == 8
+    # The pilot's market. The one opening at 00:00 (closing 00:15) opened before the gate did; the first that can be
+    # armed while not yet open opens at 00:15 (closing 00:30): preview and arm between 00:02:10 and 00:15:00.
+    assert at(24) < eighth + COMPARED_S and pilot_market(at(24, 30)) == []
+
+    class Market:
+        def __init__(self, close_s, status):
+            self.close_ts, self.status = close_s * 1000, status
+
+    class Api:
+        env = "mock"
+
+        def __init__(self, close_s, status):
+            self.m = Market(close_s, status)
+
+        def get_market(self, ticker):
+            return self.m
+
+        def get_position(self, ticker):
+            from kalshi_trading.money import ZERO
+            return ZERO
+
+        def resting_orders(self, ticker):
+            return []
+    led = L.Ledger(str(tmp_path / "pilot.db"), clock=lambda: (eighth + COMPARED_S + 60) * 1000)
+    with pytest.raises(pilot.PilotBlocked, match="listed and not yet open"):
+        pilot._check_market(Api(at(24, 15), "active"), led, "KXBTC15M-ANYNAME", not_yet_open=True)
+    assert pilot._check_market(Api(at(24, 30), pilot.NOT_YET_OPEN), led, "KXBTC15M-ANYNAME", not_yet_open=True).close_ts == at(24, 30) * 1000
+    led.close()
+    assert pilot.ARM_WITHIN_MS == 300_000                                         # an authorization lives five minutes after its preview
+    # Missed: the shadow run stopped for the pilot (one process reads the feeds) reports nothing more; the last of the
+    # eight then keeps the gate met for an hour, to 01:00:00, so the markets opening 00:30, 00:45 and 01:00 remain.
+    ev = on_record(at(25))
+    assert ev["healthy"] and all(pilot_market(at(24, 15 * k)) == [] for k in (3, 4, 5))
+    ev = on_record(at(25, 0, 1))
+    assert ev["blockers"] == ["the last market the paper-phase run reported closed 3601 s ago (more than 3600)"]
+    # Not loosened anywhere: eight markets, consecutive, the latest within the hour, zero ladder differences.
+    assert (pilot_live.HEALTHY_MARKETS, pilot_live.HEALTHY_WITHIN_S, pilot_live.LADDER_DIFFERENCES_ACCEPTED, pilot_live.QUARTER_MS) == (8, 3600, 0, 900_000)
+
+
+def test_the_excluded_hour_between_the_eight_and_the_pilots_market_refuses_the_preview_and_the_run(tmp_path, monkeypatch):
+    """The same rule through the commands, on the mock exchange and the two keys' clients. At 21:50 UTC the eight
+    markets before the gap still meet the shadow gate (the last closed within the hour); the preview of the first
+    market after the gap (closing 22:15) is refused once its close is read, and nothing is authorized. A preview made
+    without the check is refused by the run itself, before anything connects. At 00:05 UTC, with eight markets after
+    the gap, the market closing 00:30 is previewed."""
+    import time
+
+    from test_pilot_live import PilotWorld, clean, shadow_record, whole_history
+
+    from kalshi_trading.modes import prodcheck
+    monkeypatch.delenv("KT_OFFLINE")                                              # sockets stay forbidden by conftest; the transports are fakes
+    monkeypatch.setattr(shadow, "parity_blocker", lambda artifacts_dir, pin: None)
+    monkeypatch.setattr(prodcheck, "stage_b_passed", lambda led: True)
+    whole_history(monkeypatch)
+    w = PilotWorld(tmp_path / "w")
+    before = [clean(i, DAY + 19 * 3600 + 900 * (i + 1)) for i in range(8)]       # 19:15 ... 21:00 UTC
+    after = [clean(10 + i, DAY + 22 * 3600 + 900 * (i + 1)) for i in range(8)]   # 22:15 ... 00:00 UTC
+
+    def at(now_s):
+        shift = now_s * NS - time.time_ns()
+        w.clock = pump.SteadyClock(wall_ns=lambda: time.time_ns() + shift)
+    # 21:50: the first market after the gap. The time in its name, 17:15, is 22:15 UTC read as New York time or 17:15
+    # UTC read as UTC: neither is excluded, so the name check lets it through and the market's close decides.
+    first_after = "KXBTC15M-27JAN051715-15"
+    w.ex.add_market(first_after, series="KXBTC15M", ticks=TickTable.linear_cent(), close_ts=(DAY + 22 * 3600 + 900) * 1000, status=pilot.NOT_YET_OPEN)
+    shadow_record(w.state, before)
+    at(DAY + 21 * 3600 + 3000)
+    assert pilot_live.shadow_evidence(w.state, w.clock() // 1000)["healthy"]      # the shadow gate alone is met
+    with pytest.raises(pilot.PilotBlocked, match="the 5 pm policy excludes 4 quarter-hour market"):
+        pilot_live.preview(ticker=first_after, clock=w.clock, **w.common())
+    assert not os.path.exists(os.path.join(w.state, "pilot.db")) and w.ex.create_calls == 0
+    # A preview made without this check (as a build before it would have made one): the run refuses it on its own,
+    # from the record and the market's close as previewed, before anything connects; the authorization is not used.
+    real = pilot_live.excluded_since_the_eight
+    monkeypatch.setattr(pilot_live, "excluded_since_the_eight", lambda shadow_ev, close_ms: [])
+    p = pilot_live.preview(ticker=first_after, clock=w.clock, **w.common())
+    monkeypatch.setattr(pilot_live, "excluded_since_the_eight", real)
+    at(DAY + 21 * 3600 + 3060)
+    assert pilot_live.shadow_evidence(w.state, w.clock() // 1000)["healthy"]
+    connected = w.connected
+    with pytest.raises(pilot.PilotBlocked, match="the 5 pm policy excludes 4 quarter-hour market"):
+        w.start(p, until=lambda a: True)
+    assert w.connected == connected and w.ex.create_calls == 0
+    led = w.ledger()
+    assert led.get_meta("pilot_armed") is None and not led.intents()
+    led.close()
+    # 00:05: eight markets after the gap; the market closing 00:30 (opening 00:15) is previewed.
+    later = "KXBTC15M-27JAN051930-30"                                             # 19:30 New York, 00:30 UTC on the 6th
+    w2 = PilotWorld(tmp_path / "w2")
+    w2.ex.add_market(later, series="KXBTC15M", ticks=TickTable.linear_cent(), close_ts=(DAY + 24 * 3600 + 1800) * 1000, status=pilot.NOT_YET_OPEN)
+    shadow_record(w2.state, before + after)
+    shift = (DAY + 24 * 3600 + 300) * NS - time.time_ns()
+    w2.clock = pump.SteadyClock(wall_ns=lambda: time.time_ns() + shift)
+    p = pilot_live.preview(ticker=later, clock=w2.clock, **w2.common())
+    assert p["ticker"] == later and p["end_ts"] == (DAY + 24 * 3600 + 1800) * 1000
+
+
 def test_the_shadow_preview_shows_the_policy_and_an_authorization_without_it_neither_arms_nor_resumes(tmp_path):
     from test_shadow_auth import World
     w = World(tmp_path / "w")

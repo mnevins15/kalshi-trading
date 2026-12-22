@@ -66,7 +66,9 @@ from . import backfill, pilot, pilot_keys, pilot_run, prodcheck, series, shadow,
 
 HEALTHY_MARKETS = 8                         # the paper-phase shadow run's last eight reported markets (two hours) must all be clean, and
 #                                             they must be eight CONSECUTIVE quarter-hours: a market not reported, one the 5 pm policy
-#                                             excludes included, breaks the run, and eight clean ones after it are asked for again
+#                                             excludes included, breaks the run, and eight clean ones after it are asked for again. Nor
+#                                             may a market the policy excludes lie between the last of them and the pilot's own market
+#                                             (`excluded_since_the_eight`): the excluded hour is a break wherever it falls
 QUARTER_MS = 900_000
 HEALTHY_WITHIN_S = 3600                     # and the latest of them must have closed within the last hour
 LADDER_DIFFERENCES_ACCEPTED = 0             # strikes handed to the rule whose minute-end quote may differ from the published candle. The live
@@ -244,7 +246,25 @@ def shadow_evidence(state_dir: str, now_s: int) -> dict:
         detail = f"current through the last {HEALTHY_MARKETS} markets of the paper-phase shadow run {rep['run_id']}"
         feed = {name: (True, detail) for name in shadow.INPUTS}
     return dict(healthy=not why, blockers=why, feed_status=feed, run_id=rep["run_id"], markets_read=len(last), last_market=last[-1]["ticker"],
-                hourly_ladder_against_published_candles=ladder_rep)
+                last_close_ts=last[-1]["close_ts"], hourly_ladder_against_published_candles=ladder_rep)
+
+
+def excluded_since_the_eight(shadow_ev: dict, pilot_close_ms: int | None) -> list[str]:
+    """Why the pilot's own market may not follow the eight markets the gate read: a quarter-hour the 5 pm policy
+    excludes lies between the last of them and it. The gate reads the last eight REPORTED markets, and before the
+    first market after an excluded hour is reported those are the eight before it, consecutive; without this a pilot
+    armed in the excluded hour, on the first market after it, would rest on them. The excluded hour breaks the run
+    wherever it falls, and eight consecutive clean markets after it are asked for. A count only: no market of the
+    excluded hour, and nothing of the protected event, is named. Nothing to say when the shadow gate has no record
+    (its own blockers say so) or the market's close is not known (the market check refuses it)."""
+    last = shadow_ev.get("last_close_ts")
+    if last is None or pilot_close_ms is None:
+        return []
+    n = len(fivepm.excluded_closes(int(last) // 1000 + 1, int(pilot_close_ms) // 1000 - 1))
+    if not n:
+        return []
+    return [f"the 5 pm policy excludes {n} quarter-hour market(s) between the last of the {HEALTHY_MARKETS} markets the gate read and this "
+            f"one: the excluded hour breaks the run, and {HEALTHY_MARKETS} consecutive clean markets after it are asked for"]
 
 
 def evidence(state_dir: str, now_s: int) -> dict:
@@ -376,6 +396,7 @@ def preview(*, state_dir: str, artifacts_dir: str, connect_api, fees, ticker: st
         m = api.get_market(ticker)
         if m.close_ts is not None and fivepm.market_excluded(m.close_ts // 1000):
             raise pilot.PilotBlocked(pilot.FIVE_PM_REFUSAL)
+        _refuse(excluded_since_the_eight(ev["shadow"], m.close_ts))
         try:
             rule = fees.rule_for_market(m, env=api.env)
         except FeeScheduleMissing as e:
@@ -452,6 +473,7 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
         stored = json.loads(row["preview"])
         if stored.get("rehearsal") or approval.strip() != pilot.phrase(run_id, row["preview_hash"]):
             raise pilot.PilotBlocked("approval does not match this exact preview")
+        _refuse(excluded_since_the_eight(ev["shadow"], stored["end_ts"]))     # the market's close, as previewed: before anything connects
         api = connect_api()
         local = _two_keys(state_dir, api, kw, until_ms=stored["end_ts"])   # both keys, both records: refused before any request
         data = api.data                                          # the only client the sources ever get: the read-only data key
