@@ -25,7 +25,10 @@ THE RULE, as research supplied it, sanitized, on 22 December 2026:
   at 30 s, and are then jittered by 30 %. At least 0.25 s passes between the starts of two requests. Any other
   answer stops the day.
 
-WHERE THE SUPPLIED TEXT LEAVES A CHOICE, this file states its reading (never a guess about research's record):
+WHERE THE SUPPLIED TEXT LEAVES A CHOICE, this file states its reading (never a guess about research's record). These
+readings stay PROVISIONAL until research supplies the exact reference semantics (owner, 22 December 2026); `PROVISIONAL`
+below names each. The owner confirmed that a jitter factor range of 0.7 to 1.3 is consistent with the handoff. How the
+factor is drawn from that range is not confirmed.
 
 * "30 % jitter" is read as a factor drawn uniformly from 0.7 to 1.3, the form of the collector's reconnection jitter.
 * For a window with no trade, 500 / 0 has no value. The factor's upper bound, 4, is used (500 / max(n, 1) gives the
@@ -38,6 +41,9 @@ WHERE THE SUPPLIED TEXT LEAVES A CHOICE, this file states its reading (never a g
 * A 200 page that cannot be read (not JSON, no `result`, no list of trades, or a `has_more` that is not true or
   false) stops the day.
 * `trade_id` is compared as the venue writes it (text).
+
+KEPT APART FROM THE LIVE CHECKS. This file is the historical reference only. Whether a live record of trades can be
+relied on is decided by `option_record.py`, which imports nothing from here. No reading here loosens a check there.
 
 ADDED BY THIS ENGINE, not part of research's rule: a day inside the protected window (7 to 29 December 2026) is refused
 before anything is asked (`guards.assert_ts_allowed`).
@@ -68,6 +74,17 @@ MIN_START_GAP_S = 0.25
 # The request, as research's reader made it (OPS_HANDOFF_COMPARISON.md, P7). Its host is not named here.
 METHOD = "public/get_last_trades_by_currency_and_time"
 CURRENCY, KIND = "BTC", "option"
+
+
+# The readings above that stay provisional until research supplies the exact reference semantics.
+PROVISIONAL = {
+    "jitter sampling": "a factor drawn uniformly from [0.7, 1.3) with the caller's rand(), applied after the 30 s cap",
+    "empty-window width": "a window that kept no trade widens by the factor's upper bound, 4",
+    "rounding": "the new width is rounded down to a whole millisecond",
+    "malformed rows": "a row without a usable timestamp or trade_id is rejected and counted; a 200 page that cannot be read stops the day",
+    "de-duplication boundary": "the last copy of a trade_id wins within a window, across the final pages of its splits; "
+                               "a trade_id in two windows is kept in both and counted",
+}
 
 
 class DayAborted(Exception):

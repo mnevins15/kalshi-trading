@@ -218,24 +218,88 @@ made, and no adapter is enabled.
 | Requests | 1,000 trades a page, ascending; currency BTC, kind option (P7 of `OPS_HANDOFF_COMPARISON.md`) |
 | Retries | network errors, HTTP 429 and 5xx: seven attempts in all; waits doubling from 0.5 s, capped at 30 s, then a 30 % jitter; at least 0.25 s between request starts. Any other answer stops the day |
 
-Where the supplied text leaves a choice, the specification states its reading:
+Where the supplied text leaves a choice, the specification states its reading. **These readings stay provisional
+until research supplies the exact reference semantics** (owner, 22 December 2026). Each has a name in
+`option_days.PROVISIONAL`, and a test checks that every name appears in this section:
 
-* "30 % jitter" is read as a factor drawn uniformly from 0.7 to 1.3. That is the collector's own form for its
-  reconnection jitter. With seven attempts the cap never binds: the longest wait is 16 s × 1.3.
-* For an empty window, the width factor is 4, its upper bound. The new width is rounded down to a millisecond.
-* "Within a window" covers the final pages of that window's splits. A `trade_id` that turns up in two windows is
-  kept in both and counted.
-* A row without a usable timestamp or `trade_id` is rejected and counted. A 200 page that cannot be read stops the
-  day.
+* **Jitter sampling.** The owner confirmed that a factor range of 0.7 to 1.3 is consistent with the handoff. How the
+  factor is drawn is still a reading: uniformly, from the caller's random number, applied after the 30 s cap. That is
+  the collector's own form for its reconnection jitter. With seven attempts the cap never binds: the longest wait is
+  16 s × 1.3.
+* **Empty-window width.** For a window that kept no trade, the width factor is 4, its upper bound.
+* **Rounding.** The new width is rounded down to a millisecond.
+* **De-duplication boundary.** "Within a window" covers the final pages of that window's splits. A `trade_id` that
+  turns up in two windows is kept in both and counted.
+* **Malformed rows.** A row without a usable timestamp or `trade_id` is rejected and counted. A 200 page that cannot
+  be read stops the day.
 
 None of these choices changes which trades a day holds when the venue answers consistently. The windows only cut the
-day into requests.
+day into requests. They matter when the venue answers inconsistently, and that is where the live checks of section 5b
+take over: none of these readings loosens a live check.
 
 **Added by this engine:** a day inside the protected window is refused before anything is asked.
 
 **What this closes and what it does not.** It closes how research cut a day into requests (the masked `day()` of P7),
 so a future adapter can be compared with research's record request by request. It does not establish that the
 venue's history is complete, that a US address is served, or that use is permitted.
+
+## 5b. Live integrity checks, kept apart from the reference
+
+Section 5a is the **historical reference**: how research's reader built the record that the rule was fitted on.
+Whether a live record of trades can be relied on is a different question. This engine answers it in
+`src/kalshi_trading/option_record.py`, also an executable specification checked on made-up trades
+(`tests/test_option_record.py`). Nothing calls it except those tests: it names no host, opens nothing, and enables no
+adapter. No Deribit request was made. Neither file imports the other.
+
+**Where a copy could be weighted twice.** `LiveChain.add_option_trades` weights every row it is handed. So the record
+hands each execution over at most once, ever, and only once a clean history answer holds it: the history is the
+record and the stream is an earlier copy (the baseline of section 5). A test reads the chain's method to show it
+keeps every row.
+
+| Check | The live record's rule |
+|---|---|
+| Identity | one trade is one (currency, `trade_id`), unique per currency as Deribit documents; one (instrument, `trade_seq`) is one `trade_id`, the sequence being per instrument |
+| Identical copies | equal in every field the rule reads and in `trade_seq`: one execution, whether repeated by a reconnect, an overlapping request, another window, or the stream and the history. Counted, handed over once |
+| Conflicting duplicates | two copies of one trade that differ, or two `trade_id`s with one (instrument, `trade_seq`): a fault |
+| Out-of-window rows | a row stamped outside the window of its answer: a fault, and nothing of that answer joins the record |
+| Invalid essential fields | timestamp, `trade_id`, instrument (research's pattern), `iv`, `index_price`, `amount` (finite numbers), direction, `trade_seq`, and each block id absent, null or non-empty text. Empty text would count as a block id in the frozen screen, which tests for a missing value. On either route: a fault. A stream row more than a second in the future is invalid too |
+| Missing from the record | a screen trade that the stream brought and that a clean answer covering its stamp does not hold: a fault |
+| Failed query | a fault at once, not at the next grid time |
+| Change to the record | an answer that drops or alters a trade the record holds: a fault that only a fresh start clears, since the strategy has already weighted the trade |
+| Empty answers | never coverage of an empty market. An hour or more of confirmed history that a fit can read and that holds no trade makes the input unavailable, however the hour was cut into requests |
+| Current | only while clean answers cover every millisecond from the record's start to g − 60 s |
+| Protected window | a row stamped in it is refused before anything of its batch is kept, and so are a window that touches it and a record that would start in it |
+
+**A fault stops reliance on the whole input**, from the moment it is seen until it is resolved. The record's
+`health` is one of the hub's checks, so a fault blocks every signal at once, without waiting for the hub's ten-minute
+allowance. S3 then has no value. **The realized-variance value is never put in its place**: the frozen rule's second
+branch is for a complete record with too few trades, not for a record in doubt (section 1).
+
+**Resolution comes from the record only**, never from the stream and never from the passage of time. A fault is
+resolved by clean history answers that arrived after it and cover the stamps it put in doubt. A fault about one
+trade also needs such an answer to hold that trade. `to_reread()` lists the windows to read again. A change to a
+trade already handed over cannot be resolved this way, and neither can an invalid stream row without a `trade_id`:
+only a fresh start (a new record loaded from the history) clears those.
+
+**Delayed block publication.** A Block RFQ trade can be published hours after its stamp (section 2). A block trade
+that arrives after its window was confirmed, by the stream or by a later answer, changes no value of the rule: the
+frozen screen leaves every block trade out of every fit and out of the choice of expiries. It is counted once, is not
+a fault, and is not counted as a late screen trade. A block trade that the stream brought and the history does not
+yet hold is counted, not a fault. A **screen** trade that arrives the same way is a late trade: it blocks until a
+clean answer holds it, and is then added and counted as late. A screen trade that a later answer adds to a confirmed
+window is added and counted as late, as section 5 already said. **A block id that appears on a trade first seen
+without one, or that changes, is a conflicting duplicate**: the block id decides whether the trade is in a fit.
+
+**Where the reference and the live record differ, by design.** On the same copies (two different copies of one
+trade, a row outside its window, a row without a `trade_id`), the reference keeps the last copy, rejects and counts
+the other two, and returns the day. The live record refuses to choose: the answer is not clean, three faults stand,
+and nothing is handed over. A test shows both on one set of copies.
+
+**Provisional (this engine's choices, unverified on any real feed):** which fields are compared (price and fields
+the rule does not read are not); the hour without a trade; the one-second limit on future stamps; that a stream row
+without a `trade_id` needs a fresh start; that an (instrument, `trade_seq`) names one trade, which is Deribit's
+documented meaning but has not been seen on its data. Not checked here, and left to the adapter of section 5: an
+`index_price` within 5 % of the engine's own index, and an amount that is a multiple of the venue's lot.
 
 ## 6. Acceptance of a route, before the model may be armed on it
 

@@ -223,6 +223,9 @@ def test_the_reader_is_a_specification_only_it_opens_nothing_and_nothing_calls_i
     assert not re.search(r"^\s*(import|from)\s+(socket|ssl|http|urllib|requests|asyncio|websockets)\b", src, re.M)
     assert "deribit.com" not in src
     root = os.path.dirname(od.__file__)
+    imports = re.compile(r"^\s*(from\s+[\w.]*\boption_days\b\s+import|import\s+[\w.]*\boption_days\b|from\s+[\w.]+\s+import\s+[^\n]*\boption_days\b)", re.M)
     users = [os.path.join(d, f) for d, _, fs in os.walk(root) for f in fs
-             if f.endswith(".py") and f != "option_days.py" and "option_days" in open(os.path.join(d, f)).read()]
+             if f.endswith(".py") and f != "option_days.py" and imports.search(open(os.path.join(d, f)).read())]
     assert users == []
+    # the live checks name it (to say they are kept apart from it) but never import it
+    assert "option_days" in open(os.path.join(root, "option_record.py")).read()
