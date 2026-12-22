@@ -23,11 +23,20 @@ from kalshi_trading.exchange import ExchangeError
 from kalshi_trading.fees import FeeBook, FeeSchedule
 from kalshi_trading.modes import pilot, pilot_keys, prodread
 from kalshi_trading.strategy import Decision
+from kalshi_trading.strategy_a import lookback
 
 from conftest import Clock
 from strict_kalshi import ABSENT, StrictKalshi
 
 DATA, EXEC, DATA2, EXEC2 = "data-key-0001", "exec-key-0001", "data-key-0002", "exec-key-0002"
+
+@pytest.fixture(autouse=True)
+def _lookback_lifted(monkeypatch):
+    """These made-up worlds open the pilot's sources seconds before its market, so no look-back of the frozen rule could
+    be covered there (`strategy_a/lookback.py`, tested on its own in `test_lookback.py`). It is lifted here, and nothing
+    else, so that the rest of the pilot's path is exercised."""
+    monkeypatch.setattr(lookback, "REQUIRED", {})
+
 EXEC_NAME = "kt-execution-20270104T1800Z-ab12"
 WHO = {DATA: "data", EXEC: "execution", DATA2: "data", EXEC2: "execution"}
 BTC, EVENT = "KXBTC15M-27JAN051515-00", "KXBTC15M-27JAN051515"     # made up, after the protected window, not a 5 pm market

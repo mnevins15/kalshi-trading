@@ -115,6 +115,27 @@ The preview and the run now refuse a pilot market when a quarter-hour the policy
 the eight and it (`pilot_live.excluded_since_the_eight`). The refusal gives a count only. Nothing else changes: the
 eight markets, their consecutiveness, the hour, the zero ladder differences and every other gate are as they were.
 
+### The hand-over to the pilot (the owner, 22 December 2026, later the same day): BLOCKED
+
+Two more rules, at the preview, the run and the arm:
+
+* **At most one scheduled quarter-hour** between the last of the eight and the pilot's market
+  (`pilot_live.intervening_since_the_eight`). With the eighth closing at 00:00 and its checks done at 00:02:10, the
+  00:00 opening is too late to arm, the 00:15 opening may use the eight, and from 00:30 on eight new markets are
+  needed.
+* **Every look-back of the market's decisions received unbroken by the pilot's own process**
+  (`strategy_a/lookback.py`, from the frozen code): the index's hour (the 1-hour mean on the 60-second grid), the
+  hourly ladder's preceding minute and the venues' 30 seconds. `lookback.InputCoverage` checks it at every decision;
+  a break restarts that source's count, and later healthy seconds do not shorten it.
+
+The pilot's process starts only after the shadow run stops, which is after the eighth market's report, and nothing
+carries the shadow run's received inputs over. For the 00:15 opening it could receive the index from about 00:02:10:
+its first decision reads the index from 23:15, 47 min 10 s earlier. **No arm can therefore meet both rules.** The
+ladder's minute and the venues' 30 seconds could be met if the process started 60 s before the open. The missing
+capability is a hand-over of the shadow run's received index, ladder and venue inputs to the pilot's process, with
+continuity proven. It is not built. The frozen rule's candle fallback is never used in its place, and no window is
+shortened. `tests/test_lookback.py`.
+
 ### A synthetic timeline of an affected evening (UTC)
 
 The delays are made up (tested in `tests/test_fivepm.py`): each market's result is seen 60 s after its close, and

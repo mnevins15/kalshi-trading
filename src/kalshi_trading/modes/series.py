@@ -135,7 +135,8 @@ class Watch:
         self.c = {"seconds": 0, "seconds_with_a_row": 0, "eligible_seconds": 0, "seconds_with_a_book_mid": 0, "seconds_with_a_value": 0,
                   "seconds_the_value_fell_back_to_realized_variance": 0, "seconds_with_a_ladder_value": 0, "seconds_with_flow": 0,
                   "seconds_the_feed_was_unhealthy": 0, "seconds_the_ladder_read_was_judged": 0, "seconds_the_ladder_read_was_whole": 0,
-                  "seconds_with_a_ladder_value_from_a_read_that_was_not_whole": 0, "seconds_the_ladder_read_held_a_strike_in_its_first_minute": 0}
+                  "seconds_with_a_ladder_value_from_a_read_that_was_not_whole": 0, "seconds_the_ladder_read_held_a_strike_in_its_first_minute": 0,
+                  **{k: 0 for k in REFUSAL_COUNTS}}
         self.ladder_not_whole: dict = {}
         self.value_blockers: dict = {}
         self.unhealthy: dict = {}
@@ -152,6 +153,10 @@ class Watch:
             c["seconds_the_feed_was_unhealthy"] += 1
             if len(self.unhealthy) < 20 or health.reason in self.unhealthy:
                 self.unhealthy[health.reason] = self.unhealthy.get(health.reason, 0) + 1
+            if REFUSED in str(health.reason):                    # the scope of the stop on a refused wanted market, measured, not narrowed:
+                c["seconds_blocked_while_a_wanted_market_was_refused"] += 1          # every second it blocks,
+                if ladder_read is not None and ladder.REFUSED_HERE in (ladder_read.get("unknown") or {}).values():
+                    c["of_which_the_rule_read_a_refused_strike"] += 1                # and those whose own read needed a refused strike
         if row is None:
             return
         c["seconds_with_a_row"] += 1
@@ -757,6 +762,8 @@ def read_markets(path: str) -> list[dict]:
 
 LADDER_COUNTS = ("seconds_the_ladder_read_was_judged", "seconds_the_ladder_read_was_whole", "seconds_with_a_ladder_value_from_a_read_that_was_not_whole",
                  "seconds_the_ladder_read_held_a_strike_in_its_first_minute")
+REFUSED = "a subscription command was refused"         # `roll.Subscriber.check`'s reason while a market it refused is still wanted
+REFUSAL_COUNTS = ("seconds_blocked_while_a_wanted_market_was_refused", "of_which_the_rule_read_a_refused_strike")
 
 
 def summarize(markets: list[dict]) -> dict:
@@ -769,7 +776,8 @@ def summarize(markets: list[dict]) -> dict:
     phase = markets[-1].get("phase")
     days: dict = {}
     tot = {"markets": 0, "with_a_result": 0, "seconds": 0, "eligible_seconds": 0, "seconds_with_a_value": 0, "seconds_with_a_ladder_value": 0,
-           "seconds_with_flow": 0, "seconds_the_feed_was_unhealthy": 0, "first_listed_after_their_open": 0, **{k: 0 for k in LADDER_COUNTS}}
+           "seconds_with_flow": 0, "seconds_the_feed_was_unhealthy": 0, "first_listed_after_their_open": 0, **{k: 0 for k in LADDER_COUNTS},
+           **{k: 0 for k in REFUSAL_COUNTS}}
     paper = {"orders_decided_by_the_rule": 0, "safeguard_blocks": 0, "safeguard_blocks_by_kind": {}, "markets_with_a_frozen_ledger": 0,
              "frozen_pnl": Decimal(0), "pilot_pnl": Decimal(0), "pilot_pnl_where_there_is_a_frozen_ledger": Decimal(0), "paper_pilots_stopped": {}}
     causes: dict = {}
@@ -783,7 +791,7 @@ def summarize(markets: list[dict]) -> dict:
             bucket["with_a_result"] += bool(m.get("result_known"))
             bucket["eligible_seconds"] += inputs.get("eligible_seconds", 0)
             bucket["seconds_the_feed_was_unhealthy"] += inputs.get("seconds_the_feed_was_unhealthy", 0)
-        for k in ("seconds", "seconds_with_a_value", "seconds_with_a_ladder_value", "seconds_with_flow", *LADDER_COUNTS):
+        for k in ("seconds", "seconds_with_a_value", "seconds_with_a_ladder_value", "seconds_with_flow", *LADDER_COUNTS, *REFUSAL_COUNTS):
             tot[k] += inputs.get(k, 0)
         tot["first_listed_after_their_open"] += bool(m.get("first_listed_after_its_open"))
         if phase != "paper" or "orders_decided_by_the_rule" not in m:
@@ -876,7 +884,7 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
         earliest = earliest_minute_s if earliest_minute_s is not None or shadow_ledger is None else shadow_ledger.get_meta("candle_history_from_s")
         earliest = -(-int(ack["ts"]) // 1000) if earliest is None else int(earliest)
         from . import warmup
-        lifted = warmup.for_process(state_dir, clock() // 1000, control_path=control_path)   # None unless in force and its start has come
+        lifted = warmup.for_process(state_dir, clock() // 1000, control_path=control_path, starting=True)   # None unless in force and its start has come; its use put on record first
         lift_id = None if lifted is None else lifted.held.run_id
         try:
             now_s = clock() // 1000                              # without the exception, the call is exactly what it always was

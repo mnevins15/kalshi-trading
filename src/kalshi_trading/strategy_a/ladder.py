@@ -59,6 +59,7 @@ TRAIL_MOST = 96                             # changes kept per strike and minute
 FIRST_ASK_S, SECOND_ASK_S = 120, 3600       # published candles are asked for this long after a market's close, and once more
 GIVE_UP_S = 6 * 3600                        # a request not answered by then is dropped (the candles move to the historical API)
 KEEP_DAYS = 21
+REFUSED_HERE = "refused by the exchange on this connection"   # why a strike of the rule's window has no row (D13)
 MINUTES_KEPT = 8                            # minute ends remembered in memory
 FIRST_MINUTE_S = 60                         # a strike's row is handed over only once it has been open this long at the minute's end
 # What is kept of each second's row: enough for the frozen `features` and `decision.trace` to be run again on other candles.
@@ -178,7 +179,7 @@ class Coverage:
         if minute["wanted"] is not None and ticker not in minute["wanted"]:
             return "not among the strikes held"
         if ticker in minute.get("refused", ()):
-            return "refused by the exchange on this connection"
+            return REFUSED_HERE
         if minute["confirmed"] is not None and ticker not in minute["confirmed"]:
             return "subscription not confirmed"
         return "no book snapshot on this connection yet"

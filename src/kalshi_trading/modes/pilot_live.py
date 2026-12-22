@@ -30,6 +30,13 @@ What the gates read. These are defaults chosen here; the owner may change them (
                                  LADDER_DIFFERENCES_ACCEPTED strikes (0) may have had a quote other than the published
                                  candle's. A comparison that merely EXISTS never qualifies a ladder whose quotes differ:
                                  how much difference is acceptable is the owner's decision, from the measured comparison
+  the hand-over                  at most INTERVENING_MAX (1) scheduled quarter-hour between the last of the eight and the
+                                 pilot's market (`intervening_since_the_eight`), and every look-back of the market's
+                                 decisions received unbroken by the pilot's own process (`lookback.py`: the index's hour,
+                                 the ladder's preceding minute, the venues' 30 seconds), at the preview, the run and the arm,
+                                 and at every decision (`lookback.InputCoverage`). The process receives its sources only
+                                 from its own start and nothing carries the shadow run's over, so the index's hour is never
+                                 covered: BLOCKED, the missing hand-over capability reported
   safety tests                   `kt safety-check` for the code as it is on disk (`safety.py`)
   account reconciled             no ledger of the state folder unresolved or halted, the balance readable, the market
                                  flat with no resting order
@@ -61,7 +68,7 @@ from .. import fivepm, guards, keyscope, measure, reconcile
 from .. import ledger as L
 from ..fees import FeeScheduleMissing
 from ..importer import REAL_MONEY
-from ..strategy_a import ladder, sources, wsclient
+from ..strategy_a import ladder, lookback, sources, wsclient
 from . import backfill, handoff, pilot, pilot_keys, pilot_run, prodcheck, series, shadow, shadow_run
 
 HEALTHY_MARKETS = 8                         # the paper-phase shadow run's last eight reported markets (two hours) must all be clean, and
@@ -71,6 +78,9 @@ HEALTHY_MARKETS = 8                         # the paper-phase shadow run's last 
 #                                             (`excluded_since_the_eight`): the excluded hour is a break wherever it falls
 QUARTER_MS = 900_000
 HEALTHY_WITHIN_S = 3600                     # and the latest of them must have closed within the last hour
+INTERVENING_MAX = 1                         # scheduled quarter-hours allowed between the last of the eight and the pilot's market, for the
+#                                             comparison and the hand-over (owner, 22 December 2026; the initial pilot). With the eighth
+#                                             closing at 00:00 and its checks done at 00:02:10, only the market opening at 00:15 can use them
 LADDER_DIFFERENCES_ACCEPTED = 0             # strikes handed to the rule whose minute-end quote may differ from the published candle. The live
 #                                             ladder REPLACES research's input (candles read a day later), so every difference is a different
 #                                             input until the owner, from the measured comparison, says how much is acceptable. A PRELIMINARY
@@ -272,6 +282,31 @@ def excluded_since_the_eight(shadow_ev: dict, pilot_close_ms: int | None) -> lis
             f"one: the excluded hour breaks the run, and {HEALTHY_MARKETS} consecutive clean markets after it are asked for"]
 
 
+def intervening_since_the_eight(shadow_ev: dict, pilot_close_ms: int | None) -> list[str]:
+    """Why the pilot's market is too far after the eight markets the gate read: more than `INTERVENING_MAX` scheduled
+    quarter-hour markets lie wholly between the last of them and the pilot's market. A later market cannot use them,
+    whatever happened in between; eight new ones are asked for. Nothing to say when the shadow gate has no record or
+    the market's close is not known (their own checks speak)."""
+    last = shadow_ev.get("last_close_ts")
+    if last is None or pilot_close_ms is None:
+        return []
+    between = (int(pilot_close_ms) - QUARTER_MS - int(last)) // QUARTER_MS
+    if between <= INTERVENING_MAX:
+        return []
+    return [f"{between} scheduled quarter-hour market(s) lie between the last of the {HEALTHY_MARKETS} markets the gate read (closed at "
+            f"{int(last) // 1000}) and this one; at most {INTERVENING_MAX} may, for the comparison and the hand-over: only a market opening "
+            f"by {(int(last) + (INTERVENING_MAX) * QUARTER_MS) // 1000} can use them, and {HEALTHY_MARKETS} new consecutive clean markets are asked for"]
+
+
+def coverage_blockers(pilot_close_ms: int | None, now_ms: int) -> list[str]:
+    """Why the pilot's process cannot have received, unbroken, everything its market's decisions read
+    (`lookback.handover_blockers`): it receives its sources only from its own start, which is no earlier than now."""
+    if pilot_close_ms is None:
+        return []
+    close_s = int(pilot_close_ms) // 1000
+    return lookback.handover_blockers(close_s - QUARTER_MS // 1000, close_s, -(-int(now_ms) // 1000))
+
+
 def evidence(state_dir: str, now_s: int) -> dict:
     """Everything the gates read that needs no network: the shadow record and the Stage B record."""
     ev = shadow_evidence(state_dir, now_s)
@@ -430,6 +465,8 @@ def preview(*, state_dir: str, artifacts_dir: str, connect_api, fees, ticker: st
         if m.close_ts is not None and fivepm.market_excluded(m.close_ts // 1000):
             raise pilot.PilotBlocked(pilot.FIVE_PM_REFUSAL)
         _refuse(excluded_since_the_eight(ev["shadow"], m.close_ts))
+        _refuse(intervening_since_the_eight(ev["shadow"], m.close_ts))
+        _refuse(coverage_blockers(m.close_ts, control.now()))   # the process that would run it can receive nothing from before now
         try:
             rule = fees.rule_for_market(m, env=api.env)
         except FeeScheduleMissing as e:
@@ -508,6 +545,8 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
             raise pilot.PilotBlocked("approval does not match this exact preview")
         _refuse_late_arm(stored, led.now())                      # before any request; again at the arm itself
         _refuse(excluded_since_the_eight(ev["shadow"], stored["end_ts"]))     # the market's close, as previewed: before anything connects
+        _refuse(intervening_since_the_eight(ev["shadow"], stored["end_ts"]))
+        _refuse(coverage_blockers(stored["end_ts"], led.now()))  # this process has received nothing yet
         api = connect_api()
         local = _two_keys(state_dir, api, kw, until_ms=stored["end_ts"])   # both keys, both records: refused before any request
         data = api.data                                          # the only client the sources ever get: the read-only data key
@@ -553,6 +592,7 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
             # from the exchange; then the authorization is consumed. A binding that cannot be proven revokes it.
             try:
                 _refuse_late_arm(stored, led.now())              # the strategy process and the assembly took their time
+                _refuse(coverage_blockers(stored["end_ts"], led.now()))       # and so did the coverage it can still have
             except pilot.PilotBlocked:
                 led.revoke_authorizations()                      # nothing was asked of the exchange; a new preview is needed
                 raise
@@ -598,6 +638,8 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
                 if state["why"]:
                     halt.set()
             a.run.after.append(watch)
+            state["coverage"] = lookback.InputCoverage(a.run.hub, ladder=a.ladder_feed)
+            a.run.hub.checks.append(state["coverage"].check)     # every decision: its look-backs received unbroken, or it is blocked
             notify("READY=1")
             if extra_ready is not None:
                 extra_ready(a)

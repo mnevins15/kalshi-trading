@@ -28,7 +28,16 @@ from kalshi_trading.modes import pilot, pilot_live, series, shadow, standin
 from kalshi_trading.modes import series_rehearsal as sr
 from kalshi_trading.money import TickTable
 from kalshi_trading.strategy_a import ladder, live, pump, roll, sources
+from kalshi_trading.strategy_a import lookback
 
+
+
+@pytest.fixture(autouse=True)
+def _lookback_lifted(monkeypatch):
+    """These made-up worlds open the pilot's sources seconds before its market, so no look-back of the frozen rule could
+    be covered there (`strategy_a/lookback.py`, tested on its own in `test_lookback.py`). It is lifted here, and nothing
+    else, so that the rest of the pilot's path is exercised."""
+    monkeypatch.setattr(lookback, "REQUIRED", {})
 
 def utc(y, mo, d, h=0, mi=0, s=0) -> int:
     return int(datetime(y, mo, d, h, mi, s, tzinfo=timezone.utc).timestamp())
@@ -652,10 +661,12 @@ def test_the_excluded_hour_between_the_eight_and_the_pilots_market_refuses_the_p
     assert not os.path.exists(os.path.join(w.state, "pilot.db")) and w.ex.create_calls == 0
     # A preview made without this check (as a build before it would have made one): the run refuses it on its own,
     # from the record and the market's close as previewed, before anything connects; the authorization is not used.
-    real = pilot_live.excluded_since_the_eight
+    real, real_between = pilot_live.excluded_since_the_eight, pilot_live.intervening_since_the_eight
     monkeypatch.setattr(pilot_live, "excluded_since_the_eight", lambda shadow_ev, close_ms: [])
+    monkeypatch.setattr(pilot_live, "intervening_since_the_eight", lambda shadow_ev, close_ms: [])   # nor this later one
     p = pilot_live.preview(ticker=first_after, clock=w.clock, **w.common())
     monkeypatch.setattr(pilot_live, "excluded_since_the_eight", real)
+    monkeypatch.setattr(pilot_live, "intervening_since_the_eight", real_between)
     at(DAY + 21 * 3600 + 3060)
     assert pilot_live.shadow_evidence(w.state, w.clock() // 1000)["healthy"]
     connected = w.connected

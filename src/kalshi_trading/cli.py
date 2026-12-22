@@ -326,6 +326,9 @@ def _disarm_all(cfg, why: str) -> tuple[list[str], list[str]]:
                 gone = warmup.revoke_unless_adopted(led, why)     # an approval never outlives a build that does not adopt the exception
                 if gone:
                     notes.append(f"warm-up exception {gone} revoked for good: this build does not adopt it")
+                ended = warmup.revoke_ended(led, why)             # nor a reboot, a restored snapshot or its 15 minutes unused
+                if ended:
+                    notes.append(f"warm-up exception {ended[0]} revoked for good: {ended[1]}")
             if led.unresolved():
                 notes.append(f"{len(led.unresolved())} UNRESOLVED intent(s): reconcile read-only before anything else")
             if led.halted():

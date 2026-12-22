@@ -1,0 +1,212 @@
+"""The pilot's hand-over from the shadow run: at most one quarter-hour between the eight markets and the pilot's, and
+every look-back of the pilot's decisions received unbroken by the pilot's own process (`strategy_a/lookback.py`,
+`modes/pilot_live.py`). Made-up times in 2027; nothing is opened."""
+import json
+from datetime import datetime, timezone
+
+import pytest
+
+from kalshi_trading.engine import Health
+from kalshi_trading.modes import pilot, pilot_live, series
+from kalshi_trading.strategy_a import ladder, live, lookback
+
+Q = 900
+EIGHTH = int(datetime(2027, 4, 6, 0, 0, tzinfo=timezone.utc).timestamp())      # the eighth market closes at 00:00 UTC
+CHECKED = EIGHTH + 130                                                          # and its checks are done at 00:02:10
+NS = 1_000_000_000
+
+
+def ev(last_close_s):
+    return {"last_close_ts": last_close_s * 1000}
+
+
+def opening(open_s):
+    return (open_s + Q) * 1000                                                  # the close of the market opening at open_s
+
+
+# --------------------------------------------------------------------------------------------- the owner's timeline
+def test_with_the_eighth_closing_at_midnight_and_checked_at_00_02_10_only_the_00_15_opening_can_use_the_eight():
+    # 00:00 opening: no quarter-hour between, but it opened before the checks were done; too late to arm
+    assert pilot_live.intervening_since_the_eight(ev(EIGHTH), opening(EIGHTH)) == []
+    with pytest.raises(pilot.PilotBlocked, match="too late to arm: the market opens in 0 ms"):
+        pilot_live._refuse_late_arm({"end_ts": opening(EIGHTH)}, CHECKED * 1000)
+    # 00:15 opening: one quarter-hour between (00:00-00:15), and 12 min 50 s to arm
+    assert pilot_live.intervening_since_the_eight(ev(EIGHTH), opening(EIGHTH + Q)) == []
+    pilot_live._refuse_late_arm({"end_ts": opening(EIGHTH + Q)}, CHECKED * 1000)
+    # 00:30 opening and later: two or more between: refused, whatever the time
+    for k in (2, 3, 8):
+        why = pilot_live.intervening_since_the_eight(ev(EIGHTH), opening(EIGHTH + k * Q))
+        assert len(why) == 1 and why[0].startswith(f"{k} scheduled quarter-hour market(s) lie between")
+        assert f"only a market opening by {EIGHTH + Q} can use them" in why[0]
+    assert pilot_live.INTERVENING_MAX == 1
+
+
+def test_the_00_15_opening_cannot_be_covered_the_index_s_hour_is_the_exact_blocker():
+    why = pilot_live.coverage_blockers(opening(EIGHTH + Q), CHECKED * 1000)
+    first, need = EIGHTH + Q, EIGHTH + Q - 3600                                  # 00:15 reads the index from 23:15
+    assert why[0].startswith("input coverage: the index") and f"reads it from {need}, {CHECKED - need} s before" in why[0]
+    assert CHECKED - need == 47 * 60 + 10 and "it could cover no second of this market" in why[0]
+    assert len(why) == 2 and "missing hand-over capability" in why[1] and "candle fallback is never used" in why[1]
+    # everything else the market reads, the pilot's own process can receive in time: the ladder's minute and the 30-second flows
+    others = {s: v for s, v in lookback.REQUIRED.items() if s != "kalshi"}
+    assert lookback.handover_blockers(first, first + Q, CHECKED, required=others) == []
+    # the latest it may start for those: the ladder's preceding minute begins at 00:14:00
+    assert lookback.handover_blockers(first, first + Q, first - 60, required=others) == []
+    late = lookback.handover_blockers(first, first + Q, first - 59, required=others)
+    assert [line.split(":")[1].strip() for line in late[:-1]] == ["the hourly ladder's books (the quote at the end of the last whole minute)"]
+    assert f"it could cover its seconds from {first + 60} on (the 60 s before are not)" in late[0]
+    # with a hand-over that carried the index unbroken from 23:14 (not built), the same arm would be covered
+    assert lookback.handover_blockers(first, first + Q, first - 3660) == []
+
+
+def test_the_coverage_gate_refuses_the_preview_and_the_run_before_anything_is_asked_or_connected(tmp_path, monkeypatch):
+    from test_pilot_live import PilotWorld, whole_history
+
+    from kalshi_trading.modes import prodcheck, shadow
+    monkeypatch.delenv("KT_OFFLINE")                                            # sockets stay forbidden by conftest; the transports are fakes
+    monkeypatch.setattr(shadow, "parity_blocker", lambda artifacts_dir, pin: None)
+    monkeypatch.setattr(prodcheck, "stage_b_passed", lambda led: True)
+    whole_history(monkeypatch)
+    w = PilotWorld(tmp_path / "w")
+    with pytest.raises(pilot.PilotBlocked, match="missing hand-over capability") as e:
+        w.preview()
+    assert "input coverage: the index" in str(e.value) and w.ex.create_calls == 0
+    assert w.connected == 1 and not [c for c in w.calls if c[0] == "execution"]  # the market's one read; the execution key signed nothing
+    import os
+    assert not os.path.exists(os.path.join(w.state, "pilot.db"))               # nothing authorized
+    # a preview made without the gate (as an older build would have): the run refuses it before anything connects
+    real = lookback.REQUIRED
+    monkeypatch.setattr(lookback, "REQUIRED", {})
+    p = w.preview()
+    monkeypatch.setattr(lookback, "REQUIRED", real)
+    connected = w.connected
+    with pytest.raises(pilot.PilotBlocked, match="input coverage: the index"):
+        w.start(p, until=lambda a: True)
+    assert w.connected == connected and w.ex.create_calls == 0
+    led = w.ledger()
+    assert led.get_meta("pilot_armed") is None and not led.intents()
+    led.close()
+
+
+# --------------------------------------------------------------------------------------------- the check in the process
+class Hub(live.RawHub):
+    pass
+
+
+SEQ = {"n": 0}
+
+
+def index(at_s):
+    SEQ["n"] += 1                                                               # Kalshi's numbering, unbroken
+    return json.dumps({"type": live.INDEX_TYPE, "sid": 9, "seq": SEQ["n"], "msg": {"value": 97000.0, "ts": at_s}})
+
+
+def trade(venue):
+    return {"coinbase": json.dumps({"type": "match", "trade_id": 1, "price": "97000", "size": "0.1", "side": "buy"}),
+            "kraken": json.dumps({"channel": "trade", "type": "update", "data": [{"price": 97000, "qty": 0.1, "side": "buy"}]}),
+            "bitstamp": json.dumps({"event": "trade", "channel": "live_trades_btcusd", "data": {"price": 97000, "amount": 0.1}})}[venue]
+
+
+class Ladder:
+    def __init__(self):
+        self.heard_ns, self.breaks = None, 0
+
+
+def feed(hub, lad, at_ms, *, venues=("coinbase", "kraken", "bitstamp")):
+    hub.on_raw("kalshi", index(at_ms // 1000), at_ms * 1_000_000, conn=1)
+    for v in venues:
+        hub.on_raw(v, trade(v), at_ms * 1_000_000 + 1, conn=1)
+    lad.heard_ns = at_ms * 1_000_000
+
+
+def test_a_process_is_covered_only_once_it_has_received_every_source_unbroken_over_each_look_back():
+    hub, lad = Hub(), Ladder()
+    cov = lookback.InputCoverage(hub, ladder=lad)
+    t0 = 1_900_000_000
+    assert not cov.check(t0 * 1000).ok and "nothing received unbroken" in cov.check(t0 * 1000).reason
+    for s in range(t0, t0 + 3700):
+        feed(hub, lad, s * 1000)
+        h = cov.check(s * 1000)
+        if s < t0 + 3600:
+            assert not h.ok and "kalshi: received unbroken from" in h.reason, s
+        else:
+            assert h.ok, (s, h.reason)
+    # the venues alone: covered 30 s after they were first noticed; the ladder at the second minute's start
+    hub2, lad2 = Hub(), Ladder()
+    cov2 = lookback.InputCoverage(hub2, ladder=lad2, required={k: v for k, v in lookback.REQUIRED.items() if k != "kalshi"})
+    start = (t0 // 60) * 60 + 7
+    for s in range(start, start + 200):
+        feed(hub2, lad2, s * 1000)
+        if cov2.check(s * 1000).ok:
+            break
+    assert s == max(start + 30, (-(-start // 60) + 1) * 60)                 # the ladder's preceding minute is the later of the two
+
+
+def test_a_break_restarts_its_source_and_a_disconnect_mended_between_two_ticks_is_not_erased_by_healthy_ones():
+    hub, lad = Hub(), Ladder()
+    cov = lookback.InputCoverage(hub, ladder=lad)
+    t0 = 1_900_000_000
+    for s in range(t0, t0 + 3605):
+        feed(hub, lad, s * 1000)
+        cov.check(s * 1000)
+    assert cov.check((t0 + 3604) * 1000).ok
+    # the index's connection ends at +3604.4 s and is mended at +3604.9 s, both between two ticks
+    hub.latch.trip("kalshi", (t0 + 3604) * NS + 400_000_000, "closed", "reset by peer")
+    feed(hub, lad, (t0 + 3604) * 1000 + 900)
+    h = cov.check((t0 + 3605) * 1000)
+    assert not h.ok and "kalshi: received unbroken from" in h.reason and cov.restarts["kalshi"] == 1
+    for s in range(t0 + 3605, t0 + 3605 + 3600):                              # every later tick is healthy on the feed: still blocked
+        feed(hub, lad, s * 1000)
+        assert not cov.check(s * 1000).ok
+    feed(hub, lad, (t0 + 7205) * 1000)
+    assert cov.check((t0 + 7205) * 1000).ok                                   # an hour after it was noticed again
+    # a break in Kalshi's numbering, a venue's connection ending and a break in the ladder's numbering each restart theirs
+    hub.gaps.append({"recv_ms": (t0 + 7205) * 1000 + 10, "conn": 1, "sid": 9, "expected": 5, "got": 7})
+    hub.latch.trip("kraken", (t0 + 7205) * NS + 20_000_000, "failed", "timeout")
+    lad.breaks += 1
+    feed(hub, lad, (t0 + 7206) * 1000)
+    out = cov.short((t0 + 7206) * 1000)
+    assert {line.split(":")[0] for line in out} == {"kalshi", "kraken", "kalshi_hourly"}
+
+
+def test_pings_never_count_and_the_first_message_is_counted_from_the_tick_that_noticed_it():
+    hub, lad = Hub(), Ladder()
+    cov = lookback.InputCoverage(hub, ladder=lad, required={"kalshi": 10})
+    t0 = 1_900_000_000
+    for s in range(t0, t0 + 30):
+        hub.on_raw("kalshi", json.dumps({"type": "pong"}), s * 1_000_000_000, conn=1)
+        assert not cov.check(s * 1000).ok
+    hub.on_raw("kalshi", index(t0 + 30), (t0 + 30) * NS - 999_000_000, conn=1)  # received at +29.001 s, noticed at the +30 s tick
+    for s in range(t0 + 30, t0 + 41):
+        hub.on_raw("kalshi", index(s), s * NS, conn=1)
+        assert cov.check(s * 1000).ok == (s >= t0 + 40), s
+
+
+def test_the_check_is_one_of_the_pilot_process_s_health_checks_and_blocks_its_decisions():
+    import inspect
+    src = inspect.getsource(pilot_live.start)
+    assert "lookback.InputCoverage(a.run.hub, ladder=a.ladder_feed)" in src and "a.run.hub.checks.append(state[\"coverage\"].check)" in src
+    assert src.index("_refuse(coverage_blockers(stored[\"end_ts\"], led.now()))") < src.index("api = connect_api()")
+    assert "coverage_blockers(stored[\"end_ts\"], led.now()))       # and so did" in src
+    # the hub: unhealthy, with the reason, while the check is
+    hub = live.RawHub(options_required=False)
+    hub.checks.append(lambda now: Health(False, "input coverage: kalshi: nothing received unbroken"))
+    hub.last["kalshi"] = 0
+    assert hub.status(1).reason.startswith("input coverage")
+
+
+# --------------------------------------------------------------------------------------------- the refused-market stop, measured
+def test_the_stop_on_a_refused_wanted_market_is_measured_against_the_reads_that_needed_it():
+    w = series.Watch({"ticker": "KXBTC15M-X", "open_ts": 0, "close_ts": 900_000})
+    refused = Health(False, "kalshi_hourly: a subscription command was refused (code 6: market not found)")
+    other = Health(False, "kalshi: silent for 6000 ms")
+    whole = {"whole": True, "unknown": {}, "young": [], "problem": None}
+    needed = {"whole": False, "unknown": {"KXBTCD-X-T97000": ladder.REFUSED_HERE}, "young": [], "problem": None}
+    for health, read in [(refused, whole)] * 7 + [(refused, needed)] * 2 + [(other, whole), (Health(True), whole)]:
+        w.on_second(None, health, read)
+    c = w.report()
+    assert c["seconds_blocked_while_a_wanted_market_was_refused"] == 9 and c["of_which_the_rule_read_a_refused_strike"] == 2
+    assert c["seconds_the_feed_was_unhealthy"] == 10
+    tot = series.summarize([{"ticker": "KXBTC15M-X", "close_ts": 1_900_000_000_000, "inputs": c},
+                            {"ticker": "KXBTC15M-Y", "close_ts": 1_900_000_900_000, "inputs": c}])["totals"]
+    assert tot["seconds_blocked_while_a_wanted_market_was_refused"] == 18 and tot["of_which_the_rule_read_a_refused_strike"] == 4

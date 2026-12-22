@@ -24,10 +24,19 @@ from kalshi_trading.fees import FeeBook, FeeSchedule
 from kalshi_trading.modes import backfill, pilot, pilot_keys, pilot_live, prodcheck, prodread, series, shadow, standin
 from kalshi_trading.money import TickTable
 from kalshi_trading.strategy_a import ladder, roll, sources, store
+from kalshi_trading.strategy_a import lookback
 from kit import listing
 
 BTC, jan = ts.BTC, ts.jan
 T0 = standin.T0_S
+
+@pytest.fixture(autouse=True)
+def _lookback_lifted(monkeypatch):
+    """These made-up worlds open the pilot's sources seconds before its market, so no look-back of the frozen rule could
+    be covered there (`strategy_a/lookback.py`, tested on its own in `test_lookback.py`). It is lifted here, and nothing
+    else, so that the rest of the pilot's path is exercised."""
+    monkeypatch.setattr(lookback, "REQUIRED", {})
+
 DIGEST = "a" * 64
 
 

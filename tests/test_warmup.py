@@ -33,10 +33,15 @@ def flat(first_s: int, end_s: int) -> list:
     return [[t, 99.0, 101.0, 100.0, 100.5] for t in range(first_s, end_s, 60)]
 
 
+THIS_BOOT, OTHER_BOOT = "11111111-2222-4333-8444-555555555555", "99999999-8888-4777-8666-555555555555"
+
+
 @pytest.fixture
 def adopted(monkeypatch):
-    """As if a reviewed change had adopted the exception. Every other gate still applies."""
+    """As if a reviewed change had adopted the exception. Every other gate still applies. The machine's boot is a
+    made-up one, so that a test can reboot it or restore a snapshot onto another (`OTHER_BOOT`)."""
     monkeypatch.setattr(warmup, "ADOPTED", True)
+    monkeypatch.setattr(warmup, "boot_id", lambda: THIS_BOOT)
 
 
 @pytest.fixture
@@ -541,14 +546,15 @@ def test_disarm_ends_a_run_under_it_revokes_an_unused_preview_and_leaves_its_rec
 
 
 # ------------------------------------------------------------------------------------------ edges checked on 22 December 2026
-def handed(w, now_s):
-    """The minutes a strategy process started at `now_s` is handed (`series.reload_minutes`), by their times."""
+def handed(w, now_s, *, starting=False):
+    """The minutes a strategy process started at `now_s` is handed (`series.reload_minutes`), by their times. With
+    `starting`, as the run itself asks (`series.live_run`): its use of the exception is put on record first."""
     got = []
 
     class Core:
         def on_event(self, ev):
             got.extend(r[0] for r in ev["rows"])
-    lifted = warmup.for_process(w.state, now_s)
+    lifted = warmup.for_process(w.state, now_s, starting=starting)
     main = store.MinuteStore(w.spot, readonly=True)
     try:
         series.reload_minutes(Core(), main, now_s, lifted=lifted)
@@ -615,35 +621,41 @@ def test_a_forward_start_at_utc_midnight_and_the_second_before_it(tmp_path, adop
 
 
 def test_a_delayed_start_is_handed_only_what_its_own_start_needs(tmp_path, adopted, online):
-    """A start later than the approved one works, and is handed the minimum ITS start needs. Later the same day: the
-    same minutes of the window, and the completed minutes since, fetched under the owner's policy. On a later UTC day:
-    fewer minutes of the window; the older ones the record holds are not handed over."""
+    """A start later than the approved one works, within the 15 minutes an unused approval lasts, and is handed the
+    minimum ITS start needs. Later the same day: the same minutes of the window, and the completed minutes since,
+    fetched under the owner's policy. On a later UTC day: fewer minutes of the window; the older ones the record holds
+    are not handed over. Two hours late, with no start under it, the approval has lapsed: nothing of the window."""
     w = World(tmp_path / "same-day")
-    late = F + 2 * 3600                                    # 17:00:20 on 4 January, two hours late
-    w.policy_parts(late)
+    late = F + 14 * 60                                     # 15:14:20 on 4 January, fourteen minutes late
+    w.policy_parts(F + 2 * 3600)
     w.approve(F)
     w.backfill()
     assert w.run()["ended"] == "complete"
     assert backfill.history_evidence(w.state, late)["history"]["complete"]
     got = handed(w, late)
-    assert got == list(range(at(2026, 11, 1, 23, 59), at(2027, 1, 4, 17), 60)) and len(got) == warmup.interval(late)["minutes_expected"]
-    # Approved for 23:50 on 20 February (the window from 18 December 23:59 held); started at 00:10 on 21 February.
+    assert got == list(range(at(2026, 11, 1, 23, 59), at(2027, 1, 4, 15, 14), 60)) and len(got) == warmup.interval(late)["minutes_expected"]
+    two_hours = F + 2 * 3600
+    assert not [t for t in handed(w, two_hours, starting=True) if W0 <= t < W1]
+    assert "lapsed unused at 2027-01-04T15:15:20Z" in warmup.why_not(w.control(), now_ms=two_hours * 1000)
+    assert backfill.history_evidence(w.state, two_hours)["blockers"]
+    # Approved for 23:50 on 20 February (the window from 18 December 23:59 held); started at 00:04 on 21 February.
     w = World(tmp_path / "next-day", now=at(2027, 2, 19, 12))
-    f, late = at(2027, 2, 20, 23, 50), at(2027, 2, 21, 0, 10)
+    f, late = at(2027, 2, 20, 23, 50), at(2027, 2, 21, 0, 4)
     lift = w.approve(f)
     assert (lift.first_s, lift.end_s) == (at(2026, 12, 18, 23, 59), W1)
     w.policy_parts(late)
     w.backfill()
     assert w.run()["ended"] == "complete" and len(w.held()) == 15_841
     assert warmup.needed_from(late) == at(2026, 12, 19, 23, 59) and store.MinuteStore.load_from(late) == at(2026, 12, 19)
-    got = handed(w, late)
-    assert got == list(range(at(2026, 12, 19, 23, 59), at(2027, 2, 21, 0, 10), 60)) == list(range(warmup.needed_from(late), late // 60 * 60, 60))
-    assert len(got) == warmup.interval(late)["minutes_expected"] == 1 + 63 * 1440 + 10
+    got = handed(w, late, starting=True)                   # the forward run starts: its use is on record from now on
+    assert got == list(range(at(2026, 12, 19, 23, 59), at(2027, 2, 21, 0, 4), 60)) == list(range(warmup.needed_from(late), late // 60 * 60, 60))
+    assert len(got) == warmup.interval(late)["minutes_expected"] == 1 + 63 * 1440 + 4
     assert not set(got) & set(range(at(2026, 12, 18, 23, 59), at(2026, 12, 19, 23, 59), 60))   # held, and not handed over
     ev = backfill.history_evidence(w.state, late)
     assert ev["blockers"] == [] and ev["history"]["complete"] and ev["history"]["days_held_under_the_warm_up_exception"] == 10
     # from 4 March on no start needs a minute of the window, and none is handed, even while the approval is in force
     m = at(2027, 3, 4)
+    assert warmup.current(w.control(), now_ms=m * 1000) == lift                 # used: it did not lapse
     assert warmup.needed_from(m) == W1 + 23 * 3600 + 59 * 60 and not [t for t in handed(w, m) if t < W1]
 
 
@@ -695,11 +707,21 @@ def test_restart_expiry_and_revocation_never_bring_back_a_stale_approval(tmp_pat
     w.with_control(lambda c: c.set_meta(warmup.META, json.dumps(rec, sort_keys=True)))
     assert w.with_control(warmup.current) is None and "was revoked" in w.with_control(warmup.why_not)
     assert warmup.for_process(w.state, F) is None and backfill.history_evidence(w.state, F)["blockers"]
-    # A server restored from a snapshot taken BEFORE the revocation has the approval in force again: nothing on the
-    # machine can know of a revocation made after its snapshot. The restore procedure revokes it again.
+    # A server restored from a snapshot taken BEFORE the revocation: the disk as it was, on a new instance, booted
+    # afresh. Its record of the approval is intact and unrevoked, and it is still never in force: it was made on
+    # another boot. The first restart there revokes it for good, so that the restored ledger says so too.
+    shutil.copy(snapshot, os.path.join(w.state, "control.db"))
+    monkeypatch.setattr(warmup, "boot_id", lambda: OTHER_BOOT)
+    assert w.with_control(warmup.current) is None and "another boot" in w.with_control(warmup.why_not)
+    assert warmup.for_process(w.state, F, starting=True) is None and backfill.history_evidence(w.state, F)["blockers"]
+    assert f"warm-up exception {lift.run_id} revoked for good: the approval {lift.run_id} was made on another boot" in restart()
+    assert "was revoked" in w.with_control(warmup.why_not) and "warm-up exception" not in restart()
+    # The limit: that same old file copied back by hand onto the SAME running machine (no restore of the server
+    # guide does this; it keeps no file-level backup) would be in force again. The boot binding cannot see it.
+    monkeypatch.setattr(warmup, "boot_id", lambda: THIS_BOOT)
     shutil.copy(snapshot, os.path.join(w.state, "control.db"))
     assert w.with_control(warmup.current) == lift
-    w.with_control(warmup.revoke, "revoked again after restoring a snapshot")
+    w.with_control(warmup.revoke, "revoked again after copying an old ledger back")
     assert w.with_control(warmup.current) is None
     # a build that does not adopt the exception revokes an approval on record at its first restart, for good
     lift2 = w.approve()
@@ -709,3 +731,101 @@ def test_restart_expiry_and_revocation_never_bring_back_a_stale_approval(tmp_pat
     monkeypatch.setattr(warmup, "ADOPTED", True)                           # adopted again by a later build: still revoked
     assert w.with_control(warmup.current) is None and "was revoked" in w.with_control(warmup.why_not)
     assert "warm-up exception" not in restart()                           # nothing left to revoke
+
+
+def test_an_unused_approval_lapses_15_minutes_after_its_forward_start_and_a_used_one_does_not(tmp_path, adopted, online, capsys):
+    """The owner, 22 December 2026: an unused approval expires 15 minutes after its approved forward start, the earlier
+    limits kept (the preview's five minutes, the seven-day horizon, the forward start ahead). Used means a strategy
+    process started under it: its use is put on record before a minute of the window is handed."""
+    w = World(tmp_path / "unused")
+    p = w.with_control(warmup.preview, forward_start_s=F, evaluation_archived=ARCHIVED, permission_scope=SCOPE)
+    assert p["lapses_unused_at"] == "2027-01-04T15:15:20Z" and "restored from a snapshot" in p["holds_on"]
+    lift = w.with_control(warmup.approve, run_id=p["run_id"], approval=p["approval_phrase"])
+    w.policy_parts(F + 3600)
+    w.backfill()
+    assert w.run()["ended"] == "complete"
+    c = w.control()
+    try:
+        assert warmup.current(c, now_ms=(F + 899) * 1000) == lift            # 14 min 59 s after the start: in force
+        assert warmup.current(c, now_ms=(F + 900) * 1000) is None            # 15 minutes: lapsed
+        assert warmup.why_not(c, now_ms=(F + 900) * 1000).endswith("lapsed unused at 2027-01-04T15:15:20Z: no strategy process "
+                                                                         "started under it within 15 minutes of its forward start")
+    finally:
+        c.close()
+    assert warmup.for_process(w.state, F - 1, starting=True) is None        # before its start: not used, nothing on record
+    assert warmup.use_on_record(w.control(), lift.run_id) is None
+    assert not [t for t in handed(w, F + 900, starting=True) if W0 <= t < W1]     # a start at 15 minutes: the owner's policy only
+    assert warmup.use_on_record(w.control(), lift.run_id) is None
+    s = warmup.status(w.state, F + 900)
+    assert not s["in_force"] and s["approval"]["used_by_a_process_started_at"] is None and s["approval"]["made_on_this_boot"]
+    w.clock.sleep(F + 900 - w.clock.now_s())
+    # what `kt recover` and `kt disarm` call on the control ledger (their wiring: the reboot test below, through the CLI)
+    gone = w.with_control(warmup.revoke_ended, "restart")
+    assert gone[0] == lift.run_id and "lapsed unused" in gone[1] and w.with_control(warmup.revoke_ended, "restart") is None
+    w.clock.sleep(-3600)                                                     # a clock set back afterwards changes nothing: revoked
+    assert w.with_control(warmup.current) is None and "was revoked" in w.with_control(warmup.why_not)
+
+    w = World(tmp_path / "used")
+    lift = w.approve(F)
+    w.policy_parts(F + DAY)
+    w.backfill()
+    assert w.run()["ended"] == "complete"
+    first = handed(w, F + 600, starting=True)                                # the forward run starts ten minutes late
+    assert [t for t in first if W0 <= t < W1] and warmup.use_on_record(w.control(), lift.run_id) == dict(
+        run_id=lift.run_id, process_start_s=F + 600, boot_id=THIS_BOOT)
+    later = F + DAY
+    assert warmup.current(w.control(), now_ms=later * 1000) == lift          # a day later: in force, it was used
+    again = handed(w, later, starting=True)                                  # a restart of the forward run: what its own start needs
+    assert again == list(range(warmup.needed_from(later), later // 60 * 60, 60))
+    assert warmup.use_on_record(w.control(), lift.run_id)["process_start_s"] == F + 600   # the use is written once, never moved
+    w.clock.sleep(later - w.clock.now_s())
+    assert w.with_control(warmup.revoke_ended, "restart") is None and w.with_control(warmup.current) == lift
+    assert warmup.status(w.state, later)["approval"]["used_by_a_process_started_at"] == "2027-01-04T15:10:20Z"
+
+
+def test_the_use_is_on_record_before_a_minute_is_handed_or_nothing_is_handed(tmp_path, adopted, online, monkeypatch):
+    import sqlite3
+    w = World(tmp_path)
+    lift = w.approve(F)
+    w.policy_parts(F + 3600)
+    w.backfill()
+    assert w.run()["ended"] == "complete"
+
+    def full(*a, **k):
+        raise sqlite3.OperationalError("database or disk is full")
+    monkeypatch.setattr(warmup, "record_use", full)
+    with pytest.raises(sqlite3.OperationalError):
+        warmup.for_process(w.state, F + 60, starting=True)
+    monkeypatch.undo()
+    monkeypatch.setattr(warmup, "ADOPTED", True)
+    monkeypatch.setattr(warmup, "boot_id", lambda: THIS_BOOT)
+    assert warmup.use_on_record(w.control(), lift.run_id) is None
+    import inspect
+    src = inspect.getsource(series.live_run)
+    assert "warmup.for_process(state_dir, clock() // 1000, control_path=control_path, starting=True)" in src
+    assert src.index("starting=True") < src.index("reload_minutes(core, minutes, now_s, lifted=lifted)")
+
+
+def test_a_reboot_ends_an_approval_and_a_machine_whose_boot_cannot_be_read_makes_none(tmp_path, adopted, online, monkeypatch, capsys):
+    w = World(tmp_path)
+    lift = w.approve(F)
+    monkeypatch.setattr(warmup, "boot_id", lambda: OTHER_BOOT)               # rebooted (no restore): the same disk, a new boot
+    assert w.with_control(warmup.current) is None and "another boot" in w.with_control(warmup.why_not)
+    assert warmup.status(w.state, F)["approval"]["made_on_this_boot"] is False
+    cfg = tmp_path / "kt.toml"
+    cfg.write_text(f'state_dir = "{w.state}"\nartifacts_dir = "{tmp_path / "artifacts"}"\n')
+    assert cli.main(["--config", str(cfg), "disarm"]) == 0 and f"warm-up exception {lift.run_id} revoked for good" in capsys.readouterr().out
+    monkeypatch.setattr(warmup, "boot_id", lambda: THIS_BOOT)                # even the old boot id again: revoked
+    assert w.with_control(warmup.current) is None and "was revoked" in w.with_control(warmup.why_not)
+    monkeypatch.setattr(warmup, "boot_id", lambda: None)
+    with pytest.raises(warmup.WarmupBlocked, match="boot cannot be identified"):
+        w.with_control(warmup.preview, forward_start_s=F, evaluation_archived=ARCHIVED, permission_scope=SCOPE)
+    monkeypatch.setattr(warmup, "boot_id", lambda: THIS_BOOT)
+    p = w.with_control(warmup.preview, forward_start_s=F, evaluation_archived=ARCHIVED, permission_scope=SCOPE)
+    monkeypatch.setattr(warmup, "boot_id", lambda: None)
+    with pytest.raises(warmup.WarmupBlocked, match="boot cannot be identified"):
+        w.with_control(warmup.approve, run_id=p["run_id"], approval=p["approval_phrase"])
+    monkeypatch.undo()                                                       # this machine's own: read, and well formed
+    import re
+    assert re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", warmup.boot_id() or "")
+    assert warmup.ADOPTED is False

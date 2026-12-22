@@ -300,6 +300,12 @@ class BreakLatch:
             hits = [b for b in self._breaks if lo_ms <= b["ts_ms"] < hi_ms]
         return dict(min(hits, key=lambda b: b["ts_ms"])) if hits else None
 
+    def latest(self, source: str, before_ms: int) -> int | None:
+        """The stamp (ms) of the latest break of `source` noted before `before_ms`, or None (`lookback.InputCoverage`)."""
+        with self._lock:
+            hits = [b["ts_ms"] for b in self._breaks if b["source"] == source and b["ts_ms"] < before_ms]
+        return max(hits) if hits else None
+
 
 class RawHub:
     """Stands where `feeds.Synchronizer` stands for `LiveLoop`: `drain()` and `status(now_ms)`."""

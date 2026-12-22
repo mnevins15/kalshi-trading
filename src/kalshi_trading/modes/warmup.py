@@ -16,7 +16,10 @@ Everything it takes, before a single minute of the window can be asked for (`doc
   3. the owner's statement that the official evaluation is complete and archived, and where;
   4. the owner's statement of the scope of the data permission: that it covers these dates and this use;
   5. the owner's approval of the exception for ONE forward start: a preview that shows the exact interval and its
-     count, then its exact phrase within five minutes, once (`preview`, `approve`). The forward start must lie ahead;
+     count, then its exact phrase within five minutes, once (`preview`, `approve`). The forward start must lie ahead.
+     The approval holds on the boot of this machine it was made on, and only there: a reboot, or a server restored
+     from a snapshot, ends it for good (`boot_id`). Unused, it lapses 15 minutes after its forward start: a strategy
+     process must have started under it by then (`LAPSE_UNUSED_S`, `record_use`);
   6. the existing, separate candle-backfill authorization (`modes/backfill.py`, `kt backfill preview --warmup-exception`),
      with its own preview, phrase, budget of requests, configuration switch and gates at every request.
 
@@ -49,6 +52,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -64,9 +68,12 @@ ENV, ACCOUNT = "coinbase-exchange-public", "none"
 PRODUCT, VENUE, GRANULARITY_S, SOURCE = "BTC-USD", "Coinbase Exchange", 60, "coinbase_candles"
 STORE = "warmup-exception.db"            # the one file that can hold a minute of the protected window
 META, REVOKED = "warmup_exception", "warmup_exception_revoked:"
+USED = "warmup_exception_used:"          # + run id: the first strategy process handed its minutes, when and on which boot
 BOUND = "warmup_exception_record"        # in the record's own notes: the approval it was made under
 ARM_WITHIN_MS = 300_000                  # the approval within five minutes of its preview: PROVISIONAL (owner, 22 December 2026)
 LEAD_MOST_S = 7 * 86_400                 # a forward start at most a week after the approval: PROVISIONAL (owner, 22 December 2026)
+LAPSE_UNUSED_S = 900                     # unused, an approval lapses 15 minutes after its forward start (owner, 22 December 2026)
+BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"   # Linux draws a new one at every boot
 STATED_LEAST = 20
 DAY_S = store.DAY_S
 WINDOW_FIRST_S = guards.PROTECTED_START_MS // 1000                       # 2026-12-07T00:00Z
@@ -81,6 +88,22 @@ class WarmupBlocked(guards.IsolationError):
 
 def _utc(s: int) -> str:
     return datetime.fromtimestamp(int(s), timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+
+
+def _utc_s(s: int) -> str:
+    return datetime.fromtimestamp(int(s), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def boot_id() -> str | None:
+    """This boot of this machine. Linux draws a new random id at every boot, so a reboot, and a server restored from
+    a snapshot (a new instance, booted afresh from the copied disk), each have another one, whatever the disk holds.
+    None when it cannot be read: then no approval is made, and none is in force."""
+    try:
+        with open(BOOT_ID_PATH) as fh:
+            b = fh.read().strip()
+    except OSError:
+        return None
+    return b if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", b) else None
 
 
 def _hash(d: dict) -> str:
@@ -174,8 +197,15 @@ def on_record(control) -> dict | None:
     return json.loads(raw) if raw else None
 
 
-def why_not(control) -> str:
-    """Why no exception is in force, in words; empty when one is."""
+def use_on_record(control, run_id) -> dict | None:
+    """The start that used the approval `run_id` (`record_use`), or None."""
+    raw = control.get_meta(USED + str(run_id)) if control is not None else None
+    return json.loads(raw) if raw else None
+
+
+def why_not(control, *, now_ms: int | None = None) -> str:
+    """Why no exception is in force, in words; empty when one is. `now_ms` is the caller's clock (the ledger's by
+    default)."""
     if ADOPTED is not True:
         return "not adopted in this build: the owner's date policy is in force"
     try:
@@ -199,14 +229,25 @@ def why_not(control) -> str:
     if [rec.get("first_s"), rec.get("end_s")] != want["held_under_the_exception"]["range_s"] or \
             [rec.get("interval_first_s"), rec.get("interval_end_s")] != [want["first_minute_s"], want["end_s"]]:
         return "the interval on record is not the one its forward start needs: it is not used"
+    if not rec.get("boot_id") or rec.get("boot_id") != boot_id():
+        return (f"the approval {rec.get('run_id')} was made on another boot of this machine (a reboot, or a server restored from a "
+                "snapshot): it is never in force again, whatever its record says; approve afresh")
+    used = use_on_record(control, rec["run_id"])
+    now = control.now() if now_ms is None else int(now_ms)
+    lapse = int(rec["forward_start_s"]) + LAPSE_UNUSED_S
+    if (used is None or used.get("boot_id") != rec["boot_id"]) and now >= lapse * 1000:
+        return (f"the approval {rec.get('run_id')} lapsed unused at {_utc_s(lapse)}: no strategy process started under it within "
+                f"{LAPSE_UNUSED_S // 60} minutes of its forward start")
     return ""
 
 
-def current(control) -> Lift | None:
+def current(control, *, now_ms: int | None = None) -> Lift | None:
     """The exception in force, or None: then every record, reader and request behaves exactly as the owner's policy
     says. In force means: adopted in this build, the release on record, an approval on record that matches its digest
-    and the interval its forward start needs, for BTC-USD of Coinbase Exchange's one-minute history, not revoked."""
-    if why_not(control):
+    and the interval its forward start needs, for BTC-USD of Coinbase Exchange's one-minute history, not revoked,
+    made on this boot of this machine, and either used by a strategy process or not yet 15 minutes past its forward
+    start."""
+    if why_not(control, now_ms=now_ms):
         return None
     rec = on_record(control)
     return Lift(rec["run_id"], int(rec["forward_start_s"]), int(rec["first_s"]), int(rec["end_s"]), int(rec["interval_first_s"]),
@@ -233,6 +274,9 @@ def preview(control, *, forward_start_s: int, evaluation_archived: str, permissi
     held = on_record(control)
     if held is not None and not control.get_meta(REVOKED + str(held.get("run_id"))):
         raise WarmupBlocked("a warm-up exception is already approved: revoke it first (kt warmup revoke)")
+    if boot_id() is None:
+        raise WarmupBlocked(f"this machine's boot cannot be identified ({BOOT_ID_PATH}): an approval holds only on the boot it is made "
+                            "on, so none can be made here")
     iv = interval(f)
     spec = sources.SOURCES[SOURCE]
     run_id = "warmup-" + uuid.uuid4().hex[:16]
@@ -244,6 +288,9 @@ def preview(control, *, forward_start_s: int, evaluation_archived: str, permissi
                              f"to {iv['held_under_the_exception']['last_minute']} (inside the protected window), asked afresh of the venue under a "
                              f"separate backfill authorization, in a record of their own, read only by a strategy process started at or after "
                              f"{iv['forward_start']} and by the pilot's history gate from then",
+             lapses_unused_at=_utc_s(f + LAPSE_UNUSED_S),
+             holds_on=("this boot of this machine only: a reboot, or a server restored from a snapshot, ends it for good, whatever "
+                       "the restored disk holds"),
              what_it_does_not=("ask for anything by itself; permit any other minute, product, venue or source; import any file; export the minutes; "
                                "evaluate the strategy over any past period; make the options input, the ladder, parity, the shadow record or "
                                "any other gate ready; change the frozen code, research's records or the registered test"),
@@ -270,12 +317,17 @@ def approve(control, *, run_id: str, approval: str) -> Lift:
     held = on_record(control)
     if held is not None and not control.get_meta(REVOKED + str(held.get("run_id"))):
         raise WarmupBlocked("a warm-up exception is already approved: revoke it first (kt warmup revoke)")
+    boot = boot_id()
+    if boot is None:
+        raise WarmupBlocked(f"this machine's boot cannot be identified ({BOOT_ID_PATH}): an approval holds only on the boot it is made "
+                            "on, so none is made")
     rec = dict(run_id=run_id, product=PRODUCT, venue=VENUE, granularity_s=GRANULARITY_S, source=SOURCE, forward_start_s=iv["forward_start_s"],
                interval_first_s=iv["first_minute_s"], interval_end_s=iv["end_s"], first_s=iv["held_under_the_exception"]["range_s"][0],
                end_s=iv["held_under_the_exception"]["range_s"][1], minutes_expected=iv["minutes_expected"],
                minutes_held_under_the_exception=iv["held_under_the_exception"]["minutes"], preview_hash=row["preview_hash"],
                evaluation_archived_stated_by_the_owner=stored["evaluation_archived_stated_by_the_owner"],
-               data_permission_scope_stated_by_the_owner=stored["data_permission_scope_stated_by_the_owner"], approved_ts=now)
+               data_permission_scope_stated_by_the_owner=stored["data_permission_scope_stated_by_the_owner"], approved_ts=now,
+               boot_id=boot, lapses_unused_s=iv["forward_start_s"] + LAPSE_UNUSED_S)
     rec["record_hash"] = _hash(rec)
 
     def put(db):
@@ -312,6 +364,41 @@ def revoke_unless_adopted(control, why: str) -> str | None:
     return revoke(control, f"{why}: the build at this {why} does not adopt the warm-up exception")
 
 
+def revoke_ended(control, why: str) -> tuple[str, str] | None:
+    """At every disarm and every restart, in a build that adopts the exception: an approval that can never be in force
+    again (made on another boot, or lapsed unused) is revoked for good, so that the ledger says so and no later clock
+    or record can make it look otherwise. Returns (run id, reason), or None."""
+    if ADOPTED is not True:
+        return None
+    rec = on_record(control)
+    if rec is None or control.get_meta(REVOKED + str(rec.get("run_id"))):
+        return None
+    why_now = why_not(control)
+    if "another boot" in why_now or "lapsed unused" in why_now:
+        revoke(control, f"{why}: {why_now}")
+        return rec["run_id"], why_now
+    return None
+
+
+def record_use(control, lift: Lift, now_s: int) -> dict:
+    """Put on record, BEFORE any minute of the exception is handed, that a strategy process started at `now_s` uses
+    `lift`; from then on it does not lapse unused. Written once: a later start under it (a restart of the forward run)
+    finds it there. Raises WarmupBlocked when the approval is not in force by then (it lapsed a moment ago, say)."""
+    with control.tx() as db:
+        why = why_not(control, now_ms=int(now_s) * 1000)
+        if why or current(control, now_ms=int(now_s) * 1000) != lift:
+            raise WarmupBlocked(f"the warm-up exception is not in force at this start: {why or 'another approval is on record'}")
+        had = use_on_record(control, lift.run_id)
+        if had is not None:
+            return had
+        if int(now_s) < lift.forward_start_s:
+            raise WarmupBlocked("a process started before the forward start does not use the exception")
+        use = dict(run_id=lift.run_id, process_start_s=int(now_s), boot_id=boot_id())
+        db.execute("INSERT INTO meta(k,v) VALUES(?,?)", (USED + lift.run_id, json.dumps(use, sort_keys=True)))
+        control.journal("warmup_exception_used", {"run_id": lift.run_id, "process_start_s": int(now_s)})
+        return use
+
+
 # ----------------------------------------------------------------------------------- its record
 def open_record(path: str, lift: Lift, *, readonly: bool = False) -> store.MinuteStore:
     """The exception's own record of minutes, bound to ONE approval: made under another (an earlier forward start, a
@@ -339,23 +426,29 @@ def open_record(path: str, lift: Lift, *, readonly: bool = False) -> store.Minut
     return st
 
 
-def for_process(state_dir: str, now_s: int, *, control_path: str | None = None) -> store.MinuteStore | None:
-    """The exception's record, read-only, for a strategy process started at `now_s` or the pilot's history gate at
-    `now_s`: only while the exception is in force and only AT OR AFTER its forward start. None otherwise, and the
-    caller then reads exactly what the owner's policy gives it."""
+def for_process(state_dir: str, now_s: int, *, control_path: str | None = None, starting: bool = False) -> store.MinuteStore | None:
+    """The exception's record, read-only, for a strategy process started at `now_s` (`starting`) or the pilot's
+    history gate at `now_s`: only while the exception is in force and only AT OR AFTER its forward start. None
+    otherwise, and the caller then reads exactly what the owner's policy gives it. A starting process puts its use on
+    record first (`record_use`); if that cannot be written, it raises and nothing is handed."""
     if ADOPTED is not True:
         return None
     control_path = control_path or os.path.join(state_dir, "control.db")
     if not os.path.exists(control_path):
         return None
-    control = L.Ledger(control_path, readonly=True)
+    path = os.path.join(state_dir, STORE)
+    control = L.Ledger(control_path, readonly=not starting)
     try:
-        lift = current(control)
+        lift = current(control, now_ms=int(now_s) * 1000)
+        if lift is None or int(now_s) < lift.forward_start_s or not os.path.exists(path):
+            return None
+        if starting:
+            try:
+                record_use(control, lift, now_s)
+            except WarmupBlocked:                                        # not in force by now: the owner's policy, as for anyone
+                return None
     finally:
         control.close()
-    path = os.path.join(state_dir, STORE)
-    if lift is None or int(now_s) < lift.forward_start_s or not os.path.exists(path):
-        return None
     return open_record(path, lift, readonly=True)
 
 
@@ -397,7 +490,8 @@ def status(state_dir: str, now_s: int) -> dict:
         return out
     control = L.Ledger(control_path, readonly=True)
     try:
-        rec, why, lift = on_record(control), why_not(control), current(control)
+        rec, why, lift = on_record(control), why_not(control, now_ms=int(now_s) * 1000), current(control, now_ms=int(now_s) * 1000)
+        used = use_on_record(control, rec["run_id"]) if rec is not None else None
     finally:
         control.close()
     out["why_not"] = why or None
@@ -406,6 +500,9 @@ def status(state_dir: str, now_s: int) -> dict:
         out["approval"] = {k: rec.get(k) for k in ("run_id", "forward_start_s", "interval_first_s", "interval_end_s", "first_s", "end_s",
                                                    "minutes_expected", "minutes_held_under_the_exception", "approved_ts")}
         out["approval"]["forward_start"] = _utc(rec["forward_start_s"]) if "forward_start_s" in rec else None
+        out["approval"]["lapses_unused_at"] = _utc_s(rec["lapses_unused_s"]) if "lapses_unused_s" in rec else None
+        out["approval"]["made_on_this_boot"] = bool(rec.get("boot_id")) and rec.get("boot_id") == boot_id()
+        out["approval"]["used_by_a_process_started_at"] = _utc_s(used["process_start_s"]) if used else None
     path = os.path.join(state_dir, STORE)
     out["record_on_disk"] = os.path.exists(path)
     if lift is not None and os.path.exists(path):
@@ -442,6 +539,9 @@ def render(s: dict) -> str:
     if a:
         lines.append(f"  approval {a['run_id']}: forward start {a['forward_start']}; {a['minutes_expected']} minutes in all, "
                      f"{a['minutes_held_under_the_exception']} of them inside the protected window")
+        used = a.get("used_by_a_process_started_at")
+        lines.append(f"  used: {'by a process started at ' + used if used else 'not yet; unused, it lapses at ' + str(a.get('lapses_unused_at'))}; "
+                     f"made on this boot: {'yes' if a.get('made_on_this_boot') else 'NO (a reboot or a restored snapshot ends it)'}")
     if s.get("record_refused"):
         lines.append(f"  its record is REFUSED and read by nothing: {s['record_refused']}")
     r = s.get("record")

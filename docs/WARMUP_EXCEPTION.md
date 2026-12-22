@@ -187,8 +187,8 @@ days from 2 November and 1,439 minutes of 4 January: 92,160. At midnight the his
 4 January, complete, and the process is handed exactly the interval. At 23:59:59 an approval for midnight hands
 nothing over. `test_a_forward_start_at_utc_midnight_and_the_second_before_it`.
 
-**A delayed start works, and is handed only what its own start needs.** An approval names one forward start F. A
-process started later than F gets the history ITS start needs:
+**A delayed start works, within 15 minutes, and is handed only what its own start needs.** An approval names one
+forward start F. A process started later than F, but before F + 15 minutes, gets the history ITS start needs:
 
 * later the same day: the same minutes of the window, plus the minutes completed since F, which come from the
   ordinary record under the owner's policy;
@@ -197,15 +197,21 @@ process started later than F gets the history ITS start needs:
   handed the 1,439 minutes of the window before its own first minute. **Changed in this round:**
   `warmup.hand_over_rows` now hands the exception's minutes only from the minute before the start's own 63 days
   (`warmup.needed_from`). The older minutes stay in the record and are read by nothing. Example: approved for
-  23:50 on 20 February (the record holds from 18 December 23:59), started at 00:10 on 21 February. It is handed
-  19 December 23:59 to 21 February 00:09, 90,731 minutes, exactly its interval;
+  23:50 on 20 February (the record holds from 18 December 23:59), started at 00:04 on 21 February. It is handed
+  19 December 23:59 to 21 February 00:03, 90,725 minutes, exactly its interval;
 * from 4 March 2027 on, no start needs a minute of the window, and none is handed, even while an approval is in force.
 
 `test_a_delayed_start_is_handed_only_what_its_own_start_needs`.
 
-**The approval itself does not lapse.** It stays in force from its forward start until it is revoked or the build
-stops adopting the exception, so a start days after F is still served. Whether an approval should lapse a bounded
-time after F if no process has started under it is the owner's decision; it is not built.
+**An unused approval lapses 15 minutes after its forward start** (the owner, 22 December 2026). Used means that a
+strategy process started under it: the run puts its use on record (`warmup.record_use`) before a minute of the
+window is handed, and if that cannot be written it raises and hands nothing. At F + 14:59 an unused approval is in
+force; at F + 15:00 it has lapsed, and a process starting then gets only what the owner's policy gives. The next
+`kt recover` or `kt disarm` revokes it for good, so that a clock set back later changes nothing. A used approval does
+not lapse: a restart of the forward run a day later is handed what its own start needs, and the use stays as first
+written. The earlier limits are unchanged: the preview's five minutes, the seven-day horizon, a forward start ahead.
+`test_an_unused_approval_lapses_15_minutes_after_its_forward_start_and_a_used_one_does_not`,
+`test_the_use_is_on_record_before_a_minute_is_handed_or_nothing_is_handed`.
 
 **Restart, expiry and revocation never bring back a stale approval:**
 
@@ -221,9 +227,13 @@ time after F if no process has started under it is the owner's decision; it is n
   and every `kt disarm`, a build with `ADOPTED = False` revokes an approval still on record, for good
   (`warmup.revoke_unless_adopted`). A later build that adopts the exception again finds it revoked and needs a new
   preview and approval. Today there is no approval on record, so this changes nothing on the server.
-* **The limit: a restored snapshot.** A server restored from a snapshot taken before a revocation has the approval
-  in force again. Nothing on the machine can know of a revocation made after its snapshot. The restore procedure
-  below therefore revokes it again before anything starts. The test shows both the limit and the procedure.
+* **Restoration never revives an approval** (the owner, 22 December 2026). An approval records the boot it was made
+  on (`/proc/sys/kernel/random/boot_id`, which Linux draws anew at every boot) and is in force on that boot only. A
+  server restored from a snapshot is a new instance booted afresh: its copy of the approval, revoked or not, is never
+  in force there, and its first `kt recover` revokes it for good. A plain reboot ends an approval the same way. A
+  machine whose boot cannot be read makes no approval. **The one limit:** an old `control.db` copied back by hand onto
+  the same running machine, without a reboot, would bring back an approval revoked since. The server guide keeps no
+  file-level backup and has no such step.
 
 `test_restart_expiry_and_revocation_never_bring_back_a_stale_approval`.
 
@@ -262,15 +272,15 @@ process starts and by the pilot's history gate. After a revocation the file is r
    none is left. A manual snapshot made while the file existed holds it until the owner deletes it in the
    Lightsail console (the instance's **Snapshots** tab), or keeps it knowingly. Deleting the instance deletes its
    automatic snapshots, not its manual ones.
-6. Deleting a file frees its blocks; it does not overwrite them at once. If the owner wants certainty that no copy is
-   left anywhere, the sure route is to delete every snapshot taken while the file existed and to rebuild the server
-   from a fresh image afterwards. Whether that is wanted is the owner's decision.
+6. Deleting a file frees its blocks; it does not overwrite them at once. **The owner decided on 22 December 2026 not
+   to delete backups or rebuild the server.** Retained snapshots therefore keep the file as it was. A server restored
+   from one holds the file but no approval in force (the boot binding above), so the file is read by nothing there.
 
 **What stays on purpose:** the control ledger's records of the approval, its revocation, its exposure entry
 (`[2026-12-07, 2026-12-30)`, "under the warm-up exception") and the backfill's counts. They hold dates, counts and
 digests, no price. They are the record that the interval was exposed.
 
-**After restoring any snapshot** taken while an approval was on record, before starting anything: `kt --config $CFG
-warmup status`. If it shows an approval in force that had been revoked after the snapshot, revoke it again. If the
-file had been removed after the snapshot, remove it again. Then the reconciliation the server guide asks for after
+**After restoring any snapshot**: `kt --config $CFG warmup status` shows `in force: no` and `made on this boot: NO`,
+and the service's first start has revoked the approval for good. If the file had been removed after the snapshot,
+removing it again follows step 4, at the owner's decision. Then the reconciliation the server guide asks for after
 any restore (`SERVER_SETUP.md` §6).
