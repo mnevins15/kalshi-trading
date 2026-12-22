@@ -4,6 +4,15 @@ The owner proposed this on 22 December 2026. **This build does not adopt it.** T
 and nothing in this file lifts it. Code: `src/kalshi_trading/modes/warmup.py`. Tests: `tests/test_warmup.py`, all on
 made-up candles and a scripted venue.
 
+**The owner's decision of 22 December 2026 (later the same day).** The owner accepts the design of a narrowly scoped
+exception: fresh Coinbase Exchange BTC-USD one-minute candles, held in private server state, strictly for forward
+initialization. The possible exception includes the necessary buffers of 7 and 29 December: the held range is the
+whole window `[2026-12-07T00:00Z, 2026-12-30T00:00Z)` that the interval reaches, those two days included. All
+research recordings, retrospective runs, other feeds and other date exclusions remain protected. Research reports no
+registration conflict. `ADOPTED` stays False in that round: no approval, no backfill, no release. The seven-day
+planning horizon (`LEAD_MOST_S`) and the five-minute approval window (`ARM_WITHIN_MS`) are kept, provisionally. The
+checks asked for then, and the retention and removal plan, are in the last two sections.
+
 ## What the exception would be
 
 It is the only proposed exception to the engine's trading date policy. It allows **fresh Coinbase Exchange BTC-USD
@@ -103,7 +112,8 @@ adopted. Other cases:
   F. Nothing reads the record while the exception is not in force.
 * **Not by a replay.** Replay reads no spot record at all.
 * **No export.** No command lists its minutes. `kt warmup status` shows counts and dates only. Disarm leaves the
-  file alone ("not a ledger") and ends any backfill under it.
+  file alone ("not a ledger") and ends any backfill under it. In a build that does not adopt the exception, disarm
+  and every restart also revoke an approval on record, for good.
 * **Revocation.** `kt warmup revoke --why …` ends the approval. Its record stays on disk, read by nothing, until the
   owner removes it.
 
@@ -156,3 +166,111 @@ kt --config $CFG backfill preview --permission "<terms>" --warmup-exception [--c
 ```
 
 None of these can send an order.
+
+## Edges checked on 22 December 2026 (tests on made-up candles)
+
+**The newest completed minute is never asked for before it has ended.** The interval ends with the last minute that
+has completed by the start, never the one the start falls in: a start at 15:00:00, :02, :05, :30 or :59 ends with
+14:59. Three paths ask for candles, and each waits for the minute's end:
+
+* the live run's own warm-up (`store.Backfill`) asks for a minute 5 seconds after it ends at the earliest
+  (`SETTLE_S`): 14:59 from 15:00:05 on;
+* `kt backfill`, under the owner's policy, only for minutes that ended an hour ago or more (`SETTLED_S`);
+* the exception's own backfill: its newest minute is 29 December 23:59, so it can be authorized only from
+  30 December 01:00 on.
+
+`test_the_newest_completed_minute_is_never_asked_for_before_it_has_ended`.
+
+**UTC midnight.** A start at exactly 2027-01-05T00:00:00Z needs the minute before 3 November and the 63 days from
+3 November to 4 January: 90,721 minutes, none of its own day. One second earlier, 4 January 23:59:59, needs the 63
+days from 2 November and 1,439 minutes of 4 January: 92,160. At midnight the history gate reads 3 November to
+4 January, complete, and the process is handed exactly the interval. At 23:59:59 an approval for midnight hands
+nothing over. `test_a_forward_start_at_utc_midnight_and_the_second_before_it`.
+
+**A delayed start works, and is handed only what its own start needs.** An approval names one forward start F. A
+process started later than F gets the history ITS start needs:
+
+* later the same day: the same minutes of the window, plus the minutes completed since F, which come from the
+  ordinary record under the owner's policy;
+* on a later UTC day: fewer minutes of the window. The hand-over used to start at the 64th day before the start
+  (`store.LOAD_DAYS`, as the policy's own record is handed), so a start on a later day than F would also have been
+  handed the 1,439 minutes of the window before its own first minute. **Changed in this round:**
+  `warmup.hand_over_rows` now hands the exception's minutes only from the minute before the start's own 63 days
+  (`warmup.needed_from`). The older minutes stay in the record and are read by nothing. Example: approved for
+  23:50 on 20 February (the record holds from 18 December 23:59), started at 00:10 on 21 February. It is handed
+  19 December 23:59 to 21 February 00:09, 90,731 minutes, exactly its interval;
+* from 4 March 2027 on, no start needs a minute of the window, and none is handed, even while an approval is in force.
+
+`test_a_delayed_start_is_handed_only_what_its_own_start_needs`.
+
+**The approval itself does not lapse.** It stays in force from its forward start until it is revoked or the build
+stops adopting the exception, so a start days after F is still served. Whether an approval should lapse a bounded
+time after F if no process has started under it is the owner's decision; it is not built.
+
+**Restart, expiry and revocation never bring back a stale approval:**
+
+* **A preview not yet approved** is revoked by the restart (`kt recover`, run at every service start). Its phrase is
+  refused afterwards.
+* **An expired preview** stays refused across a restart. The seven-day horizon holds to the second: a start exactly
+  seven days ahead is accepted, one second more is refused.
+* **An approval in force** is neither renewed nor widened by a restart: the same run id, forward start and interval.
+  A backfill under it is ended by the restart and never resumed; it needs a new backfill authorization.
+* **A revoked approval** stays revoked across restarts. Its preview's phrase is refused. Its record written back
+  exactly as it was is still refused: the revocation is recorded under its run id, apart from the record.
+* **Changed in this round: an approval never outlives a build that does not adopt the exception.** At every restart
+  and every `kt disarm`, a build with `ADOPTED = False` revokes an approval still on record, for good
+  (`warmup.revoke_unless_adopted`). A later build that adopts the exception again finds it revoked and needs a new
+  preview and approval. Today there is no approval on record, so this changes nothing on the server.
+* **The limit: a restored snapshot.** A server restored from a snapshot taken before a revocation has the approval
+  in force again. Nothing on the machine can know of a revocation made after its snapshot. The restore procedure
+  below therefore revokes it again before anything starts. The test shows both the limit and the procedure.
+
+`test_restart_expiry_and_revocation_never_bring_back_a_stale_approval`.
+
+## Retention and removal plan, including snapshots (a plan only: nothing is removed now)
+
+**Today** the exception is not adopted. No minute of the window has been fetched, and no file holds one. There is
+nothing to remove.
+
+**If it is adopted and used, the minutes of the window can exist in these places only:**
+
+| where | what | how long |
+|---|---|---|
+| `/var/lib/kt/state/warmup-exception.db` (and its `-wal` and `-shm` files) | the candles held under the approval | until the owner removes it |
+| the memory of a strategy process started at or after F | the minutes it was handed | until that process ends |
+| Lightsail's automatic snapshots of the instance | the whole disk, so this file as it was that day | Lightsail keeps the seven most recent; each new one replaces the oldest |
+| manual snapshots (made by the owner, or copied from an automatic one) | the same | until the owner deletes them |
+
+They are never in Git (`state/` and `*.db` are ignored), never in the ordinary spot record (it refuses every minute of
+the window), never in a report, the journal or `status.json` (counts and dates only), and no command exports them.
+
+**When they are no longer needed.** From 2027-03-04T00:00Z no start needs any minute of the window: the owner's
+policy alone gives the whole history. A running process does not read the file again. It is read only when a
+process starts and by the pilot's history gate. After a revocation the file is read by nothing.
+
+**Removal, by the owner, when the time comes (not now), in this order:**
+
+1. `kt --config $CFG warmup revoke --why "<reason>"`, if not already revoked. `kt --config $CFG warmup status` must say
+   `in force: no`.
+2. `kt --config $CFG disarm`: ends any backfill under it.
+3. Make sure no strategy process that would still need it is about to start.
+4. Delete the file and its two companions:
+   `sudo rm /var/lib/kt/state/warmup-exception.db /var/lib/kt/state/warmup-exception.db-wal /var/lib/kt/state/warmup-exception.db-shm`
+   (a companion that does not exist is reported, and the others are still removed).
+   `kt --config $CFG warmup status --json` then shows `"record_on_disk": false`.
+5. **Snapshots.** Automatic snapshots that hold the file age out by themselves: seven days after the file is removed,
+   none is left. A manual snapshot made while the file existed holds it until the owner deletes it in the
+   Lightsail console (the instance's **Snapshots** tab), or keeps it knowingly. Deleting the instance deletes its
+   automatic snapshots, not its manual ones.
+6. Deleting a file frees its blocks; it does not overwrite them at once. If the owner wants certainty that no copy is
+   left anywhere, the sure route is to delete every snapshot taken while the file existed and to rebuild the server
+   from a fresh image afterwards. Whether that is wanted is the owner's decision.
+
+**What stays on purpose:** the control ledger's records of the approval, its revocation, its exposure entry
+(`[2026-12-07, 2026-12-30)`, "under the warm-up exception") and the backfill's counts. They hold dates, counts and
+digests, no price. They are the record that the interval was exposed.
+
+**After restoring any snapshot** taken while an approval was on record, before starting anything: `kt --config $CFG
+warmup status`. If it shows an approval in force that had been revoked after the snapshot, revoke it again. If the
+file had been removed after the snapshot, remove it again. Then the reconciliation the server guide asks for after
+any restore (`SERVER_SETUP.md` §6).

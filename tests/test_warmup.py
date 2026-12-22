@@ -538,3 +538,174 @@ def test_disarm_ends_a_run_under_it_revokes_an_unused_preview_and_leaves_its_rec
     finally:
         c.close()
     assert len(w.held()) == 2 * 299                                         # what it had fetched is kept, read by nothing while not in force
+
+
+# ------------------------------------------------------------------------------------------ edges checked on 22 December 2026
+def handed(w, now_s):
+    """The minutes a strategy process started at `now_s` is handed (`series.reload_minutes`), by their times."""
+    got = []
+
+    class Core:
+        def on_event(self, ev):
+            got.extend(r[0] for r in ev["rows"])
+    lifted = warmup.for_process(w.state, now_s)
+    main = store.MinuteStore(w.spot, readonly=True)
+    try:
+        series.reload_minutes(Core(), main, now_s, lifted=lifted)
+    finally:
+        main.close()
+        if lifted is not None:
+            lifted.close()
+    return got
+
+
+def test_the_newest_completed_minute_is_never_asked_for_before_it_has_ended(tmp_path, adopted, online):
+    """The interval ends with the last minute COMPLETED by the start, never the one the start falls in. No path asks
+    for a minute before it has ended: the live run's own warm-up asks SETTLE_S (5 s) after its end at the earliest,
+    `kt backfill` an hour after, and the exception's own backfill an hour after the window's last minute."""
+    base = at(2027, 1, 4, 15)
+    for f in (base, base + 2, base + 4, base + 5, base + 6, base + 30, base + 59):
+        iv = warmup.interval(f)
+        assert iv["end_s"] == base <= f and iv["last_minute"] == "2027-01-04T14:59Z", f
+    # the live run's own warm-up (`store.Backfill`), every earlier minute on hand: 14:59 is asked for from 15:00:05 on
+    st = store.MinuteStore(str(tmp_path / "spot-minutes.db"))
+    try:
+        st.put(flat(base - 3600, base - 60), "rest", base)
+        bf = store.Backfill(st, type("Hub", (), {"on_slow": lambda *a, **k: None})(), earliest_s=base - 3600)
+        for now in (base - 30, base - 1, base, base + 1, base + 4):
+            bf.plan(now)
+            assert bf.request() is None, now
+        bf.plan(base + store.Backfill.SETTLE_S)
+        assert bf.request() == (base - 60, base)
+    finally:
+        st.close()
+    # `kt backfill`, under the owner's policy: only minutes that ended an hour or more ago
+    with pytest.raises(backfill.BackfillBlocked, match="ended 3600 s ago or more"):
+        backfill.plan(str(tmp_path / "spot-minutes.db"), base + 3599, until_s=base)
+    assert backfill.plan(str(tmp_path / "spot-minutes.db"), base + 3600, until_s=base)["end_minute_s"] == base
+    # the exception's own backfill: its newest minute is 29 December 23:59, asked for from 30 December 01:00 on
+    w = World(tmp_path / "w", now=W1 + 1800)
+    lift = w.approve(W1 + 7200)
+    with pytest.raises(backfill.BackfillBlocked, match="ended 3600 s ago or more"):
+        w.backfill()
+    with pytest.raises(backfill.BackfillBlocked, match="ended 3600 s ago or more"):
+        backfill.plan(w.lifted, W1 + 3599, lift=lift)
+    assert backfill.plan(w.lifted, W1 + 3600, lift=lift)["ranges_asked"] == [[W0, W1]]
+    assert w.venue.requests == 0
+
+
+def test_a_forward_start_at_utc_midnight_and_the_second_before_it(tmp_path, adopted, online):
+    mid = at(2027, 1, 5)
+    iv = warmup.interval(mid)
+    assert (iv["first_minute"], iv["last_minute"], iv["minutes_expected"]) == ("2026-11-02T23:59Z", "2027-01-04T23:59Z", 1 + 63 * 1440)
+    assert iv["made_of"]["completed_minutes_of_the_forward_starts_own_day"] == 0
+    assert [r["range_s"] for r in iv["fetched_under_the_existing_policy"]["ranges"]] == [[at(2026, 11, 2, 23, 59), W0], [W1, mid]]
+    before = warmup.interval(mid - 1)                     # 23:59:59: the 63 days before 4 January, and 1,439 minutes of it
+    assert (before["first_minute"], before["last_minute"], before["minutes_expected"]) == ("2026-11-01T23:59Z", "2027-01-04T23:58Z", 1 + 63 * 1440 + 1439)
+    w = World(tmp_path)
+    w.policy_parts(mid)
+    w.approve(mid)
+    w.backfill()
+    assert w.run()["ended"] == "complete"
+    assert warmup.for_process(w.state, mid - 1) is None and "first unbroken on 2027-03-04" in backfill.history_evidence(w.state, mid - 1)["blockers"][0]
+    ev = backfill.history_evidence(w.state, mid)
+    assert ev["blockers"] == [] and ev["history"]["complete"]
+    assert (ev["history"]["first_day"], ev["history"]["last_day"], ev["history"]["the_minute_before_the_first_day"]) == ("2026-11-03", "2027-01-04", "on hand")
+    assert handed(w, mid) == list(range(at(2026, 11, 2, 23, 59), mid, 60))   # exactly the interval, every minute once
+
+
+def test_a_delayed_start_is_handed_only_what_its_own_start_needs(tmp_path, adopted, online):
+    """A start later than the approved one works, and is handed the minimum ITS start needs. Later the same day: the
+    same minutes of the window, and the completed minutes since, fetched under the owner's policy. On a later UTC day:
+    fewer minutes of the window; the older ones the record holds are not handed over."""
+    w = World(tmp_path / "same-day")
+    late = F + 2 * 3600                                    # 17:00:20 on 4 January, two hours late
+    w.policy_parts(late)
+    w.approve(F)
+    w.backfill()
+    assert w.run()["ended"] == "complete"
+    assert backfill.history_evidence(w.state, late)["history"]["complete"]
+    got = handed(w, late)
+    assert got == list(range(at(2026, 11, 1, 23, 59), at(2027, 1, 4, 17), 60)) and len(got) == warmup.interval(late)["minutes_expected"]
+    # Approved for 23:50 on 20 February (the window from 18 December 23:59 held); started at 00:10 on 21 February.
+    w = World(tmp_path / "next-day", now=at(2027, 2, 19, 12))
+    f, late = at(2027, 2, 20, 23, 50), at(2027, 2, 21, 0, 10)
+    lift = w.approve(f)
+    assert (lift.first_s, lift.end_s) == (at(2026, 12, 18, 23, 59), W1)
+    w.policy_parts(late)
+    w.backfill()
+    assert w.run()["ended"] == "complete" and len(w.held()) == 15_841
+    assert warmup.needed_from(late) == at(2026, 12, 19, 23, 59) and store.MinuteStore.load_from(late) == at(2026, 12, 19)
+    got = handed(w, late)
+    assert got == list(range(at(2026, 12, 19, 23, 59), at(2027, 2, 21, 0, 10), 60)) == list(range(warmup.needed_from(late), late // 60 * 60, 60))
+    assert len(got) == warmup.interval(late)["minutes_expected"] == 1 + 63 * 1440 + 10
+    assert not set(got) & set(range(at(2026, 12, 18, 23, 59), at(2026, 12, 19, 23, 59), 60))   # held, and not handed over
+    ev = backfill.history_evidence(w.state, late)
+    assert ev["blockers"] == [] and ev["history"]["complete"] and ev["history"]["days_held_under_the_warm_up_exception"] == 10
+    # from 4 March on no start needs a minute of the window, and none is handed, even while the approval is in force
+    m = at(2027, 3, 4)
+    assert warmup.needed_from(m) == W1 + 23 * 3600 + 59 * 60 and not [t for t in handed(w, m) if t < W1]
+
+
+def test_restart_expiry_and_revocation_never_bring_back_a_stale_approval(tmp_path, adopted, online, capsys, monkeypatch):
+    import shutil
+    w = World(tmp_path)
+    cfg = tmp_path / "kt.toml"
+    cfg.write_text(f'state_dir = "{w.state}"\nartifacts_dir = "{tmp_path / "artifacts"}"\n')
+
+    def restart():
+        assert cli.main(["--config", str(cfg), "recover"]) == 0          # what the service runs at every start
+        return capsys.readouterr().out
+
+    def preview(f=F):
+        return w.with_control(warmup.preview, forward_start_s=f, evaluation_archived=ARCHIVED, permission_scope=SCOPE)
+    # a preview not yet approved: the restart revokes it; its phrase is refused afterwards
+    p = preview()
+    restart()
+    with pytest.raises(warmup.WarmupBlocked, match="revoked"):
+        w.with_control(warmup.approve, run_id=p["run_id"], approval=p["approval_phrase"])
+    # an expired preview stays expired across a restart (the restart leaves it expired, or revokes it: either way refused)
+    p = preview()
+    w.clock.sleep(301)
+    restart()
+    with pytest.raises(warmup.WarmupBlocked, match="expired|revoked"):
+        w.with_control(warmup.approve, run_id=p["run_id"], approval=p["approval_phrase"])
+    assert w.with_control(warmup.current) is None
+    # the seven-day planning horizon, to the second (provisional, as the five minutes are)
+    now = w.clock.now_s()
+    assert preview(now + warmup.LEAD_MOST_S)["interval"]["forward_start_s"] == now + warmup.LEAD_MOST_S
+    w.with_control(lambda c: c.revoke_authorizations())
+    with pytest.raises(warmup.WarmupBlocked, match="at most 7 days ahead"):
+        preview(now + warmup.LEAD_MOST_S + 1)
+    # an approval in force: a restart neither renews nor widens it, and ends a backfill under it for good
+    lift = w.approve()
+    rec = w.with_control(warmup.on_record)
+    w.backfill()
+    out = restart()
+    assert "candle backfill" in out and "ended (restart)" in out and "warm-up exception" not in out
+    assert w.with_control(warmup.current) == lift and w.with_control(warmup.on_record) == rec
+    with pytest.raises(backfill.BackfillBlocked, match="no backfill authorization is armed"):
+        w.run()
+    snapshot = tmp_path / "control-before-the-revocation.db"
+    shutil.copy(os.path.join(w.state, "control.db"), snapshot)            # what a server snapshot taken now holds
+    # revoked: not brought back by a restart, by its phrase, or by its record written back as it was
+    w.with_control(warmup.revoke, "the owner withdrew it")
+    restart()
+    assert w.with_control(warmup.current) is None and "was revoked" in w.with_control(warmup.why_not)
+    w.with_control(lambda c: c.set_meta(warmup.META, json.dumps(rec, sort_keys=True)))
+    assert w.with_control(warmup.current) is None and "was revoked" in w.with_control(warmup.why_not)
+    assert warmup.for_process(w.state, F) is None and backfill.history_evidence(w.state, F)["blockers"]
+    # A server restored from a snapshot taken BEFORE the revocation has the approval in force again: nothing on the
+    # machine can know of a revocation made after its snapshot. The restore procedure revokes it again.
+    shutil.copy(snapshot, os.path.join(w.state, "control.db"))
+    assert w.with_control(warmup.current) == lift
+    w.with_control(warmup.revoke, "revoked again after restoring a snapshot")
+    assert w.with_control(warmup.current) is None
+    # a build that does not adopt the exception revokes an approval on record at its first restart, for good
+    lift2 = w.approve()
+    assert lift2.run_id != lift.run_id
+    monkeypatch.setattr(warmup, "ADOPTED", False)
+    assert f"warm-up exception {lift2.run_id} revoked for good" in restart()
+    monkeypatch.setattr(warmup, "ADOPTED", True)                           # adopted again by a later build: still revoked
+    assert w.with_control(warmup.current) is None and "was revoked" in w.with_control(warmup.why_not)
+    assert "warm-up exception" not in restart()                           # nothing left to revoke

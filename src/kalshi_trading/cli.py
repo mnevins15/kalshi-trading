@@ -304,7 +304,7 @@ def _disarm_all(cfg, why: str) -> tuple[list[str], list[str]]:
     'disarm' (the owner's command) or 'restart' (recovery at start). Returns (a line for every *.db file of the state
     folder, the names of those in which nothing is known to be revoked). A file that is not a ledger (the spot-minute
     record) is left exactly as it is."""
-    from .modes import backfill, shadow
+    from .modes import backfill, shadow, warmup
     ledgers, other, unreadable = _state_files(cfg)
     out, failed = [], []
     for path in ledgers:
@@ -322,6 +322,10 @@ def _disarm_all(cfg, why: str) -> tuple[list[str], list[str]]:
             fill = backfill.end(led, why)                         # whatever the clock says; a restart never resumes a backfill: it is authorized afresh
             if fill:
                 notes.append(f"candle backfill {fill} ended ({why})")
+            if name == "control.db":
+                gone = warmup.revoke_unless_adopted(led, why)     # an approval never outlives a build that does not adopt the exception
+                if gone:
+                    notes.append(f"warm-up exception {gone} revoked for good: this build does not adopt it")
             if led.unresolved():
                 notes.append(f"{len(led.unresolved())} UNRESOLVED intent(s): reconcile read-only before anything else")
             if led.halted():

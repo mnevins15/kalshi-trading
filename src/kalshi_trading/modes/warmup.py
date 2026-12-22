@@ -65,8 +65,8 @@ PRODUCT, VENUE, GRANULARITY_S, SOURCE = "BTC-USD", "Coinbase Exchange", 60, "coi
 STORE = "warmup-exception.db"            # the one file that can hold a minute of the protected window
 META, REVOKED = "warmup_exception", "warmup_exception_revoked:"
 BOUND = "warmup_exception_record"        # in the record's own notes: the approval it was made under
-ARM_WITHIN_MS = 300_000
-LEAD_MOST_S = 7 * 86_400                 # a forward start at most a week after the approval
+ARM_WITHIN_MS = 300_000                  # the approval within five minutes of its preview: PROVISIONAL (owner, 22 December 2026)
+LEAD_MOST_S = 7 * 86_400                 # a forward start at most a week after the approval: PROVISIONAL (owner, 22 December 2026)
 STATED_LEAST = 20
 DAY_S = store.DAY_S
 WINDOW_FIRST_S = guards.PROTECTED_START_MS // 1000                       # 2026-12-07T00:00Z
@@ -302,6 +302,16 @@ def revoke(control, why: str) -> str | None:
     return rec["run_id"]
 
 
+def revoke_unless_adopted(control, why: str) -> str | None:
+    """At every disarm and every restart (`kt disarm`, `kt recover`): a build that does not adopt the exception revokes
+    an approval still on record, for good. Its minutes were not read by that build anyway (`current`); revoked, they
+    are not read by a later build that adopts the exception again either: that one needs a new preview and approval.
+    Returns the run id revoked, or None. A build that adopts the exception leaves its approval as it is."""
+    if ADOPTED is True:
+        return None
+    return revoke(control, f"{why}: the build at this {why} does not adopt the warm-up exception")
+
+
 # ----------------------------------------------------------------------------------- its record
 def open_record(path: str, lift: Lift, *, readonly: bool = False) -> store.MinuteStore:
     """The exception's own record of minutes, bound to ONE approval: made under another (an earlier forward start, a
@@ -349,17 +359,25 @@ def for_process(state_dir: str, now_s: int, *, control_path: str | None = None) 
     return open_record(path, lift, readonly=True)
 
 
+def needed_from(now_s: int) -> int:
+    """The oldest minute a strategy process started at `now_s` reads: the minute before the 63 whole UTC days before
+    its own day. The same arithmetic as `interval`, for the ACTUAL start, which may be later than the approved one."""
+    return (int(now_s) // DAY_S - store.CLOCK_DAYS) * DAY_S - 60
+
+
 def hand_over_rows(main: store.MinuteStore, lifted: store.MinuteStore | None, from_s: int, to_s: int, now_s: int) -> list[list]:
     """The minutes a strategy process started at `now_s` is handed: the ordinary record's, and, under the exception in
     force, its record's minutes of the window, in time order. Before the forward start the exception's minutes are
-    refused: they initialize a forward run, never a look back."""
+    refused: they initialize a forward run, never a look back. Of the exception's minutes only those THIS start needs
+    are handed: from the minute before its own 63 days (`needed_from`). A start later than the approved one, on a later
+    UTC day, needs fewer of them, and the older ones it holds stay where they are."""
     rows = main.load(from_s, to_s)
     if lifted is None:
         return rows
     lift = lifted.held
     if not isinstance(lift, Lift) or int(now_s) < lift.forward_start_s:
         raise WarmupBlocked("the warm-up exception's minutes are handed only to a strategy process started at or after its forward start")
-    extra = [r for r in lifted.load(from_s, to_s) if lift.holds(r[0])]
+    extra = [r for r in lifted.load(max(int(from_s), needed_from(now_s)), to_s) if lift.holds(r[0])]
     if {r[0] for r in rows} & {r[0] for r in extra}:
         raise WarmupBlocked("a minute is in both records: neither is handed over")    # never: the two hold disjoint minutes
     return sorted(rows + extra, key=lambda r: r[0])
