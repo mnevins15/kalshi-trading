@@ -267,7 +267,7 @@ until each is measured.
 | D9 | Ladder input | Candles fetched a day or more later | Books at each minute's end | A replacement; equivalence is U | Measured after the release (the D1 gate) |
 | D10 | Option names | The `_OPTION` pattern, expiry at 08:00 UTC | A looser parser | A malformed name could have been accepted | **Fixed** (`sources.deribit_trade_row`) |
 | D11 | 15-minute listing | `limit=100`, `min_close_ts = now − 600`, `max_close_ts = now + 3600`: "Both bounds matter" | `min_close_ts = now − 900`, `limit=200`, no upper bound, one page | Markets far ahead could fill the page and push out the open one | **Fixed.** `max_close_ts = now + 3600` was added (`roll.Series.query`). An upper bound inside the protected window is now refused, never moved: moving it to the window's end would widen the request across the window (`live.listing_fetch`) |
-| D12 | Warm-up start | Backfill 63 days at once: "The first decision can follow within the hour" (§4.4) | Stores nothing of 7 to 29 December, ever | The seven-day mean waits until 6 January 2027, and the full history until 4 March 2027 (section 6) | The owner's restriction; **unchanged** |
+| D12 | Warm-up start | Backfill 63 days at once: "The first decision can follow within the hour" (§4.4) | Stores nothing of 7 to 29 December, ever | The seven-day mean waits until 6 January 2027, and the full history until 4 March 2027 (section 6) | The owner's restriction; **unchanged**. A warm-up exception for fresh Coinbase candles was proposed on 22 December 2026 and is built **disabled, not adopted** (`docs/WARMUP_EXCEPTION.md`) |
 | D13 | Ladder subscriptions | One subscription per market, "so one refusal does not cost the rest" (§3.8) | One `subscribe` per channel naming every strike, with the names taken from the listing | One refused name could cost every strike of that command. The ladder then becomes unhealthy; nothing wrong is read | **Fixed** (22 December 2026), on both Kalshi connections, keeping one `orderbook_delta` subscription per connection: a refused command of several markets is asked again market by market, one command at a time, and only a market refused alone counts. It keeps the feed unhealthy while it is wanted; the books already held are kept (`roll.Subscriber`, `pump.LadderFeed`). An error that answers none of the subscriber's commands still marks the whole connection |
 
 ## 6. Warm-up after the release: exact UTC times
@@ -352,6 +352,12 @@ profile rests on.
   * Lifting the engine's date guard would give no access to research's recordings.
   * Research's handoff assumes the minute record can be backfilled for all 63 days at once (§4.2, §4.4). That route
     includes reserved days, so it is closed here (D12).
+* **The proposed warm-up exception (22 December 2026).** The owner proposed one exception: fresh Coinbase Exchange
+  BTC-USD one-minute candles, fetched after the official read, to initialize one forward start. It is built and
+  tested **disabled**: `modes/warmup.py` reads `ADOPTED = False`, and the dates above stand. Adopting it is a
+  reviewed one-line change plus the owner's release, two statements, a single-use approval for one forward start
+  and the separate backfill authorization. It would not lift research's seal. See `docs/WARMUP_EXCEPTION.md`,
+  including the instruction ("Keep all December 8–28 data out of this repo permanently") that adoption must weigh.
 
 ## 7. Task B: what the package shows about keys
 
@@ -485,7 +491,8 @@ means the bytes equal a file of the approved model package.
      after a gap). This is offline engineering that can be done once the owner says so.
    * **The warm-up (D12).** With the owner's restriction in force, the pilot's history gate cannot open before
      2027-03-04, while a shadow run can start after the release on a shorter profile. Confirm that this is
-     acceptable. Nothing here changes without the owner's decision.
+     acceptable. Nothing here changes without the owner's decision. *22 December 2026:* the owner proposed the
+     Coinbase warm-up exception; it is built disabled and not adopted (`docs/WARMUP_EXCEPTION.md`).
    * **Options.** The frozen strategy stays blocked from live use until the options input is resolved. The Ohio
      result does not change that.
 

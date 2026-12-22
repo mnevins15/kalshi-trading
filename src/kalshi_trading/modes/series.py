@@ -702,11 +702,14 @@ def assemble(run: SeriesRun, clock, *, openers: dict, fetchers: dict, ladder_ser
     return a
 
 
-def reload_minutes(core, minute_store: store.MinuteStore, now_s: int) -> int:
+def reload_minutes(core, minute_store: store.MinuteStore, now_s: int, *, lifted: store.MinuteStore | None = None) -> int:
     """Hand a new strategy process the spot record kept from earlier processes: the last `store.LOAD_DAYS` days, a
-    day at a time, as received now. Returns the number of minutes handed over."""
+    day at a time, as received now. Returns the number of minutes handed over. With `lifted`, the record of the
+    warm-up exception in force (`warmup.for_process` gives it only at or after its forward start), its minutes of the
+    protected window are handed too, in time order (`warmup.hand_over_rows` refuses them before that start)."""
+    from . import warmup
     n = 0
-    rows = minute_store.load(minute_store.load_from(now_s), now_s // 60 * 60)
+    rows = warmup.hand_over_rows(minute_store, lifted, minute_store.load_from(now_s), now_s // 60 * 60, now_s)
     for i in range(0, len(rows), 1440):
         core.on_event({"source": "minutes", "rows": rows[i:i + 1440], "received_s": now_s})
         n += len(rows[i:i + 1440])
@@ -862,7 +865,15 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
         quotes = ladder.QuoteStore(os.path.join(folder, "ladder.db"), policy=five_pm)
         earliest = earliest_minute_s if earliest_minute_s is not None or shadow_ledger is None else shadow_ledger.get_meta("candle_history_from_s")
         earliest = -(-int(ack["ts"]) // 1000) if earliest is None else int(earliest)
-        handed = reload_minutes(core, minutes, clock() // 1000)
+        from . import warmup
+        lifted = warmup.for_process(state_dir, clock() // 1000, control_path=control_path)   # None unless in force and its start has come
+        lift_id = None if lifted is None else lifted.held.run_id
+        try:
+            now_s = clock() // 1000                              # without the exception, the call is exactly what it always was
+            handed = reload_minutes(core, minutes, now_s) if lifted is None else reload_minutes(core, minutes, now_s, lifted=lifted)
+        finally:
+            if lifted is not None:
+                lifted.close()
         ladder_query = roll.Ladder(shadow.LADDER_SERIES).query
         holder: dict = {}
         openers = {"kalshi": lambda tickers: live.opener("kalshi", control_path, tickers=tickers, headers=api.ws_headers, connect=connect, check=check),
@@ -875,6 +886,7 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
         a = holder["a"] = assemble(run, clock, openers=openers, fetchers=fetchers, ladder_series=shadow.LADDER_SERIES, minute_store=minutes,
                                    earliest_minute_s=earliest, status_path=os.path.join(folder, "status.json"), ladder_store=quotes, policy=five_pm)
         a.spot_minutes_handed_over_at_start = handed
+        a.warm_up_exception_at_start = lift_id                   # the approval whose minutes were handed over, or None
         if on_ready is not None:
             on_ready(a)
         try:

@@ -26,6 +26,11 @@ request (`live.candle_fetch`) and every few seconds while a run waits between tw
   * the owner stated, in the preview that was approved, on what basis this use of the venue's market data is permitted.
     The engine cannot verify that statement; it records it with the authorization.
 
+Under the Coinbase warm-up exception (`modes/warmup.py`: proposed, NOT ADOPTED in this build, so refused here today),
+`--warmup-exception` makes a preview for exactly the minutes of the protected window that the approved forward start
+needs, kept in the exception's own record, and nothing else: no other range can be named, and every gate above
+applies, with one more at every request: the exception is still in force and is the one the run was armed under.
+
 What a run does with what comes back (`store.read_answer`, `Fill`):
 
   missing minutes     a minute the venue does not return is noted and asked for once more, a minute or more later,
@@ -62,6 +67,7 @@ from .. import guards
 from .. import ledger as L
 from ..exchange import ExchangeError, RateLimited
 from ..strategy_a import live, sources, store
+from . import warmup
 
 KIND = "backfill"
 ENV = "coinbase-exchange-public"            # where it reads: one public host. No account, no key, nothing signed
@@ -98,6 +104,8 @@ class BackfillPermit:
     pace_ms: int
     max_requests: int
     check_days: int = 0
+    lift_run_id: str = ""               # under the warm-up exception: the approval the run was armed under, and its digest
+    lift_hash: str = ""
 
     CAN_SEND_ORDERS = False
 
@@ -124,10 +132,15 @@ def _requests(ranges) -> int:
 
 # ----------------------------------------------------------------------------------- what would be asked
 def plan(store_path: str, now_s: int, *, days: int = store.LOAD_DAYS, from_s: int | None = None, until_s: int | None = None,
-         check_days: int = 0) -> dict:
+         check_days: int = 0, lift: "warmup.Lift | None" = None) -> dict:
     """What a backfill authorized now would ask for. Arithmetic on dates and a read of this engine's own record: no
     network, and nothing of the protected window (its minutes are not counted as missing, because they are never
-    asked for). Usable before release, when it shows what is not on hand and why it cannot yet be asked for."""
+    asked for). Usable before release, when it shows what is not on hand and why it cannot yet be asked for.
+
+    With `lift` (the warm-up exception in force): the minutes it holds and nothing else, from ITS record (`store_path`
+    is then that record); no range can be named."""
+    if lift is not None:
+        return _plan_lifted(store_path, now_s, lift, check_days=check_days, named=(days != store.LOAD_DAYS, from_s, until_s))
     if not 1 <= int(days) <= store.LOAD_DAYS:
         raise BackfillBlocked(f"days must be 1 to {store.LOAD_DAYS}: a strategy process is handed {store.LOAD_DAYS} whole days and reads no minute before them")
     if not 0 <= int(check_days) <= int(days):
@@ -167,6 +180,46 @@ def plan(store_path: str, now_s: int, *, days: int = store.LOAD_DAYS, from_s: in
                 the_history_now=history)
 
 
+def _plan_lifted(store_path: str, now_s: int, lift: "warmup.Lift", *, check_days: int, named) -> dict:
+    if named[0] or named[1] is not None or named[2] is not None:
+        raise BackfillBlocked("under the warm-up exception no range is named: it is the one its forward start needs (kt warmup plan)")
+    first, end = lift.first_s, lift.end_s
+    latest = (now_s - SETTLED_S) // 60 * 60
+    if end > latest:
+        raise BackfillBlocked(f"only minutes that ended {SETTLED_S} s ago or more are asked for (until {_utc(latest)})")
+    days = -(-(end - first) // DAY_S)
+    if not 0 <= int(check_days) <= days:
+        raise BackfillBlocked(f"the days asked for a second time must be among the {days} days the exception holds")
+    ranges = lift.parts(first, end)
+    if os.path.exists(store_path):
+        st = warmup.open_record(store_path, lift, readonly=True)
+        try:
+            missing = [g for a, b in st.missing(first, end) for g in lift.parts(a, b)]
+            again = [g for a, b in st.unconfirmed_absent(first, end, store.NEVER) for g in lift.parts(a, b)]
+        finally:
+            st.close()
+    else:
+        missing, again = list(ranges), []
+    checks = lift.parts(max(first, end - int(check_days) * DAY_S), end) if check_days else []
+    requests = _requests(missing) + _requests(again) + _requests(checks)
+    return dict(first_minute_s=first, end_minute_s=end, first_minute=_utc(first), end_of_the_last_minute=_utc(end),
+                ranges_asked=[[a, b] for a, b in ranges], minutes_in_the_ranges=_minutes(ranges), minutes_of_the_protected_window_stepped_around=0,
+                minutes_held_under_the_warm_up_exception=_minutes(ranges), warm_up_exception=lift.run_id,
+                forward_start=_utc(lift.forward_start_s), minutes_missing_from_the_record=_minutes(missing), minutes_to_ask_once_more=_minutes(again),
+                minutes_to_ask_a_second_time_for_revisions=_minutes(checks), requests_expected=requests,
+                the_history_now="see kt warmup status: the exception's minutes count only from its forward start")
+
+
+def _lift_in_force(control_ledger, permit: "BackfillPermit") -> "warmup.Lift":
+    """The warm-up exception a run was armed under, still in force; refused otherwise."""
+    lift = warmup.current(control_ledger)
+    if lift is None:
+        raise BackfillBlocked(f"the warm-up exception is not in force ({warmup.why_not(control_ledger)})")
+    if (lift.run_id, lift.record_hash) != (permit.lift_run_id, permit.lift_hash):
+        raise BackfillBlocked("the warm-up exception in force is not the one this authorization was made under")
+    return lift
+
+
 # ----------------------------------------------------------------------------------- the authorization
 def _require(control_ledger, enabled: bool, now_ms: int) -> dict:
     if enabled is not True:                                      # the boolean itself: no other value switches anything on
@@ -180,11 +233,18 @@ def _require(control_ledger, enabled: bool, now_ms: int) -> dict:
 
 def preview(control_ledger, led: L.Ledger, store_path: str, *, enabled: bool, permission: str, days: int = store.LOAD_DAYS,
             from_s: int | None = None, until_s: int | None = None, check_days: int = 0, pace_ms: int = PACE_MS,
-            open_hours: int = OPEN_HOURS) -> dict:
+            open_hours: int = OPEN_HOURS, warmup_exception: bool = False) -> dict:
     """What the owner is asked to authorize. Asks nothing of any host; creates an unused authorization that expires in
-    five minutes. `permission` is the owner's own statement of why this use of the venue's data is permitted."""
+    five minutes. `permission` is the owner's own statement of why this use of the venue's data is permitted. With
+    `warmup_exception`, for the minutes the exception in force holds, in its own record (`store_path` is ignored)."""
     now = led.now()
     ack = _require(control_ledger, enabled, now)
+    lift = None
+    if warmup_exception:
+        lift = warmup.current(control_ledger)
+        if lift is None:
+            raise BackfillBlocked(f"no warm-up exception is in force ({warmup.why_not(control_ledger)})")
+        store_path = os.path.join(os.path.dirname(store_path), warmup.STORE)
     said = " ".join(str(permission or "").split())
     if len(said) < 20:
         raise BackfillBlocked("state the basis on which this use of the venue's market data is permitted (--permission \"...\"): "
@@ -195,17 +255,24 @@ def preview(control_ledger, led: L.Ledger, store_path: str, *, enabled: bool, pe
         raise BackfillBlocked(f"an authorization stays open 1 to {MAX_OPEN_HOURS} hours")
     if active(led) is not None:
         raise BackfillBlocked("a backfill is already authorized on this ledger; end it with `kt disarm` first")
-    pl = plan(store_path, now // 1000, days=days, from_s=from_s, until_s=until_s, check_days=check_days)
+    pl = plan(store_path, now // 1000, days=days, from_s=from_s, until_s=until_s, check_days=check_days, lift=lift)
     if not pl["ranges_asked"]:
         raise BackfillBlocked("every minute of that range lies inside the protected window: nothing can be asked")
     spec = sources.SOURCES[SOURCE]
     run_id = "backfill-" + uuid.uuid4().hex[:16]
     max_requests = 2 * pl["requests_expected"] + 20
-    p = dict(run_id=run_id, kind=KIND, env=ENV, account=ACCOUNT, can_send_orders=False,
+    under = {} if lift is None else dict(
+        warm_up_exception=dict(run_id=lift.run_id, record_hash=lift.record_hash, forward_start=pl["forward_start"],
+                               minutes=pl["minutes_held_under_the_warm_up_exception"], held_in=warmup.STORE,
+                               note="minutes of the protected window, held under the owner's warm-up exception and only for it"))
+    p = dict(run_id=run_id, kind=KIND, env=ENV, account=ACCOUNT, can_send_orders=False, **under,
              what_it_does="asks one public host for one-minute BTC-USD candles of the minutes listed and writes them to this engine's "
-                          "spot-minute record, from which the variance clock of a later shadow or pilot process is started",
+                          + ("spot-minute record" if lift is None else f"record of the warm-up exception ({warmup.STORE})")
+                          + ", from which the variance clock of a later shadow or pilot process is started",
              what_it_cannot_do="open any other source, read Kalshi, run the strategy, send an order, or ask for or store a minute of the "
-                               "protected window (7 to 29 December 2026), whatever range was named",
+                               "protected window (7 to 29 December 2026), whatever range was named" if lift is None else
+                               "open any other source, read Kalshi, run the strategy, send an order, or ask for or store any minute but those "
+                               "listed (the protected window's minutes that the approved forward start needs), or put one in the ordinary record",
              host=spec["host"], path=spec["path"], credentials="none: the endpoint is public and nothing is signed",
              independent_of_research="asked afresh of the venue by this engine; nothing of the research collector or its recordings is read",
              first_minute_s=pl["first_minute_s"], end_minute_s=pl["end_minute_s"], first_minute=pl["first_minute"],
@@ -248,10 +315,15 @@ def arm(control_ledger, led: L.Ledger, *, enabled: bool, run_id: str, approval: 
         led.authorization_usable(**which)                      # used, revoked or expired: refused before anything is written anywhere
     except L.AuthorizationError as e:
         raise BackfillBlocked(str(e)) from e
+    under = stored.get("warm_up_exception")
     permit = BackfillPermit(run_id, stored["first_minute_s"], stored["end_minute_s"], now, stored["open_until_ts"], stored["pace_ms"],
-                            stored["requests_at_most"], stored["check_days"])
+                            stored["requests_at_most"], stored["check_days"], **({} if under is None else
+                                                                                 dict(lift_run_id=under["run_id"], lift_hash=under["record_hash"])))
+    if under is not None:
+        _lift_in_force(control_ledger, permit)                  # still in force, and still the one the preview was made under
     for a, b in stored["ranges_asked"]:
-        control_ledger.record_exposure(a * 1000, b * 1000, "BTC-USD spot minutes (Coinbase Exchange)",
+        control_ledger.record_exposure(a * 1000, b * 1000, "BTC-USD spot minutes (Coinbase Exchange)" + (
+                                           "" if under is None else f", under the warm-up exception {under['run_id']}"),
                                        f"one-minute spot candles of this interval, authorized to be fetched for the variance clock's history "
                                        f"(run {run_id}): counted as held by the trading engine from this moment; no Kalshi market was read for it")
 
@@ -323,8 +395,9 @@ class Fill:
 
     A run that gave minutes up is not complete, and says which and why (`left_out`)."""
 
-    def __init__(self, st: store.MinuteStore, permit: BackfillPermit):
+    def __init__(self, st: store.MinuteStore, permit: BackfillPermit, held: store.Held = store.OUTSIDE):
         self.st, self.first, self.end = st, permit.first_s, permit.end_s
+        self.held = held                                    # which minutes may be asked for and kept: by default none of the window
         self.want: tuple[int, int] | None = None
         self.kind = ""
         self.hole: tuple[int, int] | None = None            # of a second request: the minutes not returned, inside the wider range asked
@@ -364,7 +437,7 @@ class Fill:
     def _widened(self, a: int, b: int) -> tuple[int, int]:
         """[a, b) with up to `RETRY_MARGIN_MIN` minutes on each side: inside the authorized range, outside the
         protected window, and never over a minute given up for this run."""
-        lo, hi = next(((x, y) for x, y in store.outside_window(self.first, self.end) if x <= a and b <= y), (a, b))
+        lo, hi = next(((x, y) for x, y in self.held.parts(self.first, self.end) if x <= a and b <= y), (a, b))
         for _ in range(RETRY_MARGIN_MIN):
             if a - 60 >= lo and not self._skip(a - 60):
                 a -= 60
@@ -376,17 +449,17 @@ class Fill:
         if self.want is not None:
             return
         self.wait_until_s, self.hole = None, None
-        gaps = [g for a, b in self.st.missing(self.first, self.end) for g in store.outside_window(a, b)]
+        gaps = [g for a, b in self.st.missing(self.first, self.end) for g in self.held.parts(a, b)]
         ask = self._newest(gaps)
         if ask is not None:
             self.want, self.kind = ask, "fill"
             return
-        due = [g for a, b in self.st.unconfirmed_absent(self.first, self.end, now_s - RETRY_AFTER_S + 1) for g in store.outside_window(a, b)]
+        due = [g for a, b in self.st.unconfirmed_absent(self.first, self.end, now_s - RETRY_AFTER_S + 1) for g in self.held.parts(a, b)]
         ask = self._newest(due, store.Backfill.CHUNK - 2 * RETRY_MARGIN_MIN)
         if ask is not None:
             self.hole, self.want, self.kind = ask, self._widened(*ask), "again"
             return
-        ask = self._newest([g for a, b in self.st.unchecked(self.first, self.end) for g in store.outside_window(a, b)])
+        ask = self._newest([g for a, b in self.st.unchecked(self.first, self.end) for g in self.held.parts(a, b)])
         if ask is not None:
             self.want, self.kind = ask, "stream"
             return
@@ -394,13 +467,13 @@ class Fill:
             b = self.checked_down_to
             a = max(self.check_from, b - store.Backfill.CHUNK * 60)
             self.checked_down_to = a
-            parts = store.outside_window(a, b)
+            parts = self.held.parts(a, b)
             if parts:
                 self.want, self.kind = parts[-1], "check"
                 if len(parts) > 1:                                      # a chunk across the window: its older part is asked next
                     self.checked_down_to = parts[0][1]
                 return
-        waiting = [asked for t, asked in self.st.asked_once(self.first, self.end) if not self._skip(t) and not store.protected_minute(t)]
+        waiting = [asked for t, asked in self.st.asked_once(self.first, self.end) if not self._skip(t) and self.held.holds(t)]
         if waiting:                                                     # asked once, not yet due: wait, then ask once more
             self.wait_until_s = min(waiting) + RETRY_AFTER_S
 
@@ -410,7 +483,7 @@ class Fill:
     def on_answer(self, raw: str, now_s: int) -> dict:
         """Returns what this answer did (for the journal). Raises ValueError when the answer cannot be read at all or is
         not the answer to what was asked: nothing is stored and the same request stays outstanding."""
-        a, b, rows, counts, unusable = store.read_answer(raw)
+        a, b, rows, counts, unusable = store.read_answer(raw, self.held)
         if self.want != (a, b):
             raise ValueError("not the answer to what was asked")
         kind, did = self.kind, {"asked": [a, b], "kind": self.kind, "rows": len(rows)}
@@ -583,10 +656,14 @@ def run(*, state_dir: str, enabled, stop_file: str | None = None, get=live.https
         control = L.Ledger(control_path, readonly=True)
         try:
             _require(control, switch(), led.now())
+            lift = _lift_in_force(control, permit) if permit.lift_run_id else None
         finally:
             control.close()
-        st = store.MinuteStore(os.path.join(state_dir, "spot-minutes.db"))
-        job = Fill(st, permit)
+        if lift is None:
+            st = store.MinuteStore(os.path.join(state_dir, "spot-minutes.db"))
+        else:
+            st = warmup.open_record(os.path.join(state_dir, warmup.STORE), lift)
+        job = Fill(st, permit, lift or store.OUTSIDE)
         key = REQUESTS + permit.run_id
         sent = {"n": int(led.get_meta(key) or 0)}
         host = sources.SOURCES[SOURCE]["host"]
@@ -604,6 +681,12 @@ def run(*, state_dir: str, enabled, stop_file: str | None = None, get=live.https
                 raise BackfillBlocked("the backfill authorization is closed")
             if sent["n"] >= permit.max_requests:
                 raise BackfillBlocked(f"the authorization's {permit.max_requests} requests are used up")
+            if lift is not None:                                         # revoked, or no longer adopted: the next request is not sent
+                c = L.Ledger(control_path, readonly=True)
+                try:
+                    _lift_in_force(c, permit)
+                finally:
+                    c.close()
 
         def counted(h, path, t):
             if h != host:
@@ -612,7 +695,7 @@ def run(*, state_dir: str, enabled, stop_file: str | None = None, get=live.https
             led.set_meta(key, str(sent["n"]))                            # counted before it leaves: a crash never gives requests back
             return get(h, path, t)
 
-        fetch = live.candle_fetch(control_path, job.request, earliest_s=permit.first_s, get=counted, check=check, timeout=timeout)
+        fetch = live.candle_fetch(control_path, job.request, earliest_s=permit.first_s, get=counted, check=check, timeout=timeout, held=lift)
         try:
             ended, why = drive(job, fetch, now_s=lambda: led.now() // 1000, sleep=sleep, pace_ms=permit.pace_ms, closes_s=permit.end_ts // 1000,
                                note=lambda kind, body: led.journal(kind, dict(body, run_id=permit.run_id, n=sent["n"])), on_request=on_request,
@@ -627,6 +710,7 @@ def run(*, state_dir: str, enabled, stop_file: str | None = None, get=live.https
         except Exception as e:  # noqa: BLE001 - a record that cannot be read is said to be so
             record, revisions = {"could_not_be_read": f"{type(e).__name__}: {e}"[:200]}, None
         report = dict(run_id=permit.run_id, ended=ended, why=why, requests_sent=sent["n"], requests_at_most=permit.max_requests,
+                      warm_up_exception=permit.lift_run_id or None,
                       authorization_still_open=mine(), counts=job.counts, minutes_left_for_this_run=sorted(job.left)[:20],
                       minutes_not_confirmed_as_absent=sorted(job.unconfirmed)[:20], stream_minutes_left_unchecked=sorted(job.unchecked)[:20],
                       record=record, revisions_on_record=revisions, at_s=now_s, can_send_orders=False)
@@ -649,19 +733,27 @@ def history_evidence(state_dir: str, now_s: int) -> dict:
     """What the pilot's history gate reads: the history the frozen clock reads today, in this engine's own record,
     files only. `blockers` is empty only when all of it is on hand (`store.MinuteStore.history`) and no minute of the
     seven days the frozen clock's longest mean reads is one the venue has no candle for: the history's tolerance for
-    such minutes accounts for them, and the frozen rule gives that mean no value while one is in it."""
+    such minutes accounts for them, and the frozen rule gives that mean no value while one is in it.
+
+    The record of the warm-up exception (`modes/warmup.py`) is read only while the exception is in force and only at or
+    after its forward start (`warmup.for_process`); otherwise this is the owner's policy, unchanged."""
     path = os.path.join(state_dir, "spot-minutes.db")
     if not os.path.exists(path):
         return dict(blockers=["no spot-minute record exists (spot-minutes.db is not there)"], history=None)
+    lifted = None
     try:
+        lifted = warmup.for_process(state_dir, now_s)
         st = store.MinuteStore(path, readonly=True)
         try:
-            h = st.history(now_s)
-            week = st.absent_in_the_longest_window(now_s)
+            h = st.history(now_s, lifted=lifted)
+            week = st.absent_in_the_longest_window(now_s, lifted=lifted)
         finally:
             st.close()
     except Exception as e:  # noqa: BLE001 - a record that cannot be read is not a history
-        return dict(blockers=[f"the spot-minute record could not be read ({type(e).__name__})"], history=None)
+        return dict(blockers=[f"the spot-minute record could not be read ({type(e).__name__}: {e})"[:300]], history=None)
+    finally:
+        if lifted is not None:
+            lifted.close()
     why = []
     if not h["complete"]:
         parts = [f"{h['days_on_hand']} of the {h['days_the_clock_reads']} whole days the frozen clock reads are on hand ({h['first_day']} to {h['last_day']})"]
@@ -711,11 +803,20 @@ def status(state_dir: str, now_s: int) -> dict:
     spot = os.path.join(state_dir, "spot-minutes.db")
     if os.path.exists(spot):
         st = store.MinuteStore(spot, readonly=True)
+        lifted = None
         try:
-            out["record"] = {k: v for k, v in st.coverage(now_s).items() if k != "the_history"}
+            try:
+                lifted = warmup.for_process(state_dir, now_s)
+            except warmup.WarmupBlocked as e:                            # reported, never read: the pilot's gate says so too
+                out["warm_up_exception_record_refused"] = str(e)
+            out["record"] = {k: v for k, v in st.coverage(now_s, lifted=lifted).items() if k != "the_history"}
             out["revisions_on_record"] = len(st.revisions())
         finally:
             st.close()
+            if lifted is not None:
+                lifted.close()
+    w = warmup.status(state_dir, now_s)
+    out["warm_up_exception"] = {k: w[k] for k in ("adopted_in_this_build", "in_force", "why_not")}
     return out
 
 
@@ -766,4 +867,7 @@ def render(s: dict) -> str:
                      f"minutes missing in the days handed to a process: {rec['minutes_still_missing']}; candles the venue revised: {rec['candles_the_venue_revised']}")
     gate = s.get("what_the_pilots_history_gate_says")
     lines.append("  the pilot's history gate: " + ("met" if gate == "complete" else "NOT met: " + "; ".join(gate)))
+    w = s.get("warm_up_exception")
+    if w is not None:
+        lines.append("  the Coinbase warm-up exception: " + ("IN FORCE (kt warmup status)" if w["in_force"] else f"not in force ({w['why_not']})"))
     return "\n".join(lines)

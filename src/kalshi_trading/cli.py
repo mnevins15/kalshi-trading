@@ -745,10 +745,24 @@ def cmd_backfill(a, cfg):
         else:
             print(backfill.render(st))
         return 0
-    span = dict(days=a.days, from_s=_utc_ms(a.since) // 1000 if a.since else None, until_s=_utc_ms(a.until) // 1000 if a.until else None,
+    span = dict(days=store_days(a.days), from_s=_utc_ms(a.since) // 1000 if a.since else None, until_s=_utc_ms(a.until) // 1000 if a.until else None,
                 check_days=a.check_days) if a.bf_cmd in ("plan", "preview") else {}
+    under = a.bf_cmd in ("plan", "preview") and a.warmup_exception
+    if under and (a.days is not None or a.since or a.until):
+        raise backfill.BackfillBlocked("under the warm-up exception no range is named: it is the one its forward start needs (kt warmup plan)")
     if a.bf_cmd == "plan":
-        _p(backfill.plan(spot, int(time.time()), **span))
+        if under:
+            from .modes import warmup
+            control = _db(cfg, "control.db", readonly=True)
+            try:
+                lift = warmup.current(control)
+                if lift is None:
+                    raise backfill.BackfillBlocked(f"no warm-up exception is in force ({warmup.why_not(control)})")
+            finally:
+                control.close()
+            _p(backfill.plan(os.path.join(cfg["state_dir"], warmup.STORE), int(time.time()), check_days=a.check_days, lift=lift))
+        else:
+            _p(backfill.plan(spot, int(time.time()), **span))
         print("A plan only: nothing was asked of any host, and nothing can be before the owner's release acknowledgment.")
         return 0
     if a.bf_cmd == "run":
@@ -758,7 +772,8 @@ def cmd_backfill(a, cfg):
         return 0 if rep["ended"] == "complete" else 3
     control, led = _db(cfg, "control.db"), _db(cfg, "backfill.db")
     if a.bf_cmd == "preview":
-        p = backfill.preview(control, led, spot, enabled=enabled, permission=a.permission, pace_ms=a.pace_ms, open_hours=a.open_hours, **span)
+        p = backfill.preview(control, led, spot, enabled=enabled, permission=a.permission, pace_ms=a.pace_ms, open_hours=a.open_hours,
+                             warmup_exception=bool(under), **({"check_days": a.check_days} if under else span))
         _p(p)
         print("\nThis authorizes requests to ONE public host for one-minute spot candles, and nothing else. It cannot send an order.\n"
               "Read `data_permission_stated_by_the_owner` above: it is your statement, recorded with the authorization.\n"
@@ -767,6 +782,48 @@ def cmd_backfill(a, cfg):
     else:
         permit = backfill.arm(control, led, enabled=enabled, run_id=a.run_id, approval=a.approve)
         _p(dict(armed=permit.run_id, first_minute_s=permit.first_s, end_minute_s=permit.end_s, open_until_ts=permit.end_ts, can_send_orders=False))
+    return 0
+
+
+def store_days(days):
+    from .strategy_a import store
+    return store.LOAD_DAYS if days is None else days
+
+
+def cmd_warmup(a, cfg):
+    """The Coinbase warm-up exception: PROPOSED, NOT ADOPTED in this build (`modes/warmup.py`). `plan` and `status` are
+    arithmetic and files only and work while it is not adopted; `preview`, `approve` and `revoke` write the owner's
+    approval to the control ledger and ask nothing of any host. Fetching is the separate `kt backfill` authorization.
+    Nothing here can send an order."""
+    import time
+    from .modes import warmup
+    if a.wu_cmd == "plan":
+        iv = warmup.interval(_utc_ms(a.forward_start) // 1000)
+        _p(dict(iv, adopted_in_this_build=warmup.ADOPTED is True))
+        print("Arithmetic only: nothing was asked of any host and nothing was recorded." + (
+            "" if warmup.ADOPTED is True else " The exception is NOT adopted in this build: the owner's date policy is in force."))
+        return 0
+    if a.wu_cmd == "status":
+        st = warmup.status(cfg["state_dir"], int(time.time()))
+        _p(st) if a.json else print(warmup.render(st))
+        return 0
+    control = _db(cfg, "control.db")
+    try:
+        if a.wu_cmd == "preview":
+            p = warmup.preview(control, forward_start_s=_utc_ms(a.forward_start) // 1000, evaluation_archived=a.evaluation_archived,
+                               permission_scope=a.permission_scope)
+            _p(p)
+            print("\nThis approves HOLDING the minutes listed under `interval.held_under_the_exception`, for this one forward start, and nothing\n"
+                  "else. It asks nothing of any host: fetching them takes a separate authorization (kt backfill preview --warmup-exception).\n"
+                  f"To approve it, run within five minutes:\n  kt --config <cfg> warmup approve --run-id {p['run_id']} --approve \"{p['approval_phrase']}\"")
+        elif a.wu_cmd == "approve":
+            lift = warmup.approve(control, run_id=a.run_id, approval=a.approve)
+            _p(dict(approved=lift.run_id, forward_start_s=lift.forward_start_s, first_s=lift.first_s, end_s=lift.end_s, can_send_orders=False))
+        else:
+            rid = warmup.revoke(control, a.why)
+            _p(dict(revoked=rid))
+    finally:
+        control.close()
     return 0
 
 
@@ -1084,8 +1141,10 @@ def parser() -> argparse.ArgumentParser:
     v.add_argument("--pace-ms", type=int, default=2000, help="between two requests")
     v.add_argument("--open-hours", type=int, default=24, help="how long the armed authorization stays open")
     for x in (o, v):
-        x.add_argument("--days", type=int, default=64, help="whole days before today (default 64: what a strategy process is handed, the 63 days "
-                                                             "the frozen clock reads and the day whose last minute comes before them)")
+        x.add_argument("--days", type=int, default=None, help="whole days before today (default 64: what a strategy process is handed, the 63 days "
+                                                               "the frozen clock reads and the day whose last minute comes before them)")
+        x.add_argument("--warmup-exception", action="store_true", help="the protected window's minutes held under the owner's warm-up exception "
+                                                                       "(NOT ADOPTED in this build: refused); no range can then be named")
         x.add_argument("--since", help="UTC, e.g. 2027-01-15T00:00: the first minute, in place of --days")
         x.add_argument("--until", help="UTC: the end of the last minute (default: an hour ago)")
         x.add_argument("--check-days", type=int, default=0, help="ask the newest N days a second time, to find candles the venue revised")
@@ -1099,6 +1158,22 @@ def parser() -> argparse.ArgumentParser:
     o.add_argument("--out", help="default: <state>/rehearsal/backfill-demo.json")
     o.add_argument("--no-clock", action="store_true", help="leave out the part that runs the frozen clock in the strategy environment")
     s.set_defaults(fn=cmd_backfill)
+    s = sub.add_parser("warmup", help="the Coinbase warm-up exception: PROPOSED, NOT ADOPTED in this build; cannot send orders")
+    d = s.add_subparsers(dest="wu_cmd", required=True)
+    o = d.add_parser("plan", help="the exact interval and count one forward start needs (arithmetic only; works while not adopted)")
+    o.add_argument("--forward-start", required=True, help="UTC, e.g. 2027-01-04T15:00")
+    o = d.add_parser("preview", help="the owner's approval for one forward start, step 1 (refused while not adopted; asks nothing of any host)")
+    o.add_argument("--forward-start", required=True, help="UTC; at most seven days ahead, never in the past")
+    o.add_argument("--evaluation-archived", required=True, help="your statement that the official evaluation is complete and archived, and where")
+    o.add_argument("--permission-scope", required=True, help="your statement of the data permission's scope, covering these dates and this use")
+    o = d.add_parser("approve", help="step 2: the exact phrase of the preview, within five minutes, once")
+    o.add_argument("--run-id", required=True)
+    o.add_argument("--approve", required=True)
+    o = d.add_parser("revoke", help="end the approval on record; its minutes are then read by nothing")
+    o.add_argument("--why", required=True)
+    o = d.add_parser("status", help="adopted or not, in force or not, and at the forward start how much is on hand (files only)")
+    o.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_warmup)
     sub.add_parser("safety-check", help="OFFLINE: run the failure-injection tests for the code on disk and record the outcome").set_defaults(fn=cmd_safety_check)
     sub.add_parser("recover", help="start-up recovery: leave nothing armed (no network)").set_defaults(fn=cmd_recover)
     s = sub.add_parser("service", help="long-running service: recovery, single instance, heartbeat (no feed, no order)")

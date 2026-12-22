@@ -88,7 +88,29 @@ def outside_window(a: int, b: int) -> list[tuple[int, int]]:
     return [(x, y) for x, y in ((a, min(b, lo)), (max(a, hi), b)) if x < y]
 
 
-def read_answer(raw: str) -> tuple[int, int, list[list], dict, set]:
+class Held:
+    """Which minutes a record may hold, and so which may be asked for, kept from an answer or stored. The default,
+    `OUTSIDE`, is the owner's date policy: every minute outside the protected window, none inside it. Every record,
+    reader and request uses it unless it is handed the one other kind there is: a verified warm-up exception
+    (`modes/warmup.Lift`, disabled by default), which holds exactly the minutes of the window that one approved forward
+    start needs, in a record of its own (`modes/warmup.STORE`), never in this engine's ordinary record."""
+    name = "the owner's date policy (nothing of the protected window)"
+
+    def holds(self, t: int) -> bool:
+        return not protected_minute(t)
+
+    def parts(self, a: int, b: int) -> list[tuple[int, int]]:
+        """The parts of the minutes [a, b) that this rule lets a record hold."""
+        return outside_window(a, b)
+
+    def refusal(self, t: int) -> str:
+        return f"a spot minute at {t} lies inside the protected December 2026 window: not stored"
+
+
+OUTSIDE = Held()
+
+
+def read_answer(raw: str, held: Held = OUTSIDE) -> tuple[int, int, list[list], dict, set]:
     """An answer of the venue's candle history, read strictly: `{"asked": [a, b], "candles": [[time, low, high, open,
     close, volume], ...]}` as (a, b, rows, counts, unusable). `rows` are [t, low, high, open, close] for minutes of
     [a, b), oldest first, one a minute, where `t` is the FIRST second of the minute (the venue stamps a candle with
@@ -100,7 +122,11 @@ def read_answer(raw: str) -> tuple[int, int, list[list], dict, set]:
       a minute; and BOTH copies of a minute that came twice with different prices.
 
     `unusable` holds the minutes of the last two kinds: the answer spoke of them and nothing can be kept, which is not
-    the same as the venue having no candle. Raises ValueError when the answer as a whole cannot be read."""
+    the same as the venue having no candle. Raises ValueError when the answer as a whole cannot be read.
+
+    `held` says which minutes may be kept (`Held`); by default none of the protected window. A row the rule does not
+    let this reader keep is counted as a row of the protected window when it lies inside the window, and otherwise as
+    a row outside what was asked (a reader under the warm-up exception asks only for minutes of the window)."""
     try:
         d = json.loads(raw)
     except RecursionError as e:                                          # brackets nested without end
@@ -126,8 +152,8 @@ def read_answer(raw: str) -> tuple[int, int, list[list], dict, set]:
         t, low, high, open_, close = row
         if t % 60:
             counts["rows_not_on_a_whole_minute"] += 1
-        elif protected_minute(t):
-            counts["rows_of_the_protected_window"] += 1
+        elif not held.holds(t):
+            counts["rows_of_the_protected_window" if protected_minute(t) else "rows_outside_what_was_asked"] += 1
         elif not a <= t < b:
             counts["rows_outside_what_was_asked"] += 1
         elif not (all(0 < v < float("inf") for v in row[1:]) and low <= min(open_, close) and max(open_, close) <= high):
@@ -163,8 +189,8 @@ def _runs(minutes) -> list[tuple[int, int]]:
 
 
 class MinuteStore:
-    def __init__(self, path: str, *, readonly: bool = False):
-        self.path, self.readonly = path, readonly
+    def __init__(self, path: str, *, readonly: bool = False, held: Held = OUTSIDE):
+        self.path, self.readonly, self.held = path, readonly, held            # `held`: which minutes this record may hold
         self.db = sqlite3.connect(f"file:{path}?mode=ro", uri=True) if readonly else sqlite3.connect(path)
         if not readonly:
             self.db.executescript(SCHEMA)
@@ -188,24 +214,25 @@ class MinuteStore:
         else:
             self.db.commit()
 
-    @staticmethod
-    def _checked(rows) -> list[list]:
+    def _checked(self, rows) -> list[list]:
         """The rows as [t, low, high, open, close], or an error before anything is written: a stamp off the minute, a
-        price no trade can have, a minute of the protected window."""
+        price no trade can have, a minute this record may not hold (by default, any minute of the protected window)."""
         rows = [[int(r[0]), float(r[1]), float(r[2]), float(r[3]), float(r[4])] for r in rows]
         for r in rows:
             if r[0] % 60:
                 raise ValueError(f"a minute must begin on a whole minute, not at {r[0]}")
             if not all(0 < v < float("inf") for v in r[1:]):
                 raise ValueError(f"a candle at {r[0]} with a price no trade can have")
-            if protected_minute(r[0]):
-                raise guards.IsolationError(f"a spot minute at {r[0]} lies inside the protected December 2026 window: not stored")
+            if not self.held.holds(r[0]):
+                raise guards.IsolationError(self.held.refusal(r[0]))
         return rows
 
     def put(self, rows, source: str, received_s: int) -> list[list]:
         """Store candles [t, low, high, open, close]. Returns the rows of minutes that had no candle before."""
         if source not in ORIGINS:
             raise ValueError(f"unknown origin {source!r}")
+        if self.held is not OUTSIDE and source != "rest":
+            raise guards.IsolationError(f"{self.held.name} holds only the venue's own candle history, not minutes of origin {source!r}")
         rows = self._checked(rows)
         with self._writing():
             return self._put(rows, source, received_s)
@@ -323,16 +350,20 @@ class MinuteStore:
         return kept, gone
 
     # ---- reading ---------------------------------------------------------------------------------
-    def absent_in_the_longest_window(self, now_s: int) -> list[int]:
+    def absent_in_the_longest_window(self, now_s: int, *, lifted: "MinuteStore | None" = None) -> list[int]:
         """Minutes noted as ones the venue has no candle for, among those the frozen clock's seven-day mean reads at
         `now_s`: the 10,080 minutes up to the last one that closed, and the minute before them (the first return's).
         The frozen rule gives a window that holds an empty row no value, so while one of these is in it that mean has
         none, whatever `history` counts as on hand: a day may hold up to `ABSENT_DAY_MOST` of them and still be on
         hand, which accounts for a minute and never makes it a candle. Nothing here fills one. Only minutes asked for
-        `ABSENT_CONFIRMED` times count: one asked for once is simply missing, and `history` already says so."""
+        `ABSENT_CONFIRMED` times count: one asked for once is simply missing, and `history` already says so. With
+        `lifted`, the record of a warm-up exception in force, its minutes are read too (`modes/warmup.py`)."""
         end = now_s // 60 * 60
-        return [r[0] for r in self.db.execute("SELECT t FROM absent WHERE t >= ? AND t < ? AND tries >= ? ORDER BY t",
-                                              (end - (WEEK_MIN + 1) * 60, end, ABSENT_CONFIRMED))]
+        q, args = "SELECT t FROM absent WHERE t >= ? AND t < ? AND tries >= ? ORDER BY t", (end - (WEEK_MIN + 1) * 60, end, ABSENT_CONFIRMED)
+        out = [r[0] for r in self.db.execute(q, args)]
+        if lifted is not None:
+            out = sorted(set(out) | {r[0] for r in lifted.db.execute(q, args) if lifted.held.holds(r[0])})
+        return out
 
     def load(self, from_s: int, to_s: int | None = None) -> list[list]:
         q = "SELECT t, low, high, open, close FROM minutes WHERE t >= ?" + ("" if to_s is None else " AND t < ?") + " ORDER BY t"
@@ -369,7 +400,7 @@ class MinuteStore:
     def notes(self) -> dict:
         return dict(self.db.execute("SELECT key, value FROM notes"))
 
-    def history(self, now_s: int) -> dict:
+    def history(self, now_s: int, *, lifted: "MinuteStore | None" = None) -> dict:
         """The history the frozen clock reads today, day by day: the `CLOCK_DAYS` whole UTC days before today and the
         one minute before them. A day is ON HAND when every one of its 1,440 minutes has a candle, or is noted as one
         the venue has no candle for after at least `ABSENT_CONFIRMED` requests (the venue's own record has such
@@ -377,44 +408,68 @@ class MinuteStore:
         that second kind: a day that is mostly notes is not a day of the venue's history, however often it was asked
         for. A day of the protected window can never be on hand:
         the history is COMPLETE only when all 63 days and the minute before them are, which no day before
-        `complete_possible_from` can be. Counts and days only: no price is shown."""
+        `complete_possible_from` can be. Counts and days only: no price is shown.
+
+        With `lifted`, the record of a warm-up exception IN FORCE (`modes/warmup.for_process`, which hands it over only
+        then), a day of the window that the exception holds whole is judged from that record by the same rule, and so
+        is the minute before the first day. Without it, nothing here differs from the owner's policy."""
         today = now_s // DAY_S
         first = today - CLOCK_DAYS
-        have = dict(self.db.execute("SELECT t / 86400, COUNT(*) FROM minutes WHERE t >= ? AND t < ? GROUP BY 1", (first * DAY_S, today * DAY_S)))
-        gone = dict(self.db.execute("SELECT t / 86400, COUNT(*) FROM absent WHERE t >= ? AND t < ? AND tries >= ? GROUP BY 1",
-                                    (first * DAY_S, today * DAY_S, ABSENT_CONFIRMED)))
-        once = self.db.execute("SELECT COUNT(*) FROM absent WHERE t >= ? AND t < ? AND tries < ?", (first * DAY_S, today * DAY_S, ABSENT_CONFIRMED)).fetchone()[0]
-        whole = with_absent = short = protected = missing = too_absent = 0
+
+        def counts(db):
+            have = dict(db.execute("SELECT t / 86400, COUNT(*) FROM minutes WHERE t >= ? AND t < ? GROUP BY 1", (first * DAY_S, today * DAY_S)))
+            gone = dict(db.execute("SELECT t / 86400, COUNT(*) FROM absent WHERE t >= ? AND t < ? AND tries >= ? GROUP BY 1",
+                                   (first * DAY_S, today * DAY_S, ABSENT_CONFIRMED)))
+            once = db.execute("SELECT COUNT(*) FROM absent WHERE t >= ? AND t < ? AND tries < ?", (first * DAY_S, today * DAY_S, ABSENT_CONFIRMED)).fetchone()[0]
+            return have, gone, once
+
+        have, gone, once = counts(self.db)
+        if lifted is not None:
+            have_l, gone_l, once_l = counts(lifted.db)
+            once += once_l
+        whole = with_absent = short = protected = missing = too_absent = by_the_exception = 0
         not_on_hand = []
         for day in range(first, today):
-            if outside_window(day * DAY_S, (day + 1) * DAY_S) != [(day * DAY_S, (day + 1) * DAY_S)]:
-                protected += 1
-            elif have.get(day, 0) == 1440:
+            span = (day * DAY_S, (day + 1) * DAY_S)
+            h, g = have, gone
+            if outside_window(*span) != [span]:
+                if lifted is None or lifted.held.parts(*span) != [span]:
+                    protected += 1
+                    continue
+                h, g = have_l, gone_l                                    # a day of the window, held whole under the warm-up exception
+                by_the_exception += 1
+            if h.get(day, 0) == 1440:
                 whole += 1
-            elif have.get(day, 0) + gone.get(day, 0) == 1440 and gone.get(day, 0) <= ABSENT_DAY_MOST:
+            elif h.get(day, 0) + g.get(day, 0) == 1440 and g.get(day, 0) <= ABSENT_DAY_MOST:
                 with_absent += 1
-            elif have.get(day, 0) + gone.get(day, 0) == 1440:          # every minute answered for, and too many of them with nothing
+            elif h.get(day, 0) + g.get(day, 0) == 1440:                # every minute answered for, and too many of them with nothing
                 too_absent += 1
                 not_on_hand.append(_day(day))
             else:
                 short += 1
-                missing += 1440 - have.get(day, 0) - gone.get(day, 0)
+                missing += 1440 - h.get(day, 0) - g.get(day, 0)
                 not_on_hand.append(_day(day))
         before = first * DAY_S - 60                                      # the minute that gives the oldest day its first return
-        if protected_minute(before):
+        db = self.db
+        if protected_minute(before) and lifted is not None and lifted.held.holds(before):
+            db = lifted.db                                               # held under the warm-up exception
+        if protected_minute(before) and db is self.db:
             minute = "inside the protected window"
-        elif self.db.execute("SELECT 1 FROM minutes WHERE t = ?", (before,)).fetchone():
+        elif db.execute("SELECT 1 FROM minutes WHERE t = ?", (before,)).fetchone():
             minute = "on hand"
-        elif self.db.execute("SELECT 1 FROM absent WHERE t = ? AND tries >= ?", (before, ABSENT_CONFIRMED)).fetchone():
+        elif db.execute("SELECT 1 FROM absent WHERE t = ? AND tries >= ?", (before, ABSENT_CONFIRMED)).fetchone():
             minute = "the venue has no candle for it"
         else:
             minute = "missing"
         after = -(-guards.PROTECTED_END_MS // 1000 // DAY_S)             # the first UTC day wholly after the protected window
         blocked = protected or minute == "inside the protected window"
-        return dict(days_the_clock_reads=CLOCK_DAYS, and_one_minute="the last minute of the day before the first: it gives that day its first return",
+        extra = {} if lifted is None else dict(days_held_under_the_warm_up_exception=by_the_exception,
+                                               the_minute_before_held_under_the_warm_up_exception=db is not self.db)
+        return dict(**extra, days_the_clock_reads=CLOCK_DAYS, and_one_minute="the last minute of the day before the first: it gives that day its first return",
                     first_day=_day(first), last_day=_day(today - 1),
                     days_on_hand=whole + with_absent, days_with_every_minute=whole, days_whole_but_for_minutes_the_venue_does_not_have=with_absent,
-                    minutes_the_venue_has_no_candle_for=sum(gone.values()), minutes_not_returned_and_asked_only_once=once,
+                    minutes_the_venue_has_no_candle_for=sum(gone.values()) + (0 if lifted is None else sum(gone_l.values())),
+                    minutes_not_returned_and_asked_only_once=once,
                     days_with_minutes_missing=short, minutes_missing=missing, days_not_on_hand=not_on_hand[:5] + (["..."] if len(not_on_hand) > 5 else []),
                     days_with_more_minutes_without_a_candle_than_accepted=too_absent, minutes_without_a_candle_accepted_in_a_day=ABSENT_DAY_MOST,
                     days_inside_the_protected_window=protected, the_minute_before_the_first_day=minute,
@@ -423,18 +478,22 @@ class MinuteStore:
                     note="the protected window is never read: until it has left this history, the seasonal term is made from fewer days than "
                          "research had" if blocked else "")
 
-    def coverage(self, now_s: int) -> dict:
-        """What the clock would be given now, and what it still lacks. Numbers of minutes only: no price is shown."""
+    def coverage(self, now_s: int, *, lifted: "MinuteStore | None" = None) -> dict:
+        """What the clock would be given now, and what it still lacks. Numbers of minutes only: no price is shown. With
+        `lifted` (a warm-up exception in force), the seven-day window and the history count its minutes too."""
         end, first = now_s // 60 * 60, self.load_from(now_s)
         row = self.db.execute("SELECT MIN(t), MAX(t), COUNT(*), SUM(source='rest'), SUM(source='stream'), SUM(source=?) FROM minutes WHERE t >= ? AND t < ?", (KEPT, first, end)).fetchone()
         absent = self.db.execute("SELECT COUNT(*) FROM absent WHERE t >= ? AND t < ?", (first, end)).fetchone()[0]
         week = end - WEEK_MIN * 60
         in_week = self.db.execute("SELECT COUNT(*) FROM minutes WHERE t >= ? AND t < ?", (week, end)).fetchone()[0]
+        if lifted is not None:
+            in_week += lifted.db.execute("SELECT COUNT(*) FROM minutes WHERE t >= ? AND t < ?", (week, end)).fetchone()[0]
         holes = self.missing(max(first, row[0] or first), end)
         days = [r[0] for r in self.db.execute("SELECT t / 86400 FROM minutes WHERE t >= ? AND t < ? GROUP BY 1 HAVING COUNT(*) = 1440", (first, end // DAY_S * DAY_S))]
         notes = self.notes()
         # the clock's own arithmetic: a window is whole when it holds 10,080 returns, which takes one more minute before it
-        whole_week = in_week == WEEK_MIN and self.db.execute("SELECT 1 FROM minutes WHERE t = ?", (week - 60,)).fetchone() is not None
+        whole_week = in_week == WEEK_MIN and any(d.execute("SELECT 1 FROM minutes WHERE t = ?", (week - 60,)).fetchone() is not None
+                                                 for d in ((self.db,) if lifted is None else (self.db, lifted.db)))
         return dict(first_minute=row[0], last_minute=row[1], minutes=row[2], from_the_venues_history=row[3] or 0, from_the_stream_not_yet_checked=row[4] or 0,
                     from_the_stream_and_absent_from_the_history=row[5] or 0, absent_at_the_venue=absent,
                     runs_still_missing=len(holes), minutes_still_missing=sum((b - a) // 60 for a, b in holes),
@@ -451,7 +510,7 @@ class MinuteStore:
                     of_those_revised_with_a_different_close=int(notes.get("of_those_revised_with_a_different_close", 0)),
                     largest_revision_of_a_close_bp=float(notes.get("largest_revision_of_a_close_bp", 0)),
                     candles_confirmed_by_a_second_request=int(notes.get("candles_confirmed_by_a_second_request", 0)),
-                    the_history=self.history(now_s))
+                    the_history=self.history(now_s, lifted=lifted))
 
 
 class Backfill:

@@ -87,7 +87,9 @@ src/kalshi_trading/
                     authorization), series (the read-only run over a series), shadow_run (the
                     process that holds it), series_rehearsal, pilot gates, pilot_core, pilot_run
                     (the pilot path and its rehearsal), pilot_live (the pilot's live run: one
-                    approved market through the same sources; DISABLED, never run against a host), standin
+                    approved market through the same sources; DISABLED, never run against a host), standin,
+                    backfill (the spot-history mode), warmup (the proposed Coinbase warm-up exception:
+                    NOT ADOPTED, refused; see docs/WARMUP_EXCEPTION.md)
   safety.py         the offline safety tests for the code on disk, recorded for the pilot's gate
 deploy/             server set-up: bootstrap.sh (idempotent), systemd units (engine, strategy
                     sandbox, the read-only shadow run), operator commands, configuration

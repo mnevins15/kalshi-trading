@@ -381,6 +381,9 @@ kt --config $CFG backfill run                     # THE ONLY COMMAND HERE THAT A
 - A backfill may run beside a shadow run: both write the same record, one write at a time.
 - `--check-days N` asks for the newest N days a second time and reports candles the venue changed in between.
 - `kt disarm` ends an authorized backfill; so does a restart of the service. It is never resumed by itself.
+- `--warmup-exception` (on `backfill plan` and `backfill preview`) is the proposed Coinbase warm-up exception. It is
+  **not adopted in this build** and is refused; `kt warmup plan --forward-start <UTC>` shows its arithmetic, and
+  `kt warmup status` its state. See `docs/WARMUP_EXCEPTION.md`.
 - What `status` says about the 63 days is what the pilot's history gate reads. Before 4 March 2027 it cannot
   say COMPLETE, whatever is fetched: the protected window lies inside the 63 days and is never read.
 

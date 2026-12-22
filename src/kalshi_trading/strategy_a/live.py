@@ -129,7 +129,7 @@ def _iso(s: int) -> str:
     return datetime.fromtimestamp(s, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def candle_fetch(control_path: str, want, *, earliest_s: int, get=https_get, check=None, timeout: float = 10.0):
+def candle_fetch(control_path: str, want, *, earliest_s: int, get=https_get, check=None, timeout: float = 10.0, held=None):
     """`fetch()` for the poller of Coinbase's public one-minute candle history (`pump.Poller`). `want()` gives the
     minutes [a, b) the record lacks (`store.Backfill.request`) or None. The answer is the text
     `{"asked": [a, b], "candles": [[time, low, high, open, close, volume], ...]}`, or `{}` when nothing was wanted.
@@ -137,6 +137,7 @@ def candle_fetch(control_path: str, want, *, earliest_s: int, get=https_get, che
     Before any request, at every call: the gates of `_released`; whole minutes, at most `store.Backfill.CHUNK` of
     them; nothing before `earliest_s` (the owner's choice of where the history may begin); nothing inside the
     protected window, whatever was asked. A rate limit ends the poller (`RateLimited`), as everywhere in this engine.
+    With `held` (only the warm-up exception's own run passes one, `modes/backfill.py`): nothing but minutes it holds.
 
     The request names the range's first second and its LAST second: `end` is one second before `b`. Research's reader
     (operational handoff, coinbase.py `CoinbaseTape.candles`) named instead the START of the last minute wanted
@@ -162,8 +163,10 @@ def candle_fetch(control_path: str, want, *, earliest_s: int, get=https_get, che
             raise SourceBlocked(f"candles: [{a}, {b}) is not a range of 1 to {store.Backfill.CHUNK} whole minutes")
         if a < earliest_s:
             raise SourceBlocked("candles: the range begins before the history is allowed to begin")
-        if store.outside_window(a, b) != [(a, b)]:
+        if held is None and store.outside_window(a, b) != [(a, b)]:
             raise SourceBlocked("candles: the range touches the protected window; nothing is asked")
+        if held is not None and held.parts(a, b) != [(a, b)]:
+            raise SourceBlocked(f"candles: the range is not wholly among the minutes {held.name} holds; nothing is asked")
         try:
             status, body = get(spec["host"], f"{spec['path']}?granularity=60&start={_iso(a)}&end={_iso(b - 1)}", timeout)
         except http.client.HTTPException as e:                       # cut short, or not HTTP at all: a failed request like any other
