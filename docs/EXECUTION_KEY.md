@@ -609,6 +609,41 @@ moment its reservation is stored and before anything is sent. If it cannot be wr
 (UNSENT, nothing charged, halted). A record that no longer holds an order its witness names was replaced by an earlier
 copy: nothing is previewed or sent, and Stage B does not count as passed.
 
+**Recovering an uncertain order: `kt prodcheck recover`.** Read-only on the exchange and signed by the data key only;
+it works with STOP set and `prodcheck.enabled = false` (it needs `production.read_enabled`). Before the migration it is
+`kt prodcheck recover`, after it `sudo kt-exec-run prodcheck recover`; neither wrapper gives it the execution key. It
+never writes to the exchange, resends, arms or clears a halt, and a second run at the same moment is refused by the
+record's writer lock. It reads, in this order: the data key's own key list, only when it is not the data key the
+attempt's preview recorded (that list must show the attempt's execution key, or nothing else is read); the archive's
+cutoff; every order of the unrelated market in subaccount 0, live and archived, each list to its empty cursor; the
+order's fills, live by order id and archived by market (the archive cannot filter by order); then the position and the
+settlement. A fill seen in both tiers is counted once.
+
+| the exchange's records show | the record becomes |
+|---|---|
+| the order (its exact client id), terminal, its fills adding up and matching | FILLED, PARTIAL or ZERO_FILL; actual cost and fees charged, the rest of the reservation released |
+| the order, with fills still being published, or a list that could not be read (429, an error) | unchanged; run it again later |
+| records that contradict the intent or each other (price, side, size, type, subaccount, user id, fees, cost, two orders with its client id, the live list against the archive, a fill the record holds that the exchange does not) | halted; the order unchanged, its reservation held |
+| no order with its client id, the intent SENT, ACKED or UNKNOWN | unchanged (SENT becomes UNKNOWN): never taken as proof that it was not delivered |
+| no order with its client id, the intent RESERVED (its SENT mark was never stored) | UNSENT, nothing charged: the one write comes only after that mark |
+
+Every status recovery changes also halts the record ("went from SENT to FILLED on the exchange's records"): an
+order whose process died after writing it, like one whose answer was lost, counts for Stage B only after you have
+reviewed what recovery found and cleared that halt yourself.
+
+Stage B's proof (`stage_b_proof`) is stored once, by `execute` or by recovery, while the market is open: an
+exchange-confirmed fill or partial fill, reconciled, with the position matching the fills. It is kept through
+settlement. A mismatch halts. If the market settled before the position could be compared, the fills and the
+settlement are kept and the proof stays unmade: that one is yours to judge. Stage B counts as passed only with the
+proof, nothing unresolved and no halt; a halt that recovery found or kept is cleared by you alone (`kt clear-halt`),
+after your review. An attempt that filled nothing, was rejected or failed is spent without qualifying, and no second
+attempt is authorized. A reconciled open position in that unrelated market does not block the BTC pilot (the pilot
+checks its own market only).
+
+Not verified on real records (each fails closed): that an order's `taker_fees_dollars` always equals the sum of its
+fills' `fee_cost` (a difference halts for your review); the unit of `/historical/cutoff`'s two fields (reported, never
+used: both tiers are always read); whether the single-order read serves archived orders.
+
 **What no local record can do** (do not rely on it):
 
 * A restore of the whole machine (a Lightsail snapshot) takes the pointer, both markers and the witness back together.

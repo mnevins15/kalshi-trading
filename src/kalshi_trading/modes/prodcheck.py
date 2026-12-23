@@ -29,7 +29,7 @@ import uuid
 from decimal import Decimal
 
 from .. import guards, keyscope, reconcile, stage_b_record
-from . import prodread
+from . import prodread, stage_b_recovery
 from .. import ledger as L
 from ..engine import Engine, Signal, WritePermit
 from ..fees import FeeBook
@@ -202,8 +202,15 @@ def execute(api, ledger: L.Ledger, fees: FeeBook, *, run_id: str, approval: str,
     finally:
         ledger.revoke_authorizations()          # durable disarm after the attempt, whatever happened
     res = dict(outcome(ledger, run_id), engine_status=out.status, reason=out.reason)
+    row = ledger.intent(out.intent_id) if out.intent_id else None
     try:
-        res["position_reconciled"] = api.get_position(stored["ticker"]) == engine.expected_position(stored["ticker"])
+        if row is not None and row["status"] in (L.FILLED, L.PARTIAL):
+            # Stage B's proof, while the market is still open: the position (data key) against the reconciled fills.
+            # Stored once and kept through settlement; a mismatch halts this record (`stage_b_recovery.prove`).
+            proof = stage_b_recovery.prove(api, ledger, row, settled=any(s["ticker"] == row["ticker"] for s in ledger.settlements()))
+            res["position_reconciled"], res["stage_b_proof"] = bool(proof.get("proven")), proof
+        else:
+            res["position_reconciled"] = api.get_position(stored["ticker"]) == engine.expected_position(stored["ticker"])
     except Exception as e:  # noqa: BLE001
         res["position_reconciled"] = False
         res["position_note"] = f"could not read position: {type(e).__name__}"
@@ -257,16 +264,19 @@ def follow_up_exchange_only(api, order_id: str) -> dict:
 
 
 def stage_b_passed(ledger: L.Ledger) -> bool:
-    """A reconciled, exchange-confirmed real execution is on record in this check ledger, and the ledger is the
-    record: not marked superseded, not missing an order its witness saw, and in the isolated sender's folder (where
-    `.kt-exec-state` is) only once the migration claimed it."""
+    """Stage B's proof is on record: an exchange-confirmed fill or partial fill of the one production order,
+    reconciled, its position matching its fills (`stage_b_recovery.PROOF`, kept through settlement), with nothing
+    unresolved and no halt; and the ledger is the record: not marked superseded, not missing an order its witness
+    saw, and in the isolated sender's folder (where `.kt-exec-state` is) only once the migration claimed it."""
     try:
         if not stage_b_record.is_record(ledger.path)[0] or stage_b_record.lost(ledger):
             return False
     except stage_b_record.RecordRefused:
         return False
-    return any(r["status"] in (L.FILLED, L.PARTIAL) and r["env"] == "prod" for r in ledger.intents()) \
-        and not ledger.unresolved() and not ledger.halted()
+    proof = stage_b_recovery.proof(ledger) or {}
+    row = next((r for r in ledger.intents() if r["intent_id"] == proof.get("intent_id")), None)
+    return bool(proof.get("proven") and row is not None and row["status"] in (L.FILLED, L.PARTIAL) and row["env"] == "prod"
+                and row["order_id"] == proof.get("order_id")) and not ledger.unresolved() and not ledger.halted()
 
 
 def follow_up(api, ledger: L.Ledger, order_id: str) -> dict:

@@ -22,7 +22,7 @@ from decimal import Decimal
 from . import guards, importer, reconcile, stage_b_record
 from .engine import PermitError
 from .fees import FeeBook
-from .ledger import Ledger, LedgerError, is_ledger
+from .ledger import Ledger, LedgerError, SingleWriterError, is_ledger
 
 DEFAULT_FIXTURE = os.path.join(os.path.dirname(__file__), "..", "..", "fixtures", "synthetic", "basic.json")
 
@@ -806,8 +806,47 @@ def cmd_prod(a, cfg):
     return 0 if r["passed"] else 1
 
 
+def _prodcheck_recover(cfg) -> int:
+    """`kt prodcheck recover`: read-only on the exchange, with the DATA key only; with STOP set and Stage B switched
+    off. It settles Stage B's uncertain order from the exchange's records into the record, and nothing more: no write
+    to the exchange, no resend, no arm, no halt cleared (`modes/stage_b_recovery.py`)."""
+    from .modes import prodcheck, stage_b_recovery
+    if not cfg["production"].get("read_enabled"):
+        print("REFUSED: production reads are disabled in config (production.read_enabled is false); recovery reads the "
+              "exchange with the data key")
+        return 2
+    path = os.path.join(_check_state(cfg), stage_b_record.NAME)
+    if not os.path.exists(path):
+        print(f"REFUSED: there is no Stage B record at {path}: nothing to recover (an empty one is never made)")
+        return 2
+    try:
+        led = _db(cfg, stage_b_record.NAME, writer=True)
+    except SingleWriterError:
+        print("REFUSED: another kt command holds Stage B's record (its writer lock): run this again once it has ended")
+        return 2
+    try:
+        try:
+            r = stage_b_recovery.recover(_connect(cfg, "prod", role="data"), led)
+        except stage_b_recovery.Refused as e:
+            print(f"REFUSED: {e}")
+            return 2
+        r["stage_b_passed"] = prodcheck.stage_b_passed(led)
+        _p(r)
+        if r["halted"]:
+            print(f"\nThe record is halted ({r['halted']}). Nothing clears it but you, after your review: `kt clear-halt`.")
+        if r["unresolved"]:
+            print("\nStill unresolved: " + ", ".join(r["unresolved"]) + ". Their reservations stay held. Run this again later;"
+                  " nothing is ever resent.")
+        print("\nNo second Stage B attempt is authorized, whatever this shows.")
+        return 0
+    finally:
+        led.close()
+
+
 def cmd_prodcheck(a, cfg):
     from .modes import prodcheck
+    if a.pc_cmd == "recover":
+        return _prodcheck_recover(cfg)
     if a.pc_cmd == "status" and (_check_ledger(cfg) is None or not cfg["prodcheck"].get("enabled") or not _record(cfg)["is_the_record"]):
         if not cfg["production"].get("read_enabled") and not cfg["prodcheck"].get("enabled"):
             print("REFUSED: production access is disabled in config.")
@@ -1318,6 +1357,8 @@ def parser() -> argparse.ArgumentParser:
     o.add_argument("--approve", required=True)
     o = d.add_parser("status", help="READ-ONLY follow-up by order id")
     o.add_argument("--order-id", required=True)
+    d.add_parser("recover", help="READ-ONLY on the exchange (data key): settle an uncertain Stage B order from the exchange's "
+                                 "records; never resends, arms or clears a halt; works with STOP set and Stage B off")
     s.set_defaults(fn=cmd_prodcheck)
     s = sub.add_parser("shadow", help="BTC shadow: READ-ONLY observation and paper trading; its authorization cannot send orders")
     d = s.add_subparsers(dest="sh_cmd", required=True)

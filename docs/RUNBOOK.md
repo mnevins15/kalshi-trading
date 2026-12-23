@@ -54,8 +54,11 @@ would end runs for nothing.
 
 ### UNKNOWN orders (never resent)
 
-An `UNKNOWN` intent keeps its full reservation and halts the engine. First try plain reconciliation
-(`kt prodcheck status --order-id ...`): if the order turns up it resolves itself.
+An `UNKNOWN` intent keeps its full reservation and halts the engine. For Stage B's order, run
+`kt --config $CFG prodcheck recover` (after the migration: `sudo kt-exec-run prodcheck recover`): read-only, the data
+key only, with STOP set and Stage B switched off. It settles the order from the exchange's own records or says why it
+cannot, and it never resends, arms or clears the halt (docs/EXECUTION_KEY.md section 10). Elsewhere, first try plain
+reconciliation (`kt prodcheck status --order-id ...`): if the order turns up it resolves itself.
 If you have established that the order never reached the exchange:
 
 ```
@@ -444,6 +447,7 @@ re-run execute; use the follow-up below.
 ## 7. After the order: read-only follow-up and reconciliation
 
 ```
+kt --config $CFG prodcheck recover                         # read-only, data key: an UNKNOWN or unreconciled order, then settlement
 kt --config $CFG prodcheck status --order-id <ORDER_ID>    # read-only; reports settlement when it happens
 kt --config $CFG reconcile --db state/prodcheck.db         # ledger-only report
 kt --config $CFG disarm

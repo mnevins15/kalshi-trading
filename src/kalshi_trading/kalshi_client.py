@@ -645,6 +645,70 @@ class KalshiClient:
                             _ts(_first(f, "created_time", "ts")), f))
         return out, d.get("cursor") or None
 
+    # ---- the documented records, read whole (`kt prodcheck recover`: the data key only) ---------------------------
+    def _page(self, path: str, query: dict, key: str) -> tuple[list, str]:
+        """One page of a list, strictly: HTTP 200 with the list and its cursor (a required field of every page, as
+        documented). Here a 404 is not an empty answer, and neither is anything else that is not that page."""
+        try:
+            status, data = self._call("GET", API_PREFIX + path, query)
+        except (OSError, http.client.HTTPException) as e:
+            raise ExchangeError(f"read failed: {type(e).__name__}") from e
+        if status == 429:
+            raise RateLimited("rate limited on read")
+        if status != 200:
+            raise ExchangeError(f"read {path} returned HTTP {status}")
+        try:
+            d = json.loads(data, parse_float=Decimal)
+        except ValueError as e:
+            raise ExchangeError(f"read {path}: the answer is not JSON") from e
+        if not isinstance(d, dict) or not isinstance(d.get(key), list) or "cursor" not in d \
+                or not isinstance(d["cursor"], (str, type(None))):
+            raise ExchangeError(f"read {path}: the page holds no {key} list or no cursor")
+        return d[key], d["cursor"] or ""
+
+    def _every(self, path: str, query: dict, key: str, *, pages: int = 100) -> list[dict]:
+        """Every page, to the empty cursor ("Continue until the cursor is an empty string"). A cursor seen before, or
+        more than `pages` pages, is an error and never taken as the end."""
+        out, cursor, seen = [], "", set()
+        for _ in range(pages):
+            rows, cursor = self._page(path, dict(query, cursor=cursor or None, limit=200), key)
+            out += rows
+            if cursor == "":
+                return out
+            if cursor in seen:
+                raise ExchangeError(f"read {path}: the cursor repeated")
+            seen.add(cursor)
+        raise ExchangeError(f"read {path}: more than {pages} pages")
+
+    def historical_cutoff(self) -> dict:
+        """`GET /historical/cutoff`: where the archive begins for orders and for fills (reported, never relied on: both
+        tiers are always read)."""
+        try:
+            status, data = self._call("GET", API_PREFIX + "/historical/cutoff")
+        except (OSError, http.client.HTTPException) as e:
+            raise ExchangeError(f"read failed: {type(e).__name__}") from e
+        if status == 429:
+            raise RateLimited("rate limited on read")
+        if status != 200:
+            raise ExchangeError(f"read /historical/cutoff returned HTTP {status}")
+        d = json.loads(data, parse_float=Decimal)
+        if not isinstance(d, dict):
+            raise ExchangeError("read /historical/cutoff: not an object")
+        return {k: d.get(k) for k in ("orders_updated_ts", "trades_created_ts")}
+
+    def order_records(self, ticker: str, *, historical: bool = False) -> list[dict]:
+        """Every order of `ticker` in this subaccount, raw: the live list, or the archive's (orders canceled or executed
+        before the cutoff are only there)."""
+        return self._every("/historical/orders" if historical else "/portfolio/orders",
+                           {"ticker": ticker, "subaccount": self.subaccount}, "orders")
+
+    def fill_records(self, *, ticker: str, order_id: str | None = None, historical: bool = False) -> list[dict]:
+        """Fills of `ticker` in this subaccount, raw. The live list filters by order; the archive's cannot."""
+        q = {"ticker": ticker, "subaccount": self.subaccount}
+        if not historical:
+            q["order_id"] = order_id
+        return self._every("/historical/fills" if historical else "/portfolio/fills", q, "fills")
+
     def get_market(self, ticker: str) -> MarketInfo:
         fivepm.refuse_tickers([ticker])                  # the 5 pm policy: a protected event's market is never read
         m = self._get(f"/markets/{urllib.parse.quote(ticker, safe='')}").get("market")
@@ -789,6 +853,15 @@ class TwoKeyClient:
 
     def get_order(self, order_id: str) -> OrderState | None:
         return self.data.get_order(order_id)
+
+    def historical_cutoff(self) -> dict:
+        return self.data.historical_cutoff()
+
+    def order_records(self, ticker: str, *, historical: bool = False) -> list[dict]:
+        return self.data.order_records(ticker, historical=historical)
+
+    def fill_records(self, *, ticker: str, order_id: str | None = None, historical: bool = False) -> list[dict]:
+        return self.data.fill_records(ticker=ticker, order_id=order_id, historical=historical)
 
     def find_order_by_client_id(self, ticker: str, client_order_id: str) -> OrderState | None:
         return self.data.find_order_by_client_id(ticker, client_order_id)

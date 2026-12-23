@@ -151,6 +151,17 @@ class MockExchange:
         self.api_key_reads = 0
         self.execution_read_fault: Exception | None = None   # raised by execution_read (401 revoked, 403 refused, ...)
         self.execution_reads = 0
+        # The documented records (`order_records`, `fill_records`, `historical_cutoff`: what `kt prodcheck recover`
+        # reads), with what tests change: orders listed late (`hide_orders_for` reads), the archive tier (`archive`),
+        # faults on those reads (`read_faults`: "rate_limit" or "error", one per read) and `record_hook(kind, raw)`,
+        # which may change or drop (return None) a raw record before it is served.
+        self.terms: dict[str, dict] = {}
+        self.hide_orders_for = 0
+        self.archived: dict[str, bool] = {}          # order_id or fill_id -> also still live (True) or archive only
+        self.read_faults: list[str] = []
+        self.record_hook = None
+        self.record_reads: list[tuple] = []
+        self.cutoff = {"orders_updated_ts": None, "trades_created_ts": None}
 
     # ---- setup helpers ---------------------------------------------------------
     def add_market(self, ticker, *, category="Synthetic", series=None, title="synthetic test market",
@@ -218,6 +229,8 @@ class MockExchange:
         self.orders[oid] = OrderState(oid, req.client_order_id, req.ticker,
                                       "executed" if filled == req.count else "canceled", req.count, filled,
                                       self.user_id)
+        self.terms[oid] = dict(book_side=req.book_side, yes_price=req.yes_price, side=side, subaccount=self.subaccount,
+                               created_ts=self._clock())
         self.by_client[req.client_order_id] = oid
         if fault == "lost_ack":
             raise AmbiguousSubmit("timeout waiting for acknowledgement (order WAS processed)")
@@ -242,7 +255,8 @@ class MockExchange:
         p = self.pos[ticker]
         payout = p[result]
         self.cash += payout
-        self.settled[ticker] = {"ticker": ticker, "result": result, "payout": payout, "ts": self._clock()}
+        self.settled[ticker] = {"ticker": ticker, "result": result, "payout": payout, "ts": self._clock(),
+                                "raw": {"ticker": ticker, "market_result": result, "revenue_dollars": str(payout)}}
         self.pos[ticker] = {"yes": ZERO, "no": ZERO}
         m = self.markets[ticker]
         self.markets[ticker] = MarketInfo(m.ticker, "settled", m.category, m.series, m.title, m.ticks, m.close_ts, result)
@@ -254,11 +268,87 @@ class MockExchange:
         return self.markets[ticker]
 
     def get_order(self, order_id) -> OrderState | None:
+        if self.hide_orders_for > 0:
+            return None
         return self.orders.get(order_id)
 
     def find_order_by_client_id(self, ticker, client_order_id) -> OrderState | None:
+        if self.hide_orders_for > 0:
+            self.hide_orders_for -= 1
+            return None
         oid = self.by_client.get(client_order_id)
         return self.orders.get(oid) if oid else None
+
+    # ---- the documented records (read-only) ---------------------------------------------------------------------
+    def _read(self, what):
+        self.record_reads.append(what)
+        fault = self.read_faults.pop(0) if self.read_faults else None
+        if fault == "rate_limit":
+            raise RateLimited("429 rate limited on read")
+        if fault == "error":
+            raise ExchangeError("read failed: ConnectionResetError")
+
+    def _served(self, kind, raw):
+        return raw if self.record_hook is None else self.record_hook(kind, raw)
+
+    def archive(self, order_id, *, keep_live=False):
+        """Move an order and its fills to the archive tier (`GET /historical/...`). `keep_live`: listed in both for a
+        while, as the documentation allows ("Deduplicate")."""
+        self.archived[order_id] = keep_live
+        for f in self._fills:
+            if f.order_id == order_id:
+                self.archived[f.fill_id] = keep_live
+        self.cutoff = {"orders_updated_ts": self._clock(), "trades_created_ts": self._clock()}
+
+    def _order_raw(self, o: OrderState) -> dict:
+        t = self.terms.get(o.order_id, {})
+        fills = [f for f in self._fills if f.order_id == o.order_id]
+        side = t.get("side")
+        return {"order_id": o.order_id, "user_id": o.user_id, "client_order_id": o.client_order_id, "ticker": o.ticker,
+                "outcome_side": side, "book_side": t.get("book_side"), "type": "limit", "status": o.status,
+                "yes_price_dollars": str(t.get("yes_price")), "initial_count_fp": str(o.count), "fill_count_fp": str(o.filled),
+                "remaining_count_fp": "0" if o.status != "resting" else str(o.count - o.filled),
+                "taker_fees_dollars": str(sum((f.fee for f in fills), ZERO)),
+                "taker_fill_cost_dollars": str(sum((f.count * f.price for f in fills), ZERO)),
+                "maker_fees_dollars": "0", "maker_fill_cost_dollars": "0",
+                "subaccount_number": t.get("subaccount"), "created_time": t.get("created_ts")}
+
+    def _fill_raw(self, f: Fill) -> dict:
+        other = ONE - f.price
+        return {"fill_id": f.fill_id, "trade_id": f.fill_id, "order_id": f.order_id, "ticker": f.ticker, "outcome_side": f.side,
+                "side": f.side, "yes_price_dollars": str(f.price if f.side == "yes" else other),
+                "no_price_dollars": str(f.price if f.side == "no" else other), "count_fp": str(f.count),
+                "fee_cost": str(f.fee), "is_taker": True, "created_time": f.ts}
+
+    def _tier(self, rid, historical) -> bool:
+        if rid not in self.archived:
+            return not historical
+        return historical or self.archived[rid]
+
+    def historical_cutoff(self) -> dict:
+        self._read(("cutoff",))
+        return dict(self.cutoff)
+
+    def order_records(self, ticker, *, historical=False) -> list[dict]:
+        """Every order of `ticker` in the tier, raw, each page read to its end (`page_size` a page)."""
+        self._read(("orders", ticker, historical))
+        if self.hide_orders_for > 0:
+            self.hide_orders_for -= 1
+            return []
+        rows = [self._order_raw(o) for o in self.orders.values() if o.ticker == ticker and self._tier(o.order_id, historical)]
+        return [r for r in (self._served("order", r) for r in rows) if r is not None]
+
+    def fill_records(self, *, ticker, order_id=None, historical=False) -> list[dict]:
+        """The live tier filters by order; the archive cannot (as documented)."""
+        self._read(("fills", ticker, order_id, historical))
+        if self.hide_fills_for > 0:
+            self.hide_fills_for -= 1
+            return []
+        rows = [self._fill_raw(f) for f in self._fills if f.ticker == ticker and self._tier(f.fill_id, historical)
+                and (historical or order_id is None or f.order_id == order_id)]
+        if self.duplicate_fills:
+            rows = list(reversed(rows + rows))
+        return [r for r in (self._served("fill", r) for r in rows) if r is not None]
 
     def resting_orders(self, ticker) -> list[OrderState]:
         return [o for o in self.orders.values() if o.ticker == ticker and o.status == "resting"]
