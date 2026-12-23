@@ -230,16 +230,23 @@ class FakeConnection:
     made: list = []
     fail_connect = fail_response = False
 
+    lose_socket_at_check = False
+
     def __init__(self, host, timeout=None):
-        self.calls = []
+        self.calls, self.sock, self.auto_open = [], None, 1
         FakeConnection.made.append(self)
 
     def connect(self):
         self.calls.append("connect")
         if FakeConnection.fail_connect:
             raise ConnectionRefusedError("refused (made up)")
+        self.sock = object()
 
     def request(self, method, path, body=None, headers=None):
+        if self.sock is None:                    # what http.client does: open a connection, unless auto_open is 0
+            if not self.auto_open:
+                raise http.client.NotConnected()
+            self.calls.append("connect")
         self.calls.append("request")
 
     def getresponse(self):
@@ -265,6 +272,17 @@ def fake_https(monkeypatch):
     monkeypatch.setattr(http.client, "HTTPSConnection", FakeConnection)
     FakeConnection.made, FakeConnection.fail_connect, FakeConnection.fail_response = [], False, False
     return FakeConnection
+
+
+def test_nothing_can_open_a_connection_after_the_last_check(fake_https):
+    """The gap the owner asked about: http.client opens a new connection by itself when it finds none (`auto_open`).
+    After the last check that is switched off: a connection gone by then is NotSent, never re-opened and written."""
+    def check_then_lose_the_socket():
+        fake_https.made[-1].sock = None          # as if it had been closed between the check and the write
+    with pytest.raises(NotSent, match="closed after the last check"):
+        kc.https_transport("POST", "external-api.kalshi.com", kc.ORDERS_PATH, {}, b"{}", handoff=check_then_lose_the_socket)
+    c = fake_https.made[-1]
+    assert c.calls == ["connect", "close"] and c.auto_open == 0
 
 
 def test_the_transport_connects_then_checks_then_writes(fake_https):

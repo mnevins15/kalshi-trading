@@ -194,6 +194,10 @@ def https_transport(method: str, host: str, path: str, headers: dict, body: byte
                 raise NotSent(f"the connection to the exchange could not be opened ({type(e).__name__}); nothing was written",
                               halt=True) from e
             hand_over(handoff)
+            conn.auto_open = 0                       # nothing may open a connection after the last check
+            if conn.sock is None:
+                raise NotSent("the connection closed after the last check and before the order was written; nothing was written",
+                              halt=True)
         conn.request(method, path, body=body, headers=headers)
         resp = conn.getresponse()
         return resp.status, resp.read()
@@ -300,14 +304,18 @@ class KalshiClient:
         if self.key_role == keyscope.EXECUTION and (method, path) not in EXECUTION_REQUESTS:
             raise PermitError(f"the execution key signs only its balance read and the order; {method} {path} is the data "
                               "key's to sign")
-        ts = str(int(self._clock() * 1000))
-        headers = {"KALSHI-ACCESS-KEY": self._key_id, "KALSHI-ACCESS-TIMESTAMP": ts,
-                   "KALSHI-ACCESS-SIGNATURE": self._sign((ts + method + path).encode()),
-                   "Accept": "application/json"}
-        raw = None
-        if body is not None:
-            raw = json.dumps(body, separators=(",", ":")).encode()
-            headers["Content-Type"] = "application/json"
+        raw = None if body is None else json.dumps(body, separators=(",", ":")).encode()
+
+        def signed() -> dict:
+            ts = str(int(self._clock() * 1000))
+            h = {"KALSHI-ACCESS-KEY": self._key_id, "KALSHI-ACCESS-TIMESTAMP": ts,
+                 "KALSHI-ACCESS-SIGNATURE": self._sign((ts + method + path).encode()), "Accept": "application/json"}
+            if raw is not None:
+                h["Content-Type"] = "application/json"
+            return h
+        # A pooled transport signs once its connection is ready (`https_pool`): the timestamp is never older than the
+        # wait for a connection. Every other transport is handed headers signed now.
+        headers = signed if getattr(self._transport, "signs_late", False) else signed()
         full = path + ("?" + urllib.parse.urlencode({k: v for k, v in (query or {}).items() if v is not None}) if query else "")
         if path == API_PREFIX + "/portfolio/balance":
             self.balance_read_at = self._clock()         # its own limit, one request a second: counted when asked (`request_budget`)
@@ -668,12 +676,20 @@ def _signs_nothing(message: bytes) -> str:
     raise PermitError("this command only reads: the execution key's private half was not loaded, and it signs nothing here")
 
 
-def connect(env: str, repo_root: str | None = None, subaccount: int = 0, role: str = keyscope.DATA, *, execution_signs: bool = True):
+def pooled_transport(env: str, role: str):
+    """The BTC pilot's transport: bounded persistent connections, one pool per key (`https_pool`)."""
+    from .https_pool import PooledTransport
+    return PooledTransport(HOSTS[env], role=role)
+
+
+def connect(env: str, repo_root: str | None = None, subaccount: int = 0, role: str = keyscope.DATA, *, execution_signs: bool = True,
+            pooled: bool = False):
     """A client for `role`. "data": the data key alone. "execution": a `TwoKeyClient`, the execution key AND the data
     key (both must be installed: the data key is how the execution key's scopes, lock and account are proven).
     `execution_signs=False`: for commands that only read a ledger bound to the execution key's account (`kt
     resolve-unknown`, `kt rebind`): every read is the data key's anyway, so the execution key's private half is not
-    even loaded; its id names the account."""
+    even loaded; its id names the account. `pooled`: each key's client gets its own pool of persistent connections
+    (the isolated sender of the BTC pilot); every other command keeps one new connection a request."""
     if role == keyscope.EXECUTION:
         missing, dc, ec = [], None, None             # say everything that is missing, the execution key first
         try:
@@ -687,9 +703,11 @@ def connect(env: str, repo_root: str | None = None, subaccount: int = 0, role: s
                            f"account: {e}")
         if missing:
             raise PermitError("; and ".join(missing))
-        data = KalshiClient(env, dc.account, dc.key_id, dc.signer(), subaccount=dc.subaccount, key_role=keyscope.DATA)
+        tr = (lambda r: {"transport": pooled_transport(env, r)}) if pooled else (lambda r: {})
+        data = KalshiClient(env, dc.account, dc.key_id, dc.signer(), subaccount=dc.subaccount, key_role=keyscope.DATA, **tr(keyscope.DATA))
         execution = KalshiClient(env, ec.account, ec.key_id, ec.signer() if execution_signs else _signs_nothing, subaccount=ec.subaccount,
-                                 key_role=keyscope.EXECUTION, data_key_id=dc.key_id)
+                                 key_role=keyscope.EXECUTION, data_key_id=dc.key_id, **tr(keyscope.EXECUTION))
         return TwoKeyClient(data, execution)
     creds = Credentials.from_environment(env, repo_root, subaccount, role=role)
-    return KalshiClient(env, creds.account, creds.key_id, creds.signer(), subaccount=creds.subaccount, key_role=creds.role)
+    extra = {"transport": pooled_transport(env, creds.role)} if pooled else {}
+    return KalshiClient(env, creds.account, creds.key_id, creds.signer(), subaccount=creds.subaccount, key_role=creds.role, **extra)
