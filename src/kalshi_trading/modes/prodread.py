@@ -22,7 +22,7 @@ from __future__ import annotations
 import json
 import time
 
-from .. import guards, keyscope
+from .. import guards, keyscope, stage_b_record
 from .. import ledger as L
 from ..fees import FeeBook, FeeScheduleMissing
 from ..money import ZERO
@@ -187,4 +187,8 @@ def require_stage_a(ledger: L.Ledger, *, env: str, account: str, role: str = key
                              "explicit subaccount lock, the key's own read); run `kt prod read-check --key execution` again")
     if not (0 <= ledger.now() - rec["ts"] <= MAX_AGE_MS):
         raise StageARequired("Stage A result is older than 24 hours; run the read-only check again")
+    claimed = stage_b_record.claimed_ts(ledger)
+    if claimed is not None and rec["ts"] < claimed:
+        raise StageARequired(f"the {role} key's Stage A on record was made before this ledger became Stage B's record "
+                             "(the migration, or its rollback): run it again here")
     return rec

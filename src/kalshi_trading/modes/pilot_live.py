@@ -534,7 +534,7 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
         except OSError:
             raise pilot.PilotBlocked("another process holds the sources (the shadow run, or a pilot process): stop it first; one process "
                                      "at a time reads the feeds") from None
-        if os.path.exists(stop_file):
+        if guards.stop_set(stop_file):
             raise pilot.PilotBlocked("the STOP switch is set: nothing starts while it exists")
         control_path, pilot_path = os.path.join(state_dir, "control.db"), os.path.join(state_dir, "pilot.db")
         if not os.path.exists(pilot_path):
@@ -632,7 +632,7 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
                     return
                 notify("WATCHDOG=1")
                 stopped = led.get_meta("pilot_stopped")
-                if os.path.exists(stop_file):
+                if guards.stop_set(stop_file):
                     _stop(led, "stop_switch")
                     state["why"] = "the STOP switch was set"
                 elif stopped in ("disarm", "restart"):           # `kt disarm`, or a service start, from another process

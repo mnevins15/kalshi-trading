@@ -60,6 +60,40 @@ Not stated in the documentation (so measured in shadow, or asked in `KALSHI_SUPP
   candle exists for the minute in which a market opened; whether a published candle is ever revised. `kt ladder
   report` counts each of these after release (`MAPPING.md` 4b).
 
+## Orders, fills and the historical archive (read 23 December 2026, OpenAPI 3.42.0)
+
+Read by a documentation-only helper session from get-orders, get-order, get-fills, historical_data, the historical
+cutoff, orders, fills and positions pages, get-positions, get-settlements, pagination, order_direction, create-order-v2
+and order_errors. No API host was called. What reconciliation and `kt prodcheck recover` rely on:
+
+* `GET /portfolio/orders`: newest first; `ticker`, `status` (`resting`, `canceled`, `executed`), `limit` 1 to 1000,
+  `cursor`, `subaccount` ("If omitted, defaults to all subaccounts"), `min_ts`/`max_ts` (on creation time; their unit is
+  not stated, so this build never uses them). There is no `client_order_id` filter: an order is found by reading the
+  market's orders and matching `client_order_id` exactly.
+* The Order object (the same on the live list, the single order and the historical list): `order_id`, `user_id`,
+  `client_order_id`, `ticker`, `outcome_side`, `book_side`, `type`, `status`, `yes_price_dollars`,
+  `initial_count_fp`, `fill_count_fp`, `remaining_count_fp`, `taker_fees_dollars`, `taker_fill_cost_dollars` (all
+  required), `subaccount_number` (nullable, may be omitted), `created_time`, `last_update_time`. Direction is
+  `outcome_side` with `book_side` ("bid ≡ yes, ask ≡ no, always"); `side`/`action` are deprecated and were promised
+  only until 28 May 2026.
+* `client_order_id` is unique per subaccount and exchange shard only while its order is open, and may be reused later
+  (order_errors): this build makes a new one for every order (`kt-` and 32 hex digits) and reconciles on `order_id`
+  once it is known.
+* `GET /portfolio/orders/{order_id}`: no `subaccount` parameter; reads are asynchronous ("can briefly return 404
+  not_found or its previous state"). Whether it returns archived orders is not stated.
+* `GET /portfolio/fills`: `ticker`, `order_id`, `cursor`, `subaccount` (omitted = all subaccounts). A fill has no
+  `client_order_id`: fills are joined to their order by `order_id`. `fee_cost` is required on a fill.
+* Pagination: "Continue until the cursor is an empty string"; `cursor` is a required field of every page.
+* The archive: `GET /historical/cutoff` (no parameters) gives `orders_updated_ts` (orders canceled or fully executed
+  before it are only in `GET /historical/orders`; resting orders always stay live) and `trades_created_ts` (fills before
+  it only in `GET /historical/fills`). Both historical lists take `ticker`, `limit`, `cursor`, `subaccount`;
+  historical fills cannot be filtered by `order_id`. A record "can be returned by both for a time. Deduplicate".
+* `GET /portfolio/positions` defaults to subaccount 0 (unlike orders and fills); a settled position appears only with
+  `settlement_status=settled` or `all`. There is no historical settlements endpoint.
+
+Not stated anywhere read: the unit of `min_ts`/`max_ts`, which order field holds the archive's "cancellation or
+execution time", whether the single-order read serves archived orders, and how a V2 order fills the deprecated fields.
+
 ## Not verified
 
 * **Fee schedule.** `kalshi.com/fee-schedule` returned a bot checkpoint, so the taker rate and

@@ -6,6 +6,7 @@ What these tests are: the bootstrap script run for real against an empty folder 
 writes every file and only LISTS the commands that would change a system. What they are not: a run on a server.
 """
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -123,6 +124,29 @@ def test_bootstrap_is_idempotent_and_never_touches_what_is_the_owners(tmp_path):
     assert not (root / "var/lib/kt/state/STOP").exists()                    # set on a first install only
     assert (root / "var/lib/kt/state/pilot.db").read_text() == "a ledger"
     assert again == second
+
+
+def test_a_later_bootstrap_leaves_what_the_sender_migration_changed(tmp_path):
+    """kt-update runs the bootstrap again. After kt-exec-migrate it must neither give the execution key's folder back
+    to kt (root:kt) nor close the state folder the sender passes through (round 15R)."""
+    root = tmp_path / "root"
+    first = bootstrap(root)
+    assert "chown root:kt /etc/kt/exec" in first and oct(os.stat(root / "var/lib/kt/state").st_mode & 0o777) == "0o700"
+    os.makedirs(root / "var/lib/kt-exec/state")
+    (root / "var/lib/kt-exec/state/.kt-exec-state").write_text("the sender's folder\n")      # what the migration leaves
+    os.chmod(root / "var/lib/kt/state", 0o710)
+    pointer = root / "etc/kt/stage-b-record"
+    pointer.write_text(json.dumps(dict(authoritative=str(root / "var/lib/kt-exec/state/prodcheck.db"), by="kt-exec-migrate apply",
+                                       id="m-1", ts=1), sort_keys=True) + "\n")
+    again = bootstrap(root)
+    assert "chown root:kt /etc/kt/exec" not in again and not any(c.endswith(" /etc/kt/exec") for c in again)
+    assert oct(os.stat(root / "var/lib/kt/state").st_mode & 0o777) == "0o710"
+    # after a rollback the pointer names the engine user's ledger again: the bootstrap's own modes are back, though the
+    # sender's folder (and its marker) stay as records
+    pointer.write_text(json.dumps(dict(authoritative=str(root / "var/lib/kt/state/prodcheck.db"), by="kt-exec-migrate rollback",
+                                       id="r-1", ts=2), sort_keys=True) + "\n")
+    back = bootstrap(root)
+    assert "chown root:kt /etc/kt/exec" in back and oct(os.stat(root / "var/lib/kt/state").st_mode & 0o777) == "0o700"
 
 
 def test_what_bootstrap_would_run_on_a_server_arms_nothing_and_contacts_no_exchange(tmp_path):

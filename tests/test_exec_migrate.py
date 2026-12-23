@@ -4,8 +4,11 @@ tests/systemd/sender_isolation.sh (CI, a disposable machine); this file checks o
 import os
 import stat
 import subprocess
+import sys
 
 import pytest
+
+from kalshi_trading import ledger as L
 
 REPO = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
 DEPLOY = os.path.join(REPO, "deploy")
@@ -28,8 +31,18 @@ def server(root, *, stop=True, pending=False):
         (root / "etc/kt/exec/pending.key").write_text("half made\n")
 
 
+def launcher(root):
+    """The kt command the migration's Stage B record steps run (as this user, in a dry run): this checkout's."""
+    path = root.parent / "kt-launcher"
+    if not path.exists():
+        path.write_text(f"#!{sys.executable}\nimport sys\nsys.path.insert(0, {os.path.join(REPO, 'src')!r})\n"
+                        "from kalshi_trading.cli import main\nsys.exit(main())\n")
+        os.chmod(path, 0o755)
+    return str(path)
+
+
 def migrate(root, *args):
-    env = dict(os.environ, KT_MIGRATE_DRYROOT=str(root))
+    env = dict(os.environ, KT_MIGRATE_DRYROOT=str(root), KT_MIGRATE_KT=launcher(root))
     return subprocess.run(["bash", MIGRATE, *args], capture_output=True, text=True, env=env)
 
 
@@ -67,7 +80,13 @@ def test_apply_gives_the_key_to_root_and_its_settings_to_kt_exec_and_rollback_pu
     assert 'sender_state_dir = "/var/lib/kt-exec/state"' in r.stdout and "never edits" not in r.stdout
     assert (root / "var/lib/kt/state/control.db").read_text() == "ledger"                              # no ledger touched
     assert migrate(root, "check").returncode == 0
-    (root / "var/lib/kt-exec/state/pilot.db").write_text("the sender's records")
+    pilot = root / "var/lib/kt-exec/state/pilot.db"
+    pilot.write_text("the sender's records")                       # a file of the sender's that no one can read as a ledger
+    r = migrate(root, "rollback")
+    assert r.returncode != 0 and "cannot be read as a ledger" in r.stdout and "nothing was changed" in r.stderr
+    assert migrate(root, "check").returncode == 0                   # refused before anything changed (round 15R: fail-closed)
+    pilot.unlink()
+    L.Ledger(str(pilot), writer=True).close()                       # the sender's ledger with no history at all
     (root / ".would-run").unlink()
     r = migrate(root, "rollback")
     assert r.returncode == 0, r.stderr
@@ -76,7 +95,7 @@ def test_apply_gives_the_key_to_root_and_its_settings_to_kt_exec_and_rollback_pu
         assert line in cmds, line
     assert {p: mode(root / p) for p in before} == before
     assert not unit.exists() and not (root / "usr/local/sbin/kt-pilot-start").exists() and not (root / "usr/local/sbin/kt-exec-run").exists()
-    assert (root / "var/lib/kt-exec/state/pilot.db").read_text() == "the sender's records"             # its ledgers are records: kept
+    assert pilot.exists() and L.Ledger(str(pilot), readonly=True).intents() == []                        # its ledgers are records: kept
     assert "LEFT IN PLACE" in r.stdout and not any(c.startswith(("userdel", "rm -rf", "rm -r ")) for c in cmds)
     assert migrate(root, "check").returncode != 0
 

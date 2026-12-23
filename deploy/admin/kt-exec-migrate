@@ -18,8 +18,18 @@
 # rollback: every mode and owner back as deploy/bootstrap.sh and kt-exec-key made them, the unit and the two scripts
 #          removed. The user kt-exec and its folder are LEFT: its ledgers are records of what was sent, never deleted.
 #
-# Test hook: with KT_MIGRATE_DRYROOT=<a folder> every path is under that folder, users are not looked up, and the
-# commands that would change the system are only listed in <folder>/.would-run (tests/test_exec_migrate.py).
+# Stage B's record (docs/EXECUTION_KEY.md section 10). Exactly one prodcheck.db is the record, named by the root-owned
+# pointer /etc/kt/stage-b-record (root:kt 0640) and by that ledger's own marker. Before it changes anything, apply
+# inspects both ledgers, each as its own user (read-only), and stops on any prior attempt, unresolved order, halt,
+# armed authorization, reservation, lost order or unreadable file. It then marks the engine user's ledger superseded
+# (with a halt that an old binary also obeys), makes the sender's ledger the record and writes the pointer. Nothing is
+# imported, reset or rebound: the old ledger stays, as a record. rollback is refused while any ledger of the sender
+# holds history (the way back would be a path that could spend again); otherwise it does the same in reverse. Run
+# again after an interruption, either one finishes what it began. Neither runs twice at once (a lock).
+#
+# Test hook: with KT_MIGRATE_DRYROOT=<a folder> every path is under that folder, users are not looked up, the commands
+# that would change the system are only listed in <folder>/.would-run, and the record's steps run as this user with
+# the kt command KT_MIGRATE_KT names (tests/test_exec_migrate.py).
 set -Eeuo pipefail
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ROOT="${KT_MIGRATE_DRYROOT:-}"
@@ -34,11 +44,14 @@ own()  { if [ -n "$ROOT" ]; then printf 'chown %s %s\n' "$1" "$2" >> "$ROOT/.wou
 mkd()  { mkdir -p "$ROOT$3"; chmod "$1" "$ROOT$3"; own "$2" "$3"; }
 put()  { mkdir -p "$(dirname "$ROOT$4")"; install -m "$1" "$3" "$ROOT$4"; own "$2" "$4"; }
 user_exists() { [ -z "$ROOT" ] && id -u "$1" >/dev/null 2>&1; }
+user_exists_real() { id -u "$1" >/dev/null 2>&1; }
 running() {
     [ -z "$ROOT" ] || return 1
     systemctl list-units --no-legend --state=active,activating,deactivating 'kt-exec-sender@*' 2>/dev/null | grep -q .
 }
 
+KT_BIN=/opt/kalshi-trading/.venv/bin/kt
+[ -z "$ROOT" ] || KT_BIN="${KT_MIGRATE_KT:-}"
 EXEC=/etc/kt/exec
 STATE=/var/lib/kt/state
 SENDER=/var/lib/kt-exec
@@ -51,6 +64,103 @@ peer_user = "kt"
 peer_unit = "kt-shadow.service"
 socket = "/run/kt-pilot/pilot.sock"
 publish_dir = "/var/lib/kt/state/published"'
+POINTER=/etc/kt/stage-b-record
+OLD_DB=$STATE/prodcheck.db
+NEW_DB=$SENDER/state/prodcheck.db
+LOCK=/run/lock/kt-exec-migrate.lock
+
+# ---- Stage B's record -------------------------------------------------------------------------------------------
+kt_as() {           # kt_as <user> <kt arguments...>: a record step, as the ledger's own user (never as root)
+    local u=$1; shift
+    if [ -n "$ROOT" ]; then "$KT_BIN" "$@"; else (cd / && sudo -u "$u" -H "$KT_BIN" "$@"); fi
+}
+jget() {            # jget <json> <dotted.key>: a value of a JSON document, as text ("" when absent)
+    python3 -I -c 'import json, sys
+v = json.loads(sys.argv[1])
+for k in sys.argv[2].split("."):
+    v = v.get(k) if isinstance(v, dict) else None
+print("" if v is None else v if isinstance(v, str) else json.dumps(v))' "$1" "$2"
+}
+show_blockers() { python3 -I -c 'import json, sys
+for b in json.loads(sys.argv[1]).get("blockers", []): print("  - " + b)' "$1"; }
+lock() {
+    mkdir -p "$(dirname "$ROOT$LOCK")"
+    exec 9>"$ROOT$LOCK"
+    flock -n 9 || die "another kt-exec-migrate is running: wait for it, then run this again"
+}
+new_id() { printf '%s-%s-%s' "$1" "$(date -u +%Y%m%dT%H%M%SZ)" "$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"; }
+pointer_field() {   # pointer_field <key>: a field of the record pointer ("" when there is no pointer)
+    [ -e "$ROOT$POINTER" ] || { printf ''; return 0; }
+    local text
+    text=$(cat "$ROOT$POINTER") || die "the record pointer $POINTER cannot be read: nothing was changed"
+    jget "$text" "$1" 2>/dev/null || die "the record pointer $POINTER is not what this script writes: nothing was changed (owner review: docs/EXECUTION_KEY.md section 10)"
+}
+write_pointer() {   # write_pointer <the record> <id> <by>: root:kt 0640, replaced in one step
+    local tmp="$ROOT$POINTER.new"
+    python3 -I -c 'import json, sys, time
+print(json.dumps(dict(authoritative=sys.argv[1], id=sys.argv[2], by=sys.argv[3], ts=int(time.time() * 1000)), sort_keys=True))' \
+        "$ROOT$1" "$2" "$3" > "$tmp"
+    chmod 0640 "$tmp"
+    own root:kt "$POINTER.new"
+    sync -f "$tmp" 2>/dev/null || sync
+    mv -f "$tmp" "$ROOT$POINTER"
+    sync -f "$ROOT$POINTER" 2>/dev/null || sync
+}
+inspect_db() {      # inspect_db <user> <db> <source|destination|other> [extra args...]: sets INSPECT (JSON); 1 if it blocks
+    local u=$1 db=$2 side=$3 rc=0; shift 3
+    INSPECT=$(kt_as "$u" stage-b-record inspect --db "$ROOT$db" --as "$side" "$@") || rc=$?
+    [ "$rc" = 0 ] || [ "$rc" = 3 ] || die "could not inspect $db as $u (exit $rc): nothing was changed"
+    return "$rc"
+}
+
+record_plan() {     # read-only: what the two ledgers hold. Sets ID (the migration's id: new, or the one an
+                    # interrupted run left), DONE=1 when the record already moved, and returns 1 when something keeps
+                    # the record from moving.
+    local ptr_auth ptr_id bad=0
+    [ -n "$KT_BIN" ] || die "a dry run needs KT_MIGRATE_KT (the kt command to run as this user)"
+    ptr_auth=$(pointer_field authoritative); ptr_id=$(pointer_field id)
+    ID=""; DONE=0
+    if [ -n "$ptr_auth" ] && [ "$ptr_auth" != "$ROOT$NEW_DB" ] && [ "$ptr_auth" != "$ROOT$OLD_DB" ]; then
+        say "  the record pointer names $ptr_auth, which is neither ledger: conflicting records"; return 1
+    fi
+    if [ "$ptr_auth" = "$ROOT$NEW_DB" ] && [ -e "$ROOT$NEW_DB" ]; then
+        inspect_db kt-exec "$NEW_DB" destination --source-id "$ptr_id" || true
+        if [ "$(jget "$INSPECT" marker.role) $(jget "$INSPECT" marker.id)" = "authoritative $ptr_id" ]; then
+            say "  Stage B's record is already $NEW_DB ($ptr_id): nothing to move"
+            ID=$ptr_id; DONE=1; return 0
+        fi
+    fi
+    [ "$ptr_auth" != "$ROOT$NEW_DB" ] || ID=$ptr_id
+    if inspect_db kt "$OLD_DB" source --other "$ROOT$NEW_DB"; then :; else bad=1; fi
+    say "  engine user's ledger $OLD_DB: $(jget "$INSPECT" exists | sed 's/true/present/;s/false/absent/')"
+    show_blockers "$INSPECT"
+    if [ -z "$ID" ] && [ "$(jget "$INSPECT" marker.role)" = superseded ] && [ "$(jget "$INSPECT" marker.authoritative)" = "$ROOT$NEW_DB" ]; then
+        ID=$(jget "$INSPECT" marker.id)             # an apply that stopped after its first step
+    fi
+    if [ -e "$ROOT$NEW_DB" ]; then
+        if [ -z "$ROOT" ] && ! user_exists_real kt-exec; then
+            say "  the sender's folder holds $NEW_DB but the user kt-exec does not exist: owner review"; return 1
+        fi
+        if inspect_db kt-exec "$NEW_DB" destination ${ID:+--source-id "$ID"}; then :; else bad=1; fi
+        say "  sender's ledger $NEW_DB: present ($(jget "$INSPECT" marker.role) $(jget "$INSPECT" marker.id))"
+        show_blockers "$INSPECT"
+    else
+        say "  sender's ledger $NEW_DB: absent (a new record)"
+    fi
+    [ -n "$ID" ] || ID=$(new_id m)
+    return "$bad"
+}
+
+sender_history() {  # every ledger of the sender's folder, as kt-exec: 1 if any holds history
+    local f bad=0
+    for f in "$ROOT$SENDER/state"/*.db; do
+        [ -e "$f" ] || continue
+        if inspect_db kt-exec "${f#"$ROOT"}" other; then :; else
+            say "  ${f#"$ROOT"}:"; show_blockers "$INSPECT"; bad=1
+        fi
+    done
+    return "$bad"
+}
 
 preflight() {
     if [ -n "$ROOT" ]; then
@@ -67,6 +177,8 @@ preflight() {
 }
 
 plan() {
+    say "Stage B's record now (read-only):"
+    if record_plan; then say "  nothing keeps it from moving to $NEW_DB"; else say "  apply would stop here and change nothing"; fi
     say "apply would:"
     user_exists kt-exec && say "  - keep the user kt-exec (it exists)" || say "  - make the system user kt-exec (no login), in groups kt and kt-strategy"
     say "  - make $SENDER (0750) and $SENDER/state (0700 kt-exec:kt-exec) with its STOP switch set"
@@ -74,11 +186,15 @@ plan() {
     say "  - make $PUBLISHED (2750 kt:kt): the feed owner's evidence for the sender"
     say "  - change $EXEC to root:kt-exec 0750; kalshi-exec.key to root:root 0600; env and installed.json to root:kt-exec 0640"
     say "  - install $UNIT, $SBIN/kt-pilot-start, $SBIN/kt-exec-run, and reload systemd"
+    say "  - mark $OLD_DB superseded (kept, as a record, with a halt), make $NEW_DB Stage B's record, write $POINTER"
     say "  - change nothing in /etc/kt/local.toml (it prints the lines for you to add)"
 }
 
 apply() {
     preflight
+    lock
+    say "Stage B's record (read-only, before anything changes):"
+    record_plan || die "nothing was changed: the record cannot move (each line above says what to do)"
     if user_exists kt-exec; then
         say "user kt-exec exists"
     else
@@ -92,6 +208,17 @@ apply() {
         : >> "$ROOT$SENDER/state/STOP"
         own kt-exec:kt-exec "$SENDER/state/.kt-exec-state"
         own kt-exec:kt-exec "$SENDER/state/STOP"
+    fi
+    local out digest
+    if [ "$DONE" = 1 ]; then out=""; else
+    out=$(kt_as kt stage-b-record supersede --db "$ROOT$OLD_DB" --id "$ID" --other "$ROOT$NEW_DB" --by "kt-exec-migrate apply") \
+        || die "the engine user's ledger was not superseded: the record did not move (run apply again once the line above is dealt with)"
+    digest=$(jget "$out" digest)
+    kt_as kt-exec stage-b-record claim --db "$ROOT$NEW_DB" --id "$ID" --other "$ROOT$OLD_DB" --digest "$digest" \
+        --by "kt-exec-migrate apply" >/dev/null \
+        || die "the sender's ledger did not become the record; neither ledger takes a Stage B write now. Run apply again"
+    write_pointer "$NEW_DB" "$ID" "kt-exec-migrate apply"
+    say "Stage B's record is $NEW_DB ($ID). $OLD_DB is kept as a record, halted."
     fi
     mode 0710 "$STATE"
     mkd 2750 kt:kt "$PUBLISHED"
@@ -137,12 +264,59 @@ check() {
             say "  MISSING  /etc/kt/local.toml [pilot] lines:"; say "$CONFIG_LINES"; bad=1
         fi
     fi
+    if [ -n "$KT_BIN" ] && [ "$(pointer_field authoritative)" = "$ROOT$NEW_DB" ]; then
+        local id; id=$(pointer_field id)
+        inspect_db kt-exec "$NEW_DB" destination --source-id "$id" || true
+        if [ "$(jget "$INSPECT" marker.role) $(jget "$INSPECT" marker.id)" = "authoritative $id" ]; then
+            say "  ok       Stage B's record is $NEW_DB ($id)"
+        else
+            say "  DIFFERS  $NEW_DB does not carry the record's marker $id"; bad=1
+        fi
+        inspect_db kt "$OLD_DB" source --other "$ROOT$NEW_DB" || true
+        if [ "$(jget "$INSPECT" marker.role)" = superseded ] && [ "$(jget "$INSPECT" marker.authoritative)" = "$ROOT$NEW_DB" ]; then
+            say "  ok       $OLD_DB is superseded (kept as a record)"
+        else
+            say "  DIFFERS  $OLD_DB is not marked superseded toward $NEW_DB"; bad=1
+        fi
+    else
+        say "  MISSING  $POINTER naming $NEW_DB as Stage B's record"; bad=1
+    fi
     [ "$bad" = 0 ] && say "the migrated layout is in place" || say "NOT the migrated layout"
     return "$bad"
 }
 
 rollback() {
     preflight
+    lock
+    [ -n "$KT_BIN" ] || die "a dry run needs KT_MIGRATE_KT (the kt command to run as this user)"
+    local ptr_auth src_role src_ok=0 out rid digest
+    ptr_auth=$(pointer_field authoritative)
+    if [ -n "$ptr_auth" ] && [ "$ptr_auth" != "$ROOT$NEW_DB" ] && [ "$ptr_auth" != "$ROOT$OLD_DB" ]; then
+        die "the record pointer names $ptr_auth, which is neither ledger: nothing was changed (owner review)"
+    fi
+    if inspect_db kt "$OLD_DB" source --other "$ROOT$NEW_DB"; then src_ok=1; fi
+    src_role=$(jget "$INSPECT" marker.role)
+    if [ "$ptr_auth" = "$ROOT$NEW_DB" ] || [ "$src_role" = superseded ]; then
+        say "Stage B's record (read-only, before anything changes):"
+        if [ "$src_role" != superseded ] || [ "$src_ok" != 1 ]; then
+            show_blockers "$INSPECT"
+            die "nothing was changed: $OLD_DB cannot be the record again (it is not the ledger the migration superseded, or it changed since)"
+        fi
+        sender_history || die "nothing was changed: going back would return Stage B (and the pilot) to a path that could spend again. Recovery: stay migrated and reconcile (sudo kt-exec-run prodcheck recover)"
+        rid=""
+        if [ -e "$ROOT$NEW_DB" ]; then
+            out=$(kt_as kt-exec stage-b-record release --db "$ROOT$NEW_DB" --id "$(new_id r)" --other "$ROOT$OLD_DB" --by "kt-exec-migrate rollback") \
+                || die "the sender's ledger was not released: nothing else was changed"
+            rid=$(jget "$out" id); digest=$(jget "$out" digest)
+        else
+            rid=$(new_id r); digest=none
+        fi
+        kt_as kt stage-b-record reclaim --db "$ROOT$OLD_DB" --id "$rid" --other "$ROOT$NEW_DB" --digest "$digest" \
+            --by "kt-exec-migrate rollback" >/dev/null \
+            || die "the engine user's ledger did not become the record again; neither ledger takes a Stage B write now. Run rollback again"
+        write_pointer "$OLD_DB" "$rid" "kt-exec-migrate rollback"
+        say "Stage B's record is $OLD_DB again ($rid). Its halt from the migration stays: clearing it is yours (kt clear-halt)."
+    fi
     if [ -d "$ROOT$EXEC" ]; then
         own root:kt "$EXEC"
         mode 0750 "$EXEC"
@@ -158,7 +332,7 @@ rollback() {
     sys systemctl daemon-reload
     say
     say "Rolled back: the execution key is the engine user's again, as kt-exec-key installed it; no sender can start."
-    say "LEFT IN PLACE: the user kt-exec and $SENDER (its ledgers are records), and $PUBLISHED."
+    say "LEFT IN PLACE: the user kt-exec and $SENDER (its ledgers are records), $PUBLISHED and $POINTER."
     say "Remove the [pilot] sender lines from /etc/kt/local.toml if you added them (harmless if left: no unit can start)."
 }
 

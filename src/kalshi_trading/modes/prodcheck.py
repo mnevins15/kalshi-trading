@@ -24,10 +24,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import uuid
 from decimal import Decimal
 
-from .. import guards, keyscope, reconcile
+from .. import guards, keyscope, reconcile, stage_b_record
 from . import prodread
 from .. import ledger as L
 from ..engine import Engine, Signal, WritePermit
@@ -114,12 +115,29 @@ def _same_binding(a: dict, b: dict) -> bool:
     return all(a.get(k) == b.get(k) for k in BINDING) and a.get("key_fingerprint") is not None
 
 
+def _local_record(ledger: L.Ledger) -> None:
+    """Before any request: a halted ledger, one marked superseded, or one that lost an order its witness saw, refuses
+    (`stage_b_record`). Which file is the record at all is decided where it is opened (cli._check_state)."""
+    if (h := ledger.halted()):
+        raise CheckRefused(f"this check ledger is halted ({h}); nothing is previewed or sent while it is")
+    try:
+        stage_b_record.refuse_if_superseded(ledger)
+        gone = stage_b_record.lost(ledger)
+    except stage_b_record.RecordRefused as e:
+        raise CheckRefused(str(e)) from e
+    if gone:
+        raise CheckRefused(f"the witness saw order(s) {', '.join(gone)} reserved that this ledger does not hold: it was "
+                           "replaced by an earlier copy. Nothing is previewed or sent; owner review (docs/EXECUTION_KEY.md section 10)")
+
+
 def preview(api, ledger: L.Ledger, fees: FeeBook, *, ticker, side, count, limit, account, ttl_ms=300_000) -> dict:
     """Read-only. Stores a single-use authorization bound to these exact terms, account and expiry."""
     if api.env not in ("prod", "mock"):
         raise CheckRefused("the production check does not run against the demo environment")
     if ledger.intents():
-        raise CheckRefused("this check ledger already contains an order; a second check needs a fresh ledger file")
+        raise CheckRefused("this check ledger already contains an order: that was Stage B's one attempt, and no second "
+                           "attempt is authorized (the owner reviews it: `kt prodcheck recover`, then `kt prodcheck status`)")
+    _local_record(ledger)
     _client(api)
     try:                                                # local first: no request at all without the execution Stage A
         stage_a = prodread.require_stage_a(ledger, env=api.env, account=account, role=keyscope.EXECUTION)
@@ -139,8 +157,11 @@ def preview(api, ledger: L.Ledger, fees: FeeBook, *, ticker, side, count, limit,
     return dict(p, preview_hash=h, approval_phrase=phrase(run_id, h))
 
 
-def execute(api, ledger: L.Ledger, fees: FeeBook, *, run_id: str, approval: str, account: str, stop_file: str) -> dict:
-    """At most one IOC submission. No repricing, no retry, no rearm."""
+def execute(api, ledger: L.Ledger, fees: FeeBook, *, run_id: str, approval: str, account: str, stop_file: str,
+            stop_files=()) -> dict:
+    """At most one IOC submission. No repricing, no retry, no rearm. `stop_files`: every other STOP switch it obeys
+    (after the migration: the isolated sender's own and the feed owner's)."""
+    _local_record(ledger)
     row = ledger.db.execute("SELECT * FROM authorizations WHERE run_id=?", (run_id,)).fetchone()
     if row is None:
         raise CheckRefused("unknown run id")
@@ -170,9 +191,12 @@ def execute(api, ledger: L.Ledger, fees: FeeBook, *, run_id: str, approval: str,
         api.bind_permit(permit)
         api.open_write_gate(stage_a, ledger.now())      # schema gate: recent read-only verification of this account
     try:
+        folder = os.path.dirname(os.path.abspath(ledger.path))
         engine = Engine(ledger=ledger, api=api, mode="prodcheck", account=account, fees=fees,
                         scopes={SCOPE: HARD_CEILING}, permit=permit, stop_file=stop_file, run_id=run_id,
-                        model_pin="none (connectivity check; no strategy)")
+                        model_pin="none (connectivity check; no strategy)", stop_files=stop_files,
+                        on_reserved=lambda it: stage_b_record.witness(folder, run_id=run_id, intent_id=it["intent_id"],
+                                                                      client_order_id=it["client_order_id"], ts=ledger.now()))
         out = engine.submit(Signal(stored["ticker"], stored["side"], dec(stored["count"]),
                                    dec(stored["economic_limit"]), ledger.now()))
     finally:
@@ -233,7 +257,14 @@ def follow_up_exchange_only(api, order_id: str) -> dict:
 
 
 def stage_b_passed(ledger: L.Ledger) -> bool:
-    """A reconciled, exchange-confirmed real execution is on record in this check ledger."""
+    """A reconciled, exchange-confirmed real execution is on record in this check ledger, and the ledger is the
+    record: not marked superseded, not missing an order its witness saw, and in the isolated sender's folder (where
+    `.kt-exec-state` is) only once the migration claimed it."""
+    try:
+        if not stage_b_record.is_record(ledger.path)[0] or stage_b_record.lost(ledger):
+            return False
+    except stage_b_record.RecordRefused:
+        return False
     return any(r["status"] in (L.FILLED, L.PARTIAL) and r["env"] == "prod" for r in ledger.intents()) \
         and not ledger.unresolved() and not ledger.halted()
 

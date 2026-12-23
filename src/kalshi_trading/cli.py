@@ -19,7 +19,7 @@ import sys
 import tomllib
 from decimal import Decimal
 
-from . import guards, importer, reconcile
+from . import guards, importer, reconcile, stage_b_record
 from .engine import PermitError
 from .fees import FeeBook
 from .ledger import Ledger, LedgerError, is_ledger
@@ -56,6 +56,8 @@ def _read_cfg(path) -> dict:
         if key in cfg[table] and not isinstance(cfg[table][key], bool):
             raise ValueError(f"configuration: [{table}] {key} must be true or false, written without quotes; it is {cfg[table][key]!r}. "
                              "Nothing is switched on by a value that is not exactly true")
+    if "record_pointer" in cfg and not (isinstance(cfg["record_pointer"], str) and os.path.isabs(cfg["record_pointer"])):
+        raise ValueError(f"configuration: record_pointer must be an absolute path in quotes; it is {cfg['record_pointer']!r}")
     if not isinstance(cfg.get("state_must_exist", False), bool):
         raise ValueError(f"configuration: state_must_exist must be true or false, written without quotes; it is {cfg['state_must_exist']!r}")
     return cfg
@@ -80,23 +82,70 @@ def _p(obj):
 
 
 def _db(cfg, name, **kw):
-    folder = _check_state(cfg) if name == "prodcheck.db" else cfg["state_dir"]
-    return Ledger(os.path.join(folder, name), **kw)
+    """A ledger of the state folder. Stage B's (prodcheck.db) is opened in the folder of this user's side, and is
+    opened to be written only when it is THE record (`stage_b_record`): asked before the file is opened (so a record
+    that is missing is never made anew) and again once the writer lock is held (the migration takes the same lock)."""
+    if name != stage_b_record.NAME:
+        return Ledger(os.path.join(cfg["state_dir"], name), **kw)
+    write = not kw.get("readonly")
+    path = os.path.join(_check_state(cfg, write=write), name)
+    led = Ledger(path, **kw)
+    if write:
+        try:
+            stage_b_record.require(path, sender_side=_sender_side(cfg))
+        except BaseException:
+            led.close()
+            raise
+    return led
 
 
-def _check_state(cfg) -> str:
+def _sender_side(cfg) -> bool:
+    """Is this process the isolated sender's user (it owns `[pilot] sender_state_dir`)?"""
+    other = cfg["pilot"].get("sender_state_dir")
+    if not other:
+        return False
+    try:
+        return os.stat(str(other)).st_uid == os.getuid()
+    except OSError:
+        return False
+
+
+def _check_state(cfg, *, write: bool = False) -> str:
     """Where the execution key's records live: the isolated sender's own folder once the server is migrated
     (`[pilot] sender_state_dir`, user kt-exec: both keys' Stage A, Stage B and the pilot's ledger) for the user who
-    owns that folder, else the state folder, as before. So each user reads and writes its own records only: the
-    feed owner (kt) keeps its own check ledger, which the sender never takes for its own."""
+    owns that folder, else the state folder, as before. `write`: the ledger there must also be Stage B's record, as
+    the root-owned pointer and the ledger's own marker both say (`stage_b_record`), or `RecordRefused` is raised and
+    nothing is written: one record, never a second one beside it."""
+    side = _sender_side(cfg)
+    folder = str(cfg["pilot"]["sender_state_dir"]) if side else str(cfg["state_dir"])
+    if write:
+        stage_b_record.require(os.path.join(folder, stage_b_record.NAME), sender_side=side)
+    return folder
+
+
+def _stop_files(cfg) -> list[str]:
+    """Every STOP switch an order of this process obeys: the feed owner's and, once configured, the isolated
+    sender's. Each one that cannot be examined counts as set (`guards.stop_set`)."""
+    out = [_stop_file(cfg)]
     other = cfg["pilot"].get("sender_state_dir")
     if other:
+        out.append(os.path.join(str(other), "STOP"))
+    return out
+
+
+def _refuse_if_not_record(cfg, path: str) -> None:
+    """For a command handed a ledger path: a Stage B ledger that is not the record takes no change; any ledger marked
+    superseded takes none either."""
+    if os.path.basename(path) == stage_b_record.NAME:
+        other = cfg["pilot"].get("sender_state_dir")
+        side = bool(other) and _sender_side(cfg) and os.path.realpath(os.path.dirname(os.path.abspath(path))) == os.path.realpath(str(other))
+        stage_b_record.require(path, sender_side=side)
+    if os.path.exists(path) and is_ledger(path):
+        led = Ledger(path, readonly=True)
         try:
-            if os.stat(str(other)).st_uid == os.getuid():
-                return str(other)
-        except OSError:
-            pass
-    return str(cfg["state_dir"])
+            stage_b_record.refuse_if_superseded(led)
+        finally:
+            led.close()
 
 
 def _owned_state_dirs(cfg) -> list[str]:
@@ -342,6 +391,7 @@ def _status(cfg) -> dict:
     out["candle_backfill_enabled_in_config"] = cfg["backfill"].get("enabled") is True
     out["stage_a_last_result"] = _stage_a(cfg)
     out["stage_b_reconciled_execution_on_record"] = _stage_b(cfg)
+    out["stage_b_record"] = _record(cfg)
     out["order_schema_docs_read_on"] = kalshi_client.SCHEMA_CHECKED_ON
     out["fee_schedule"] = dict(version=cfg["fee_schedule"].get("version", "unversioned"),
                                membership=cfg["fee_schedule"].get("membership", "direct"),
@@ -515,13 +565,16 @@ def cmd_resume(a, cfg):
     if a.confirm != "REMOVE-STOP":
         print("refused: pass --confirm REMOVE-STOP")
         return 2
-    if os.path.exists(_stop_file(cfg)):
-        os.remove(_stop_file(cfg))
-    print("STOP switch removed. Nothing is armed by this; authorizations stay revoked.")
+    for folder in _owned_state_dirs(cfg):          # each user removes its own: kt the feed owner's, kt-exec the sender's
+        path = os.path.join(folder, "STOP")
+        if os.path.exists(path):
+            os.remove(path)
+        print(f"STOP switch removed at {path}. Nothing is armed by this; authorizations stay revoked.")
     return 0
 
 
 def cmd_clear_halt(a, cfg):
+    _refuse_if_not_record(cfg, a.db)
     led = Ledger(a.db, writer=True)
     led.clear_halt(a.by)
     print("halt cleared")
@@ -533,6 +586,7 @@ def cmd_rebind(a, cfg):
         print("refused: pass --confirm REBIND. This revokes every outstanding authorization on the ledger.")
         return 2
     api = _connect(cfg, a.env, role=a.key, **({"execution_signs": False} if a.key == "execution" else {}))   # names the account; reads nothing
+    _refuse_if_not_record(cfg, a.db)
     led = Ledger(a.db, writer=True)
     old = led.rebind(f"{a.env}|{api.account}", a.by)
     print(f"ledger re-bound from {old} to {a.env}|{api.account}; all authorizations revoked; nothing is armed")
@@ -541,6 +595,7 @@ def cmd_rebind(a, cfg):
 
 def cmd_resolve_unknown(a, cfg):
     from . import resolution
+    _refuse_if_not_record(cfg, a.db)
     led = Ledger(a.db, writer=True)
     env = (led.get_meta("binding") or "").split("|")[0]
     if env not in ("demo", "prod"):
@@ -551,6 +606,39 @@ def cmd_resolve_unknown(a, cfg):
     api = _connect(cfg, env, role=a.key, **({"execution_signs": False} if a.key == "execution" else {}))
     _p(resolution.resolve_unknown_absent(led, api, a.intent, evidence=a.evidence, by=a.by, account=api.account))
     print("reservation released. The halt is still in place; clear it separately with `kt clear-halt`.")
+    return 0
+
+
+def cmd_stage_b_record(a, cfg):
+    """kt-exec-migrate's steps, each run as the ledger's own user (kt for /var/lib/kt/state, kt-exec for the sender's
+    folder): `inspect` reads only; the four changes take the ledger's writer lock, look again and refuse on any history
+    (`stage_b_record`). One JSON line out; exit 3 when refused or when inspect finds something that blocks."""
+    sbr = stage_b_record
+    try:
+        if a.sbr_cmd == "inspect":
+            s = sbr.inspect(a.db)
+            if a.side == "source":
+                why = sbr.source_blockers(s, destination=a.other)
+            elif a.side == "destination":
+                why = sbr.destination_blockers(s, source_marker=dict(id=a.source_id) if a.source_id else None)
+            elif s["exists"] and s.get("readable") and s.get("ledger") is False:
+                why = []                               # another kind of file (not a ledger): nothing to keep
+            else:
+                why = sbr._history(s, os.path.basename(a.db), own_halt_ok=False) if s["exists"] else []
+            print(json.dumps(dict(s, blockers=why), sort_keys=True, default=str))
+            return 3 if why else 0
+        if a.sbr_cmd == "supersede":
+            rec = sbr.supersede(a.db, op_id=a.id, authoritative=a.other, by=a.by)
+        elif a.sbr_cmd == "claim":
+            rec = sbr.claim(a.db, op_id=a.id, superseded=a.other, superseded_digest=a.digest, by=a.by)
+        elif a.sbr_cmd == "release":
+            rec = sbr.release(a.db, op_id=a.id, authoritative=a.other, by=a.by)
+        else:
+            rec = sbr.reclaim(a.db, op_id=a.id, superseded=a.other, superseded_digest=a.digest, by=a.by)
+    except sbr.RecordRefused as e:
+        print(f"REFUSED: {e}", file=sys.stderr)
+        return 3
+    print(json.dumps(rec, sort_keys=True, default=str))
     return 0
 
 
@@ -634,6 +722,8 @@ def _stage_a(cfg):
 
 def _stage_b(cfg):
     from .modes import prodcheck
+    if not _record(cfg)["is_the_record"]:
+        return False
     led = _check_ledger(cfg)
     if led is None:
         return False
@@ -641,6 +731,25 @@ def _stage_b(cfg):
         return prodcheck.stage_b_passed(led)
     finally:
         led.close()
+
+
+def _record(cfg) -> dict:
+    """This side's Stage B ledger and whether it is the record (`stage_b_record.decide`), for `kt status`."""
+    side = _sender_side(cfg)
+    path = os.path.join(_check_state(cfg), stage_b_record.NAME)
+    ok, why = stage_b_record.decide(path, sender_side=side)
+    out = dict(path=path, is_the_record=ok, why=why, pointer=stage_b_record.POINTER)
+    if os.path.exists(path):
+        try:
+            led = Ledger(path, readonly=True)
+            try:
+                mk = stage_b_record.marker(led)
+            finally:
+                led.close()
+            out["marker"] = mk and {k: mk.get(k) for k in ("role", "id", "ts", "by", "authoritative", "superseded")}
+        except Exception as e:  # noqa: BLE001 - shown, never assumed
+            out["marker"] = f"unreadable: {type(e).__name__}: {e}"
+    return out
 
 
 def _pilot_gates(cfg, control) -> list[str]:
@@ -699,7 +808,7 @@ def cmd_prod(a, cfg):
 
 def cmd_prodcheck(a, cfg):
     from .modes import prodcheck
-    if a.pc_cmd == "status" and (_check_ledger(cfg) is None or not cfg["prodcheck"].get("enabled")):
+    if a.pc_cmd == "status" and (_check_ledger(cfg) is None or not cfg["prodcheck"].get("enabled") or not _record(cfg)["is_the_record"]):
         if not cfg["production"].get("read_enabled") and not cfg["prodcheck"].get("enabled"):
             print("REFUSED: production access is disabled in config.")
             return 2
@@ -721,7 +830,7 @@ def cmd_prodcheck(a, cfg):
     elif a.pc_cmd == "execute":
         led = _db(cfg, "prodcheck.db", writer=True)
         r = prodcheck.execute(api, led, fees, run_id=a.run_id, approval=a.approve, account=api.account,
-                              stop_file=_stop_file(cfg))
+                              stop_file=_stop_file(cfg), stop_files=_stop_files(cfg))
         _p(r)
         print("\nRECEIPT: keep this order id. If this machine is lost, settlement can still be read with\n"
               f"  kt --config <cfg> prodcheck status --order-id {r.get('order_id')}")
@@ -1155,6 +1264,23 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--key", choices=("data", "execution"), default="data",
                    help="the key whose account the ledger is bound to: execution for prodcheck.db (Stage B) and pilot.db (the BTC pilot). Every read is signed by the read-only data key either way; the execution key signs nothing here")
     s.set_defaults(fn=cmd_resolve_unknown)
+    s = sub.add_parser("stage-b-record", help="ADMIN, run by kt-exec-migrate only: which Stage B ledger is the record (inspect, or move it)")
+    d = s.add_subparsers(dest="sbr_cmd", required=True)
+    o = d.add_parser("inspect", help="read-only: what the ledger holds, and what keeps it from moving")
+    o.add_argument("--db", required=True)
+    o.add_argument("--as", dest="side", choices=("source", "destination", "other"), required=True)
+    o.add_argument("--other", default="", help="source: the ledger that would become the record")
+    o.add_argument("--source-id", default="", help="destination: the id the source was superseded with, on a re-run")
+    for name, other in (("supersede", "the ledger that becomes the record"), ("claim", "the ledger it takes over from"),
+                        ("release", "the ledger that becomes the record again"), ("reclaim", "the ledger it takes back from")):
+        o = d.add_parser(name)
+        o.add_argument("--db", required=True)
+        o.add_argument("--id", required=True)
+        o.add_argument("--other", required=True, help=other)
+        o.add_argument("--by", required=True)
+        if name in ("claim", "reclaim"):
+            o.add_argument("--digest", required=True, help="the other ledger's digest, as its supersede/release printed it")
+    s.set_defaults(fn=cmd_stage_b_record)
     s = sub.add_parser("fees", help="show expected fee vs worst case vs reservation for an order (offline)")
     for n in ("ticker", "count", "limit"):
         s.add_argument("--" + n, required=True)
@@ -1358,7 +1484,10 @@ def main(argv=None):
     a = parser().parse_args(argv)
     try:
         execution_settings(a)
+        if a.cmd == "stage-b-record":                 # kt-exec-migrate's, as a ledger's owner: no configuration, no folder made
+            return a.fn(a, None)
         cfg = _cfg(a.config)
+        stage_b_record.POINTER = str(cfg.get("record_pointer") or stage_b_record.DEFAULT_POINTER)
         if cfg.get("strategy_socket"):                 # the server: the strategy runs in its own sandboxed unit
             from .strategy_a import client
             client.STRATEGY_SOCKET = str(cfg["strategy_socket"])

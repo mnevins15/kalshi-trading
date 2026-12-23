@@ -139,7 +139,17 @@ users() {
 folders() {
     step "folders"
     mkd 0755 root:root /var/lib/kt
-    mkd 0700 kt:kt /var/lib/kt/state                     # ledgers and the STOP switch: persistent, private
+    # Migrated: Stage B's record pointer (kt-exec-migrate) names the sender's ledger. Its rollback points it back.
+    migrated=no
+    if [ -f "$ROOT/etc/kt/stage-b-record" ] \
+        && grep -Fq "\"authoritative\": \"$ROOT/var/lib/kt-exec/state/prodcheck.db\"" "$ROOT/etc/kt/stage-b-record"; then
+        migrated=yes
+    fi
+    if [ "$migrated" = yes ]; then
+        mkd 0710 kt:kt /var/lib/kt/state                 # as kt-exec-migrate left it: the sender passes through to published/
+    else
+        mkd 0700 kt:kt /var/lib/kt/state                 # ledgers and the STOP switch: persistent, private
+    fi
     mkd 2750 kt:kt-strategy /var/lib/kt/artifacts        # the verified handoff: the strategy user may read it
     mkd 0700 kt:kt /var/lib/kt/incoming                  # where you place the private archive for import
     mkd 0700 kt-deploy:kt-deploy /var/lib/kt-deploy      # home of the read-only deploy key
@@ -148,7 +158,12 @@ folders() {
     put 0600 kt-deploy:kt-deploy "$SRC/deploy/etc/ssh_config" /var/lib/kt-deploy/.ssh/config
     mkd 0750 root:kt /etc/kt                             # configuration, and later the API key
     # The execution key's folder exists before the services start, so their InaccessiblePaths= hides it from them.
-    mkd 0750 root:kt /etc/kt/exec
+    # Once kt-exec-migrate gave it to the sender (root:kt-exec), it is left as it is: kt-exec-migrate owns it then.
+    if [ "$migrated" = yes ] && [ -d "$ROOT/etc/kt/exec" ]; then
+        say "/etc/kt/exec belongs to the isolated sender (kt-exec-migrate): left as it is"
+    else
+        mkd 0750 root:kt /etc/kt/exec
+    fi
     mkd 0755 kt-deploy:kt-deploy "$REPO"
     mkd 0755 kt-deploy:kt-deploy "$TOOLS"
     mkd 0755 kt-deploy:kt-deploy "$PYTHONS"

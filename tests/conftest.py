@@ -18,6 +18,14 @@ T = "SYNTH-TEST-1"
 
 
 @pytest.fixture(autouse=True)
+def no_stage_b_pointer(monkeypatch, tmp_path):
+    """Stage B's record pointer (`stage_b_record.POINTER`, /etc/kt/stage-b-record on a server) is never this
+    machine's: each test has its own path, absent unless the test writes it."""
+    from kalshi_trading import stage_b_record
+    monkeypatch.setattr(stage_b_record, "POINTER", str(tmp_path / "no-stage-b-record-pointer"))
+
+
+@pytest.fixture(autouse=True)
 def no_network(monkeypatch):
     """Tests can never reach a network, whatever the code under test does. A socket file on the local disk (how the
     engine reaches the sandboxed strategy process on the server) is not a network and stays usable."""

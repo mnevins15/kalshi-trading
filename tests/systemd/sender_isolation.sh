@@ -43,6 +43,13 @@ else
 fi
 
 echo "== 1. the migration (plan, apply, check)"
+# Its Stage B record steps run /opt/kalshi-trading/.venv/bin/kt as kt and as kt-exec: here a launcher of this
+# checkout's engine code (a copy outside /home, which those users can read), as the server's virtual environment is.
+install -d -m 0755 /opt/kt-ci /opt/kalshi-trading/.venv/bin
+cp -r "$REPO/src" /opt/kt-ci/src && chmod -R a+rX /opt/kt-ci
+printf '#!%s -I\nimport sys\nsys.path.insert(0, "/opt/kt-ci/src")\nfrom kalshi_trading.cli import main\nsys.exit(main())\n' "$PY" \
+    > /opt/kalshi-trading/.venv/bin/kt
+chmod 0755 /opt/kalshi-trading/.venv/bin/kt
 bash "$REPO/deploy/admin/kt-exec-migrate" plan
 check bash "$REPO/deploy/admin/kt-exec-migrate" apply
 printf '\n[pilot]\nsender_state_dir = "/var/lib/kt-exec/state"\npeer_user = "kt"\npeer_unit = "kt-shadow.service"\nsocket = "/run/kt-pilot/pilot.sock"\npublish_dir = "/var/lib/kt/state/published"\n' >> /etc/kt/local.toml
@@ -52,8 +59,7 @@ printf 'stand-in evidence\n' > /var/lib/kt/state/published/evidence.json
 chown kt:kt /var/lib/kt/state/published/evidence.json && chmod 0640 /var/lib/kt/state/published/evidence.json
 
 echo "== 2. the probes (the engine's own code, from a copy outside /home)"
-install -d -m 0755 /opt/kt-ci /run/kt-ci
-cp -r "$REPO/src" /opt/kt-ci/src && chmod -R a+rX /opt/kt-ci
+install -d -m 0755 /run/kt-ci
 install -d -m 0755 /usr/local/libexec
 cat > /usr/local/libexec/kt-ci-sender <<PROBE
 #!$PY -I

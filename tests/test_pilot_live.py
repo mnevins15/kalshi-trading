@@ -816,9 +816,10 @@ def test_a_disconnect_mended_between_two_ticks_is_latched_and_no_later_healthy_t
 @pytest.mark.parametrize("what", ["stop", "feed"])
 def test_stop_or_a_feed_failure_during_an_orders_checks_refuses_it_at_its_handoff(tmp_path, gates_open, what):
     """The STOP switch is set (or a feed fails) while the market's first order is being checked, after the engine's
-    own STOP check and before the order is written: the order's last check refuses it. Nothing is written, the intent
-    is UNSENT with nothing charged, the signal is recorded. STOP is no fault (the watchdog then stops the pilot); a
-    feed failure halts at once."""
+    first STOP check and before the order is written. A feed failure is refused by the order's last check: nothing is
+    written, the intent is UNSENT with nothing charged, the signal is recorded, and it halts at once. STOP is asked
+    again once the reads are done and before anything is reserved (round 15R): no intent at all, the signal recorded,
+    no fault (the watchdog then stops the pilot). The handoff's own STOP refusal: test_handoff.py."""
     w = PilotWorld(tmp_path)
     w.core = ts.Approved({1: ("yes", "0.55", "0.60")})
     p = w.preview()
@@ -839,18 +840,22 @@ def test_stop_or_a_feed_failure_during_an_orders_checks_refuses_it_at_its_handof
     out = w.start(p, (lambda a: False) if what == "stop" else (lambda a: w.ex.create_calls > 0 or a.run.counts["seconds"] >= 8),
                   ready=ready, timeout_s=20)
     assert w.ex.create_calls == 0 and out["orders_sent"] == 0
-    assert w.by("execution", since=mark) == ["get_balance", "bind_permit", "open_write_gate", "get_balance", "create_order_not_sent"]
     led = w.ledger()
+    if what == "stop":
+        assert w.by("execution", since=mark) == ["get_balance", "bind_permit", "open_write_gate", "get_balance"]
+        assert led.intents() == [] and led.unresolved() == [] and [b["reason"] for b in led.blocked()][:1] == ["stop_switch"]
+        assert out["pilot_stopped"] == "stop_switch" and led.halted() is None
+        assert out["handoff"]["refused"] == 0 and out["handoff"]["handed_over"] == 0
+        os.remove(os.path.join(w.state, "STOP"))
+        led.close()
+        return
+    assert w.by("execution", since=mark) == ["get_balance", "bind_permit", "open_write_gate", "get_balance", "create_order_not_sent"]
     [i] = led.intents()
     assert i["status"] == L.UNSENT and D(i["charged"]) == 0 and led.unresolved() == []
     assert [b["reason"] for b in led.blocked()][:1] == [f"handoff_{what}"]
     kinds = [r["kind"] for r in led.db.execute("SELECT kind FROM journal ORDER BY id")]
     assert "handoff" in kinds
-    if what == "stop":
-        assert out["pilot_stopped"] == "stop_switch" and led.halted() is None
-        os.remove(os.path.join(w.state, "STOP"))
-    else:
-        assert out["pilot_stopped"] == "fault" and (led.halted() or "").startswith("handoff_feed: ")
+    assert out["pilot_stopped"] == "fault" and (led.halted() or "").startswith("handoff_feed: ")
     assert out["handoff"]["refused"] == 1 and out["handoff"][f"refused_{what}"] == 1 and out["handoff"]["handed_over"] == 0
     led.close()
 

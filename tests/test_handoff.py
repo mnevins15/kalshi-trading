@@ -150,11 +150,22 @@ def test_a_decision_late_already_at_its_second_is_counted_apart(tmp_path):
     assert out.status == L.UNSENT and w.h.counts["refused_late"] == 1 and w.h.counts["on_time_decision_late_handoff"] == 0
 
 
-def test_stop_set_during_the_orders_checks_refuses_it_at_the_handoff_without_a_fault(tmp_path):
+def test_stop_set_during_the_orders_reads_refuses_it_before_anything_is_reserved(tmp_path):
+    """Round 15R: the engine asks every STOP switch again once its reads are done and before it reserves (it used to
+    be first caught at the handoff, after the reservation). Nothing is reserved, journalled as sent or halted."""
     w = World(tmp_path, ms=10, during=lambda: open(w.rig.stop_file, "w").close())
     out = w.order(30)
+    assert out.status == "BLOCKED" and w.rig.ex.create_calls == 0 and w.rig.ledger.halted() is None
+    assert [b["reason"] for b in w.rig.ledger.blocked()] == ["stop_switch"] and w.rig.ledger.intents() == []
+    os.remove(w.rig.stop_file)
+
+
+def test_stop_set_after_the_reservation_refuses_it_at_the_handoff_without_a_fault(tmp_path):
+    w = World(tmp_path, ms=10)
+    w.rig.engine.on_reserved = lambda intent: open(w.rig.stop_file, "w").close()
+    out = w.order(30)
     assert out.status == L.UNSENT and w.rig.ex.create_calls == 0 and w.rig.ledger.halted() is None
-    assert [b["reason"] for b in w.rig.ledger.blocked()] == ["handoff_stop"]
+    assert [b["reason"] for b in w.rig.ledger.blocked()] == ["handoff_stop"] and w.rig.ledger.charged("total") == 0
     os.remove(w.rig.stop_file)
 
 

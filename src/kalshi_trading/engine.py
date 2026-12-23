@@ -108,7 +108,8 @@ class Outcome:
 class Engine:
     def __init__(self, *, ledger: L.Ledger, api, mode: str, account: str, fees: FeeBook, scopes: dict,
                  permit: WritePermit, stop_file: str, run_id: str, model_pin: str,
-                 reconcile_attempts: int = 3, sleep=None, expected_user_id: str | None = None, pre_send=None, handoff=None):
+                 reconcile_attempts: int = 3, sleep=None, expected_user_id: str | None = None, pre_send=None, handoff=None,
+                 stop_files=(), on_reserved=None):
         if not ledger.is_writer:
             raise L.SingleWriterError("engine requires the single-writer ledger handle")
         if mode not in MODE_ENVS or api.env not in MODE_ENVS[mode]:
@@ -132,6 +133,12 @@ class Engine:
         # open and before one byte is written, after every read, the reservation, the durable SENT marker and the
         # signature. A refusal is proven unsent: the intent becomes UNSENT and its reservation is released.
         self.handoff = handoff
+        # Every STOP switch this engine obeys: `stop_file` and `stop_files` (the isolated sender's own and the feed
+        # owner's, for Stage B after the migration). Fail closed: one that cannot be examined counts as set.
+        self.stop_files = tuple(dict.fromkeys(p for p in (stop_file, *stop_files) if p))
+        # Called with the intent once its reservation is stored and before it is marked sent (Stage B's witness,
+        # `stage_b_record.witness`). If it raises, the order is proven unsent: UNSENT, nothing charged, halted.
+        self.on_reserved = on_reserved
         self._guard(self._init_ledger)
 
     def _init_ledger(self):
@@ -170,8 +177,11 @@ class Engine:
             self.ledger.halt(f"{reason}: {detail}" if detail else reason)
         return Outcome("BLOCKED", reason=reason + (f": {detail}" if detail else ""))
 
+    def _stopped(self) -> bool:
+        return any(guards.stop_set(p) for p in self.stop_files)
+
     def _submit(self, sig: Signal, health: Health) -> Outcome:
-        if os.path.exists(self.stop_file):
+        if self._stopped():
             return self._block(sig, "stop_switch")
         if (h := self.ledger.halted()):
             return self._block(sig, "halted", h)
@@ -223,6 +233,8 @@ class Engine:
             except Exception as e:  # noqa: BLE001 - what the check cannot prove blocks the order, before any reservation
                 return self._block(sig, "key_binding", f"{type(e).__name__}: {e}"[:400], halt=True)
 
+        if self._stopped():                         # again, after every read above: set during the checks, nothing is reserved
+            return self._block(sig, "stop_switch", "set during the checks, before anything was reserved")
         max_cost = count * wire.paid_limit
         intent_id = uuid.uuid4().hex
         intent = dict(
@@ -235,6 +247,16 @@ class Engine:
             self.ledger.reserve(intent, list(self.scopes))
         except L.CapExceeded as e:
             return self._block(sig, "cap", str(e))
+
+        if self.on_reserved is not None:
+            try:
+                self.on_reserved(intent)
+            except Exception as e:  # noqa: BLE001 - nothing was sent: proven unsent, and the ledger halts
+                self.ledger.mark_unsent(intent_id, detail=f"not sent: {type(e).__name__}: {e}"[:400],
+                                        block=dict(run_id=self.run_id, ticker=sig.ticker, side=sig.side, decision_ts=sig.decision_ts,
+                                                   reason="on_reserved", detail=f"{type(e).__name__}: {e}"[:400]),
+                                        halt=f"on_reserved: {type(e).__name__}: {e}"[:400])
+                return Outcome(L.UNSENT, intent_id, f"on_reserved: {type(e).__name__}: {e}")
 
         # Durable SENT marker first, then exactly one network write.
         self.permit.used += 1

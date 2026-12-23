@@ -43,23 +43,14 @@ import os
 import time
 from collections import deque
 
-from .. import fivepm
+from .. import fivepm, guards
 
 HANDOFF_CEILING_MS = 300      # PROVISIONAL and conservative (owner, 22 December 2026): from the scheduled second to the handoff
 KINDS = ("stop", "break", "feed", "market", "authorization", "key", "late")
 FAULTS = frozenset({"break", "feed", "market", "authorization", "key"})
 
 
-def stop_set(path: str) -> bool:
-    """Is the STOP switch at `path` set? Fail closed: only a clean "no such file" says it is not. A path this process
-    cannot examine (a folder it may not enter, an I/O error) counts as set."""
-    try:
-        os.stat(path)
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True
-    return True
+stop_set = guards.stop_set          # fail closed (`guards.stop_set`); kept here under its old name
 
 
 class Refused(Exception):

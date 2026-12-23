@@ -50,6 +50,18 @@ def test_clock_offset_ms() -> int:
         raise IsolationError("KT_TEST_CLOCK_OFFSET_MS is a whole number of milliseconds") from None
 
 
+def stop_set(path: str) -> bool:
+    """Is the STOP switch at `path` set? Fail closed: only a clean "no such file" says it is not. A path this process
+    cannot examine (a folder it may not enter, an I/O error) counts as set."""
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
 def offline() -> bool:
     """Whether this process is forbidden every use of a network. The switch is written `KT_OFFLINE=1` everywhere
     (tests, CI, the offline wrapper on the server); it is read as set for ANY value but the empty one and `0`, so

@@ -558,7 +558,72 @@ Limits, as built:
 * While a sender runs, another process of user kt-exec can read its credential copy (CI shows it can). Only root
   starts kt-exec processes: the sender's unit and `kt-exec-run`.
 
-## 10. Your decisions
+## 10. Stage B's one record (round 15R)
+
+**The problem, reproduced on 9111d77 before it was fixed.** `kt-exec-migrate apply` switched Stage B's commands to
+the sender's folder (/var/lib/kt-exec/state/prodcheck.db) and left the engine user's ledger
+(/var/lib/kt/state/prodcheck.db) where it was. Each side read only its own file: a fill on record there lost its proof,
+a halt there was no longer seen, and a fresh Stage A in the new, empty ledger let a second $5 check through (two orders
+in all, on the mock exchange). `tests/test_stage_b_record.py` repeats that sequence: it is now refused, and one order is
+sent in all.
+
+**The rule.** Exactly one prodcheck.db is Stage B's record. Two things name it, and both must agree:
+
+* the pointer `/etc/kt/stage-b-record` (root:kt 0640: both engine users read it, neither can change it), written only by
+  `kt-exec-migrate apply` and `rollback`, as root, in one rename;
+* the ledger's own marker (meta `stage_b_record`): authoritative under the pointer's id, or superseded toward the record.
+
+Every Stage B write is refused anywhere else and whenever the two disagree: both keys' Stage A, the preview, the order,
+recovery, a settlement read into the ledger, `kt clear-halt`, `kt rebind` and `kt resolve-unknown` on that file. The
+record is asked before the file is opened (a missing record is never made anew) and again once its writer lock is held,
+which the migration's steps also take. `kt status` shows the record on each side. A server never migrated has no pointer
+and keeps its one ledger, as before. `kt disarm` still revokes authorizations everywhere: it only takes authority away.
+
+**What the migration does.** With the STOP switch set and no sender running, `apply` first inspects both ledgers, each
+as its own user and read-only, and changes nothing if any of these is true. The recovery for each:
+
+| Found | Where | Recovery |
+| --- | --- | --- |
+| a Stage B attempt (any order, whatever its status) | either ledger | It stays the record (no import). Reconcile it read-only (`kt prodcheck recover`) and keep the layout. |
+| an unresolved order, or a reservation | either | `kt prodcheck recover`. Nothing moves while it is open. |
+| a halt (other than the migration's own) | either | Find out why (`kt status`). A migration never clears a halt. |
+| an armed authorization | either | `kt disarm`. |
+| an order the witness saw that the ledger lacks | either | The ledger was replaced by an earlier copy: owner review with Kalshi's own records. |
+| a file that cannot be read as a ledger | either | Look at it. Unknown is never taken as empty. |
+| a sender's ledger already the record under another id, or with history | sender's | Conflicting records: owner review. |
+
+Otherwise it marks the old ledger superseded (its Stage A records stay there, as records, and it gets a halt), makes the
+sender's ledger the record (made new, if absent) and writes the pointer. Each step can be run again: stopped after the
+first or the second, neither side takes a Stage B write, and `apply` run again finishes with the same id. Both keys'
+Stage A must then be run again on the sender's side (`sudo kt-exec-run prod read-check --key data|execution ...`): a
+Stage A made before the claim does not count there, even copied in.
+
+**Rollback** is refused while any ledger in the sender's folder holds history (an order, an unresolved order, a halt,
+an armed authorization): going back would be a path that could spend again. The recovery is to stay migrated. A clean
+rollback does the same steps in reverse. The old ledger is the record again, still halted: clearing that halt is yours
+(`kt clear-halt`), and both Stage A checks must be run again. Stage B and the BTC pilot keep separate budgets and
+separate ledgers throughout.
+
+**The witness.** `stage-b.witness`, next to the record, gets one line for each Stage B order, written and synced the
+moment its reservation is stored and before anything is sent. If it cannot be written, the order is proven unsent
+(UNSENT, nothing charged, halted). A record that no longer holds an order its witness names was replaced by an earlier
+copy: nothing is previewed or sent, and Stage B does not count as passed.
+
+**What no local record can do** (do not rely on it):
+
+* A restore of the whole machine (a Lightsail snapshot) takes the pointer, both markers and the witness back together.
+  So does a restore of the sender's whole folder (the test shows it). Nothing on the machine can tell. After any
+  restore, treat Stage B as unknown until you have compared Kalshi's own order history (website, or
+  `kt prodcheck status --order-id` read-only) with your own off-machine note of what was sent. Nothing can be sent in
+  any case without a fresh preview, a fresh approval phrase and both STOP switches cleared by you.
+* An old binary ignores the pointer and the markers. The installed 4b567bd obeys two things that still stop it after a
+  migration: its engine refuses on the superseded ledger's halt before every order, and the execution key and its
+  settings are no longer readable by kt (root:root 0600 and root:kt-exec 0640). Clearing that halt by hand, or
+  re-running an old `kt-exec-key` that installs a key for kt, takes both away.
+* An attempt that never reached the exchange, lost in a whole-machine restore, cannot be seen anywhere. Its money was
+  never at risk, but your rule that an attempt is spent once an intent exists cannot be enforced across such a restore.
+
+## 11. Your decisions
 
 * Which route: `register` (preferred, documented fields) or the website, only if its form offers exactly read, trade
   and subaccount 0.

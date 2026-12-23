@@ -30,7 +30,7 @@ from __future__ import annotations
 import hashlib
 import os
 
-from .. import keyscope
+from .. import keyscope, stage_b_record
 from .. import ledger as L
 from ..engine import NotYet, PermitError
 from . import prodcheck, prodread
@@ -88,6 +88,9 @@ def records(state_dir: str, api, *, until_ms: int | None = None, **kw) -> dict:
     path = os.path.join(state_dir, "prodcheck.db")
     if not os.path.exists(path) or not L.is_ledger(path):
         raise BindingRefused("no read-only production check is on record: `kt prod read-check --key data`, then `--key execution`")
+    ok, why = stage_b_record.is_record(path)
+    if not ok:
+        raise BindingRefused(f"the Stage A records in {path} are not in Stage B's record: {why}")
     led = L.Ledger(path, readonly=True, **kw)
     try:
         try:

@@ -437,8 +437,9 @@ def test_stop_set_while_an_order_s_checks_run_leaves_it_unsent_and_the_ledger_co
     assert w.ex.create_calls == 0 and out["orders_sent"] == 0 and not out["unresolved"]
     led = L.Ledger(os.path.join(w.state, "pilot.db"), readonly=True)
     try:
-        rows = led.intents()
-        assert rows and all(r["status"] == L.UNSENT for r in rows)               # a proven unsent order: released, never ambiguous
+        # Round 15R: STOP is asked again once the engine's reads are done, before anything is reserved: no intent at
+        # all (it used to be refused at the handoff, after the reservation, as a proven unsent order).
+        assert led.intents() == [] and "stop_switch" in [b["reason"] for b in led.blocked()]
     finally:
         led.close()
     assert all(D(b["charged"]) == 0 for b in out["budgets"].values())          # nothing of either budget is spent
