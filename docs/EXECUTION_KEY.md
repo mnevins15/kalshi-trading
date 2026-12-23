@@ -398,9 +398,10 @@ second for a whole market never empties a bucket (Read stays above 400 tokens), 
 the arm and at the first order. Any 429 halts; nothing is retried. Not verified: the costs at
 `GET /account/endpoint_costs`, and whether the buckets are per key or per account.
 
-**The first bottleneck is time, not tokens.** Each read opens a new HTTPS connection, one after another in one
-thread. The modelled time from the scheduled second to the handoff (decision 30 ms, server 5 ms a read, commits
-4 ms, signature 2 ms; all assumed):
+**The first bottleneck is time, not tokens.** Until `58e8ea5` each read opened a new HTTPS connection, one after
+another in one thread; since then each key keeps its own bounded pool per origin (`https_pool.py`). The modelled time
+from the scheduled second to the handoff for one order (decision 30 ms, server 5 ms a read, commits 4 ms, signature
+2 ms; all assumed):
 
 | round trip | later order | first order | later / first with connection reuse |
 |---|---|---|---|
@@ -410,11 +411,30 @@ thread. The modelled time from the scheduled second to the handoff (decision 30 
 | 15 ms | 366 ms (late) | 466 ms (late) | 156 / 196 ms |
 | 25 ms | 566 ms (late) | 726 ms (late) | 216 / 276 ms |
 
-Within 300 ms: later orders up to an 11 ms round trip, the first order up to 8 ms; with connection reuse (not
-built), 39 and 28 ms. The input is the server's own measurement: Stage A's "GET round-trip ms" median is about
-three round trips plus the server's time, so a median up to about 38 ms fits later orders and up to about 29 ms the
-first. Late orders are refused at the handoff, never sent late. The next bottleneck is the reconciliation's waits
-(0.5 s, then 1 s) in the same thread, which can make the next second's decision late; that is blocked and recorded.
+Within 300 ms: later orders up to an 11 ms round trip, the first order up to 8 ms; with connection reuse, 39 and
+28 ms. The input is the server's own measurement: Stage A's "GET round-trip ms" median is about three round trips
+plus the server's time, so a median up to about 38 ms fits later orders and up to about 29 ms the first. Late orders
+are refused at the handoff, never sent late.
+
+**The same forty seconds before and after, SIMULATED** (`request_budget.run_cases`, `tests/test_request_budget.py`):
+the forty of `tests/test_handoff.py`, decided 10 to 270 ms after their second, every fifth with a market read 200 ms
+slow; the assumptions above, two round trips to open a connection, 1 ms between the evaluator and the sender, and
+the balance limit (one a second, no burst) shared by both keys. "Not yet": the first order's balance proof would come
+within a second of the last balance read, so that second is recorded and not sent (nothing waits).
+
+| round trip | a new connection per request: sent, late, not yet | pooled: sent, late, not yet | first order sent (new / pooled) | connection setup in all (new / pooled) | worst in the sender, pooled |
+|---|---|---|---|---|---|
+| 2 ms | 27, 13, 0 | 31, 9, 0 | 1st / 1st second | 1,128 / 8 ms | 227 ms |
+| 5 ms | 21, 19, 0 | 29, 11, 0 | 1st / 1st | 2,820 / 20 ms | 236 ms |
+| 10 ms | 0, 30, 10 | 24, 16, 0 | never / 1st | 6,800 / 40 ms | 251 ms |
+| 15 ms | 0, 30, 10 | 21, 19, 0 | never / 1st | 10,200 / 60 ms | 266 ms |
+| 25 ms | 0, 30, 10 | 6, 27, 7 | never / 24th | 17,000 / 100 ms | 356 ms |
+
+If the venue closed a kept connection after 500 ms idle (unknown), the pooled path would keep less of its gain:
+21 sent instead of 24 at 10 ms. With pooling, the first bottleneck is the decision's own lateness plus the six reads
+before every order, made one after another: the pool could carry them at once, the engine does not. The next is the
+reconciliation's waits (0.5 s, then 1 s) in the same thread, which can make the next second's decision late; that is
+blocked and recorded.
 
 **Which processes can read which key** (the server, as `deploy/` installs it):
 

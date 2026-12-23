@@ -141,7 +141,7 @@ def evaluator_blockers(ev: dict, close_ms: int, *, holding: str | None = None) -
     if e.get("fault"):
         out.append(f"the pilot's evaluator: its strategy process faulted ({str(e['fault'])[:200]})")
     if e.get("handed_over") not in (None, holding):
-        out.append("the pilot's evaluator already holds another market")
+        out.append(f"the pilot's evaluator already holds a market ({str(e['handed_over'])[:80]}) until it is reported; nothing is armed meanwhile")
     first_s = int(close_ms) // 1000 - pilot.MARKET_LIFE_MS // 1000
     out += lookback.evaluator_blockers(first_s, int(close_ms) // 1000 - 1, e.get("received_unbroken_from_ms"))
     return out
@@ -518,11 +518,11 @@ def run(*, state_dir: str, feed_state_dir: str, published_dir: str, artifacts_di
         except BaseException as e:  # noqa: BLE001 - armed: whatever happened, the pilot is stopped, reconciled and reported
             st["why"] = st["why"] or f"fault: {type(e).__name__}: {e}"[:300]
         st["sender"] = loop.summary()
+        stats = getattr(api, "connection_stats", None)
+        st["sender"]["connections"] = stats() if callable(stats) else None
         ep.send({"v": link.VERSION, "type": "stopped", "why": str(st["why"])[:300]})
         ep.close("the pilot is over")
-        out = pilot_live._close(state_dir, led, api, st, run_id, ticker, {})
-        out["sender"] = st["sender"]
-        return out
+        return pilot_live._close(state_dir, led, api, st, run_id, ticker, {})
     finally:
         if led is not None and st["permit"] is not None:         # armed, and now over, however it went
             st["permit"].tickers = frozenset()

@@ -267,7 +267,7 @@ def test_nothing_connects_while_the_published_evidence_or_the_evaluator_s_covera
     with pytest.raises(pilot.PilotBlocked, match="faulted"):
         w.run(p)
     w.publish(evaluator={"handed_over": "KXBTC15M-OTHER"})
-    with pytest.raises(pilot.PilotBlocked, match="another market"):
+    with pytest.raises(pilot.PilotBlocked, match=r"already holds a market \(KXBTC15M-OTHER\)"):
         w.run(p)
     w.publish()
     with open(os.path.join(w.published, evm.CONTROL_SNAPSHOT), "ab") as fh:     # the control copy is not the one the evidence names

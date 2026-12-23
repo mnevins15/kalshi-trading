@@ -45,6 +45,22 @@ def test_sequential_reads_reuse_one_connection(server):
     assert p.counts["opened"] == 1 and p.counts["reused"] == 5 and [r["reused"] for r in p.stats] == [False] + [True] * 5
 
 
+def test_the_pools_connections_send_without_nagle_and_six_kept_reads_take_milliseconds_not_forty_each(server):
+    """http.client sets TCP_NODELAY on each connection it opens; the pool keeps that. Six reads on one kept connection
+    to a loopback server that also sets it take a few milliseconds in all (MEASURED on this machine, loopback only;
+    this is no network round trip): without TCP_NODELAY on either end, every other read waited about 40 ms for a
+    delayed ACK, which is what the stand-in did before it set TCP_NODELAY itself."""
+    import socket
+    p = pool(server)
+    assert get(p)[0] == 200
+    (c,) = list(p._idle)
+    assert c.http.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) != 0
+    t0 = time.monotonic()
+    for _ in range(6):
+        assert get(p)[0] == 200
+    assert (time.monotonic() - t0) < 0.2 and server.connections == 1
+
+
 def test_every_request_is_signed_when_its_connection_is_ready_never_reused_headers(server):
     p, signed = pool(server), []
 

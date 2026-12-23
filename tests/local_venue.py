@@ -106,6 +106,10 @@ class LocalServer:
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            # TCP_NODELAY, as a real HTTPS front end sets it: the handler writes the headers and the body separately,
+            # and without it Nagle's algorithm holds the body for the client's delayed ACK (about 40 ms on Linux), which
+            # made every other request on a kept connection 40 ms slow on loopback (a stand-in artifact, not the engine's).
+            disable_nagle_algorithm = True
 
             def setup(self):
                 super().setup()

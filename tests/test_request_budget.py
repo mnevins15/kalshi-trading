@@ -203,3 +203,34 @@ def test_the_timing_table_and_the_first_bottleneck():
     a = rb.Assumptions(rtt_ms=10)
     reads = 6 * (3 * a.rtt_ms + a.server_ms)
     assert reads / rb.handoff_ms(a, first=False) > 0.75                           # the reads are three quarters of the time
+
+
+def test_the_forty_synthetic_seconds_before_and_after_on_identical_assumptions():
+    """SIMULATED (no measurement): the forty seconds of tests/test_handoff.py, each decided 10 to 270 ms after its
+    second and every fifth with its market's reads 200 ms slow, through the old path (one new HTTPS connection a
+    request, in the pilot's own process) and the new one (the instruction to the isolated sender, then pooled
+    connections), on the same assumptions at three round trips. Pooling never makes an order later; at 10 ms the old
+    path could not get the market's first order (with its proof) within 300 ms at all, the new one does at once."""
+    cases = rb.forty_cases()
+    assert len(cases) == 40 and sum(slow for _d, slow in cases) == 8 and min(d for d, _s in cases) == 10 and max(d for d, _s in cases) == 270
+    rows = {}
+    for rtt in (5, 10, 25):
+        a = rb.Assumptions(rtt_ms=rtt)
+        before, after = rb.run_cases(cases, a, pooled=False), rb.run_cases(cases, a, pooled=True)
+        assert before["simulated"] and after["simulated"] and before["assumptions"]["rtt_ms"] == after["assumptions"]["rtt_ms"] == rtt
+        assert after["sent"] >= before["sent"] and after["connection_setup_ms"] < before["connection_setup_ms"]
+        for r in (before, after):
+            assert r["sent"] + r["late"] + r["not_yet"] == 40
+            assert all(x["at_handoff_ms"] <= 300 for x in r["rows"] if x["status"] == "sent")
+            assert all(x["at_handoff_ms"] > 300 for x in r["rows"] if x["status"] == "late")
+        rows[rtt] = (before, after)
+    b10, a10 = rows[10]
+    assert (b10["sent"], b10["first_order_sent_at_case"]) == (0, None)            # never: every first-order attempt late or not yet
+    assert (a10["first_order_sent_at_case"], a10["sent"], a10["late"]) == (0, 24, 16)
+    b5, a5 = rows[5]
+    assert (b5["sent"], a5["sent"]) == (21, 29)
+    assert rows[25][1]["first_order_sent_at_case"] == 23                          # at 25 ms even pooled, the first order waits for an early decision
+    # the instruction's way to the sender is in the new path's time, and only there
+    assert a10["assumptions"]["ipc_ms"] == 1.0 and b10["assumptions"]["ipc_ms"] == 0.0
+    # a server that closed idle connections within half a second would take back part of the gain
+    assert rb.run_cases(cases, rb.Assumptions(rtt_ms=10), pooled=True, idle_close_ms=500)["sent"] == 21

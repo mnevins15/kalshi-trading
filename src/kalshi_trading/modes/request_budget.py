@@ -216,3 +216,89 @@ def largest_rtt_within(ceiling_ms: int = 300, *, first: bool, keep_alive: bool =
     while handoff_ms(Assumptions(rtt_ms=rtt + 1), first=first, keep_alive=keep_alive) <= ceiling_ms:
         rtt += 1
     return rtt
+
+
+# ------------------------------------------------------------------------------------------- forty synthetic seconds, before and after
+BEFORE = "before: the pilot's own process, one new HTTPS connection a request (`kalshi_client.https_transport`)"
+AFTER = "after: the evaluator decides, the isolated sender checks and sends, over pooled connections (`https_pool`)"
+
+
+def forty_cases() -> list[tuple[int, bool]]:
+    """The forty synthetic seconds of tests/test_handoff.py: (decided this many ms after the second, whether the
+    market's three reads take `slow_market_ms` in all this second)."""
+    return [(10 + (i * 37) % 271, i % 5 == 4) for i in range(40)]
+
+
+def run_cases(cases, a: Assumptions, *, pooled: bool, ipc_ms: float = 1.0, slow_market_ms: float = 200.0, ceiling_ms: int = 300,
+              idle_close_ms: float | None = None, balance_spacing_ms: int = 1000) -> dict:
+    """One market's orders, one a second, the same cases and the same assumptions through either path. SIMULATED:
+    every time here is an assumption (`Assumptions`), none a measurement.
+
+    Each second: the decision at `decided` ms; on the sender's path the instruction's way to it (`ipc_ms`); the six
+    reads (the market's three take `slow_market_ms` in all when the case says so); before the market's first SENT
+    order the proof (the data key's key list, the execution key's balance); the reservation and the SENT marker; the
+    signature; the order's connection. A request on a new connection pays `rtts_per_new_connection` round trips first;
+    a pooled one pays them only when its pool has no connection used within `idle_close_ms` (None: the server keeps
+    idle connections longer than a second). The order's last check comes then: on time if within `ceiling_ms` of its
+    second. As in the code: an order refused late sent nothing, so the next one is proven again; a proof whose balance
+    read would come within `balance_spacing_ms` of the last one is not asked: that signal is blocked (`not_yet`)."""
+    new = a.rtts_per_new_connection * a.rtt_ms
+    last_used: dict[str, float | None] = {"data": None, "execution": None}
+    last_balance: float | None = None
+    proven = False
+    rows = []
+    for i, (decided, slow) in enumerate(cases):
+        second = i * 1000.0
+        t = second + decided + (ipc_ms if pooled else 0.0)
+        received = t
+        setup = 0.0
+
+        def request(role: str, t: float, own_ms: float | None = None) -> tuple[float, float]:
+            fresh = not pooled or last_used[role] is None or (idle_close_ms is not None and t - last_used[role] > idle_close_ms)
+            cost = (new if fresh else 0.0) + (a.rtt_ms + a.server_ms if own_ms is None else own_ms)
+            if pooled:
+                last_used[role] = t + cost
+            return t + cost, (new if fresh else 0.0)
+
+        for k, (role, _m, _r) in enumerate(BEFORE_EVERY_ORDER):
+            own = (slow_market_ms / len(TERMS)) if (slow and k < len(TERMS)) else None
+            t, s = request(role, t, own)
+            setup += s
+        first = not proven
+        status = None
+        if first:
+            t, s = request("data", t)                                  # the key list
+            setup += s
+            if last_balance is not None and t - last_balance < balance_spacing_ms:
+                status = "not_yet"                                     # blocked, recorded; a later signal makes the proof
+            else:
+                last_balance = t
+                t, s = request("execution", t)                         # the execution key's own balance read
+                setup += s
+        if status is None:
+            t += a.commits_ms + a.sign_ms
+            fresh = not pooled or last_used["execution"] is None or (idle_close_ms is not None and t - last_used["execution"] > idle_close_ms)
+            if fresh:
+                t += new                                               # the order's connection, opened before its last check
+                setup += new
+            at = t - second
+            status = "sent" if at <= ceiling_ms else "late"
+            if status == "sent":
+                proven = True
+                if pooled:
+                    last_used["execution"] = t + a.rtt_ms + a.server_ms
+        rows.append(dict(second=i, decided_ms=decided, slow_market=slow, first=first, status=status, at_handoff_ms=round(t - second, 1),
+                         in_the_sender_ms=round(t - received, 1) if pooled else None, connection_setup_ms=round(setup, 1)))
+    sent = [r for r in rows if r["status"] == "sent"]
+    late = [r for r in rows if r["status"] == "late"]
+    firsts = [r for r in rows if r["first"]]
+    later = [r for r in rows if not r["first"]]
+    return dict(path=AFTER if pooled else BEFORE, simulated=True, assumptions=dict(a.__dict__, ipc_ms=ipc_ms if pooled else 0.0,
+                slow_market_ms=slow_market_ms, idle_close_ms=idle_close_ms), cases=len(rows), sent=len(sent), late=len(late),
+                not_yet=sum(r["status"] == "not_yet" for r in rows), first_order_attempts=len(firsts),
+                first_order_sent_at_case=next((r["second"] for r in firsts if r["status"] == "sent"), None),
+                later_sent=sum(r["status"] == "sent" for r in later), later_late=sum(r["status"] == "late" for r in later),
+                worst_at_handoff_ms=max(r["at_handoff_ms"] for r in rows if r["status"] != "not_yet"),
+                connection_setup_ms=round(sum(r["connection_setup_ms"] for r in rows), 1),
+                in_the_sender_ms_worst=max((r["in_the_sender_ms"] for r in rows if r["in_the_sender_ms"] is not None), default=None),
+                rows=rows)

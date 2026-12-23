@@ -717,7 +717,8 @@ def _close(state_dir: str, led: L.Ledger, api, state: dict, run_id: str, ticker:
                budgets={b["scope"]: dict(cap=b["cap"], charged=b["charged"]) for b in recon["budgets"]},
                reconciled=recon["reconciled"], reconciliation=reconcile.render(recon), ledger=led.path,
                counts=status.get("counts"), feed=status.get("feed"), disclaimer=measure.DISCLAIMER,
-               handoff=state["handoff"].summary() if state.get("handoff") is not None else None)
+               handoff=state["handoff"].summary() if state.get("handoff") is not None else None,
+               sender=state.get("sender"))                       # the isolated sender's own timings and connections, if it ran
     if r is not None:
         out.update(measurement=_plain(r["measurement"]), measurement_text=measure.render(r["measurement"]), frozen_ledger=r["frozen_ledger"],
                    paper_stopped=r["paper_stopped"], actual_stopped=r["actual_stopped"], safeguard_blocks=len(r["safeguard_blocks"]),

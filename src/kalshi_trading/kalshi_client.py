@@ -683,6 +683,19 @@ class KalshiClient:
         return None
 
 
+def _connection_stats(client) -> dict | None:
+    """A client's pool (`https_pool`): its counts and the setup time of each new connection it opened (MEASURED in the
+    process, on CLOCK_MONOTONIC). None when its transport is not a pool."""
+    t = getattr(client, "_transport", None)
+    counts = getattr(t, "counts", None)
+    if not isinstance(counts, dict):
+        return None
+    stats = list(getattr(t, "stats", []))
+    new = [r["connect_ms"] for r in stats if not r.get("reused")]
+    return dict(role=getattr(client, "key_role", None), counts=dict(counts), new_connection_setup_ms=new[-50:],
+                request_ms_worst=max((r["request_ms"] for r in stats), default=None), requests_logged=len(stats))
+
+
 class TwoKeyClient:
     """The execution binding: two clients, one per key, each signing only what is its own (docs/EXECUTION_KEY.md,
     the request table).
@@ -709,6 +722,10 @@ class TwoKeyClient:
         self.data, self.execution = data, execution
         self.env, self.account, self.subaccount = execution.env, execution.account, execution.subaccount
         self.data_key_id = data.key_id
+
+    def connection_stats(self) -> dict:
+        """Each key's pool, apart: their connections are never shared (`https_pool`)."""
+        return {"data": _connection_stats(self.data), "execution": _connection_stats(self.execution)}
 
     @property
     def key_id(self) -> str:
