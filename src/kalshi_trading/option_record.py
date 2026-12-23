@@ -70,7 +70,13 @@ THE RULES. They are this engine's, not research's: the registered rule never saw
       id in the frozen screen, which tests for a missing value;
     - block_rfq_id: absent, null or an integer (an integer in research's record: its reader coerced the field to
       numbers, so a text id there would have become missing and the trade a screen trade). Text is refused.
+    - block_delayed: absent, null, true or false. It marks a late publication, which keeps the trade's original
+      timestamp and trade_seq (the owner's reading of the venue's two trade schemas, 23 December 2026). True on a
+      trade with no block id is refused: the frozen screen decides by the block ids alone, and the two would
+      disagree about whether the trade is in a fit (PROVISIONAL).
   A stream row more than a second in the future is invalid too.
+* Publication metadata (`PUBLICATION`: block_delayed) is checked and never compared: a copy published late and one
+  published on time are the same execution, as are copies received at different times. Receipt is never a field.
 * A stream row without a usable trade_id is matched with nothing, so its interval is what is re-read: with a valid
   stamp, the fault is resolved by a clean answer, received after it, that covers that stamp. With no valid stamp
   either, its interval cannot be bounded, and only a fresh start clears it. Whether a valid row is usable (iv, index, strike
@@ -86,6 +92,7 @@ PROVISIONAL: these are this engine's choices, to be confirmed on real data.
 * That a positive iv below 1 percent is in the wrong units.
 * The one-second limit on future stamps, and the hour without a trade.
 * That an (instrument, trade_seq) names one trade. That is Deribit's documented meaning, not yet seen on its data.
+* The type of block_delayed and that it appears only on block trades.
 """
 from __future__ import annotations
 
@@ -106,6 +113,7 @@ IV_MIN_PERCENT = 1.0         # a positive iv below this is a fraction, not perce
 COMPARED = ("timestamp", "trade_seq", "instrument_name", "iv", "index_price", "amount", "direction", "block_trade_id", "block_rfq_id",
             "price")
 BLOCK_IDS = ("block_trade_id", "block_rfq_id")
+PUBLICATION = ("block_delayed",)   # checked by `invalid`, never compared: when a trade was published, not what it was
 
 
 def _int(v) -> bool:
@@ -143,6 +151,11 @@ def invalid(row) -> str | None:
     v = row.get("block_rfq_id")                     # an integer in research's record (to_numeric, Int64): text is refused
     if not (v is None or _int(v)):
         return "block_rfq_id"
+    v = row.get("block_delayed")                    # publication metadata: true, false or missing (PROVISIONAL type)
+    if not (v is None or isinstance(v, bool)):
+        return "block_delayed"
+    if v is True and not is_block(row):
+        return "block_delayed (a late block publication on a trade with no block id)"
     return None
 
 

@@ -344,6 +344,7 @@ class RawHub:
         self.accounted: set = set()                              # (connection, command id) of errors a subscriber has judged
         self.kalshi_conn: int | None = None                      # the connection of the latest Kalshi message
         self.checks: list = []                                   # further health tests, each `now_ms -> Health` (the connection runner's)
+        self.option_checks: list = []                            # the options input's own tests (also in `checks`): `options_health`
         self.latch = BreakLatch()                                # every end of a market-data connection, noted at once by its reader
 
     def connected(self, stream: str) -> int:
@@ -438,6 +439,21 @@ class RawHub:
     def options_polled(self, recv_ms: int) -> None:
         """A successful poll that returned no new trade still shows the input is current."""
         self.options_ok_ms = recv_ms
+
+    def options_health(self, now: int) -> Health:
+        """The options input alone, now: current, and each of its own checks good (the adapter's health: its record, its
+        read-backs, its warm-up). What a hand-over to the pilot asks: readiness shown, never assumed from time."""
+        if not self.options_required:
+            return Health(True, "")
+        if self.options_ok_ms is None:
+            return Health(False, "options input: never shown ready")
+        if now - self.options_ok_ms > self.options_max_age_ms:
+            return Health(False, f"options input: last shown ready {now - self.options_ok_ms} ms ago")
+        for check in self.option_checks:
+            h = check(now)
+            if not h.ok:
+                return h
+        return Health(True, "")
 
     def drain(self) -> list[dict]:
         out, self.queue = self.queue, []

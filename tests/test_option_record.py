@@ -454,3 +454,68 @@ def test_the_record_opens_nothing_neither_file_imports_the_other_and_only_the_di
     assert users == [os.path.join("strategy_a", "deribit.py")]
     from kalshi_trading.strategy_a import deribit
     assert deribit.ENABLED is False
+
+
+# ------------------------------------------------------------------------------------------- the documented block fields
+# The owner's reading of the venue's two public trade schemas (23 December 2026): block_rfq_id an optional integer,
+# block_trade_id an optional string, block_delayed on a late publication, which keeps the original timestamp and
+# trade_seq. Made-up copies only.
+@pytest.mark.parametrize("more, bad", [
+    ({}, None),
+    ({"block_rfq_id": 12}, None), ({"block_rfq_id": None}, None), ({"block_rfq_id": "12"}, "block_rfq_id"),
+    ({"block_rfq_id": True}, "block_rfq_id"), ({"block_rfq_id": 1.5}, "block_rfq_id"),
+    ({"block_trade_id": "BLOCK-1"}, None), ({"block_trade_id": None}, None), ({"block_trade_id": ""}, "block_trade_id"),
+    ({"block_trade_id": 7}, "block_trade_id"),
+    ({"block_trade_id": "BLOCK-1", "block_delayed": True}, None), ({"block_rfq_id": 3, "block_delayed": False}, None),
+    ({"block_delayed": False}, None), ({"block_delayed": None}, None),
+    ({"block_trade_id": "BLOCK-1", "block_delayed": "true"}, "block_delayed"), ({"block_rfq_id": 3, "block_delayed": 1}, "block_delayed"),
+    ({"block_delayed": True}, "block_delayed (a late block publication on a trade with no block id)"),
+])
+def test_the_block_fields_are_checked_by_their_documented_types(more, bad):
+    assert orec.invalid(trade(T0 - 10 * MIN, 1, **more)) == bad
+
+
+def test_block_delayed_is_publication_metadata_checked_and_never_compared():
+    a = trade(T0 - 10 * MIN, 1, block_trade_id="BLOCK-1")
+    assert orec.compared(a) == orec.compared(dict(a, block_delayed=True)) and "block_delayed" in orec.PUBLICATION
+    r = rec()
+    r.stream(1, [dict(a, block_delayed=True)], T0 - 10 * MIN + 50)          # published late on the stream, on time in the history
+    assert r.answer(START, T0 - 6 * MIN, [a], T0 - 5 * MIN) and r.health(T0 - 5 * MIN).ok
+    assert ids(r.take()) == ["20000001"] and "history answers not clean" not in r.counts
+
+
+def test_a_delayed_block_publication_keeps_its_original_stamp_and_sequence_and_rewrites_nothing():
+    inst = "BTC-26FEB27-95000-C"
+    r = rec(T0 - 6 * 60 * MIN)
+    fill = [trade(T0 - 6 * 60 * MIN + i * 10 * MIN + 1, 100 + i) for i in range(36)]   # one screen trade every ten minutes elsewhere
+    screens = fill + [trade(T0 - 5 * 60 * MIN, 1, seq=10, inst=inst), trade(T0 - 5 * 60 * MIN + 20 * MIN, 3, seq=12, inst=inst)]
+    assert r.answer(T0 - 6 * 60 * MIN, T0 - 6 * MIN, screens, T0 - 5 * MIN - 30_000)
+    first = r.take()
+    assert len(first) == 38 and {x for _, x in first} == {T0 - 5 * MIN - 30_000}
+    # the block trade between them, number 11, published three hours later with its original stamp and sequence
+    late = trade(T0 - 5 * 60 * MIN + 10 * MIN, 2, seq=11, inst=inst, block_trade_id="BLOCK-11", block_delayed=True)
+    r.stream(1, [late], T0 - 2 * 60 * MIN)
+    assert r.health(T0 - 2 * 60 * MIN).ok and r.counts["block trades published after their window was confirmed"] == 1
+    a, b = T0 - 5 * 60 * MIN - MIN, T0 - 5 * 60 * MIN + 30 * MIN
+    assert r.answer(a, b, held_in(r, a, b) + [dict(late, block_delayed=False)], T0 - 2 * 60 * MIN + 40_000)
+    got = r.take()
+    assert ids(got) == ["20000002"] and got[0][1] == T0 - 2 * 60 * MIN + 40_000      # handed over with the late receipt: no past second sees it
+    assert r.health(T0 - 2 * 60 * MIN + 41_000).ok and r.counts["block trades published after their window was confirmed"] == 1
+    # its sequence is checked before the frozen screen leaves it out: a delayed block with another trade's number is a conflict
+    r2 = rec(T0 - 6 * 60 * MIN)
+    assert r2.answer(T0 - 6 * 60 * MIN, T0 - 6 * MIN, screens, T0 - 5 * MIN - 30_000) and len(r2.take()) == 38
+    r2.stream(1, [dict(late, trade_seq=12)], T0 - 2 * 60 * MIN)
+    assert "with the sequence number of another trade" in r2.health(T0 - 2 * 60 * MIN).reason and r2.take() == []
+
+
+def test_an_unchanged_re_read_30_s_later_is_never_completeness_and_a_later_screen_trade_still_counts_late():
+    r = rec()
+    rows = [trade(T0 - 30 * MIN, 1), trade(T0 - 20 * MIN, 2)]
+    assert r.answer(START, T0 - 6 * MIN, rows, T0 - 5 * MIN) and len(r.take()) == 2
+    assert r.answer(START, T0 - 6 * MIN, [dict(x) for x in rows], T0 - 5 * MIN + 30_000)      # the same window, unchanged
+    assert r.take() == [] and r.counts["repeated copies (history)"] == 2 and not hasattr(r, "complete")
+    added = trade(T0 - 25 * MIN, 3)                                         # published later still, stamped inside the window
+    assert r.answer(START, T0 + 4 * MIN, [dict(x) for x in rows] + [added], T0 + 5 * MIN)
+    got = r.take()
+    assert ids(got) == ["20000003"] and got[0][1] == T0 + 5 * MIN and r.health(T0 + 5 * MIN).ok
+    assert r.counts["screen trades added after their window was confirmed (late)"] == 1

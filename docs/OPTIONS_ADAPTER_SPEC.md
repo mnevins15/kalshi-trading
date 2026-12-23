@@ -336,23 +336,65 @@ history only (and, where the private handoff is present, `tests/test_deribit_pri
   the rule only when a clean answer holds it, stamped with that answer's receipt; exchange time and local receipt are
   kept apart. A trade stamped at g − 60 s is in the value at g; one stamped a millisecond later is not. If the answer
   comes after g, the seconds before it are blocked, never decided again.
-* **Reconnection and doubt.** A reconnection alone is never enough: what the stream may have missed (from 60 s before
-  it ended to its new subscription) is read again, and the input is blocked until a clean answer received after the
-  new subscription covers it. An unreadable stream message is treated the same way.
-* **Expiries.** The instrument list is read once at start-up, for this check alone. An expiry with an instrument
-  created before the record's start, not yet seen in the record and nearer than the second expiry the record would
-  pick, blocks: research's record may list it from older trades. Reading back for those trades is **not built**:
-  it is a blocker of the adapter, not a gap it fills.
+* **Reconnection and doubt.** A reconnection alone is never enough: what the stream may have missed (from the
+  stream-lag check, or the longest lag of a screen trade seen so far if longer, before it ended, to its new
+  subscription) is read again, and the input is blocked until a clean answer received after the new subscription
+  covers it. An unreadable stream message is treated the same way.
+* **Two 60-second settings, kept apart.** `MARGIN_MS` is the frozen code's cutoff: a fit at g holds the trades
+  stamped to g − 60 s (`options.py`), and it is never changed. `STREAM_LAG_MS` is this engine's own stream-lag check
+  (PROVISIONAL): a screen trade the stream brings later than it after its stamp is counted, and every later recovery
+  reaches back at least that far. A test moves the check and shows that no input of the rule moves with it. A block
+  trade published late (`block_delayed`, with its original stamp and trade_seq) is counted and widens nothing.
+* **Expiries, read back.** The instrument list is read once at start-up, for this check alone. An expiry with an
+  instrument created before the record's start, not yet seen in the record and nearer than the second expiry the
+  record would pick, is in doubt: research's record may list it from older trades (`Book.listed`: the first usable
+  screen trade at or before g − 60 s). The adapter reads back for it, newest hour first, from the record's start to
+  the creation of its first instrument, and stops at the first window holding a usable screen trade of that expiry
+  (the frozen screen: no block id, iv, index, strike and amount above zero, stamped before the expiry). That one
+  trade is handed over: it is older than every fit and flow window (g − 24 h is at or after the record's start), so
+  it changes what is listed and nothing else. A read-back that reaches the creation with no usable trade settles
+  the expiry as never listed before the record. A read-back never asks into or across the protected December 2026
+  window: if the creation is before the window's end, the read stops at that end, and an expiry with no usable trade
+  after it stays blocked, with the reason shown ("cannot be known"), because what it had inside the window is never
+  read. A read-back that reaches the request ceiling stays blocked too.
+* **One ceiling for the warm-up, and readiness shown.** Every request before the input is first ready counts against
+  one ceiling of 600 (PROVISIONAL): the instrument list, the start-up load and its every split, each read asked
+  again after a failure, the recovery reads of a reconnection that overlaps it, and the read-backs. At research's
+  250 ms between request starts, 600 requests take at least 149.75 s from the first start to the last. When the
+  ceiling is spent nothing more is asked and the input stays blocked until a person restarts it. Readiness is the
+  first moment the adapter's whole health is good (`ready_ms`), set from that health alone, never from time: the
+  warm-up is started early, and a test shows the input still blocked 30 s, 150 s and 10 minutes after subscribing
+  when nothing was answered. The pilot's evaluator refuses a hand-over unless the options input is shown ready now
+  (current, and the adapter's own health good at that moment).
+* **Heartbeat.** On each connection the adapter asks `public/set_heartbeat` with an interval of 30 s (PROVISIONAL)
+  and answers each `test_request` with `public/test`. An answered heartbeat shows the connection, never the data:
+  the stream-silence and record checks stand apart.
+* **Block fields (the owner's reading of the two public trade schemas, 23 December 2026; not read from this build
+  session).** `block_rfq_id` an optional integer, `block_trade_id` an optional string, `block_delayed` on a late
+  publication, which keeps the original timestamp and trade_seq. The record checks their types (text in
+  `block_rfq_id`, an empty or non-text `block_trade_id`, or a non-boolean `block_delayed` blocks; `block_delayed`
+  true with no block id is refused, PROVISIONAL), validates the sequence before the frozen screen leaves a block
+  trade out, and never compares `block_delayed` (publication metadata, like receipt).
 * **What it never does.** It never decides a second again, never uses a quote, a mark or the venue's own volatility
   for a trade's `iv`, and never lets the realized-variance value stand in for a missing or doubtful record.
 * **Parity.** On identical eligible inputs (the handoff's scenario), the option trades go through the adapter and
   the run's decisions equal research's reference exactly (private test).
-* **The Ohio check** (`ohio_verdict`), separate, read-only, after release and with the owner's written permission,
-  **not run**: from what a run observed it returns exactly one of unreachable, reachable (the host answered, nothing
-  else established), restricted (401, 403, 451, an error naming a restriction, or a refused subscription), empty
-  (readable 200 pages with no trade: shows the host answered, nothing about coverage or permission), incomplete
-  (trades, but a record fault, an uncovered interval, no stream delivery, or a trade later than 60 s) and usable
-  (a technical fact about one run, not a permission or an acceptance).
+* **The two Ohio checks** (`ohio_verdict(obs, kind)`), separate and read-only, each with the owner's written
+  permission and a reviewed enabling change; **neither is run**. Each returns exactly one of unreachable, reachable
+  (the host answered, nothing else established), restricted (401, 403, 451, an error naming a restriction, or, for
+  the live check, a refused subscription), empty (readable 200 pages with no trade: shows the host answered, nothing
+  about coverage or permission), incomplete and usable.
+  * *The development-only history check* (`kind="history"`): the public history alone, from the server, for one past
+    UTC day outside every protected window (the owner's earlier sample day, 1 December 2026, qualifies; no day of
+    7–29 December 2026 is ever given a verdict), read by the day reader's rule. Incomplete: a record fault, or a
+    window of the day that did not end with has_more false. Usable means only that the day's rows validated and
+    every window ended: for development, never an input of the strategy or of any evaluation, and nothing about the
+    stream, completeness against research's record, or permission. It may come before the release; whether it is
+    run is the owner's decision.
+  * *The live check* (`kind="live"`), after the release: the stream and the history together. Incomplete: a record
+    fault, an interval the history did not cover, a stream that delivered nothing, or a stream trade later than the
+    60 s the rule assumes. Usable is a technical fact about one run, not a permission or an acceptance (section 6).
+  The owner's earlier REST test (HTTP 200, no trades, 1 December 2026) would be "empty" under the history check.
 * **Unverified.** The venue's documentation could not be read from the build session (its host did not resolve);
   only search summaries were seen. The WebSocket path, the JSON-RPC shapes of subscribe, heartbeat and notification,
   the history's count limit and bound semantics, the instrument list's method and fields, and whether both block ids

@@ -31,13 +31,34 @@ WHAT IT DOES, part by part.
   ended and until it was subscribed again. That interval is read again from the history, and the input stays
   unhealthy until a clean answer received after the new subscription covers it. A stream message that cannot be read
   is treated the same way. A trade without a usable id is the record's (bounded re-read, or a fresh start).
+* The stream-lag check is this engine's (`STREAM_LAG_MS`, PROVISIONAL), not the frozen rule's 60-second cutoff
+  (`MARGIN_MS`, from e018/options.py). The cutoff decides which trades the value at g reads; the check decides how far
+  back a lost connection may have lost trades. A screen trade that the stream brings later than `STREAM_LAG_MS` after
+  its stamp shows that this guess was too short: it is counted, and every later recovery window reaches back at least
+  as far as the longest such lag seen (`recovery_lag_ms`). A block trade published late (its original stamp and
+  trade_seq, `block_delayed`) is expected, counted, and widens nothing: the frozen screen leaves it out.
+* Completeness is never inferred from an unchanged answer. Reading a window again 30 s later and finding it unchanged
+  proves nothing about a trade published later still; every later answer is compared with the record, and a screen
+  trade it adds is a late trade (the record's rule), read only by later seconds.
 * Expiries: the frozen code picks the two nearest expiries at least an hour after g that ever had a usable screen
   trade at or before g - 60 s (`Book.listed`), however long ago. A process holds only what it loaded. So the venue's
   instrument list is read once at start-up (for this check alone, never as an input), and an expiry it lists, with an
   instrument created before the record's start, that the record has not seen by g - 60 s and that is nearer than the
-  second expiry the record would pick, blocks: whether research's record lists it depends on trades older than the
-  record. An expiry whose instruments were all created after the record's start cannot have traded before it, so the
-  record settles it. Reading back for older trades is not built (`expiry_gap`).
+  second expiry the record would pick, is in doubt (`expiry_gap`): whether research's record lists it depends on
+  trades older than the record. An expiry whose instruments were all created after the record's start cannot have
+  traded before it, so the record settles it.
+* The read-back, for an expiry in doubt and nothing else (`read_back_span`, `read_back_windows`): the same history
+  method, backwards from the record's start in windows of at most an hour, down to the earliest creation of its
+  instruments, never into or across the protected window, and stopping at the first window that holds one of its
+  usable screen trades. Found: that one trade is handed over with the answer's receipt, so the chain's book lists the
+  expiry as the frozen code's would (it is older than every fit window, and the chain keeps each expiry's first usable
+  trade; it changes nothing else). Read back to its creation without one: the record settles it. Cut short by the
+  protected window, or by the request ceiling: it stays in doubt, the input stays blocked, and the reason says which.
+* One request ceiling for the whole warm-up (`MAX_REQUESTS`): every request before the input is first ready counts,
+  whatever asked it (the start-up load, its splits, a read asked again after a failure, a recovery read overlapping
+  the load, a read-back, the instrument list). Spent before the input is ready: blocked until a person restarts it.
+  Request starts are at least 0.25 s apart, so 600 take at least 149.75 s (`MIN_WARMUP_S`); the input is ready when
+  its health is first good, never after an elapsed time. After that, each read is bounded by the same ceiling.
 * Hand-over: `Record.take()` gives each execution at most once, after a clean answer holds it, with the receipt of
   that answer. The rows go to the hub as the ten columns of `e018.options.COLS` (`sources.deribit_trade_row`), the venue's
   own iv and index price unaltered, block trades included (the frozen screen leaves them out). Exchange time (the
@@ -56,6 +77,13 @@ heartbeat and notification used below, the history's count limit, sorting and bo
 method and fields, and whether block_trade_id and block_rfq_id appear on every block trade of the stream. Every one is
 to be read on the documentation, and met in the separate Ohio check (`ohio_verdict`; not run), before anything is
 enabled.
+
+The trade schemas' block fields, as the owner read the venue's documentation (23 December 2026; not read from this
+session): block_rfq_id an optional integer, block_trade_id an optional string, and block_delayed on a late
+publication, which keeps the trade's original timestamp and trade_seq. Their checks are the record's
+(`option_record.invalid`); block_delayed is publication metadata, checked and never compared. The units of iv and
+whether the venue answers from the United States stay UNVERIFIED until observed; an empty page proves neither access
+nor its absence.
 
 PROVISIONAL settings: `HEARTBEAT_S`, `POLL_LEAD_MS`, `SETTLE_MS`, `STREAM_LAG_MS`, `REREAD_AFTER_MS`, `MAX_REQUESTS`,
 `MAX_WINDOW_MS`. The instrument list is read once: an expiry listed later was created after the record began.
@@ -85,12 +113,14 @@ HEARTBEAT_S = 30                      # PROVISIONAL: the venue's JSON-RPC heartb
 POLL_LEAD_MS = 30_000                 # PROVISIONAL: the history to g - 60 s is asked this long before g
 SETTLE_MS = 30_000                    # PROVISIONAL: no window is asked sooner than this after its end (the grid read's own margin:
                                       # g - 60 s asked at g - 30 s), so that the history has had as long to publish as the stream
-STREAM_LAG_MS = 60_000                # PROVISIONAL: an ended stream may have missed trades stamped this long before its end
+STREAM_LAG_MS = 60_000                # PROVISIONAL, this engine's stream-lag check (not the frozen cutoff, MARGIN_MS): an ended
+                                      # stream may have missed trades stamped this long before its end
 REREAD_AFTER_MS = 15_000              # PROVISIONAL: a failed read is asked again no sooner than this, doubling to 5 minutes
 REREAD_CAP_MS = 300_000
-MAX_REQUESTS = 600                    # PROVISIONAL: one read makes at most this many requests (a day of trades is about 60)
+MAX_REQUESTS = 600                    # PROVISIONAL: the whole warm-up, and after it each read, makes at most this many requests
 MAX_WINDOW_MS = 3_600_000             # PROVISIONAL: a read is cut into windows of at most an hour before any split
 MIN_START_GAP_S = 0.25                # research's spacing of request starts
+MIN_WARMUP_S = (MAX_REQUESTS - 1) * MIN_START_GAP_S   # 149.75 s: the least time the ceiling's requests take, first start to last
 
 # Derived from the frozen code (e018/options.py; checked against its text by a private test): GRID_MS, MARGIN_MS,
 # WINDOWS_MIN, AHEAD_MS. A value at grid time g serves the seconds [g, g + 5 min) and reads the usable screen trades
@@ -148,23 +178,71 @@ def first_grid(start_ms: int) -> int:
     return -(-lo // GRID_MS) * GRID_MS
 
 
-def expiry_gap(g_ms: int, listed: dict, held: list, start_ms: int) -> list[int]:
+def usable_screen(t: dict, expiry: int | None = None) -> int | None:
+    """The stamp of `t` if the frozen `usable` screen keeps it (a screen trade with an iv, an index, a strike and a
+    size, stamped before its expiry), of `expiry` where one is given; else None. Pure: the poller's thread calls it."""
+    row = sources.deribit_trade_row(t) if isinstance(t, dict) and isinstance(t.get("timestamp"), int) else None
+    if row is None or row[8] is not None or row[9] is not None:
+        return None
+    ts, iv, index, amount, strike, e = row[0], row[1], row[2], row[3], row[4], int(row[7])
+    try:
+        ok = iv > 0 and index > 0 and strike > 0 and amount > 0 and ts < e
+    except TypeError:
+        return None
+    return ts if ok and (expiry is None or e == int(expiry)) else None
+
+
+def expiry_gap(g_ms: int, listed: dict, held, start_ms: int, before: dict | None = None, *, seen: dict | None = None) -> list[int]:
     """Expiries (ms) the venue lists that could change which two expiries the frozen code picks at g, and that the
     record cannot settle: at least an hour after g, with an instrument created before the record's start (so it may
     have traded before it), no usable screen trade in the record stamped by g - 60 s, and nearer than the second
     expiry the record would pick. `listed` maps expiry -> earliest creation (ms) of its instruments; `held` is the
-    record's trades. Empty when nothing is in doubt."""
-    seen = {}
-    for t in held:
-        row = sources.deribit_trade_row(t)
-        if row is None or row[8] is not None or row[9] is not None:
-            continue
-        ts, iv, index, amount, strike, expiry = row[0], row[1], row[2], row[3], row[4], int(row[7])
-        if iv > 0 and index > 0 and strike > 0 and amount > 0 and ts < expiry and ts <= g_ms - MARGIN_MS:
-            seen[expiry] = min(seen.get(expiry, ts), ts)
+    record's trades; `before` what the read-back settled: expiry -> the stamp of a usable screen trade it found before
+    the record (the frozen code lists the expiry), or None (none back to its creation: the record settles it). Empty
+    when nothing is in doubt. `seen`, where given, stands for `held`: expiry -> its earliest usable screen trade."""
+    before = before or {}
+    if seen is None:
+        seen = {}
+        for t in held:
+            ts = usable_screen(t)
+            if ts is not None:
+                expiry = int(sources.deribit_trade_row(t)[7])
+                seen[expiry] = min(seen.get(expiry, ts), ts)
+    else:
+        seen = dict(seen)
+    for expiry, ts in before.items():
+        if ts is not None:
+            seen[int(expiry)] = min(seen.get(int(expiry), ts), ts)
+    seen = {e: ts for e, ts in seen.items() if ts <= g_ms - MARGIN_MS}
     picked = sorted(e for e in seen if e >= g_ms + AHEAD_MS)[:2]
     bound = picked[1] if len(picked) == 2 else float("inf")
-    return sorted(e for e, made in listed.items() if e >= g_ms + AHEAD_MS and made < start_ms and e not in seen and e < bound)
+    return sorted(e for e, made in listed.items() if e >= g_ms + AHEAD_MS and made < start_ms and e not in seen and e not in before
+                  and e < bound)
+
+
+def read_back_span(made_ms: int, start_ms: int) -> tuple:
+    """((lo, hi), cut) for the read-back of an expiry whose first instrument was created at `made_ms`: the stamps
+    before the record that could hold one of its trades, [made, start - 1], never into or across the protected window.
+    `cut` is True when the protected window cut the span short (what lies before it is never read). ((None, None),
+    True) when nothing before the record can be read at all."""
+    lo, hi = int(made_ms), int(start_ms) - 1
+    cut = False
+    if lo <= hi and lo < guards.PROTECTED_END_MS and hi >= guards.PROTECTED_START_MS:
+        cut = True
+        if hi < guards.PROTECTED_END_MS:
+            return (None, None), True
+        lo = guards.PROTECTED_END_MS
+    return (lo, hi), cut
+
+
+def read_back_windows(lo: int, hi: int) -> list[tuple[int, int]]:
+    """[lo, hi] as windows of at most `MAX_WINDOW_MS`, newest first."""
+    out, b = [], int(hi)
+    while b >= lo:
+        a = max(int(lo), b - MAX_WINDOW_MS + 1)
+        out.append((a, b))
+        b = a - 1
+    return out
 
 
 # ------------------------------------------------------------------------------------------------ the history
@@ -209,6 +287,8 @@ class History:
     def __init__(self, ask, gate, *, sleep=time.sleep, now=time.monotonic, max_requests: int = MAX_REQUESTS):
         self.ask, self.gate, self.sleep, self.now, self.max_requests = ask, gate, sleep, now, max_requests
         self.requests = 0
+        self.splits = 0
+        self.starts: list[float] = []                      # when each request started (the caller's clock)
         self._last = None
 
     def _one(self, params: dict):
@@ -223,6 +303,7 @@ class History:
                 self.sleep(gap)
         self.gate()
         self._last = self.now()
+        self.starts.append(self._last)
         self.requests += 1
         try:
             status, body = self.ask(params)
@@ -256,6 +337,7 @@ class History:
                         return
                     m = (lo + hi) // 2
                     todo = [(lo, m), (m + 1, hi)] + todo
+                    self.splits += 1
                     continue
                 out["answers"].append([lo, hi, trades])
             x = y + 1
@@ -296,7 +378,7 @@ class OptionFeed:
         self.hub, self.start_ms = hub, int(start_ms)
         self.record = option_record.Record(self.start_ms)
         self.clock_ms = clock_ms
-        self.want: tuple | None = None                  # (number, purpose, ((a, b), ...)) for the poller; None when nothing is asked
+        self.want: tuple | None = None                  # (number, purpose, ((a, b), ...), options) for the poller; None when nothing is asked
         self._number = 0
         self.bootstrapped = False
         self.conn: int | None = None                    # the stream's connection, while up
@@ -310,11 +392,24 @@ class OptionFeed:
         self._id = 0
         self._sub_ids: dict[int, int] = {}              # connection -> the id of its subscribe command
         self.lags_ms: deque = deque(maxlen=20_000)      # receipt - stamp of each stream trade (exchange time and receipt kept apart)
+        self.screen_lag_max_ms = 0                      # the longest receipt - stamp of a screen trade on the stream
+        self.before: dict = {}                          # expiry -> a usable screen trade's stamp before the record (listed), or None (none)
+        self.in_doubt: dict = {}                        # expiry -> why its read-back cannot settle it: blocked for good
+        self._seen: dict = {}                           # expiry -> its earliest usable screen trade handed over (what the chain lists from)
+        self.ready_ms: int | None = None                # the first moment the input's health was good: never set by elapsed time
+        self.spent: str | None = None                   # why the warm-up's requests ran out before it was ready
+        self.warmup = {"requests": 0, "by purpose": {}, "splits": 0, "reads asked again after a failure": 0,
+                       "first request answered at": None, "ready at": None, "ceiling": MAX_REQUESTS,
+                       "least time for the ceiling s": MIN_WARMUP_S}
         self.counts = {"stream batches": 0, "stream trades": 0, "heartbeats answered": 0, "unreadable stream messages": 0,
                        "stream batches refused for a protected stamp": 0, "notifications of another channel": 0,
-                       "history reads": 0, "history reads failed": 0, "history requests": 0, "trades handed over": 0,
-                       "stream trades later than 60 s": 0, "subscriptions refused": 0, "reconnections": 0}
+                       "history reads": 0, "history reads failed": 0, "history requests": 0, "history splits": 0,
+                       "trades handed over": 0, "screen trades later than the stream-lag check": 0,
+                       "block trades published late (stream)": 0, "subscriptions refused": 0, "reconnections": 0,
+                       "read-backs": 0, "read-backs failed": 0, "expiries read back: traded before the record": 0,
+                       "expiries read back: none before the record": 0}
         hub.checks.append(self.health)
+        hub.option_checks.append(self.health)
 
     # ------------------------------------------------------------------------------------------ the stream
     def _command(self, conn: int, method: str, params: dict) -> int:
@@ -331,13 +426,18 @@ class OptionFeed:
             self._sub_ids[gen] = self._command(gen, "public/subscribe", {"channels": [CHANNEL]})
         elif kind == "closed":
             if self.subscribed_ms is not None:          # it was delivering: what it may have missed is read again
-                self.gaps.append([max(self.start_ms, now - STREAM_LAG_MS), None, None])
+                self.gaps.append([max(self.start_ms, now - self.recovery_lag_ms()), None, None])
                 self.counts["reconnections"] += 1
             self.conn, self.subscribed_ms = None, None
 
+    def recovery_lag_ms(self) -> int:
+        """How far back before a loss the stream may have lost trades: the stream-lag check, or the longest lag of a
+        screen trade the stream has brought, whichever is longer."""
+        return max(STREAM_LAG_MS, self.screen_lag_max_ms)
+
     def _doubt(self, now: int) -> None:
-        """Trades of the last `STREAM_LAG_MS` may have been lost on the stream: they are read again."""
-        self.gaps.append([max(self.start_ms, now - STREAM_LAG_MS), now, self.record.n])
+        """Trades of the last `recovery_lag_ms()` may have been lost on the stream: they are read again."""
+        self.gaps.append([max(self.start_ms, now - self.recovery_lag_ms()), now, self.record.n])
 
     def on_stream(self, raw: str, stamp_ns: int, conn: int) -> None:
         now = stamp_ns // MS
@@ -372,8 +472,12 @@ class OptionFeed:
                 if isinstance(ts, int) and not isinstance(ts, bool):
                     self.lags_ms.append(now - ts)
                     self.counts["stream trades"] += 1
-                    if now - ts > MARGIN_MS:
-                        self.counts["stream trades later than 60 s"] += 1
+                    if now - ts > STREAM_LAG_MS:            # this engine's stream-lag check, not the frozen cutoff
+                        if option_record.is_block(r):
+                            self.counts["block trades published late (stream)"] += 1
+                        else:                               # a lost connection may lose trades this old: later recoveries reach back as far
+                            self.counts["screen trades later than the stream-lag check"] += 1
+                            self.screen_lag_max_ms = max(self.screen_lag_max_ms, now - ts)
             return
         if method == "heartbeat":
             if params.get("type") == "test_request":
@@ -401,15 +505,41 @@ class OptionFeed:
                 out.append((lo, hi, n))
         return out
 
-    def _ask(self, purpose: str, windows) -> None:
+    def _ask(self, purpose: str, windows, **opts) -> bool:
+        """Plans one read for the poller. During the warm-up its requests are bounded by what remains of the ceiling;
+        nothing is planned once the warm-up's requests have run out."""
+        limit = MAX_REQUESTS if self.ready_ms is not None else MAX_REQUESTS - self.warmup["requests"]
+        if limit <= 0:
+            self.spent = (f"the warm-up made its {MAX_REQUESTS} requests (the ceiling: every split, every read asked again and every "
+                          "recovery or read-back counted) before the input was ready")
+            return False
+        if self.failures and self.ready_ms is None:
+            self.warmup["reads asked again after a failure"] += 1
         self._number += 1
-        self.want = (self._number, purpose, tuple(windows))
+        self.want = (self._number, purpose, tuple(windows), dict(opts, max_requests=limit))
+        return True
+
+    def _read_back_next(self, now: int) -> bool:
+        """Plans the read-back of the first expiry in doubt at this grid time or the next, if one can be read."""
+        g = now // GRID_MS * GRID_MS
+        for gg in (g, g + GRID_MS):
+            for e in expiry_gap(gg, self.listed, (), self.start_ms, self.before, seen=self._seen):
+                if e in self.in_doubt:
+                    continue
+                (lo, hi), cut = read_back_span(self.listed[e], self.start_ms)
+                if lo is None:
+                    self.in_doubt[e] = (f"expiry {e}: the record begins at the end of the protected window, so nothing before it can be read; "
+                                        "whether research's record lists it depends on trades never read")
+                    continue
+                self.counts["read-backs"] += 1
+                return self._ask("read-back", read_back_windows(lo, hi), expiry=e, lo=lo, made=self.listed[e], cut=cut)
+        return False
 
     def plan(self, second: int) -> None:
         """What the history poller asks next (before each second, in the pump's thread). Nothing before the stream is
         subscribed; then the instrument list; then the start-up load; then the stream's gaps, the record's doubts and
         the next grid time, merged."""
-        if self.want is not None:
+        if self.want is not None or self.spent is not None:
             return
         now = int(second) * 1000
         if now < self.retry_ms or self.subscribed_ms is None:
@@ -420,6 +550,8 @@ class OptionFeed:
         edge = self.record.edge()
         if not self.bootstrapped:
             self._ask("start-up", ((self.start_ms if edge is None else edge + 1, now - SETTLE_MS),))
+            return
+        if self._read_back_next(now):
             return
         windows = [(lo, hi) for lo, hi, _ in self._open_gaps() if hi is not None and now >= hi + SETTLE_MS]
         windows += [(lo, hi) for lo, hi in self.record.to_reread() if hi <= now - SETTLE_MS]
@@ -446,9 +578,10 @@ class OptionFeed:
             want = self.want
             if want is None or want[0] == served[0]:
                 return "{}"
-            number, purpose, windows = want
+            number, purpose, windows, opts = want
             served[0] = number
-            out = {"number": number, "purpose": purpose, "asked": [list(w) for w in windows], "answers": [], "failed": [], "requests": 0}
+            out = {"number": number, "purpose": purpose, "asked": [list(w) for w in windows], "answers": [], "failed": [], "requests": 0,
+                   "splits": 0}
             if purpose == "instruments":
                 gate()
                 out["requests"] = 1
@@ -462,14 +595,25 @@ class OptionFeed:
                 except Exception as e:
                     out["failed"].append([None, None, f"the instrument list ({type(e).__name__}: {str(e)[:80]})"])
                 return json.dumps(out)
-            h = History(ask, gate, sleep=sleep, now=now)
+            h = History(ask, gate, sleep=sleep, now=now, max_requests=opts["max_requests"])
             try:
-                for a, b in windows:
-                    h.read(a, b, out)
-                    if out["failed"]:
-                        break
+                if purpose == "read-back":                  # newest window first; the first that holds a usable screen trade settles it
+                    e = opts["expiry"]
+                    out.update(expiry=e, lo=opts["lo"], made=opts["made"], cut=opts["cut"], complete=False)
+                    for a, b in windows:
+                        k = len(out["answers"])
+                        h.read(a, b, out)
+                        if out["failed"] or any(usable_screen(r, e) is not None for _x, _y, rows in out["answers"][k:] for r in rows):
+                            break
+                    else:
+                        out["complete"] = True
+                else:
+                    for a, b in windows:
+                        h.read(a, b, out)
+                        if out["failed"]:
+                            break
             finally:
-                out["requests"] = h.requests
+                out["requests"], out["splits"] = h.requests, h.splits
             return json.dumps(out)
         return fetch
 
@@ -480,7 +624,21 @@ class OptionFeed:
             return
         if self.want is not None and self.want[0] == d.get("number"):
             self.want = None
-        self.counts["history requests"] += int(d.get("requests") or 0)
+        req = int(d.get("requests") or 0)
+        self.counts["history requests"] += req
+        self.counts["history splits"] += int(d.get("splits") or 0)
+        if self.ready_ms is None:                       # the warm-up: every request counts against its one ceiling
+            w = self.warmup
+            w["requests"] += req
+            w["by purpose"][d["purpose"]] = w["by purpose"].get(d["purpose"], 0) + req
+            w["splits"] += int(d.get("splits") or 0)
+            if w["first request answered at"] is None and req:
+                w["first request answered at"] = recv
+        if d["purpose"] == "read-back":
+            self._read_back_answer(d, recv)
+            if self.health(recv).ok:                    # the read-back can be the answer that shows the input ready
+                self.hub.options_polled(recv)
+            return
         if d["purpose"] == "instruments":
             if d["failed"]:
                 self._failed(recv)
@@ -505,6 +663,47 @@ class OptionFeed:
                 self.bootstrapped = True
         self._hand_over(recv)
 
+    def _read_back_answer(self, d: dict, recv: int) -> None:
+        e = int(d["expiry"])
+        bad = d["failed"][0][2] if d["failed"] else None
+        for a, b, rows in d["answers"]:
+            for r in rows:
+                why = option_record.invalid(r)
+                if why is None and not a <= r["timestamp"] <= b:
+                    why = f"a row stamped {r['timestamp']}, outside its window [{a}, {b}]"
+                if why is None and guards.PROTECTED_START_MS <= r["timestamp"] < guards.PROTECTED_END_MS:
+                    why = "a row stamped inside the protected December 2026 window"
+                if why is not None and bad is None:
+                    bad = f"an invalid {why}" if not why.startswith("a row") else why
+        if bad is not None:
+            self.counts["read-backs failed"] += 1
+            if bad.startswith("more than"):             # the ceiling: never read further
+                self.in_doubt[e] = (f"expiry {e}: its read-back reached the request ceiling ({bad}) before it found a usable screen trade "
+                                    "or the expiry's creation")
+                return
+            self._failed(recv)                          # asked again after the growing wait, counted against the warm-up's ceiling
+            return
+        found = [(ts, r) for _a, _b, rows in d["answers"] for r in rows for ts in (usable_screen(r, e),) if ts is not None]
+        self.failures = 0
+        if found:
+            ts, r = max(found, key=lambda x: (x[0], x[1]["trade_seq"]))
+            self.before[e] = ts
+            self._seen[e] = min(self._seen.get(e, ts), ts)
+            self.counts["expiries read back: traded before the record"] += 1
+            self.counts["trades handed over"] += 1
+            self.hub.on_slow("option_trades", recv, rows=[sources.deribit_trade_row(r)])
+            return
+        if not d.get("complete"):
+            self.in_doubt[e] = f"expiry {e}: its read-back ended without settling it"
+            return
+        if d["cut"]:
+            self.in_doubt[e] = (f"expiry {e}: its first instrument was created at {d['made']}, before the end of the protected window; it has "
+                                f"no usable screen trade from {d['lo']} to the record's start, and what it had inside or before the window is "
+                                "never read, so whether research's record lists it cannot be known")
+            return
+        self.before[e] = None                           # none back to its creation: the record settles it
+        self.counts["expiries read back: none before the record"] += 1
+
     def _failed(self, now: int) -> None:
         self.failures += 1
         self.counts["history reads failed"] += 1
@@ -513,6 +712,10 @@ class OptionFeed:
     def _hand_over(self, recv: int) -> None:
         got = self.record.take()
         rows = [sources.deribit_trade_row(r) for r, _ in got]
+        for (r, _), row in zip(got, rows):
+            ts = usable_screen(r)
+            if ts is not None:
+                self._seen[int(row[7])] = min(self._seen.get(int(row[7]), ts), ts)
         if rows:
             self.counts["trades handed over"] += len(rows)
             self.hub.on_slow("option_trades", recv, rows=rows)
@@ -522,6 +725,8 @@ class OptionFeed:
     # ------------------------------------------------------------------------------------------ health
     def health(self, now_ms: int) -> Health:
         tail = "no signal is computed, and the realized-variance value is never used in its place"
+        if self.spent is not None:
+            return Health(False, f"options: {self.spent}; nothing more is asked until a person restarts it: {tail}")
         if self.refused is not None:
             return Health(False, f"options stream: {self.refused}: {tail}")
         if self.subscribed_ms is None:
@@ -543,17 +748,26 @@ class OptionFeed:
         h = self.record.health(now_ms)
         if not h.ok:
             return h
-        missing = expiry_gap(g, self.listed, list(self.record.held.values()), self.start_ms)
+        missing = expiry_gap(g, self.listed, (), self.start_ms, self.before, seen=self._seen)
         if missing:
-            return Health(False, f"options: expiry {missing[0]} was listed before the record began and has no trade in it by {g - MARGIN_MS}; "
-                                 f"whether research's record lists it at {g} depends on older trades (reading back for them is not built): {tail}")
+            e = missing[0]
+            if e in self.in_doubt:
+                return Health(False, f"options: {self.in_doubt[e]}: {tail}")
+            return Health(False, f"options: expiry {e} was listed before the record began and has no trade in it by {g - MARGIN_MS}; "
+                                 f"whether research's record lists it at {g} depends on older trades, which are being read back: {tail}")
+        if self.ready_ms is None:
+            self.ready_ms = int(now_ms)
+            self.warmup["ready at"] = int(now_ms)
         return Health(True, "")
 
     def report(self) -> dict:
         lags = sorted(self.lags_ms)
         pick = (lambda q: lags[min(len(lags) - 1, int(q * len(lags)))]) if lags else (lambda q: None)
         return dict(self.counts, record=dict(self.record.counts), open_faults=[f.why for f in self.record.open_faults()][:5],
-                    edge=self.record.edge(), bootstrapped=self.bootstrapped, receipt_minus_stamp_ms=dict(
+                    edge=self.record.edge(), bootstrapped=self.bootstrapped, ready_ms=self.ready_ms, warm_up=dict(self.warmup, spent=self.spent),
+                    recovery_lag_ms=self.recovery_lag_ms(),
+                    read_back=dict(before_the_record={str(k): v for k, v in self.before.items()}, in_doubt={str(k): v for k, v in self.in_doubt.items()}),
+                    receipt_minus_stamp_ms=dict(
                         n=len(lags), median=pick(0.5), p99=pick(0.99), max=lags[-1] if lags else None))
 
 
@@ -587,10 +801,22 @@ def _error_of(body) -> str | None:
     return json.dumps(e)[:200] if not isinstance(e, str) else e[:200]
 
 
-def ohio_verdict(obs: dict) -> tuple[str, str]:
-    """The verdict of the separate, read-only Ohio check. NOT RUN: nothing in this repository makes its requests, and
-    it needs the release, the owner's written permission and a reviewed enabling change first. `obs` is what such a
-    run observed from the server:
+OHIO_KINDS = ("history", "live")
+
+
+def ohio_verdict(obs: dict, kind: str = "live") -> tuple[str, str]:
+    """The verdict of one of the two separate, read-only Ohio checks. NEITHER IS RUN: nothing in this repository makes
+    their requests, and each needs the owner's written permission and a reviewed enabling change first.
+
+    kind "history", the development-only check: the public history alone, for one past UTC day outside every
+    protected window, read by the day reader's rule. It can show that the host answers the server and that the rows
+    validate; it shows nothing about the stream, the record's completeness against research's, or permission, and
+    nothing it reads is an input of the strategy or of any evaluation. Its `obs` has no stream fields; `covered` is
+    whether every window of the day ended with has_more false (no window overflowed at one millisecond), and `day`
+    the [first, last] millisecond read.
+
+    kind "live", after the release: the stream and the history together. `obs` is what such a run observed from the
+    server:
 
       {"connected": bool,                                   a TLS connection to the host, and an HTTP answer
        "history": [(status, body), ...],                    every answer to one recent window of at least an hour
@@ -609,7 +835,18 @@ def ohio_verdict(obs: dict) -> tuple[str, str]:
       incomplete   trades, but a fault of the record, an interval it did not cover, a stream that did not deliver, or
                    a stream trade later than 60 s;
       usable       none of these. A technical fact about one run, not a permission and not an acceptance (spec,
-                   section 6)."""
+                   section 6). For the history kind: about one past day, for development only.
+
+    The history kind's day must not touch the protected December 2026 window: a verdict is never given on one."""
+    if kind not in OHIO_KINDS:
+        raise ValueError(f"an Ohio check is {' or '.join(OHIO_KINDS)}, not {kind!r}")
+    if kind == "history":
+        day = obs.get("day")
+        if (not isinstance(day, (list, tuple)) or len(day) != 2 or not all(isinstance(x, int) and not isinstance(x, bool) for x in day)
+                or day[0] > day[1]):
+            raise ValueError("the history check names the [first, last] millisecond it read")
+        if day[0] < guards.PROTECTED_END_MS and day[1] >= guards.PROTECTED_START_MS:
+            raise guards.IsolationError("the history check never reads a day of the protected December 2026 window")
     if not obs.get("connected"):
         return "unreachable", "no connection to the host, or no HTTP answer"
     pages = obs.get("history") or []
@@ -617,7 +854,7 @@ def ohio_verdict(obs: dict) -> tuple[str, str]:
         err = _error_of(body)
         if status in (401, 403, 451) or (err and any(w in err.lower() for w in RESTRICTION_WORDS)):
             return "restricted", f"HTTP {status}" + (f": {err}" if err else "")
-    if obs.get("stream_error") or obs.get("subscribed") is False:
+    if kind == "live" and (obs.get("stream_error") or obs.get("subscribed") is False):
         return "restricted", f"the stream's subscription was refused: {obs.get('stream_error')}"
     rows = 0
     for status, body in pages:
@@ -633,6 +870,11 @@ def ohio_verdict(obs: dict) -> tuple[str, str]:
         return "empty", "every answer was a readable HTTP 200 with no trade: that shows the host answered, nothing about coverage or permission"
     if obs.get("record_faults"):
         return "incomplete", f"the record found a fault: {obs['record_faults'][0]}"
+    if kind == "history":
+        if not obs.get("covered"):
+            return "incomplete", "a window of the day did not end with has_more false: the day is not read"
+        return "usable", ("the rows of one past day validated and every window of it ended: for development only; nothing "
+                          "about the stream, completeness against research's record, or permission, and never a strategy input")
     if not obs.get("covered"):
         return "incomplete", "the history did not cover the run"
     lags = obs.get("lags_ms") or []

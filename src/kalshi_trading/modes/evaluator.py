@@ -269,6 +269,11 @@ class Evaluator:
             except Exception as e:  # noqa: BLE001 - whatever the reason, no hand-over
                 why.append(f"the feed owner's authorization does not cover this market ({e})")
         why += lookback.evaluator_blockers(hello["open_ts"] // 1000, hello["close_ts"] // 1000 - 1, self.coverage.since, required=self.required)
+        if getattr(self.hub, "options_required", True):           # the model's options input: shown ready now, never assumed
+            check = getattr(self.hub, "options_health", None)
+            h = check(now_ms) if check is not None else Health(False, "this hub cannot show it")
+            if not h.ok:
+                why.append(f"the options input is not shown ready ({h.reason})")
         return why
 
     def _on_hello(self, msg: dict, now_ms: int) -> None:

@@ -1,5 +1,6 @@
 """The DISABLED Deribit adapter (`strategy_a/deribit.py`), on fake connections and a fake history only. No test here
-opens a connection (conftest forbids every socket) and every trade is made up, stamped in 2027.
+opens a connection (conftest forbids every socket) and every trade is made up, stamped in 2027 (one test's from
+30 December 2026 on, after the protected window, to show a read-back stopping at its end).
 """
 import json
 import math
@@ -338,6 +339,8 @@ def test_an_unreadable_stream_message_puts_the_last_minute_in_doubt_until_it_is_
 def test_the_heartbeat_is_answered_and_a_refused_subscription_blocks():
     r = Rig()
     r.subscribed(1, G)
+    assert [m["method"] for _c, m in r.sent[:2]] == ["public/set_heartbeat", "public/subscribe"]
+    assert r.sent[0][1]["params"] == {"interval": deribit.HEARTBEAT_S} == {"interval": 30}
     r.feed.on_stream(json.dumps({"jsonrpc": "2.0", "method": "heartbeat", "params": {"type": "test_request"}}), (G + 10) * NS, 1)
     assert r.sent[-1] == (1, {"jsonrpc": "2.0", "id": r.sent[-1][1]["id"], "method": "public/test", "params": {}})
     r.feed.on_stream(json.dumps({"jsonrpc": "2.0", "method": "heartbeat", "params": {"type": "heartbeat"}}), (G + 20) * NS, 1)
@@ -472,14 +475,19 @@ def test_an_expiry_older_than_the_record_and_never_seen_in_it_blocks_and_a_new_o
     # a block trade, or a trade stamped after g - 60 s, does not show the frozen code an expiry
     assert deribit.expiry_gap(G, {e["12FEB27"]: START - 1}, [trade(G - 30 * MIN, 1, exp="12FEB27", block_trade_id="B-1")], START) == [e["12FEB27"]]
     assert deribit.expiry_gap(G, {e["12FEB27"]: START - 1}, [trade(G - MIN + 1, 1, exp="12FEB27")], START) == [e["12FEB27"]]
-    # through the adapter: its health names the expiry, and the instrument list is a check, never an input
+    # through the adapter: in doubt until it is read back (the record's start back to its instruments' creation), and
+    # the instrument list is a check, never an input
     v = Venue(steady(START, G - 10 * MIN), listed={f"BTC-{NEAR}-90000-C": START - 5, "BTC-05FEB27-90000-C": START - 5})
     r = Rig(v)
     r.start(G - 8 * MIN)
-    r.cycle(G - 30_000)
-    h = r.feed.health(G)
-    assert not h.ok and f"expiry {e['05FEB27']} was listed before the record began" in h.reason
-    assert all(rows for rows, _ in r.handed())                     # the trades still went over; the list added none
+    h = r.feed.health(G - 8 * MIN + 2_000)
+    assert not h.ok and f"expiry {e['05FEB27']} was listed before the record began" in h.reason and "being read back" in h.reason
+    got = r.cycle(G - 30_000)
+    assert got["purpose"] == "read-back" and got["asked"] == [[START - 5, START - 1]] and got["complete"]
+    assert r.feed.before == {e["05FEB27"]: None}                  # none back to its creation: the record settles it
+    r.cycle(G - 29_000)
+    assert r.feed.health(G).ok
+    assert all(rows for rows, _ in r.handed()) and all(t >= START for rows, _ in r.handed() for t in rows)   # the list added none
 
 
 def test_an_instrument_list_that_cannot_be_read_blocks_and_is_asked_again():
@@ -627,3 +635,171 @@ def test_the_ohio_check_s_verdict_is_exactly_one_state(obs, state):
         assert "nothing about coverage or permission" in why
     if state == "usable":
         assert "not a permission" in why
+
+
+# --------------------------------------------------------------------------------------------- read-back, warm-up, stream lag
+def exp_ms(name):
+    return int(sources.deribit_trade_row({"instrument_name": f"BTC-{name}-90000-C", "timestamp": 0})[7])
+
+
+def test_a_read_back_reads_newest_first_stops_at_the_first_usable_screen_trade_and_hands_that_one_over():
+    e = exp_ms("05FEB27")
+    old = trade(START - 30 * 60 * MIN, 900, exp="05FEB27")                     # 30 hours before the record: the newest usable one
+    older = trade(START - 48 * 60 * MIN, 899, exp="05FEB27")                   # its window is never asked: the read stops first
+    blk = trade(START - 20 * MIN, 901, exp="05FEB27", block_trade_id="B-5")    # a block trade shows the frozen code no expiry
+    dead = trade(START - 90 * MIN, 902, exp="05FEB27", iv=0)                   # nor does one its screen leaves out
+    v = Venue(steady(START, G - 10 * MIN) + [old, older, blk, dead],
+              listed={f"BTC-{NEAR}-90000-C": START + 1, "BTC-05FEB27-90000-C": START - 3 * 24 * 60 * MIN})
+    r = Rig(v)
+    r.start(G - 8 * MIN)
+    r.handed()
+    got = r.cycle(G - 30_000)
+    assert got["purpose"] == "read-back" and not got["complete"] and got["asked"][:2] == [[START - 60 * MIN, START - 1],
+                                                                                          [START - 120 * MIN, START - 60 * MIN - 1]]
+    back = [w for w in v.asked if w[1] < START]
+    assert len(back) == 30 and back[-1][0] <= old["timestamp"] <= back[-1][1]              # stopped at the window that holds it
+    assert not any(a <= older["timestamp"] <= b for a, b in back) and all(a >= guards.PROTECTED_END_MS for a, b in back)
+    assert r.feed.before == {e: old["timestamp"]} and r.feed.warmup["by purpose"]["read-back"] == 30
+    assert r.handed() == [((old["timestamp"],), (G - 29_000) // 1000)]                     # that one trade, with the answer's receipt
+    assert deribit.expiry_gap(G, {e: START - 1}, (), START, r.feed.before, seen=r.feed._seen) == []
+    r.cycle(G - 29_000)
+    assert r.feed.health(G).ok and r.feed.counts["expiries read back: traded before the record"] == 1
+
+
+def test_a_read_back_never_asks_into_the_protected_window_and_an_expiry_it_cannot_settle_stays_blocked():
+    start = guards.PROTECTED_END_MS + 3 * 60 * MIN                             # a record from 03:00 UTC on 30 December 2026
+    g = deribit.first_grid(start) + 10 * MIN
+    made = guards.PROTECTED_END_MS - 5 * 24 * 60 * MIN                          # its instruments were created inside the window
+    v = Venue(steady(start, g - 10 * MIN), listed={f"BTC-{NEAR}-90000-C": start + 1, "BTC-08JAN27-90000-C": made})
+    r = Rig(v, start=start)
+    r.start(g - 8 * MIN)
+    got = r.cycle(g - 30_000)
+    assert got["purpose"] == "read-back" and got["complete"] and got["cut"] and len(got["asked"]) == 3
+    assert all(a >= guards.PROTECTED_END_MS for a, b in v.asked)               # nothing inside or before the window is ever asked
+    r.cycle(g - 29_000)
+    h = r.feed.health(g)
+    assert not h.ok and "before the end of the protected window" in h.reason and "cannot be known" in h.reason
+    assert deribit.read_back_span(guards.PROTECTED_START_MS + 1, guards.PROTECTED_END_MS) == ((None, None), True)
+    assert deribit.read_back_span(made, start) == ((guards.PROTECTED_END_MS, start - 1), True)
+    assert deribit.read_back_span(START - 5, START) == ((START - 5, START - 1), False)
+    assert deribit.read_back_windows(0, 2 * deribit.MAX_WINDOW_MS + 9) == [(deribit.MAX_WINDOW_MS + 10, 2 * deribit.MAX_WINDOW_MS + 9),
+                                                                          (10, deribit.MAX_WINDOW_MS + 9), (0, 9)]
+
+
+def test_one_ceiling_counts_every_warm_up_request_splits_and_retries_included(monkeypatch):
+    monkeypatch.setattr(deribit, "PAGE", 2)                                     # three trades an hour: every hour is split once
+    v = Venue(steady(START, G - 10 * MIN), script=[None] * 9 + [ConnectionError("reset")])
+    r = Rig(v)
+    r.subscribed(1, G - 10 * MIN)
+    assert r.cycle(G - 10 * MIN + 1_000)["purpose"] == "instruments"
+    got = r.cycle(G - 10 * MIN + 3_000)
+    assert got["purpose"] == "start-up" and got["failed"] and not r.feed.bootstrapped        # the tenth request failed
+    r.feed.on_connection("closed", 1, None, (G - 10 * MIN + 5_000) * NS)                    # and the stream reconnects meanwhile
+    r.subscribed(2, G - 10 * MIN + 6_000)
+    at_ready = None
+    for at in range(G - 10 * MIN + 20_000, G, 5_000):                         # the load again from its edge, then the recovery read
+        r.cycle(at)
+        if r.feed.ready_ms is not None and at_ready is None:
+            at_ready = (len(v.asked) + v.listed_asked, r.feed.counts["history splits"])
+    assert r.feed.health(G).ok and at_ready is not None
+    w = r.feed.warmup
+    assert w["requests"] == at_ready[0] and w["splits"] == at_ready[1] and w["ready at"] == r.feed.ready_ms
+    assert sum(w["by purpose"].values()) == w["requests"] <= deribit.MAX_REQUESTS
+    assert set(w["by purpose"]) == {"instruments", "start-up", "read"} and w["reads asked again after a failure"] == 1
+    assert w["by purpose"]["start-up"] == len([a for a in v.asked if a[1] < G - 10 * MIN - 9_000])   # the failed load's ten count too
+    assert w["splits"] >= 24                                                   # every hour of the record was split once
+
+
+def test_when_the_warm_up_s_ceiling_is_spent_nothing_more_is_asked_and_the_input_stays_blocked(monkeypatch):
+    monkeypatch.setattr(deribit, "PAGE", 2)
+    monkeypatch.setattr(deribit, "MAX_REQUESTS", 40)
+    v = Venue(steady(START, G - 10 * MIN))
+    r = Rig(v)
+    r.subscribed(1, G - 10 * MIN)
+    r.cycle(G - 10 * MIN + 1_000)                                              # the instrument list: one request
+    got = r.cycle(G - 10 * MIN + 3_000)
+    assert got["failed"] and "more than 39 requests" in got["failed"][0][2] and len(v.asked) == 39
+    for at in range(G - 10 * MIN + 30_000, G, 10_000):
+        assert r.cycle(at) is None                                             # nothing more is ever planned
+    h = r.feed.health(G)
+    assert not h.ok and "made its 40 requests" in h.reason and "a person restarts it" in h.reason
+    assert r.feed.warmup["requests"] == 40 == len(v.asked) + v.listed_asked and r.feed.ready_ms is None
+
+
+def test_600_requests_take_at_least_149_75_s_and_the_input_is_ready_only_when_its_health_is_first_good():
+    clock = [1_000.0]
+    h = deribit.History(lambda p: (200, json.dumps({"result": {"trades": [], "has_more": False}})), lambda: None,
+                        sleep=lambda dt: clock.__setitem__(0, clock[0] + dt), now=lambda: clock[0])
+    out = {"answers": [], "failed": []}
+    h.read(G, G + 600 * deribit.MAX_WINDOW_MS - 1, out)
+    assert h.requests == 600 and not out["failed"] and h.starts[-1] - h.starts[0] >= deribit.MIN_WARMUP_S == 149.75
+    more = {"answers": [], "failed": []}
+    h.read(G, G + deribit.MAX_WINDOW_MS - 1, more)
+    assert more["failed"] and "more than 600 requests" in more["failed"][0][2] and h.requests == 600
+    # readiness is shown by the input's health, never by time: subscribed, then minutes pass with nothing answered
+    r = Rig(Venue(steady(START, G - 10 * MIN)))
+    r.subscribed(1, G - 20 * MIN)
+    for dt in (30_000, 150_000, 600_000):
+        assert not r.feed.health(G - 20 * MIN + dt).ok and r.feed.ready_ms is None
+    got = r.start(G - 8 * MIN, conn=2)
+    assert r.feed.ready_ms == (G - 8 * MIN + 3_000) == r.feed.warmup["ready at"]   # the start-up load's answer: health first good
+    assert r.feed.warmup["requests"] == 1 + got["requests"]
+    r.cycle(G - 30_000)
+    assert r.feed.health(G).ok and r.feed.ready_ms == G - 8 * MIN + 3_000      # set once, never moved
+
+
+def test_the_stream_lag_check_is_this_engine_s_and_the_60_s_cutoff_the_frozen_code_s(monkeypatch):
+    assert deribit.MARGIN_MS == 60_000 == deribit.STREAM_LAG_MS                # equal values, read for different things
+    trades = steady(G - 3 * 60 * MIN, G)
+    want = (deribit.available(trades, G), deribit.lookback(G // 1000), deribit.first_grid(START))
+    monkeypatch.setattr(deribit, "STREAM_LAG_MS", 120_000)
+    assert (deribit.available(trades, G), deribit.lookback(G // 1000), deribit.first_grid(START)) == want   # moves no input of the rule
+    monkeypatch.setattr(deribit, "STREAM_LAG_MS", 60_000)
+    r = Rig(Venue(steady(START, G - 10 * MIN)))
+    r.start(G - 8 * MIN)
+    r.cycle(G - 30_000)
+    assert r.feed.health(G).ok and r.feed.recovery_lag_ms() == 60_000
+    r.stream(1, [trade(G - 50_000, 800)], G + 40_000)                          # a screen trade 90 s after its stamp
+    r.stream(1, [trade(G - 3 * 60 * MIN, 801, exp=FAR, block_trade_id="B-8", block_delayed=True)], G + 45_000)   # a late block publication
+    c = r.feed.counts
+    assert c["screen trades later than the stream-lag check"] == 1 and c["block trades published late (stream)"] == 1
+    assert r.feed.recovery_lag_ms() == 90_000 and r.feed.health(G + 45_000).ok            # the block trade widened nothing
+    r.feed.on_connection("closed", 1, None, (G + 50_000) * NS)
+    assert r.feed.gaps[-1][:2] == [G + 50_000 - 90_000, None]                  # the next recovery reaches back as far as the lag seen
+
+
+@pytest.mark.parametrize("obs,state", [
+    ({"connected": False}, "unreachable"),
+    ({"connected": True, "history": [(403, "{}")]}, "restricted"),
+    ({"connected": True, "history": [(200, json.dumps({"result": {"trades": [], "has_more": False}}))]}, "empty"),
+    ({"connected": True, "history": [(200, json.dumps({"result": {"trades": [], "has_more": False}}))], "subscribed": False}, "empty"),
+    ({"connected": True, "history": [(503, "{}")]}, "reachable"),
+    ({"connected": True, "history": [(200, json.dumps({"result": {"trades": [trade(G, 1)], "has_more": False}}))], "covered": False}, "incomplete"),
+    ({"connected": True, "history": [(200, json.dumps({"result": {"trades": [trade(G, 1)], "has_more": False}}))], "covered": True,
+      "record_faults": ["two different copies"]}, "incomplete"),
+    ({"connected": True, "history": [(200, json.dumps({"result": {"trades": [trade(G, 1)], "has_more": False}}))], "covered": True}, "usable"),
+])
+def test_the_development_only_history_check_has_no_stream_part_and_its_usable_is_for_development_only(obs, state):
+    day = int(datetime(2027, 2, 1, tzinfo=timezone.utc).timestamp()) * 1000
+    got, why = deribit.ohio_verdict(dict(obs, day=[day, day + 86_399_999]), kind="history")
+    assert got == state and got in deribit.OHIO_STATES and why
+    if state == "usable":
+        assert "for development only" in why and "never a strategy input" in why
+    if state == "empty":
+        assert "nothing about coverage or permission" in why
+
+
+def test_the_history_check_never_gives_a_verdict_on_a_protected_day_and_names_its_kind():
+    ok = {"connected": True, "history": [(200, json.dumps({"result": {"trades": [], "has_more": False}}))]}
+    dec1 = int(datetime(2026, 12, 1, tzinfo=timezone.utc).timestamp()) * 1000          # the owner's earlier sample day
+    assert deribit.ohio_verdict(dict(ok, day=[dec1, dec1 + 86_399_999]), kind="history")[0] == "empty"
+    for first in (guards.PROTECTED_START_MS - 86_400_000 + 1, guards.PROTECTED_START_MS, guards.PROTECTED_END_MS - 1):
+        with pytest.raises(guards.IsolationError):
+            deribit.ohio_verdict(dict(ok, day=[first, first + 86_399_999]), kind="history")
+    assert deribit.ohio_verdict(dict(ok, day=[guards.PROTECTED_END_MS, guards.PROTECTED_END_MS + 86_399_999]), kind="history")[0] == "empty"
+    for bad in (None, [1], [5, 4], [1.0, 2], [True, 5]):
+        with pytest.raises(ValueError):
+            deribit.ohio_verdict(dict(ok, day=bad), kind="history")
+    with pytest.raises(ValueError):
+        deribit.ohio_verdict(ok, kind="stream")
+    assert deribit.ohio_verdict(dict(ok, subscribed=False))[0] == "restricted"                # the live kind keeps its stream part

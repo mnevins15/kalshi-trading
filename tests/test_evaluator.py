@@ -219,6 +219,38 @@ def test_the_5_pm_policy_and_a_btc_market_without_the_feed_owners_authorization_
     assert "the 5 pm policy excludes this market" in why and any("authorization does not cover this market" in w for w in why)
 
 
+def test_a_hand_over_needs_the_options_input_shown_ready_now_and_refuses_it_stale_or_failing(tmp_path):
+    from datetime import datetime, timezone
+
+    class Listed:
+        markets = {}
+    close = int(datetime(2027, 3, 12, 0, 30, tzinfo=timezone.utc).timestamp())   # after the 5 pm block
+    t = "KXBTC15M-27MAR111930-30"
+    Listed.markets[t] = {"open_s": close - 900, "close_s": close}
+    hub = live.RawHub()                                                          # the paper phase's hub: it asks the options input
+    now = (close - 1200) * 1000
+    e = ev.Evaluator(core=standin.ScriptedCore(), view=None, hub=hub, clock=lambda: now, series=Listed, permit=None,
+                     control_ledger=None, parity_verified=False, state_dir=str(tmp_path / "e"), fees=None, ticks_of=None,
+                     socket_path=str(tmp_path / "s"), required={})
+    hello = dict(v=1, type="hello", run_id="p", ticker=t, open_ts=(close - 900) * 1000, close_ts=close * 1000, session="x", armed_ms=0,
+                 ceiling_ms=300, env="prod", account="acct-1")
+
+    def options(why):
+        return [w for w in why if w.startswith("the options input")]
+    assert options(e.handover_blockers(hello, now)) == ["the options input is not shown ready (options input: never shown ready)"]
+    hub.options_polled(now - hub.options_max_age_ms - 1)                       # shown once, too long ago
+    assert options(e.handover_blockers(hello, now)) == [f"the options input is not shown ready (options input: last shown ready "
+                                                        f"{hub.options_max_age_ms + 1} ms ago)"]
+    hub.options_polled(now - 1_000)
+    assert options(e.handover_blockers(hello, now)) == []
+    now_health = [Health(False, "options: expiry 1801814400000: its read-back reached the request ceiling")]
+    hub.option_checks.append(lambda at: now_health[0])                         # the adapter's own health, read at the hand-over
+    assert options(e.handover_blockers(hello, now)) == ["the options input is not shown ready (options: expiry 1801814400000: its "
+                                                        "read-back reached the request ceiling)"]
+    now_health[0] = Health(True, "")
+    assert options(e.handover_blockers(hello, now)) == []
+
+
 # ------------------------------------------------------------------------------------------ faults in the market
 def _handed(tmp_path, also, **kw):
     r, core, ecore, e = world(tmp_path, **kw)
