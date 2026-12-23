@@ -92,7 +92,7 @@ except OSError:
     ok(True, "cannot list the feed owner's folder")
 ok(handoff.stop_set("/var/lib/kt/state/STOP") is False, "can see that the feed owner's STOP switch is not set")
 ok(open("/var/lib/kt/state/published/evidence.json").read() == "stand-in evidence\n", "reads the feed owner's published evidence")
-lst = link.Listener("/run/kt-pilot/pilot.sock", pwd.getpwnam("kt").pw_uid, unit="kt-shadow.service")
+lst = link.Listener("/run/kt-pilot/pilot.sock", allowed_uid=pwd.getpwnam("kt").pw_uid, unit="kt-shadow.service")
 st = os.stat("/run/kt-pilot/pilot.sock")
 print(f"  its socket: mode {oct(st.st_mode & 0o777)}, group gid {st.st_gid}", flush=True)
 ns = os.environ.get("NOTIFY_SOCKET", "")
@@ -103,9 +103,9 @@ ok(got is not None, "the shadow run's unit connected and was accepted")
 ok(lst.refused == ["a peer outside kt-shadow.service"], f"the kt.service peer was refused first ({lst.refused})")
 if got is not None:
     ep, peer = got
-    ep.send({"v": 1, "type": "ci", "from": "sender"})
+    ep.send({"v": 1, "type": "stopped", "why": "ci: from the sender"})
     answer = ep.wait(10)
-    ok(answer == [{"v": 1, "type": "ci", "from": "evaluator"}], f"one message each way ({answer})")
+    ok(answer == [{"v": 1, "type": "refuse", "why": "ci: from the evaluator"}], f"one message each way ({answer})")
     ep.close("done")
 end = time.monotonic() + 120
 while not os.path.exists("/run/kt-ci/done") and time.monotonic() < end:
@@ -127,7 +127,7 @@ if role == "evaluator":
 ep = link.connect("/run/kt-pilot/pilot.sock", timeout_s=2.0)
 got = ep.wait(10)
 if role == "evaluator":
-    good = got == [{"v": 1, "type": "ci", "from": "sender"}] and ep.send({"v": 1, "type": "ci", "from": "evaluator"})
+    good = got == [{"v": 1, "type": "stopped", "why": "ci: from the sender"}] and ep.send({"v": 1, "type": "refuse", "why": "ci: from the evaluator"})
     time.sleep(1)
 else:
     good = got == [] and ep.closed is not None            # closed by the sender, nothing said
@@ -165,11 +165,11 @@ else
 fi
 : > /run/kt-ci/done
 for _ in $(seq 1 60); do systemctl is-active --quiet "$UNIT" || break; sleep 1; done
-journalctl --no-pager -o cat -u "$UNIT" | grep -E '^(sender probe|  )' || true
+journalctl --no-pager -o cat -u "$UNIT" | grep -E '^(sender probe|  |Traceback|[A-Za-z]+(Error|Exception|Blocked): )' || true
 result=$(systemctl show -p Result --value "$UNIT")
 echo "  $UNIT: $result"
 [ "$result" = success ] || fail=1
-journalctl --no-pager -o cat -u kt-shadow.service -u kt.service | grep -E '^peer probe' || true
+journalctl --no-pager -o cat -u kt-shadow.service -u kt.service | grep -E '^(peer probe|  |Traceback|[A-Za-z]+(Error|Exception): )' || true
 [ "$(systemctl show -p Result --value kt-shadow.service)" = success ] || { echo "  FAIL the evaluator probe"; fail=1; }
 [ ! -e "$cred" ] && echo "  the credential folder is gone once the sender ended" || { echo "  FAIL $cred is still there"; fail=1; }
 
