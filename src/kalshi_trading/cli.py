@@ -871,8 +871,14 @@ def cmd_prodcheck(a, cfg):
         r = prodcheck.execute(api, led, fees, run_id=a.run_id, approval=a.approve, account=api.account,
                               stop_file=_stop_file(cfg), stop_files=_stop_files(cfg))
         _p(r)
-        print("\nRECEIPT: keep this order id. If this machine is lost, settlement can still be read with\n"
-              f"  kt --config <cfg> prodcheck status --order-id {r.get('order_id')}")
+        if r.get("order_id"):
+            print("\nRECEIPT: keep this order id. If this machine is lost, settlement can still be read with\n"
+                  f"  kt --config <cfg> prodcheck status --order-id {r['order_id']}")
+        elif r.get("client_order_id"):
+            print(f"\nRECEIPT: no order id came back. The attempt's client order id is {r['client_order_id']}: settle it from the\n"
+                  "exchange's records, read-only: kt --config <cfg> prodcheck recover. It is never sent again.")
+        else:
+            print(f"\nNo order was sent ({r.get('reason')}): there is nothing to keep, and this approval is used up.")
     else:
         led = _db(cfg, "prodcheck.db")
         try:

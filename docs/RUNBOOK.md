@@ -437,8 +437,13 @@ kt --config $CFG prodcheck execute --run-id <RUN_ID> --approve "APPROVE <RUN_ID>
 
 Sends at most one immediate-or-cancel order with exactly the previewed terms, then disarms.
 It re-checks the market first and refuses if anything changed, the approval expired, the
-account differs, or the phrase was already used. No repricing, no retry, no second order;
-the check ledger accepts one order ever (archive `state/prodcheck.db` to run another check).
+account differs, or the phrase was already used. No repricing, no retry, no second order:
+Stage B's record accepts one attempt ever, and no second attempt is authorized. Do not move,
+archive or replace `prodcheck.db`: the witness beside it (`stage-b.witness`) names every order
+sent, and a ledger missing one is refused; after the migration the record pointer refuses any
+other ledger too. What no local file can catch (both files removed, an earlier copy of the whole
+folder or machine restored) is never a second allowance: docs/EXECUTION_KEY.md section 10. A
+STOP seen before the reservation spends no attempt, but the approval is used up: preview again.
 
 The result separates three things: `submitted`, `fill_confirmed`, `settlement_reconciled`.
 A zero fill tested only submission and cancellation. If the status is `UNKNOWN`, do not

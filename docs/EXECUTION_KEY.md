@@ -526,7 +526,9 @@ Afterwards both keys' Stage A are run again as kt-exec (`sudo kt-exec-run prod r
 --ticker ...`), and Stage B's preview and execute also run through `sudo kt-exec-run`, unchanged otherwise. Rollback:
 `sudo bash /opt/kalshi-trading/deploy/admin/kt-exec-migrate rollback` puts every owner and mode back as the bootstrap
 and `kt-exec-key` left them and removes the unit and the two scripts; the user kt-exec and its folder stay (its
-ledgers are records). `kt-emergency-stop` sets both STOP switches and stops a running sender.
+ledgers are records). `kt-emergency-stop` sets both STOP switches first, then stops the sender's units (the pilot's
+`kt-exec-sender@`, and any command started with `sudo kt-exec-run`, whose units are named `kt-exec-run-<time>-<pid>`),
+with or without `--keep-service`, before it disarms as kt and as kt-exec.
 
 **Where each check runs.**
 
@@ -643,6 +645,27 @@ checks its own market only).
 Not verified on real records (each fails closed): that an order's `taker_fees_dollars` always equals the sum of its
 fills' `fee_cost` (a difference halts for your review); the unit of `/historical/cutoff`'s two fields (reported, never
 used: both tiers are always read); whether the single-order read serves archived orders.
+
+**The operator path under a real systemd** (CI job `stage-b-operator`, `tests/systemd/stage_b_operator.sh`, two
+runs: `complete` and `crash`). On a disposable GitHub ubuntu-24.04 machine, after `key_isolation.sh` has made the users
+kt and kt-strategy and installed the unit files: the migration (`plan`, `apply`, `check`) makes kt-exec; both keys'
+Stage A, the preview, the order and recovery go through the commands you type (`kt`, `sudo kt-exec-run`,
+`sudo kt-emergency-stop`); each runs the engine's own command line, credential loading (systemd's `LoadCredential=`),
+Ed25519 signing and HTTPS, against a local fake exchange on 127.0.0.1 that verifies every signature. The account has no
+order before Stage B: who it is comes from the data key's key list and the execution key's own balance read, and no
+trade is made to learn it. Before the one order it refuses an execute with each STOP switch set alone, with both, and
+after the emergency stop, each without a reservation (no attempt spent; the used approval is refused again). `complete`:
+the one order, FILLED, proven and passed. `crash`: the exchange holds the order's answer back; meanwhile the script
+checks who can read the command's credential copy and who can start another kt-exec process, then runs
+`sudo kt-emergency-stop`, which stops the command before the answer arrives. The intent stays SENT, the money reserved;
+`sudo kt-exec-run prodcheck recover` (Stage B switched off, STOP set, data key only, reads only) settles it as FILLED with
+its proof and halts the record for your review; only after `kt clear-halt` does Stage B count. Both runs end with a
+second preview refused ("no second attempt is authorized") and one order in all at the exchange. Stand-ins (labelled in
+the script): the exchange, the two keys, the server's virtual environment (this checkout under the CI's Python and the
+locked cryptography), `/etc/kt/local.toml` (Stage A and Stage B switched on, one made-up verified fee row) and the
+offline test-venue settings in `/etc/kt/env`, which the engine honours only offline (`KT_OFFLINE=1`) and refuses
+otherwise, writing nothing. Not there: the real exchange, a settlement (the in-process tests settle), the pilot's sender
+(`sender_isolation.sh` runs it, with the refusal of a wrong service under the same user), a whole-machine restore.
 
 **What no local record can do** (do not rely on it):
 

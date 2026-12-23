@@ -58,7 +58,9 @@ class StrictKalshi:
              "/portfolio/orders": {"ticker", "status", "cursor", "limit", "subaccount"},
              "/portfolio/fills": {"ticker", "order_id", "cursor", "limit", "subaccount"},
              "/portfolio/positions": {"ticker", "subaccount", "cursor", "limit"},
-             "/portfolio/settlements": {"ticker", "subaccount", "cursor", "limit"}}
+             "/portfolio/settlements": {"ticker", "subaccount", "cursor", "limit"},
+             "/historical/cutoff": set(), "/historical/orders": {"ticker", "cursor", "limit", "subaccount"},
+             "/historical/fills": {"ticker", "cursor", "limit", "subaccount"}}
 
     def __init__(self, clock, *, ticker="KXHIGHNY-27JAN01-T50", user="user-A"):
         self.clock = clock                       # milliseconds, the tests' Clock
@@ -78,6 +80,7 @@ class StrictKalshi:
         self.event = {"event_ticker": "KXHIGHNY-27JAN01", "series_ticker": "KXHIGHNY", "title": "NYC high temperature"}
         self.series = {"ticker": "KXHIGHNY", "category": "Climate and Weather", "fee_type": "quadratic", "fee_multiplier": 1}
         self.more: dict[str, dict] = {}          # route -> payload: other markets, their events and series (`add_market`)
+        self.cutoff = "2026-01-01T00:00:00Z"     # GET /historical/cutoff, both fields: nothing here is older (an empty archive)
         self._n = 0
 
     # ---- the account -------------------------------------------------------------------------------------------
@@ -179,6 +182,12 @@ class StrictKalshi:
             return 200, {"series": self.series}
         if r in self.more:
             return 200, self.more[r]
+        if r == "/historical/cutoff":
+            return 200, {"orders_updated_ts": self.cutoff, "trades_created_ts": self.cutoff}
+        if r in ("/historical/orders", "/historical/fills"):
+            if self._subaccount(k, query, default_all=True) == "bad":
+                return 400, {"error": {"code": "invalid_subaccount"}}
+            return 200, {r.rsplit("/", 1)[1]: [], "cursor": ""}           # nothing is old enough to be archived here
         if r.startswith("/portfolio/"):
             sub = self._subaccount(k, query, default_all=r in ("/portfolio/orders", "/portfolio/fills", "/portfolio/settlements"))
             if sub == "bad":
@@ -230,14 +239,22 @@ class StrictKalshi:
 
     @staticmethod
     def _public(o):
-        return {x: o[x] for x in ("order_id", "client_order_id", "ticker", "status", "user_id", "side", "action",
-                                  "initial_count_fp", "fill_count_fp", "remaining_count_fp")}
+        """The Order object as documented (docs/KALSHI_API_NOTES.md): `subaccount_number` only for an order made with an
+        explicit subaccount (nullable, may be omitted); the deprecated `side`/`action` kept beside `outcome_side`."""
+        out = {x: o[x] for x in ("order_id", "client_order_id", "ticker", "status", "user_id", "side", "action", "outcome_side",
+                                 "book_side", "type", "yes_price_dollars", "initial_count_fp", "fill_count_fp", "remaining_count_fp",
+                                 "taker_fees_dollars", "taker_fill_cost_dollars", "created_time", "last_update_time")}
+        if o["sub"] is not None:
+            out["subaccount_number"] = o["sub"]
+        return out
 
-    def _order(self, user, sub, ticker, client_id, status, count, filled):
+    def _order(self, user, sub, ticker, client_id, status, count, filled, price=Decimal("0.50")):
         self._n += 1
         o = dict(order_id=f"ord-{self._n}", client_order_id=client_id, ticker=ticker, status=status, user=user, user_id=user,
-                 sub=sub, side="yes", action="buy", initial_count_fp=f"{count:.2f}", fill_count_fp=f"{filled:.2f}",
-                 remaining_count_fp=f"{(count - filled) if status == 'resting' else 0:.2f}")
+                 sub=sub, side="yes", action="buy", outcome_side="yes", book_side="bid", type="limit",
+                 yes_price_dollars=f"{price:.4f}", initial_count_fp=f"{count:.2f}", fill_count_fp=f"{filled:.2f}",
+                 remaining_count_fp=f"{(count - filled) if status == 'resting' else 0:.2f}", taker_fees_dollars="0.0000",
+                 taker_fill_cost_dollars="0.0000", created_time="2030-01-01T00:00:00Z", last_update_time="2030-01-01T00:00:00Z")
         self.orders.append(o)
         return o
 
@@ -262,7 +279,9 @@ class StrictKalshi:
                 filled += take
                 fee = Decimal(math.ceil(Decimal("0.07") * take * price * (1 - price) * 100)) / 100
                 fills.append((take, price, fee))
-        o = self._order(k.user, sub, doc["ticker"], doc["client_order_id"], "executed" if filled else "canceled", count, filled)
+        o = self._order(k.user, sub, doc["ticker"], doc["client_order_id"], "executed" if filled else "canceled", count, filled, limit)
+        o["taker_fees_dollars"] = f"{sum((fee for _, _, fee in fills), Decimal(0)):.4f}"
+        o["taker_fill_cost_dollars"] = f"{sum((take * price for take, price, _ in fills), Decimal(0)):.4f}"
         for take, price, fee in fills:
             self.fills.append({"fill_id": f"fill-{len(self.fills) + 1}", "order_id": o["order_id"], "ticker": o["ticker"],
                                "outcome_side": "yes", "action": "buy", "count_fp": f"{take:.2f}",

@@ -47,7 +47,7 @@ user_exists() { [ -z "$ROOT" ] && id -u "$1" >/dev/null 2>&1; }
 user_exists_real() { id -u "$1" >/dev/null 2>&1; }
 running() {
     [ -z "$ROOT" ] || return 1
-    systemctl list-units --no-legend --state=active,activating,deactivating 'kt-exec-sender@*' 2>/dev/null | grep -q .
+    systemctl list-units --no-legend --state=active,activating,deactivating 'kt-exec-sender@*' 'kt-exec-run-*' 2>/dev/null | grep -q .
 }
 
 KT_BIN=/opt/kalshi-trading/.venv/bin/kt
@@ -171,7 +171,7 @@ preflight() {
     fi
     [ -f "$ROOT$STATE/.kt-state" ] || die "$STATE is not the engine's folder: run deploy/bootstrap.sh first"
     [ -e "$ROOT$STATE/STOP" ] || die "the STOP switch is not set: set it first (sudo kt-emergency-stop), then run this again"
-    ! running || die "a sender is running (systemctl status 'kt-exec-sender@*'): stop it first"
+    ! running || die "a sender or a kt-exec-run command is running (systemctl status 'kt-exec-sender@*' 'kt-exec-run-*'): stop it first"
     [ ! -e "$ROOT$EXEC/pending.key" ] || die "an execution key is half made ($EXEC/pending.key): finish it or remove it with sudo kt-exec-key, first"
     [ -f "$SRC/deploy/systemd/kt-exec-sender@.service" ] || die "this checkout has no sender unit"
 }

@@ -358,6 +358,26 @@ def test_missing_fields_change_nothing(tmp_path):
     assert "no fee_cost" in out["intents"][0]["note"] and led.halted() == halt and only(led)["status"] == L.UNKNOWN
 
 
+def test_against_the_strict_stand_in_the_data_key_alone_reads_the_documented_records(tmp_path):
+    from test_execution_binding import WHO, World
+    w = World(tmp_path)
+    assert w.stage_a()["passed"]
+    w.k.lose_ack_after_create = True                                 # made at the exchange; its answer lost
+    assert w.execute(w.preview(count="2"))["status"] == L.UNKNOWN
+    w.k.lose_ack_after_create = False
+    n = len(w.k.log)
+    out = rec.recover(w.api.data, w.led)
+    assert out["intents"][0]["now"] == L.FILLED and out["proof"]["proven"] and out["account"]["how"].startswith("the data key")
+    row = only(w.led)
+    assert D(row["filled_count"]) == 2 and D(row["actual_cost"]) == D("0.20") and D(row["actual_fee"]) == D("0.02")
+    read = [(WHO.get(k, k), m, p, q) for k, m, p, q, _b, _s in w.k.log[n:]]
+    assert {(who, m) for who, m, _p, _q in read} == {("data", "GET")}             # the data key, reads only
+    assert [p for _w, _m, p, _q in read] == ["/historical/cutoff", "/portfolio/orders", "/historical/orders", "/portfolio/fills",
+                                             "/historical/fills", "/portfolio/settlements", "/portfolio/positions"]
+    assert all(q.get("subaccount") == "0" for _w, _m, p, q in read if p != "/historical/cutoff")
+    assert [m for _k, m, *_ in w.k.log].count("POST") == 1
+
+
 # ------------------------------------------------------------------------------------------- which key, which account
 def test_another_data_key_must_show_the_attempts_execution_key_or_nothing_is_read(tmp_path):
     ex, led, _, _, _ = attempt(tmp_path, fault="lost_ack")

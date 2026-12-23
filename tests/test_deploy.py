@@ -310,6 +310,21 @@ def test_the_emergency_stop_sets_the_switch_before_anything_else_and_sells_nothi
         assert forbidden not in code.replace("sells nothing", "").replace("Nothing was sold or cancelled", "").replace("kt resume --confirm REMOVE-STOP", ""), forbidden
 
 
+def test_the_emergency_stop_sets_the_senders_switch_too_and_stops_its_units_before_their_disarm():
+    """After the migration the isolated sender obeys two switches and runs in its own units (kt-exec-sender@ for the
+    pilot, kt-exec-run-* for a Stage B command): both switches are set first, those units are stopped with or without
+    --keep-service, and only then does the disarm run as kt-exec (no execution credential copy is left by then)."""
+    text = open(os.path.join(DEPLOY, "bin", "kt-emergency-stop")).read()
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    units = "systemctl stop 'kt-exec-sender@*.service' 'kt-exec-run-*.service'"
+    order = [code.index("$STATE/STOP'"), code.index("$SENDER_STATE/STOP'"), code.index(units), code.index("systemctl stop kt-shadow.service"),
+             code.index("sudo -u kt-exec")]
+    assert order == sorted(order)
+    keep_block = code[code.index('if [ "$keep" = no ]'):code.index("fi", code.index('if [ "$keep" = no ]'))]
+    assert units not in keep_block                                          # --keep-service keeps the engine, never the sender
+    assert "chown kt-exec:kt-exec '$SENDER_STATE/STOP'" in code
+
+
 def _status_programs(script: str) -> list[str]:
     """The Python a server script feeds `kt status` into: the single-quoted argument of its `python -I -c`."""
     text = open(os.path.join(DEPLOY, "bin", script)).read()

@@ -27,9 +27,18 @@ step() {            # step "what it is" command...
 }
 
 say "EMERGENCY STOP $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-# 1. The independent stop switch: a file every engine checks before every order. One system call.
+# 1. The independent stop switch: a file every engine checks before every order. One system call. After the migration
+#    the isolated sender's own switch too (it obeys both).
 step "STOP switch set ($STATE/STOP)" sh -c ": >> '$STATE/STOP' && chown kt:kt '$STATE/STOP'"
+if [ -d "$SENDER_STATE" ] && id -u kt-exec >/dev/null 2>&1; then
+    step "sender's STOP switch set ($SENDER_STATE/STOP)" sh -c ": >> '$SENDER_STATE/STOP' && chown kt-exec:kt-exec '$SENDER_STATE/STOP'"
+fi
 # 2. Stop the processes. systemd ends everything in the units, by force if they do not stop within their limits.
+#    The isolated sender's units first, with or without --keep-service: the BTC pilot's sender, and any command started
+#    with sudo kt-exec-run (a Stage B order stopped while it waits for its answer stays SENT or UNKNOWN in its ledger,
+#    its money reserved: reconcile it read-only, sudo kt-exec-run prodcheck recover; it is never sent again). Their
+#    credential copies go with them, before the disarm below runs as kt-exec.
+step "isolated sender's units stopped (the pilot's sender, any kt-exec-run command)" systemctl stop 'kt-exec-sender@*.service' 'kt-exec-run-*.service'
 step "shadow run stopped (read-only; it also ends itself within seconds of the switch)" systemctl stop kt-shadow.service
 if [ "$keep" = no ]; then
     step "engine service stopped" systemctl stop kt.service
@@ -49,6 +58,7 @@ say "State now:"
 if [ -d "$SENDER_STATE" ]; then
     [ -e "$SENDER_STATE/STOP" ] && say "  sender's STOP      present" || say "  sender's STOP      MISSING"
     say "  BTC pilot sender   $(systemctl list-units --no-legend --state=active,activating,deactivating 'kt-exec-sender@*' 2>/dev/null | grep -q . && echo RUNNING || echo 'not running')"
+    say "  kt-exec-run        $(systemctl list-units --no-legend --state=active,activating,deactivating 'kt-exec-run-*' 2>/dev/null | grep -q . && echo RUNNING || echo 'nothing running')"
 fi
 say "  engine service     $(systemctl is-active kt.service 2>/dev/null)"
 say "  shadow run         $(systemctl is-active kt-shadow.service 2>/dev/null)"

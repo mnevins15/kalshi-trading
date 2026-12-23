@@ -13,6 +13,8 @@
 # credentials of that unit alone (LoadCredential=): the data key always, the execution key only for the commands that
 # use it (below; the engine checks again, cli.needs_execution_settings). Nothing secret is on a command line: the
 # keys are files systemd reads as root. `pilot run` is refused here: only kt-pilot-start starts the sender.
+# Its unit is named kt-exec-run-<time>-<pid>.service, so that kt-emergency-stop can find and stop it. Its sandbox
+# gives it a mount namespace, in which systemd shows it its own credentials and no other unit's.
 set -eu
 if [ "$(id -u)" != 0 ]; then
     echo "kt-exec-run: run it with sudo" >&2
@@ -59,5 +61,5 @@ if [ "$exec_key" = yes ]; then
     props+=(-p LoadCredential=kalshi-exec.key:/etc/kt/exec/kalshi-exec.key -E KALSHI_PROD_EXEC_PRIVATE_KEY_CREDENTIAL=kalshi-exec.key)
 fi
 if [ -t 0 ] && [ -t 1 ]; then io=--pty; else io=--pipe; fi
-exec systemd-run --quiet --wait --collect "$io" "${props[@]}" \
+exec systemd-run --quiet --wait --collect "$io" --unit="kt-exec-run-$(date -u +%Y%m%dT%H%M%S)-$$" "${props[@]}" \
     /opt/kalshi-trading/.venv/bin/kt --config /etc/kt/local.toml "$@"

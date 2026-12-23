@@ -1,0 +1,82 @@
+"""The local fake exchange for tests/systemd/stage_b_operator.sh (CI only, run as root on the disposable machine).
+
+    python -I stage_b_venue.py FOLDER DATA_KEY_PEM EXEC_KEY_PEM
+
+It is the strict stand-in for Kalshi's REST API (tests/strict_kalshi.py) served over TLS on 127.0.0.1
+(tests/local_venue.py), with a certificate a throw-away authority made for the exchange's own host name. It verifies
+every request's Ed25519 signature against the public halves of the two disposable keys given: the data key (scope read,
+no subaccount lock) and the execution key (read and write::trade, locked to subaccount 0), in an account with no orders,
+no fills and no position. Its one market is the unrelated KXHIGHNY one, with 5 YES contracts offered at 0.10.
+
+FOLDER gets `ca.pem` (the authority the engine is told to trust), `port`, and `state.json`, rewritten after every
+request: each request with the key that signed it (by role), its method, path and status, then the orders and fills.
+While `FOLDER/hold` exists, an order is made and filled as usual but its answer is held back until the file is
+removed: the test stops the engine meanwhile. Nothing here reaches beyond this machine."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import threading
+import time
+from decimal import Decimal
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [os.path.join(HERE, ".."), os.path.join(HERE, "..", "..", "src")]
+
+from cryptography.hazmat.primitives import serialization  # noqa: E402
+from local_venue import HOST, LocalServer, tls_material  # noqa: E402
+from strict_kalshi import PREFIX, StrictKalshi  # noqa: E402
+
+ROLES = {"ci-data-key": "data", "ci-exec-key": "execution"}
+
+
+def main(folder: str, data_pem: str, exec_pem: str) -> None:
+    os.makedirs(folder, exist_ok=True)
+    os.chmod(folder, 0o755)
+    venue = StrictKalshi(lambda: int(time.time() * 1000))
+    venue.asks[venue.ticker] = [(Decimal("0.10"), Decimal("5"))]
+    for kid, pem, name, scopes, lock in (("ci-data-key", data_pem, "kt-data", ("read",), None),
+                                         ("ci-exec-key", exec_pem, "kt-exec", ("read", "write::trade"), 0)):
+        with open(pem, "rb") as fh:
+            public = serialization.load_pem_private_key(fh.read(), None).public_key()
+        venue.add_key(kid, name=name, scopes=scopes, public_key=public, **({} if lock is None else {"lock": lock}))
+    tls = tls_material(os.path.join(folder, "tls"))
+    with open(tls["ca"], "rb") as src, open(os.path.join(folder, "ca.pem"), "wb") as dst:
+        dst.write(src.read())
+    os.chmod(os.path.join(folder, "ca.pem"), 0o644)
+    hold, state, lock = os.path.join(folder, "hold"), os.path.join(folder, "state.json"), threading.Lock()
+
+    def write_state():
+        st = {"requests": [{"key": ROLES.get(k, k), "method": m, "path": p, "status": s} for k, m, p, _q, _b, s in venue.log],
+              "orders": [StrictKalshi._public(o) for o in venue.orders], "fills": venue.fills}
+        st["posts"] = sum(1 for r in st["requests"] if r["method"] == "POST")
+        with open(state + ".tmp", "w") as fh:
+            json.dump(st, fh, indent=1)
+        os.replace(state + ".tmp", state)
+
+    def serve(method, path, headers, body, conn_no):
+        h = {k.upper(): v for k, v in headers.items()}
+        with lock:
+            status, data = venue(method, HOST, path, h, body or None)
+            write_state()
+        if method == "POST" and path.split("?")[0] == PREFIX + "/portfolio/events/orders" and os.path.exists(hold):
+            print(f"venue: order made ({status}); its answer is held back while {hold} exists", flush=True)
+            while os.path.exists(hold):
+                time.sleep(0.05)
+            print("venue: the hold was lifted; answering now (the client may be gone)", flush=True)
+        return status, data, {}
+
+    server = LocalServer(serve, tls=tls)
+    with lock:
+        write_state()
+    with open(os.path.join(folder, "port.tmp"), "w") as fh:
+        fh.write(f"{server.port}\n")
+    os.replace(os.path.join(folder, "port.tmp"), os.path.join(folder, "port"))
+    print(f"venue: serving {HOST} on 127.0.0.1:{server.port}, keys {sorted(venue.keys)}", flush=True)
+    while True:
+        time.sleep(3600)
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:4])

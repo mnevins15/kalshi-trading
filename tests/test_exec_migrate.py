@@ -170,10 +170,18 @@ def test_kt_exec_run_loads_the_execution_key_only_for_the_commands_that_sign_wit
         assert c in code, c
 
 
+def test_kt_exec_run_names_its_units_so_the_emergency_stop_and_the_migration_find_them():
+    run = open(os.path.join(DEPLOY, "bin", "kt-exec-run")).read()
+    assert '--unit="kt-exec-run-$(date -u +%Y%m%dT%H%M%S)-$$"' in run
+    migrate = open(os.path.join(DEPLOY, "admin", "kt-exec-migrate")).read()
+    running = migrate[migrate.index("running() {"):migrate.index("}", migrate.index("running() {"))]
+    assert "'kt-exec-sender@*' 'kt-exec-run-*'" in running                  # no migration while either runs
+
+
 def test_the_scripts_parse_and_are_executable():
     for rel in ("bin/kt-pilot-start", "bin/kt-exec-run", "admin/kt-exec-migrate"):
         path = os.path.join(DEPLOY, rel)
         assert os.access(path, os.X_OK), rel
         assert subprocess.run(["bash", "-n", path], capture_output=True).returncode == 0, rel
-    for rel in ("tests/systemd/sender_isolation.sh", "tests/systemd/key_isolation.sh"):
+    for rel in ("tests/systemd/sender_isolation.sh", "tests/systemd/key_isolation.sh", "tests/systemd/stage_b_operator.sh"):
         assert subprocess.run(["bash", "-n", os.path.join(REPO, rel)], capture_output=True).returncode == 0, rel

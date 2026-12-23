@@ -1,0 +1,270 @@
+#!/usr/bin/env bash
+# Stage B's operator path under a REAL systemd, through the commands the owner types, on a local fake exchange.
+# CI ONLY, after tests/systemd/key_isolation.sh on the same disposable GitHub machine (it refuses to run otherwise):
+#
+#   bash tests/systemd/stage_b_operator.sh complete   the one order, uninterrupted
+#   bash tests/systemd/stage_b_operator.sh crash      the one order, its answer held back at the exchange while
+#                                                     sudo kt-emergency-stop runs; then the read-only recovery
+#
+# REAL: systemd (PID 1); the distinct users kt, kt-strategy (key_isolation.sh) and kt-exec (the migration);
+# deploy/admin/kt-exec-migrate plan, apply and check; /usr/local/bin/kt, /usr/local/sbin/kt-exec-run (installed by the
+# migration) and /usr/local/sbin/kt-emergency-stop, from this checkout; in each unit the engine's own command line with
+# its credential loader (systemd's LoadCredential= copies), Ed25519 signer and HTTPS transport (one new connection a
+# request, the certificate checked for the exchange's own host name), its ledgers, STOP switches and record pointer.
+# STAND-INS: the exchange (tests/systemd/stage_b_venue.py: the strict stand-in over TLS on 127.0.0.1 with a throw-away
+# authority; two disposable Ed25519 keys made here; an account with no orders, no fills, no position); the files sudo
+# kt-set-key and sudo kt-exec-key write (written here with their owners and modes); the server's virtual environment (a
+# launcher of this checkout's code under the CI's Python 3.13 and the locked cryptography); /etc/kt/local.toml (the
+# server's template with Stage A and Stage B switched on and one made-up verified fee row, never so on the server);
+# and in /etc/kt/env the offline test-venue settings (KT_OFFLINE=1, KT_TEST_VENUE, KT_TEST_VENUE_CA), which the engine
+# honours only offline and refuses otherwise.
+# NOT HERE: the real exchange or a real key; a settlement (the stand-in settles nothing; the in-process tests do);
+# the BTC pilot's sender and its peer refusal (tests/systemd/sender_isolation.sh); a whole-machine restore.
+set -uo pipefail
+[ "$(id -u)" = 0 ] || { echo "run it as root, in CI only"; exit 2; }
+[ "${GITHUB_ACTIONS:-}" = true ] || { echo "CI only"; exit 2; }
+[ -e /run/kt-ci-disposable ] || { echo "run tests/systemd/key_isolation.sh first (it checks the machine is disposable)"; exit 2; }
+SCENARIO=${1:-}
+case "$SCENARIO" in complete | crash) ;; *) echo "usage: $0 complete|crash"; exit 2 ;; esac
+PY=${KT_CI_PYTHON:?the CI\'s Python 3.13, with the locked cryptography}
+"$PY" -I -c 'import cryptography' || { echo "no cryptography in $PY"; exit 2; }
+REPO=$(cd "$(dirname "$0")/../.." && pwd)
+T=KXHIGHNY-27JAN01-T50                      # the stand-in's one market: unrelated, not crypto
+V=/run/kt-ci-venue
+W=/run/kt-ci-work
+OLD=/var/lib/kt/state
+NEW=/var/lib/kt-exec/state
+RECORD=$NEW/prodcheck.db
+fail=0
+ok()      { echo "  ok       $*"; }
+bad()     { echo "  FAIL     $*"; fail=1; }
+check()   { local what=$1; shift; if "$@"; then ok "$what"; else bad "$what"; fi; }
+refused() { local what=$1; shift; if "$@" >/dev/null 2>&1; then bad "$what: it was NOT refused"; else ok "refused: $what"; fi; }
+not()     { ! "$@"; }
+is()      { [ "$1" = "$2" ] || { echo "           (got: $1; expected: $2)"; return 1; }; }
+venue()   { "$PY" -I -c 'import json, sys; s = json.load(open(sys.argv[1])); print(eval(sys.argv[2], {"s": s}))' "$V/state.json" "$1"; }
+jf()      { "$PY" -I -c 'import json, sys
+t = open(sys.argv[1]).read()
+d = json.loads(t[t.index("{"):t.rindex("}") + 1])
+print(eval(sys.argv[2], {"d": d}))' "$1" "$2"; }
+ledger() {   # an expression on the record, read as kt-exec through the engine's own read-only Ledger
+    (cd / && sudo -u kt-exec "$PY" -I -c 'import json, sys
+sys.path.insert(0, "/opt/kt-ci/src")
+from kalshi_trading import ledger as L
+from kalshi_trading.modes import prodcheck
+led = L.Ledger(sys.argv[1], readonly=True)
+print(eval(sys.argv[2]))' "$RECORD" "$1")
+}
+nothing_sent() { is "$(ledger 'len(led.intents())')" 0 && is "$(venue 's["posts"]')" 0; }
+preview() {  # preview OUT: Stage B's preview, through kt-exec-run
+    sudo kt-exec-run prodcheck preview --ticker "$T" --side yes --count 1 --limit 0.15 > "$1" 2>&1
+}
+execute() {  # execute PREVIEW_OUT OUT: execute exactly that preview, through kt-exec-run
+    sudo kt-exec-run prodcheck execute --run-id "$(jf "$1" 'd["run_id"]')" --approve "$(jf "$1" 'd["approval_phrase"]')" > "$2" 2>&1
+}
+show() { sed 's/^/           | /' "$1" | head -n "${2:-40}"; }
+since() {   # since N: what was signed after the first N requests, by key (role, method, path)
+    "$PY" -I -c 'import json, sys
+s = json.load(open(sys.argv[1]))
+for k in sorted({(r["key"], r["method"], r["path"]) for r in s["requests"][int(sys.argv[2]):]}):
+    print("           %-10s %-4s %s" % k)' "$V/state.json" "$1"
+}
+
+echo "machine: $(. /etc/os-release; echo "$PRETTY_NAME"), $(systemctl --version | head -1), $("$PY" -V 2>&1), cryptography $("$PY" -I -c 'import cryptography; print(cryptography.__version__)')"
+echo "scenario: $SCENARIO"
+
+echo "== 0. the server as the bootstrap, kt-set-key and kt-exec-key leave it (the stand-ins are labelled above)"
+install -d -m 0700 "$W"
+install -d -m 0755 /opt/kt-ci /opt/kalshi-trading/.venv/bin /usr/local/sbin
+cp -r "$REPO/src" /opt/kt-ci/src && chmod -R a+rX /opt/kt-ci
+printf '#!%s -I\nimport sys\nsys.path.insert(0, "/opt/kt-ci/src")\nfrom kalshi_trading.cli import main\nsys.exit(main())\n' "$PY" \
+    > /opt/kalshi-trading/.venv/bin/kt
+chmod 0755 /opt/kalshi-trading/.venv/bin/kt
+ln -sf "$PY" /opt/kalshi-trading/.venv/bin/python
+install -m 0755 "$REPO/deploy/bin/kt" /usr/local/bin/kt
+install -m 0755 "$REPO/deploy/bin/kt-emergency-stop" /usr/local/sbin/kt-emergency-stop
+install -d -m 0750 -o kt -g kt /var/lib/kt/artifacts
+install -d -m 0700 /root/kt-ci-keys
+"$PY" -I - /root/kt-ci-keys <<'PY'
+import os, sys
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519
+for name in ("data", "exec"):
+    fd = os.open(os.path.join(sys.argv[1], name + ".pem"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(ed25519.Ed25519PrivateKey.generate().private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+print("  two disposable Ed25519 keys made here; only their public halves are given to the fake exchange")
+PY
+install -m 0600 -o kt -g kt /root/kt-ci-keys/data.pem /etc/kt/kalshi.key              # as sudo kt-set-key leaves it
+install -m 0600 -o kt -g kt /root/kt-ci-keys/exec.pem /etc/kt/exec/kalshi-exec.key    # as sudo kt-exec-key leaves it
+printf 'KALSHI_PROD_EXEC_KEY_ID=ci-exec-key\nKALSHI_PROD_EXEC_PRIVATE_KEY_FILE=/etc/kt/exec/kalshi-exec.key\n' > /etc/kt/exec/env
+chown root:kt /etc/kt/exec/env && chmod 0640 /etc/kt/exec/env
+sed -e 's/^read_enabled = false /read_enabled = true  /' \
+    -e '/^\[prodcheck\]/,/^\[/ s/^enabled = false /enabled = true  /' \
+    -e 's/^version = "unset"/version = "ci-stand-in"/' \
+    -e 's/^membership_confirmed = false/membership_confirmed = true /' "$REPO/deploy/etc/local.toml" > /etc/kt/local.toml
+cat >> /etc/kt/local.toml <<'EOF'
+
+# CI ONLY (tests/systemd/stage_b_operator.sh): a made-up fee row for the stand-in's one market.
+[[fees]]
+series = "KXHIGHNY"
+taker_rate = "0.07"
+source = "CI stand-in, not the exchange's schedule"
+as_of = "2026-12-01"
+verified = true
+EOF
+chown root:kt /etc/kt/local.toml && chmod 0640 /etc/kt/local.toml
+"$PY" -I -c 'import tomllib; c = tomllib.load(open("/etc/kt/local.toml", "rb")); print("  configuration:", c["production"], c["prodcheck"], {k: c["fee_schedule"][k] for k in ("version", "membership_confirmed")}, [f["series"] for f in c["fees"]])'
+: > "$OLD/STOP" && chown kt:kt "$OLD/STOP"
+
+echo "== 1. the fake exchange (TLS on 127.0.0.1; it holds the two public keys; the account has no order)"
+nohup "$PY" -I "$REPO/tests/systemd/stage_b_venue.py" "$V" /root/kt-ci-keys/data.pem /root/kt-ci-keys/exec.pem > "$W/venue.log" 2>&1 &
+VENUE_PID=$!
+trap 'kill "$VENUE_PID" 2>/dev/null; true' EXIT
+for _ in $(seq 1 100); do [ -s "$V/port" ] && break; sleep 0.1; done
+[ -s "$V/port" ] || { show "$W/venue.log"; echo "FAIL the fake exchange did not start"; exit 1; }
+show "$W/venue.log" 2
+printf 'KALSHI_PROD_KEY_ID=ci-data-key\nKALSHI_PROD_PRIVATE_KEY_FILE=/etc/kt/kalshi.key\nKT_OFFLINE=1\nKT_TEST_VENUE=127.0.0.1:%s\nKT_TEST_VENUE_CA=%s\n' \
+    "$(cat "$V/port")" "$V/ca.pem" > /etc/kt/env
+chown root:kt /etc/kt/env && chmod 0640 /etc/kt/env
+check "the account holds no order and no fill" is "$(venue '(len(s["orders"]), len(s["fills"]))')" "(0, 0)"
+
+cd /
+echo "== 2. before the migration, as kt (the installed layout): the execution key's Stage A, into the old ledger"
+kt prod read-check --key execution --ticker "$T" > "$W/a-old.out" 2>&1
+check "Stage A of the execution key passed as kt (an old record, which the sender will not count)" is "$(jf "$W/a-old.out" 'd["passed"]')" True
+
+echo "== 3. the migration (plan, apply, check), with the STOP switch set"
+bash "$REPO/deploy/admin/kt-exec-migrate" plan > "$W/plan.out" 2>&1; show "$W/plan.out" 60
+check "kt-exec-migrate apply" bash "$REPO/deploy/admin/kt-exec-migrate" apply
+printf '\n[pilot]\nsender_state_dir = "/var/lib/kt-exec/state"\npeer_user = "kt"\npeer_unit = "kt-shadow.service"\nsocket = "/run/kt-pilot/pilot.sock"\npublish_dir = "/var/lib/kt/state/published"\n' >> /etc/kt/local.toml
+check "kt-exec-migrate check" bash "$REPO/deploy/admin/kt-exec-migrate" check
+echo "  the record pointer: $(cat /etc/kt/stage-b-record)"
+check "the sender's STOP switch is set by the migration" test -e "$NEW/STOP"
+
+echo "== 4. both keys' Stage A through kt-exec-run, on the sender's record"
+preview "$W/p0.out"
+check "a preview before a fresh Stage A on the record is refused" is "$?" 2
+show "$W/p0.out" 4
+check "  ... and it reserved nothing" nothing_sent
+n0=$(venue 'len(s["requests"])')
+sudo kt-exec-run prod read-check --key data --ticker "$T" > "$W/a-data.out" 2>&1
+check "Stage A, data key, through kt-exec-run" is "$(jf "$W/a-data.out" 'd["passed"]')" True
+sudo kt-exec-run prod read-check --key execution --ticker "$T" > "$W/a-exec.out" 2>&1
+check "Stage A, execution key, through kt-exec-run" is "$(jf "$W/a-exec.out" 'd["passed"]')" True
+show "$W/a-exec.out" 60
+echo "  what the two Stage A signed, by key:"
+since "$n0"
+check "the account still holds no order: who it is came from the data key's key list and the execution key's own balance read, not a trade" \
+    is "$(venue 'len(s["orders"])')" 0
+
+echo "== 5. both STOP switches and the emergency stop, before the one order: each refusal spends no attempt"
+preview "$W/p1.out"
+check "a preview works with both STOP switches set (it is read-only)" is "$(jf "$W/p1.out" 'bool(d["run_id"])')" True
+execute "$W/p1.out" "$W/e1.out"
+check "execute with both switches set: blocked before any reservation (stop_switch), nothing sent" nothing_sent
+grep -q stop_switch "$W/e1.out" || bad "  stop_switch is not in its output"
+refused "the same approval again (single use: a fresh preview is needed)" execute "$W/p1.out" "$W/e1b.out"
+kt resume --confirm REMOVE-STOP > /dev/null
+check "  the feed owner's switch removed by kt resume, the sender's still set" test ! -e "$OLD/STOP" -a -e "$NEW/STOP"
+preview "$W/p2.out" && execute "$W/p2.out" "$W/e2.out"
+check "execute with the sender's switch alone set: blocked, nothing sent" nothing_sent
+sudo kt-exec-run resume --confirm REMOVE-STOP > /dev/null; kt stop > /dev/null
+check "  the sender's switch removed by kt-exec-run resume, the feed owner's set by kt stop" test -e "$OLD/STOP" -a ! -e "$NEW/STOP"
+preview "$W/p3.out" && execute "$W/p3.out" "$W/e3.out"
+check "execute with the feed owner's switch alone set: blocked, nothing sent" nothing_sent
+kt resume --confirm REMOVE-STOP > /dev/null
+check "  both switches clear" test ! -e "$OLD/STOP" -a ! -e "$NEW/STOP"
+kt-emergency-stop > "$W/estop1.out" 2>&1
+check "sudo kt-emergency-stop (nothing running)" is "$?" 0
+check "  it set both switches" test -e "$OLD/STOP" -a -e "$NEW/STOP"
+preview "$W/p4.out" && execute "$W/p4.out" "$W/e4.out"
+check "execute after the emergency stop: blocked, nothing sent" nothing_sent
+for f in e1 e2 e3 e4; do echo "  $f: $(jf "$W/$f.out" '(d["engine_status"], d["reason"], d["submitted"])')"; done
+
+echo "== 6. the one order ($SCENARIO)"
+kt resume --confirm REMOVE-STOP > /dev/null; sudo kt-exec-run resume --confirm REMOVE-STOP > /dev/null
+preview "$W/p5.out"
+if [ "$SCENARIO" = complete ]; then
+    execute "$W/p5.out" "$W/e5.out"
+    check "execute exited 0" is "$?" 0
+    show "$W/e5.out" 30
+    check "FILLED, the fill confirmed, the position reconciled, the proof stored" \
+        is "$(jf "$W/e5.out" '(d["status"], d["fill_confirmed"], d["position_reconciled"], d["stage_b_proof"]["proven"])')" "('FILLED', True, True, True)"
+    check "one order reached the exchange" is "$(venue 's["posts"]')" 1
+    check "Stage B passed on the record" is "$(ledger 'prodcheck.stage_b_passed(led)')" True
+else
+    : > "$V/hold"
+    sudo kt-exec-run prodcheck execute --run-id "$(jf "$W/p5.out" 'd["run_id"]')" --approve "$(jf "$W/p5.out" 'd["approval_phrase"]')" > "$W/e5.out" 2>&1 &
+    EX=$!
+    for _ in $(seq 1 200); do [ "$(venue 's["posts"]')" = 1 ] && break; sleep 0.05; done
+    t0=$(date +%s%N)
+    check "the order reached the exchange (one POST), its answer held back there" is "$(venue 's["posts"]')" 1
+    unit=$(systemctl list-units --no-legend --plain --state=active 'kt-exec-run-*.service' | awk '{print $1}' | head -1)
+    cred=/run/credentials/$unit
+    echo "  the command's unit: ${unit:-NONE}; its credentials: $(ls "$cred" 2>/dev/null | tr '\n' ' ')"
+    for user in kt kt-strategy; do
+        refused "user $user reads $cred/kalshi-exec.key" systemd-run --quiet --wait --pipe --collect -p User=$user /bin/cat "$cred/kalshi-exec.key"
+    done
+    refused "a kt-exec process in a unit with kt-exec-run's own sandbox reads it" \
+        systemd-run --quiet --wait --pipe --collect --uid=kt-exec --gid=kt-exec -p "SupplementaryGroups=kt kt-strategy" -p UMask=0077 \
+        -p ProtectSystem=strict -p ReadWritePaths=/var/lib/kt-exec/state -p ProtectHome=yes -p PrivateTmp=yes -p NoNewPrivileges=yes \
+        /bin/cat "$cred/kalshi-exec.key"
+    if systemd-run --quiet --wait --pipe --collect -p User=kt-exec /bin/cat "$cred/kalshi-exec.key" > /dev/null 2>&1; then
+        echo "  NOTE     a kt-exec process WITHOUT a sandbox (only root can start one) CAN read it while the command runs"
+    else
+        ok "refused: a kt-exec process without a sandbox reads it"
+    fi
+    refused "user kt runs a command as kt-exec through sudo" systemd-run --quiet --wait --pipe --collect -p User=kt /usr/bin/sudo -n -u kt-exec /bin/true
+    refused "user kt starts a kt-exec unit through systemd" systemd-run --quiet --wait --pipe --collect -p User=kt /usr/bin/systemd-run --quiet --wait --uid=kt-exec /bin/true
+    t1=$(date +%s%N)
+    kt-emergency-stop > "$W/estop2.out" 2>&1
+    rc_stop=$?
+    wait "$EX"
+    rm -f "$V/hold"
+    echo "  the checks above took $(( (t1 - t0) / 1000000 )) ms; the engine's own wait for an answer is 5 s"
+    show "$W/estop2.out" 30
+    check "sudo kt-emergency-stop, while the order waited" is "$rc_stop" 0
+    check "  it stopped the command before its answer came (no result printed)" not grep -q engine_status "$W/e5.out"
+    check "  the command's unit is gone, its credential copy with it" test ! -e "$cred"
+    check "  both STOP switches set" test -e "$OLD/STOP" -a -e "$NEW/STOP"
+    st=$(ledger 'led.intents()[0]["status"]')
+    check "the intent is $st: written before the order, its answer never recorded" test "$st" = SENT -o "$st" = UNKNOWN
+    check "one order at the exchange, filled there" is "$(venue '(s["posts"], len(s["orders"]), s["orders"][0]["status"], len(s["fills"]))')" "(1, 1, 'executed', 1)"
+
+    echo "== 7. the read-only recovery: STOP set, Stage B switched off, the data key only"
+    sed -i '/^\[prodcheck\]/,/^\[/ s/^enabled = true /enabled = false/' /etc/kt/local.toml
+    n1=$(venue 'len(s["requests"])')
+    sudo kt-exec-run prodcheck recover > "$W/r1.out" 2>&1
+    check "recover exited 0" is "$?" 0
+    show "$W/r1.out" 50
+    check "the order settled from the exchange's records: FILLED" is "$(jf "$W/r1.out" 'd["intents"][0]["now"]')" FILLED
+    check "the proof stored: a confirmed fill, the position matching its fills" is "$(jf "$W/r1.out" 'd["proof"]["proven"]')" True
+    check "halted for the owner's review: Stage B not passed yet" is "$(jf "$W/r1.out" '(bool(d["halted"]), d["stage_b_passed"])')" "(True, False)"
+    check "every request it made: the data key's, a read" is "$(venue "sorted({(r['key'], r['method']) for r in s['requests'][$n1:]})")" "[('data', 'GET')]"
+    echo "  what it read:"
+    since "$n1"
+    check "still one order at the exchange" is "$(venue 's["posts"]')" 1
+    sudo kt-exec-run prodcheck recover > "$W/r2.out" 2>&1
+    check "recover again: nothing changes" is "$(jf "$W/r2.out" 'd["intents"][0]["note"]')" "already settled in the record"
+    sudo kt-exec-run clear-halt --db "$RECORD" --by "CI: the owner, after reviewing the recovery" > /dev/null
+    check "after the owner clears the halt: Stage B passed on the record" is "$(ledger 'prodcheck.stage_b_passed(led)')" True
+    sed -i '/^\[prodcheck\]/,/^\[/ s/^enabled = false/enabled = true /' /etc/kt/local.toml
+    kt resume --confirm REMOVE-STOP > /dev/null; sudo kt-exec-run resume --confirm REMOVE-STOP > /dev/null
+fi
+
+echo "== 8. the one-shot rule"
+refused "a second preview" preview "$W/p6.out"
+check "  its reason: no second attempt is authorized" grep -q "no second attempt is authorized" "$W/p6.out"
+refused "the used approval again" execute "$W/p5.out" "$W/e6.out"
+n2=$(venue 'len(s["requests"])')
+sudo kt-exec-run prodcheck recover > "$W/r3.out" 2>&1
+check "recover now changes nothing" is "$(jf "$W/r3.out" '(d["intents"][0]["note"], d["stage_b_passed"])')" "('already settled in the record', True)"
+check "  and signed reads only, with the data key" is "$(venue "sorted({(r['key'], r['method']) for r in s['requests'][$n2:]})")" "[('data', 'GET')]"
+check "one order in all at the exchange" is "$(venue 's["posts"]')" 1
+kt stop > /dev/null; sudo kt-exec-run stop > /dev/null
+check "both STOP switches set again at the end" test -e "$OLD/STOP" -a -e "$NEW/STOP"
+
+if [ "$fail" = 0 ]; then echo "PASSED ($SCENARIO): migrated; both keys' Stage A and Stage B through kt-exec-run; both STOP switches and the emergency stop refused before any reservation; one order in all; never resent"; fi
+exit "$fail"

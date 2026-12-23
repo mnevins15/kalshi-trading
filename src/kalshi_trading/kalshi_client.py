@@ -222,15 +222,30 @@ class Credentials:
 
 
 def https_transport(method: str, host: str, path: str, headers: dict, body: bytes | None, timeout: float = 5.0, *, handoff=None):
-    """One attempt, no redirects, no retries. Refuses to run when KT_OFFLINE=1 (CI, tests).
+    """One attempt, no redirects, no retries. Refuses to run when KT_OFFLINE=1 (CI, tests), except towards the offline
+    tests' local stand-in of the exchange, as `pooled_transport` does: `KT_TEST_VENUE` (host:port on this machine) with
+    `KT_TEST_VENUE_CA` (the test's own authority), the certificate still checked for the exchange's own host name.
+    Anywhere but offline that setting is refused, and nothing is written (`NotSent`).
 
     `handoff` (the BTC pilot's orders only, `modes/handoff.py`): the order's LAST check. The connection is opened first
     (TCP and TLS: not one byte of the request), then the check runs, then the request is written. A connection that
     cannot be opened, or a check that refuses, raises `NotSent`: the order provably never left this machine. Anything
     that fails once writing has begun stays ambiguous, as before."""
-    if guards.offline():
-        raise OfflineError("network disabled (KT_OFFLINE=1)")
-    conn = http.client.HTTPSConnection(host, timeout=timeout)
+    try:
+        to, ca = _test_venue()
+    except PermitError as e:
+        raise NotSent(f"{e}; nothing was written", halt=True) from e
+    if to is None:
+        if guards.offline():
+            raise OfflineError("network disabled (KT_OFFLINE=1)")
+        conn = http.client.HTTPSConnection(host, timeout=timeout)
+    else:
+        import ssl
+        from .https_pool import _is_loopback
+        if not _is_loopback(to[0]):
+            raise NotSent("the tests' stand-in must be on this machine (127.0.0.1 or ::1); nothing was written", halt=True)
+        conn = http.client.HTTPSConnection(host, timeout=timeout, context=ssl.create_default_context(cafile=ca))
+        conn._create_connection = lambda _addr, t, src=None: socket.create_connection(to, t, src)   # TLS checks the host's name
     try:
         if handoff is not None:
             try:
