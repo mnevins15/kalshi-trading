@@ -212,3 +212,100 @@ def test_the_stop_on_a_refused_wanted_market_is_measured_against_the_reads_that_
     tot = series.summarize([{"ticker": "KXBTC15M-X", "close_ts": 1_900_000_000_000, "inputs": c},
                             {"ticker": "KXBTC15M-Y", "close_ts": 1_900_000_900_000, "inputs": c}])["totals"]
     assert tot["seconds_blocked_while_a_wanted_market_was_refused"] == 18 and tot["of_which_the_rule_read_a_refused_strike"] == 4
+
+
+# --------------------------------------------------------------------------------------------- the 00:15 pilot after a 5 pm exclusion
+# The owner's timeline on a 5 pm day: the excluded hourly event closes at 22:00 UTC on 4 March 2027; the eight clean
+# markets close 22:15 to 00:00; their checks end at 00:02:10; the pilot's market opens at 00:15 on 5 March (one
+# quarter-hour between). The feed owner has run since 21:30: the index and the venues the whole time, the hourly
+# ladder only from 22:00:01 (nothing of the excluded event is ever subscribed). Its published coverage is what the
+# sender's arm reads (`sender.evaluator_blockers`).
+FEED_START = int(datetime(2027, 3, 4, 21, 30, tzinfo=timezone.utc).timestamp())
+LADDER_FROM = int(datetime(2027, 3, 4, 22, 0, 1, tzinfo=timezone.utc).timestamp())
+PILOT_OPEN = int(datetime(2027, 3, 5, 0, 15, tzinfo=timezone.utc).timestamp())
+PILOT_CLOSE_MS = (PILOT_OPEN + Q) * 1000
+
+
+def owner_run(*, start=FEED_START, until=PILOT_OPEN - 1, ladder_from=LADDER_FROM, events=None):
+    """One feed owner from `start` to `until` (a tick each second), `events[s](hub, lad)` run at second s."""
+    SEQ["n"] = 0
+    hub, lad = Hub(), Ladder()
+    cov = lookback.InputCoverage(hub, ladder=lad)
+    for s in range(start, until + 1):
+        hub.on_raw("kalshi", index(s), s * NS, conn=1)
+        for v in ("coinbase", "kraken", "bitstamp"):
+            hub.on_raw(v, trade(v), s * NS + 1, conn=1)
+        if s >= ladder_from:
+            lad.heard_ns = s * NS
+        if events and s in events:
+            events[s](hub, lad)
+        cov.update(s * 1000)
+    return cov
+
+
+def arm_check(cov):
+    from kalshi_trading.modes import sender
+    ev = {"evaluator": {"received_unbroken_from_ms": cov.report()["received_unbroken_from_ms"], "fault": None, "handed_over": None}}
+    return sender.evaluator_blockers(ev, PILOT_CLOSE_MS)
+
+
+def test_the_00_15_pilot_after_a_5_pm_exclusion_is_covered_by_a_feed_owner_running_since_21_30():
+    need = {s: lookback.needed_from_ms(s, PILOT_OPEN) for s in lookback.REQUIRED}
+    assert need["kalshi"] == int(datetime(2027, 3, 4, 23, 14, 54, 999000, tzinfo=timezone.utc).timestamp() * 1000)   # the hour and 5.001 s
+    assert need[lookback.LADDER] == (PILOT_OPEN - 60) * 1000                    # the ladder's preceding whole minute: 00:14:00
+    assert all(need[v] == (PILOT_OPEN - 30) * 1000 for v in ("coinbase", "kraken", "bitstamp"))
+    cov = owner_run()
+    since = cov.report()["received_unbroken_from_ms"]
+    assert since["kalshi"] == FEED_START * 1000 and since[lookback.LADDER] == LADDER_FROM * 1000
+    assert arm_check(cov) == [] and cov.check(PILOT_OPEN * 1000).ok
+    # the eight, the one quarter-hour between, the checks at 00:02:10: the arm's own gate on the same timeline
+    eighth = PILOT_OPEN - Q
+    assert pilot_live.intervening_since_the_eight(ev(eighth), PILOT_CLOSE_MS) == []
+    assert pilot_live.intervening_since_the_eight(ev(eighth), PILOT_CLOSE_MS + Q * 1000) != []   # 00:30 is two quarter-hours on: refused
+
+
+def test_a_feed_owner_started_at_the_exact_boundary_covers_and_one_millisecond_later_does_not():
+    assert arm_check(owner_run(start=PILOT_OPEN - 3606)) == []                 # 23:14:54.000 <= 23:14:54.999
+    out = arm_check(owner_run(start=PILOT_OPEN - 3605))                         # 23:14:55.000: one millisecond short
+    assert len(out) == 1 and out[0].startswith("input coverage: the index") and "0.001 s short" in out[0], out
+
+
+@pytest.mark.parametrize("what, at, source", [
+    ("reconnect of the index at 23:30", PILOT_OPEN - 2700, "kalshi"),
+    ("a lost index message at 23:40", PILOT_OPEN - 2100, "kalshi"),
+    ("a repeated index message at 23:50", PILOT_OPEN - 1500, "kalshi"),
+    ("an index message delayed past the 20 s silence limit at 00:05", PILOT_OPEN - 600, "kalshi"),
+    ("a queue overflow of Coinbase at 00:14:40", PILOT_OPEN - 20, "coinbase"),
+    ("a ladder break at 00:14:30", PILOT_OPEN - 30, lookback.LADDER),
+])
+def test_each_disturbance_before_the_open_restarts_its_source_and_the_00_15_arm_is_refused_until_fresh_evidence(what, at, source):
+    def disturb(hub, lad):
+        if what.startswith("reconnect"):
+            hub.latch.trip("kalshi", at * NS + 400_000_000, "closed", "reset by peer")
+        elif what.startswith("a lost"):
+            SEQ["n"] += 1                                                       # the next message's number is skipped
+        elif what.startswith("a repeated"):
+            hub.on_raw("kalshi", json.dumps({"type": live.INDEX_TYPE, "sid": 9, "seq": SEQ["n"], "msg": {"value": 97000.0, "ts": at}}),
+                       at * NS + 500_000_000, conn=1)
+        elif what.startswith("an index message delayed"):
+            hub.latch.trip("kalshi", at * NS + 1, "closed", "no market data for 20 s: the connection is closed as stale")   # the pump's close
+        elif what.startswith("a queue overflow"):
+            hub.latch.trip("coinbase", at * NS + 1, "overflow", "the pump's inbox was full: a message was lost")
+        else:
+            lad.breaks += 1
+    cov = owner_run(events={at: disturb})
+    out = arm_check(cov)
+    assert out and all(line.startswith("input coverage: ") for line in out), (what, out)
+    assert cov.restarts[source] == 1 and cov.report()["received_unbroken_from_ms"][source] > lookback.needed_from_ms(source, PILOT_OPEN)
+    # no later healthy second makes the 00:15 market covered again: only a fresh look-back would, too late for it
+    assert arm_check(owner_run(events={at: disturb}, until=PILOT_OPEN + 60)) != []
+
+
+def test_a_feed_owner_restart_starts_every_source_afresh_and_never_carries_coverage_over():
+    first = owner_run(until=PILOT_OPEN - 1800)                                  # the first process ran until 23:45, then restarted
+    assert arm_check(first) == []                                               # (its coverage would have served)
+    second = owner_run(start=PILOT_OPEN - 1800 + 5)                             # the new process: no receipts relabelled, no bridge
+    since = second.report()["received_unbroken_from_ms"]
+    assert set(since.values()) == {(PILOT_OPEN - 1795) * 1000}
+    out = arm_check(second)
+    assert any(line.startswith("input coverage: the index") for line in out)
