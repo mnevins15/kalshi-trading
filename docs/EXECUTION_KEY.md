@@ -528,7 +528,10 @@ Afterwards both keys' Stage A are run again as kt-exec (`sudo kt-exec-run prod r
 and `kt-exec-key` left them and removes the unit and the two scripts; the user kt-exec and its folder stay (its
 ledgers are records). `kt-emergency-stop` sets both STOP switches first, then stops the sender's units (the pilot's
 `kt-exec-sender@`, and any command started with `sudo kt-exec-run`, whose units are named `kt-exec-run-<time>-<pid>`),
-with or without `--keep-service`, before it disarms as kt and as kt-exec.
+with or without `--keep-service`, before it disarms as kt and as kt-exec. Its closing summary counts each user's own
+ledgers, labelled: `kt status` run as kt-exec shows the sender's folder alone (`sudo kt-exec-run status`), where Stage B's
+record and the pilot's ledger are. `kt-update` counts both the same way before it refuses to update under something
+armed, and also refuses while a sender or `kt-exec-run` unit runs (`--even-if-armed` stops them first).
 
 **Where each check runs.**
 
@@ -657,7 +660,8 @@ trade is made to learn it. Before the one order it refuses an execute with each 
 after the emergency stop, each without a reservation (no attempt spent; the used approval is refused again). `complete`:
 the one order, FILLED, proven and passed. `crash`: the exchange holds the order's answer back; meanwhile the script
 checks who can read the command's credential copy and who can start another kt-exec process, then runs
-`sudo kt-emergency-stop`, which stops the command before the answer arrives. The intent stays SENT, the money reserved;
+`sudo kt-emergency-stop`, which stops the command before the answer arrives (its summary counts the sender's unresolved
+order; before this round it read the engine user's ledgers only and showed 0). The intent stays SENT, the money reserved;
 `sudo kt-exec-run prodcheck recover` (Stage B switched off, STOP set, data key only, reads only) settles it as FILLED with
 its proof and halts the record for your review; only after `kt clear-halt` does Stage B count. Both runs end with a
 second preview refused ("no second attempt is authorized") and one order in all at the exchange. Stand-ins (labelled in

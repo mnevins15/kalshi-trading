@@ -510,11 +510,16 @@ def test_a_lost_acknowledgment_is_one_submission_never_resent_and_reconciled_rea
     posts = rig.posts()
     assert len(posts) == 1 and posts[0][2] == "lost", log                       # one submission; its answer never came
     outcome = [m for m in got["got"] if m["type"] == "outcome"]
-    assert [o["status"] for o in outcome] == ["UNKNOWN"], outcome                # told UNKNOWN; the later instructions never acted on
+    # Told UNKNOWN, and nothing after it is acted on. Before it, on a slow machine, an instruction may be refused unsent
+    # (its handoff past the 300 ms deadline: UNSENT) or blocked: never sent either way (one CI run saw UNSENT, BLOCKED).
+    statuses = [o["status"] for o in outcome]
+    assert statuses[-1:] == ["UNKNOWN"] and set(statuses[:-1]) <= {"UNSENT", "BLOCKED"}, outcome
     assert [m["why"] for m in got["got"] if m["type"] == "stopped"] == ["the pilot stopped (fault)"]
     led = rig.ledger()
     try:
-        (row,) = led.intents()
+        sent = [r for r in led.intents() if r["status"] != L.UNSENT]
+        assert all(D(r["charged"] or 0) == 0 for r in led.intents() if r["status"] == L.UNSENT)   # proven unsent: nothing charged
+        (row,) = sent
         assert row["status"] == L.FILLED and row["order_id"] == "ord-2"          # found read-only by its client order id, by the data key
         assert "ambiguous submit" in led.halted() and "never resend" in led.halted()   # the halt stays for the owner's resolution
     finally:

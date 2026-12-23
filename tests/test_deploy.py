@@ -385,6 +385,51 @@ def test_the_server_scripts_read_the_status_the_engine_really_prints(tmp_path, c
     assert code == 1 and "FAIL  files in the state folder that could not be read: ['junk.db']" in out
 
 
+def test_as_the_senders_user_status_shows_its_own_ledgers_and_both_scripts_count_them(tmp_path, capsys, monkeypatch):
+    """After the migration Stage B's record and the pilot's ledger are the sender's (kt-exec), which kt cannot read:
+    `kt status` as kt-exec shows that folder alone (never kt's files), and kt-emergency-stop and kt-update ask it too.
+    An unresolved Stage B order there was reported as "0" by the emergency stop's summary before (CI, crash run)."""
+    import sys
+
+    from kalshi_trading import ledger as L
+    state, sender = tmp_path / "state", tmp_path / "sender"
+    state.mkdir()
+    sender.mkdir()
+    conf = tmp_path / "c.toml"
+    conf.write_text(f'state_dir = "{state}"\nartifacts_dir = "{tmp_path}/artifacts"\n[pilot]\nsender_state_dir = "{sender}"\n')
+    programs = {name: _status_programs(name)[0] for name in ("kt-emergency-stop", "kt-update")}
+    monkeypatch.setattr(cli, "_sender_side", lambda cfg: True)                # this process as kt-exec
+
+    def fed(name) -> str:
+        assert cli.main(["--config", str(conf), "status"]) == 0
+        out = capsys.readouterr().out
+        run = subprocess.run([sys.executable, "-I", "-c", programs[name]], input=out, capture_output=True, text=True)
+        assert run.returncode == 0 and run.stderr == "", run.stderr
+        return run.stdout
+    L.Ledger(str(sender / "prodcheck.db")).close()
+    assert fed("kt-emergency-stop") == "  armed authorizations  0\n  unresolved orders     0\n"
+    led = L.Ledger(str(sender / "prodcheck.db"))
+    with led.tx() as db:                                                      # a Stage B order whose answer never came
+        db.execute("INSERT INTO intents(intent_id, client_order_id, run_id, mode, ticker, side, count, economic_limit, wire_price,"
+                   " book_side, reserved, status, created_ts) VALUES('i','kt-c','pc-r','prodcheck','T','yes','1','0.15','0.15','bid',"
+                   "'0.18','SENT',0)")
+    led.create_authorization(run_id="p", kind="pilot", preview_hash="h", account="a", env="prod", expires_ts=4 * 10**12, preview={})
+    led.close()
+    assert fed("kt-emergency-stop").startswith("  armed authorizations  1\n  unresolved orders     1   <- reconcile read-only")
+    assert fed("kt-update") == "1\n"
+    assert cli.main(["--config", str(conf), "status"]) == 0
+    st = json.loads(capsys.readouterr().out)
+    assert st["side"].startswith("the isolated sender") and set(st["ledgers"]) == {"prodcheck.db"} and not os.listdir(state)
+    # the scripts ask kt-exec, after the migration only, and the emergency stop labels each side
+    stop = open(os.path.join(DEPLOY, "bin", "kt-emergency-stop")).read()
+    assert 'ledgers kt /var/lib/kt' in stop and 'ledgers kt-exec /var/lib/kt-exec' in stop
+    assert stop.index('if [ -d "$SENDER_STATE" ] && id -u kt-exec', stop.index("ledgers kt /var/lib/kt")) < stop.index("ledgers kt-exec /var/lib/kt-exec")
+    update = open(os.path.join(DEPLOY, "bin", "kt-update")).read()
+    code = "\n".join(line for line in update.splitlines() if not line.lstrip().startswith("#"))
+    assert "sender=$(count kt-exec)" in code and code.index("running=$(systemctl list-units") < code.index("git_ checkout")
+    assert code.index("systemctl stop 'kt-exec-sender@*.service' 'kt-exec-run-*.service'") < code.index("git_ checkout")
+
+
 def test_the_key_scan_finds_a_private_key_and_does_not_cry_wolf(tmp_path):
     """The server check and CI both rest on this scan, so it is shown both to find a key and to pass a folder that only
     talks about keys. (Its first version could not fail at all: the options came after `--` and were read as file names.)"""

@@ -21,16 +21,32 @@ case "$ref" in
 esac
 git_() { sudo -u kt-deploy -H git -C "$REPO" "$@"; }
 
-# Never under something armed unless the owner insists.
+# Never under something armed unless the owner insists. After kt-exec-migrate the isolated sender's own ledgers
+# (Stage B's record, the pilot's) count too: kt cannot read them, so kt-exec is asked for its own.
 armed=unknown
-if [ -x "$KT" ]; then
-    armed=$(sudo -u kt -H "$KT" --config /etc/kt/local.toml status 2>/dev/null | sudo -u kt -H "$REPO/.venv/bin/python" -I -c '
+count() {           # count USER: what is armed, running or unreadable in USER's own ledgers (kt status, as that user)
+    sudo -u "$1" -H "$KT" --config /etc/kt/local.toml status 2>/dev/null | sudo -u "$1" -H "$REPO/.venv/bin/python" -I -c '
 import json, sys
 st = json.load(sys.stdin)
 n = len(st["unreadable"])
 for v in st["ledgers"].values():
     n += len(v["armed_authorizations"]) + bool(v["pilot_armed"] and not v["pilot_stopped"]) + bool(v["shadow_run"]) + bool(v.get("backfill_run"))
-print(n)' 2>/dev/null || echo unknown)
+print(n)' 2>/dev/null || echo unknown
+}
+if [ -x "$KT" ]; then
+    armed=$(count kt)
+    if [ -d /var/lib/kt-exec/state ] && id -u kt-exec >/dev/null 2>&1; then
+        sender=$(count kt-exec)
+        [ -n "$sender" ] || sender=unknown
+        case "$armed $sender" in *[!0-9\ ]*) armed=unknown ;; *) armed=$((armed + sender)) ;; esac
+    fi
+fi
+running=$(systemctl list-units --no-legend --plain --state=active,activating,deactivating 'kt-exec-sender@*' 'kt-exec-run-*' 2>/dev/null \
+    | awk '{print $1}' | tr '\n' ' ')
+if [ -n "$running" ] && [ "$force" != "--even-if-armed" ]; then
+    echo "REFUSED: the isolated sender is running ($running): an update would change its code under it. Stop it first" >&2
+    echo "(sudo kt-emergency-stop), or add --even-if-armed (it is stopped then, like the services)." >&2
+    exit 3
 fi
 if [ "$armed" != 0 ] && [ "$force" != "--even-if-armed" ]; then
     echo "REFUSED: something is armed or the state could not be read (armed, running or unreadable: $armed)." >&2
@@ -56,6 +72,7 @@ echo "next: $(git_ log -1 --format='%H  %cd  %s' "$new")"
 if [ "$old" = "$new" ]; then
     echo "already there; re-running the set-up anyway (it changes only what differs)"
 fi
+systemctl stop 'kt-exec-sender@*.service' 'kt-exec-run-*.service' 2>/dev/null || true   # the isolated sender: never under new code
 systemctl stop kt-shadow.service 2>/dev/null || true     # a shadow run does not go on across a change of code: start it again afterwards
 systemctl stop kt.service 2>/dev/null || true
 git_ checkout --quiet --detach "$new"

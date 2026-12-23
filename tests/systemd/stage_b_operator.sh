@@ -63,6 +63,8 @@ execute() {  # execute PREVIEW_OUT OUT: execute exactly that preview, through kt
     sudo kt-exec-run prodcheck execute --run-id "$(jf "$1" 'd["run_id"]')" --approve "$(jf "$1" 'd["approval_phrase"]')" > "$2" 2>&1
 }
 show() { sed 's/^/           | /' "$1" | head -n "${2:-40}"; }
+passed_a() { grep -q '^STAGE A: PASSED' "$1"; }   # Stage A prints its checks, then this verdict line
+sender_summary() { grep -A 2 "the sender's ledgers" "$1" | grep -q "$2"; }   # the emergency stop's lines on kt-exec's ledgers
 since() {   # since N: what was signed after the first N requests, by key (role, method, path)
     "$PY" -I -c 'import json, sys
 s = json.load(open(sys.argv[1]))
@@ -133,7 +135,7 @@ check "the account holds no order and no fill" is "$(venue '(len(s["orders"]), l
 cd /
 echo "== 2. before the migration, as kt (the installed layout): the execution key's Stage A, into the old ledger"
 kt prod read-check --key execution --ticker "$T" > "$W/a-old.out" 2>&1
-check "Stage A of the execution key passed as kt (an old record, which the sender will not count)" is "$(jf "$W/a-old.out" 'd["passed"]')" True
+check "Stage A of the execution key passed as kt (an old record, which the sender will not count)" passed_a "$W/a-old.out"
 
 echo "== 3. the migration (plan, apply, check), with the STOP switch set"
 bash "$REPO/deploy/admin/kt-exec-migrate" plan > "$W/plan.out" 2>&1; show "$W/plan.out" 60
@@ -150,9 +152,9 @@ show "$W/p0.out" 4
 check "  ... and it reserved nothing" nothing_sent
 n0=$(venue 'len(s["requests"])')
 sudo kt-exec-run prod read-check --key data --ticker "$T" > "$W/a-data.out" 2>&1
-check "Stage A, data key, through kt-exec-run" is "$(jf "$W/a-data.out" 'd["passed"]')" True
+check "Stage A, data key, through kt-exec-run" passed_a "$W/a-data.out"
 sudo kt-exec-run prod read-check --key execution --ticker "$T" > "$W/a-exec.out" 2>&1
-check "Stage A, execution key, through kt-exec-run" is "$(jf "$W/a-exec.out" 'd["passed"]')" True
+check "Stage A, execution key, through kt-exec-run" passed_a "$W/a-exec.out"
 show "$W/a-exec.out" 60
 echo "  what the two Stage A signed, by key:"
 since "$n0"
@@ -179,6 +181,7 @@ check "  both switches clear" test ! -e "$OLD/STOP" -a ! -e "$NEW/STOP"
 kt-emergency-stop > "$W/estop1.out" 2>&1
 check "sudo kt-emergency-stop (nothing running)" is "$?" 0
 check "  it set both switches" test -e "$OLD/STOP" -a -e "$NEW/STOP"
+check "  its summary covers the sender's ledgers: nothing armed, nothing unresolved" sender_summary "$W/estop1.out" "unresolved orders     0"
 preview "$W/p4.out" && execute "$W/p4.out" "$W/e4.out"
 check "execute after the emergency stop: blocked, nothing sent" nothing_sent
 for f in e1 e2 e3 e4; do echo "  $f: $(jf "$W/$f.out" '(d["engine_status"], d["reason"], d["submitted"])')"; done
@@ -229,6 +232,8 @@ else
     check "  it stopped the command before its answer came (no result printed)" not grep -q engine_status "$W/e5.out"
     check "  the command's unit is gone, its credential copy with it" test ! -e "$cred"
     check "  both STOP switches set" test -e "$OLD/STOP" -a -e "$NEW/STOP"
+    check "  its summary shows the sender's unresolved order (Stage B's record is the sender's)" \
+        sender_summary "$W/estop2.out" "unresolved orders     1"
     st=$(ledger 'led.intents()[0]["status"]')
     check "the intent is $st: written before the order, its answer never recorded" test "$st" = SENT -o "$st" = UNKNOWN
     check "one order at the exchange, filled there" is "$(venue '(s["posts"], len(s["orders"]), s["orders"][0]["status"], len(s["fills"]))')" "(1, 1, 'executed', 1)"

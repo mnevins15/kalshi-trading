@@ -359,12 +359,12 @@ def _state_files(cfg) -> tuple[list[str], list[str], dict]:
     return ledgers, other, unreadable
 
 
-def _status(cfg) -> dict:
-    from .modes import backfill, pilot, shadow
-    from . import kalshi_client
-    from .strategy import approval_scope
-    ledgers, other, unreadable = _state_files(cfg)
-    out = {"stop_switch": os.path.exists(_stop_file(cfg)), "ledgers": {}, "not_ledgers": [os.path.basename(p) for p in other], "unreadable": unreadable}
+def _ledgers_status(folder: str) -> dict:
+    """The ledgers of one state folder, read-only: what `kt status` shows of each (and of the files it could not read)."""
+    from .modes import backfill, shadow
+    ledgers, other, unreadable = _state_files(dict(state_dir=folder))
+    out = {"stop_switch": os.path.exists(os.path.join(folder, "STOP")), "ledgers": {}, "not_ledgers": [os.path.basename(p) for p in other],
+           "unreadable": unreadable}
     for path in ledgers:
         led = None
         try:                                                     # one ledger that cannot be read never hides the others
@@ -380,6 +380,20 @@ def _status(cfg) -> dict:
         finally:
             if led is not None:
                 led.close()
+    return out
+
+
+def _status(cfg) -> dict:
+    from .modes import shadow
+    from . import kalshi_client
+    from .strategy import approval_scope
+    if _sender_side(cfg):
+        # The isolated sender's user (kt-exec, after the migration): its own folder only, where Stage B's record and the
+        # pilot's ledger are. The engine user's folder is not its to read. kt-emergency-stop and kt-update ask both users.
+        folder = str(cfg["pilot"]["sender_state_dir"])
+        return dict(_ledgers_status(folder), side="the isolated sender (kt-exec)", state_dir=folder,
+                    feed_owner_stop_switch=os.path.exists(_stop_file(cfg)), stage_b_record=_record(cfg))
+    out = _ledgers_status(str(cfg["state_dir"]))
     control = _db(cfg, "control.db")
     out["release_acknowledged"] = bool(control.get_meta("release_ack"))
     out["model_approval_scope"] = list(approval_scope(cfg["artifacts_dir"]))

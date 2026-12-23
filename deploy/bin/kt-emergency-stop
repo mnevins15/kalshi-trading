@@ -63,7 +63,8 @@ fi
 say "  engine service     $(systemctl is-active kt.service 2>/dev/null)"
 say "  shadow run         $(systemctl is-active kt-shadow.service 2>/dev/null)"
 say "  strategy socket    $(systemctl is-active kt-strategy.socket 2>/dev/null)"
-sudo -u kt -H "$KT" --config "$CONF" status 2>/dev/null | sudo -u kt -H /opt/kalshi-trading/.venv/bin/python -I -c '
+ledgers() {         # ledgers USER FOLDER: what USER's own ledgers hold (kt status, as that user, read-only)
+    (cd "$2" && sudo -u "$1" -H "$KT" --config "$CONF" status 2>/dev/null) | sudo -u "$1" -H /opt/kalshi-trading/.venv/bin/python -I -c '
 import json, sys
 try:
     st = json.load(sys.stdin)
@@ -77,7 +78,14 @@ print(f"  unresolved orders     {unresolved}" + ("   <- reconcile read-only befo
 bad = sorted(st.get("unreadable", {}))
 if bad:
     print("  unreadable files      " + ", ".join(bad) + "   <- nothing is known about them: run `kt status`")
-' || failed=1
+'
+}
+say "  the engine user's ledgers (kt):"
+ledgers kt /var/lib/kt || failed=1
+if [ -d "$SENDER_STATE" ] && id -u kt-exec >/dev/null 2>&1; then
+    say "  the sender's ledgers (kt-exec; Stage B's record and the pilot's, after the migration):"
+    ledgers kt-exec /var/lib/kt-exec || failed=1
+fi
 say
 say "Nothing was sold or cancelled. Positions already held stay until settlement: check the Kalshi app."
 say "To come back later, deliberately: sudo systemctl start kt-strategy.socket kt.service   then   kt resume --confirm REMOVE-STOP"
