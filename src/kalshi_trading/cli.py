@@ -27,8 +27,18 @@ from .ledger import Ledger, LedgerError, is_ledger
 DEFAULT_FIXTURE = os.path.join(os.path.dirname(__file__), "..", "..", "fixtures", "synthetic", "basic.json")
 
 
-_SWITCHES = (("prodcheck", "enabled"), ("production", "read_enabled"), ("pilot", "enabled"), ("backfill", "enabled"),
+_SWITCHES = (("prodcheck", "enabled"), ("production", "read_enabled"), ("pilot", "enabled"), ("pilot", "evaluator"), ("backfill", "enabled"),
              ("fee_schedule", "membership_confirmed"))
+PILOT_SOCKET = "/run/kt-pilot/pilot.sock"        # the isolated sender listens here (made by `sudo kt-pilot-start`, mode 2750 kt-exec:kt)
+PILOT_PUBLISHED = "/var/lib/kt/state/published"  # the feed owner's evidence for the sender (2750 kt:kt-exec, after the migration)
+
+
+def _evaluator(cfg) -> dict | None:
+    """The pilot's evaluator settings, when `[pilot] evaluator = true` (off by default)."""
+    p = cfg["pilot"]
+    if p.get("evaluator") is not True:
+        return None
+    return {"socket_path": str(p.get("socket", PILOT_SOCKET)), "publish_dir": str(p.get("publish_dir", PILOT_PUBLISHED))}
 
 
 def _read_cfg(path) -> dict:
@@ -686,7 +696,7 @@ def cmd_shadow(a, cfg):
         from .engine import PermitError
         try:
             st = shadow_run.start(state_dir=cfg["state_dir"], artifacts_dir=cfg["artifacts_dir"], connect_api=lambda: _connect(cfg, "prod"),
-                                  fees=_fees(cfg), stop_file=_stop_file(cfg), notify=_sd_notify)
+                                  fees=_fees(cfg), stop_file=_stop_file(cfg), notify=_sd_notify, evaluator=_evaluator(cfg))
         except (guards.IsolationError, PermitError):             # a refusal: exit 2, which the unit never retries
             raise
         except Exception as e:  # noqa: BLE001 - a fault of the run: exit 3; a restart goes on only if the authorization allows resuming
@@ -722,7 +732,7 @@ def cmd_shadow(a, cfg):
             raise shadow.ShadowBlocked("--history-from belongs to the observe phase")
         p = shadow.preview(control, led, cfg["artifacts_dir"], env=api.env, account=api.account, end_ts=_utc_ms(a.until),
                            resume_after_restart=a.resume_after_restart, phase=phase,
-                           history_from_s=_utc_ms(a.history_from) // 1000 if a.history_from else None)
+                           history_from_s=_utc_ms(a.history_from) // 1000 if a.history_from else None, evaluator=_evaluator(cfg) is not None)
         _p(p)
         what = "OBSERVATION ONLY (no decision, no paper order, no profit and loss)" if phase == "observe" else "OBSERVATION AND PAPER TRADING ONLY"
         print(f"\nThis authorizes {what}. To arm it, run within five minutes:\n"

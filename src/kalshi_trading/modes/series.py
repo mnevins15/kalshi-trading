@@ -241,6 +241,10 @@ class SeriesRun:
         self.ladder = None                                       # `ladder.Coverage`, attached with the hourly ladder (`assemble`)
         self.five_pm: fivepm.Policy | None = None                # the 5 pm policy, attached with the sources (`assemble`): counts only
         self.ladder_reads: dict = {}                             # market -> its verdict on the minute this second's row read
+        # The pilot's evaluator (`modes/evaluator.py`), when the feed owner is configured with one: handed this second's
+        # drained events first, and ticked before anything here. The markets handed over to it: their paper path is closed.
+        self.evaluator = None
+        self.paper_closed: set = set()
         if phase == "observe" and hub.options_required:
             raise ValueError("the observe phase records no decision and takes a hub that does not ask for the options input")
         if phase == "paper" and not hub.options_required:
@@ -271,8 +275,12 @@ class SeriesRun:
         if self.permit is not None:
             self.permit.require_live(now_ms)                     # the window is over: the run ends here
         guards.assert_ts_allowed(now_ms, "the clock")
-        for ev in self.hub.drain():
+        evs = self.hub.drain()
+        for ev in evs:
             guards.assert_ts_allowed(ev["recv_ts"])
+        if self.evaluator is not None:                           # the same events, in the same order, and first
+            self.evaluator.tick(now_ms, evs)
+        for ev in evs:
             self.core.on_event(ev)
         rows = self.core.step(second)                            # every market priced once; each market reads its own row
         if rows is None:
@@ -321,6 +329,18 @@ class SeriesRun:
                     e["note"] = f"no paper pilot: {type(err).__name__}: {err}"
                     self.counts["markets_without_a_paper_pilot"] += 1
             self.live[ticker] = e
+            if ticker in self.paper_closed:
+                self.close_paper(ticker)
+
+    def close_paper(self, ticker: str) -> None:
+        """The pilot's evaluator took this market (`modes/evaluator.py`): this consumer's paper path for it closes now,
+        durably, and never reopens; its decisions are still observed and recorded, each as blocked. The paper and the
+        live order paths of one market never both run. The market's report then shows the paper pilot stopped, so it
+        is never one of the clean markets a later pilot rests on."""
+        self.paper_closed.add(ticker)
+        e = self.live.get(ticker)
+        if e is not None and e.get("run") is not None:
+            e["run"].paper.stop("pilot_live")
 
     def _paper(self, market: dict, listed: dict):
         ticks = self.ticks_of(listed)
@@ -530,6 +550,7 @@ class Assembly:
         self.builder = self.store = self.backfill = self.ladder = self.quotes = self.ladder_feed = None
         self.coverage = self.ladder_store = self.backcheck = self.ladder_reader = None
         self.options = None                                      # the options adapter, when one is attached (none is: `deribit.ENABLED`)
+        self.evaluator = None                                    # the pilot's evaluator, on a feed owner configured with one
         self.five_pm: fivepm.Policy | None = None
         self.status_path: str | None = None
         self._status_s = 0
@@ -541,6 +562,8 @@ class Assembly:
                                             ladder_records_not_held=None if self.ladder is None else self.ladder.protected_records)
         if self.options is not None:
             out["options_input"] = self.options.report()
+        if self.evaluator is not None:                           # it holds no key and can send nothing; what it has received
+            out["pilot_evaluator"] = dict(self.evaluator.snapshot(), counts=dict(self.evaluator.counts), log=list(self.evaluator.log)[-10:])
         if self.builder is not None:
             out["spot_minutes_from_the_stream"] = self.builder.report()
         if self.store is not None:
@@ -717,6 +740,48 @@ def assemble(run: SeriesRun, clock, *, openers: dict, fetchers: dict, ladder_ser
     return a
 
 
+def _attach_evaluator(run, a, cfg: dict, *, core, view, clock, permit, control, verified: bool, state_dir: str, folder: str, fees):
+    """The pilot's evaluator on this feed owner, and the publication of what the sender reads."""
+    import threading
+
+    from ..strategy_a import client
+    from . import evaluator as ev
+    from . import pilot_live
+    from .backfill import history_evidence
+    view = view or (lambda market: client.StrategyA(market, core=core))
+    e = ev.Evaluator(core=core, view=view, hub=run.hub, clock=clock, series=run.series, permit=permit, control_ledger=control,
+                     parity_verified=verified, state_dir=os.path.join(folder, "evaluator"), fees=fees, ticks_of=ticks_from_listing,
+                     socket_path=cfg["socket_path"], ladder_cov=a.coverage, ladder_feed=a.ladder_feed, result_wait_s=run.result_wait_s)
+    e.on_handover = run.close_paper
+    run.evaluator = e
+    owner = {"pid": os.getpid(), "boot_id": _boot_id(), "started_ms": clock(), "run_id": permit.run_id}
+    busy = {"job": None}
+
+    def job(now_ms: int, snap: dict) -> None:
+        try:
+            shadow_ev = pilot_live.shadow_evidence(state_dir, now_ms // 1000)
+            hist = history_evidence(state_dir, now_ms // 1000)
+            ev.publish(cfg["publish_dir"], now_ms=now_ms, owner=owner, evaluator=snap, shadow_ev=shadow_ev, history=hist)
+        except Exception as err:  # noqa: BLE001 - evidence not published is no evidence: the sender's gate refuses
+            e.log.append({"ts": now_ms, "what": "publish_failed", "why": f"{type(err).__name__}: {err}"[:200]})
+
+    def publish(second: int) -> None:                            # in the pump's thread: a snapshot, then the files read in another
+        if second % ev.PUBLISH_EVERY_S or (busy["job"] is not None and busy["job"].is_alive()):
+            return
+        busy["job"] = threading.Thread(target=job, args=(clock(), e.snapshot()), name="kt-publish", daemon=True)
+        busy["job"].start()
+    run.after.append(publish)
+    return e
+
+
+def _boot_id() -> str | None:
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
 def reload_minutes(core, minute_store: store.MinuteStore, now_s: int, *, lifted: store.MinuteStore | None = None) -> int:
     """Hand a new strategy process the spot record kept from earlier processes: the last `store.LOAD_DAYS` days, a
     day at a time, as received now. Returns the number of minutes handed over. With `lifted`, the record of the
@@ -831,8 +896,15 @@ def summarize(markets: list[dict]) -> dict:
 # ----------------------------------------------------------------------------------- the live assembly
 def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, state_dir: str, api, fees, halt, repo_root: str | None = None,
              clock=None, connect=None, get=live.https_get, core=None, view=None, sim=None, on_ready=None,
-             run_class=None, run_kw: dict | None = None, folder: str = "shadow", use: str | None = None, earliest_minute_s: int | None = None) -> dict:
+             run_class=None, run_kw: dict | None = None, folder: str = "shadow", use: str | None = None, earliest_minute_s: int | None = None,
+             evaluator: dict | None = None, evaluator_core=None, evaluator_view=None) -> dict:
     """The series run on the real sources: READ-ONLY, after release, for the phase the owner's authorization names.
+
+    `evaluator` (`{"socket_path", "publish_dir"}`, the `[pilot]` settings) makes this the feed owner of the pilot as
+    well: a second, independent strategy process started for real-money use (refused unless the model is approved for
+    it), the pilot's evaluator (`modes/evaluator.py`), handed the same events first, and the evidence the sender reads
+    published every `evaluator.PUBLISH_EVERY_S`. It holds no key and sends no order; a paper-phase run only.
+    `evaluator_core` and `evaluator_view` stand fakes in, as `core` and `view` do.
 
     `run_class`, `run_kw`, `folder`, `use` and `earliest_minute_s` are for the armed micro-pilot (`modes/pilot_live.py`),
     which attaches the same sources for one approved market: its run class, the folder its files go to, the approval
@@ -852,12 +924,15 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
     from ..strategy import approved_pin
     from ..strategy_a import client
     phase, use = permit.phase, use or shadow.PHASES[permit.phase]
+    if evaluator is not None and phase != "paper":
+        raise shadow.ShadowBlocked("the pilot's evaluator runs in a paper-phase shadow run only")
     clock = clock or pump.SteadyClock()
     control = Ledger(control_path, readonly=True)
     ack = guards.require_release(control)                        # raises NotReleased while the window is sealed
     permit.require_live(clock())
     verified = shadow.parity_blocker(artifacts_dir, approved_pin(artifacts_dir)) is None
     own_core, own_sim = core is None, sim is None and phase == "paper"
+    own_ecore = evaluator is not None and evaluator_core is None
 
     def check():                                                 # every connection and every request asks this first
         permit.require_live(clock())
@@ -866,6 +941,9 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
     try:
         if own_core:
             core = client.Core(artifacts_dir, repo_root=repo_root, use=use)
+        if own_ecore:
+            from ..importer import REAL_MONEY
+            evaluator_core = client.Core(artifacts_dir, repo_root=repo_root, use=REAL_MONEY)   # its own process: refused unless approved for real money
         if own_sim:
             worker, _ = client.start_verified(artifacts_dir, repo_root=repo_root, use=use)
             sim = SimThread(worker)
@@ -889,6 +967,11 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
         try:
             now_s = clock() // 1000                              # without the exception, the call is exactly what it always was
             handed = reload_minutes(core, minutes, now_s) if lifted is None else reload_minutes(core, minutes, now_s, lifted=lifted)
+            if evaluator_core is not None:                       # the same record, as of the same second
+                e_handed = (reload_minutes(evaluator_core, minutes, now_s) if lifted is None
+                            else reload_minutes(evaluator_core, minutes, now_s, lifted=lifted))
+                if e_handed != handed:
+                    raise SeriesFault("the evaluator's strategy process was handed another spot record than the shadow consumer's")
         finally:
             if lifted is not None:
                 lifted.close()
@@ -905,6 +988,9 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
                                    earliest_minute_s=earliest, status_path=os.path.join(folder, "status.json"), ladder_store=quotes, policy=five_pm)
         a.spot_minutes_handed_over_at_start = handed
         a.warm_up_exception_at_start = lift_id                   # the approval whose minutes were handed over, or None
+        if evaluator is not None:
+            a.evaluator = _attach_evaluator(run, a, evaluator, core=evaluator_core, view=evaluator_view, clock=clock, permit=permit, control=control,
+                                            verified=verified, state_dir=state_dir, folder=folder, fees=fees)
         if on_ready is not None:
             on_ready(a)
         try:
@@ -922,6 +1008,8 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
             sim.close()
         if own_core and core is not None:
             core.close()
+        if own_ecore and evaluator_core is not None:
+            evaluator_core.close()
         if minutes is not None:
             minutes.close()
         if quotes is not None:

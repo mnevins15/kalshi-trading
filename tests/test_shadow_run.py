@@ -372,3 +372,46 @@ def test_the_observe_phase_has_its_own_gates_on_the_command_line(tmp_path, capsy
     led = L.Ledger(os.path.join(state, "shadow.db"), readonly=True)
     assert int(led.get_meta("candle_history_from_s")) == jan(0) - 4 * 86_400 and guards.is_crypto_ticker(shadow.active(led).series)
     led.close()
+
+
+# ------------------------------------------------------------------------------------------ the pilot's evaluator
+def test_the_pilots_evaluator_is_shown_in_the_preview_bound_to_the_authorization_and_refused_when_they_disagree(tmp_path):
+    w = World(tmp_path / "w")
+    with pytest.raises(shadow.ShadowBlocked, match="paper-phase"):
+        w.preview(phase="observe", evaluator=True)
+    p = w.preview(phase="paper", evaluator=True)
+    assert p["pilot_evaluator"] == dict(configured=True, can_send_orders=False, holds_a_key=False, what=shadow.EVALUATOR_NOTE)
+    assert p["can_send_orders"] is False
+    permit = w.arm(p)
+    assert permit.evaluator is True and permit.CAN_SEND_ORDERS is False
+    state = os.path.dirname(w.art)
+    calls = []
+
+    def start(evaluator):
+        return shadow_run.start(state_dir=state, artifacts_dir=w.art, connect_api=lambda: calls.append("connect"), fees=None,
+                                stop_file=os.path.join(state, "STOP"), signals=False, evaluator=evaluator)
+    with pytest.raises(shadow.ShadowBlocked, match="configuration has none"):
+        start(None)
+    assert calls == []                                            # refused before anything is asked of any host
+    # A run armed without it, and a configuration that asks for it: refused as well.
+    w2 = World(tmp_path / "w2")
+    w2.arm(w2.preview(phase="paper"))
+    state = os.path.dirname(w2.art)
+    with pytest.raises(shadow.ShadowBlocked, match="did not show one"):
+        shadow_run.start(state_dir=state, artifacts_dir=w2.art, connect_api=lambda: calls.append("connect"), fees=None,
+                         stop_file=os.path.join(state, "STOP"), signals=False, evaluator={"socket_path": "s", "publish_dir": "p"})
+    assert calls == []
+    # An authorization stored before the evaluator existed reads as one without it.
+    raw = json.loads(w2.led.get_meta("shadow_run"))
+    raw.pop("evaluator")
+    assert shadow.ShadowPermit(**raw).evaluator is False
+
+
+def test_the_configuration_switch_is_off_by_default_and_only_the_word_true_turns_it_on(tmp_path):
+    assert cli._evaluator(cli._read_cfg(None)) is None
+    path = tmp_path / "c.toml"
+    path.write_text('[pilot]\nevaluator = "true"\n')
+    with pytest.raises(ValueError, match="evaluator must be true or false"):
+        cli._read_cfg(str(path))
+    path.write_text('[pilot]\nevaluator = true\n')
+    assert cli._evaluator(cli._read_cfg(str(path))) == {"socket_path": cli.PILOT_SOCKET, "publish_dir": cli.PILOT_PUBLISHED}

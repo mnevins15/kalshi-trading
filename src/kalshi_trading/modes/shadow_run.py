@@ -36,11 +36,13 @@ def _line(a, second: int) -> str:
 
 
 def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: str, repo_root: str | None = None, notify=None,
-          halt: threading.Event | None = None, signals: bool = True, say=None, **fakes) -> dict:
+          halt: threading.Event | None = None, signals: bool = True, say=None, evaluator: dict | None = None, **fakes) -> dict:
     """Run the armed shadow run until it ends; returns its last status with `ended` saying why. Every refusal is
     raised (`shadow.ShadowBlocked`, `guards.NotReleased`) before anything connects. `connect_api()` gives the exchange
     client (it is called only after every gate has passed); `notify` is given systemd's READY, WATCHDOG and STOPPING;
-    `say` is given a line when the run begins and one every `LOG_EVERY_S` seconds (printed, for the journal)."""
+    `say` is given a line when the run begins and one every `LOG_EVERY_S` seconds (printed, for the journal).
+    `evaluator` is the `[pilot]` settings of the pilot's evaluator (`{"socket_path", "publish_dir"}`, or None): it runs
+    when the owner's authorization showed it, and a run whose authorization and configuration disagree is refused."""
     notify = notify or (lambda msg: None)
     say = say or (lambda line: print(line, flush=True))
     halt = halt or threading.Event()
@@ -62,6 +64,12 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
         permit = shadow.active(led)
         if permit is None:
             raise shadow.ShadowBlocked(NOT_ARMED)
+        if permit.evaluator and evaluator is None:
+            raise shadow.ShadowBlocked("this run's authorization shows the pilot's evaluator, and the configuration has none ([pilot] "
+                                       "evaluator = true): set it, or preview a run without it")
+        if evaluator is not None and not permit.evaluator:
+            raise shadow.ShadowBlocked("the configuration asks for the pilot's evaluator, and this run's authorization did not show one: "
+                                       "preview again")
         restart = led.get_meta("shadow_started") is not None
         if restart:
             permit = shadow.resume(control, led, artifacts_dir)  # ends the run for good unless its authorization allows resuming
@@ -115,7 +123,8 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
                     pass
         try:
             status = series.live_run(permit=permit, control_path=control_path, shadow_ledger=led, artifacts_dir=artifacts_dir, state_dir=state_dir,
-                                     api=shadow.ReadOnlyApi(api), fees=fees, halt=halt, repo_root=repo_root, on_ready=on_ready, **fakes)
+                                     api=shadow.ReadOnlyApi(api), fees=fees, halt=halt, repo_root=repo_root, on_ready=on_ready,
+                                     evaluator=evaluator if permit.evaluator else None, **fakes)
         except shadow.ShadowBlocked:
             if led.now() < permit.end_ts:                        # refused for another reason: a fault, not the natural end
                 raise

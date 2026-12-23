@@ -43,9 +43,11 @@ def test_with_the_eighth_closing_at_midnight_and_checked_at_00_02_10_only_the_00
 
 def test_the_00_15_opening_cannot_be_covered_the_index_s_hour_is_the_exact_blocker():
     why = pilot_live.coverage_blockers(opening(EIGHTH + Q), CHECKED * 1000)
-    first, need = EIGHTH + Q, EIGHTH + Q - 3600                                  # 00:15 reads the index from 23:15
-    assert why[0].startswith("input coverage: the index") and f"reads it from {need}, {CHECKED - need} s before" in why[0]
-    assert CHECKED - need == 47 * 60 + 10 and "it could cover no second of this market" in why[0]
+    first = EIGHTH + Q
+    need = (first - 3600) * 1000 - 5001                                          # 00:15 reads the index from 23:15, and its boundary sample before
+    assert lookback.needed_from_ms("kalshi", first) == need                      # received in (23:14:54.999, 23:15:00]: no older than 5000 ms
+    assert why[0].startswith("input coverage: the index") and f"reads it from {need // 1000}.{need % 1000:03d} s, 2835.001 s before" in why[0]
+    assert CHECKED * 1000 - need == (47 * 60 + 15) * 1000 + 1 and "it could cover no second of this market" in why[0]
     assert len(why) == 2 and "missing hand-over capability" in why[1] and "candle fallback is never used" in why[1]
     # everything else the market reads, the pilot's own process can receive in time: the ladder's minute and the 30-second flows
     others = {s: v for s, v in lookback.REQUIRED.items() if s != "kalshi"}
@@ -127,7 +129,7 @@ def test_a_process_is_covered_only_once_it_has_received_every_source_unbroken_ov
     for s in range(t0, t0 + 3700):
         feed(hub, lad, s * 1000)
         h = cov.check(s * 1000)
-        if s < t0 + 3600:
+        if s < t0 + 3606:                                                        # the hour, and the boundary sample 5.001 s before it
             assert not h.ok and "kalshi: received unbroken from" in h.reason, s
         else:
             assert h.ok, (s, h.reason)
@@ -146,26 +148,26 @@ def test_a_break_restarts_its_source_and_a_disconnect_mended_between_two_ticks_i
     hub, lad = Hub(), Ladder()
     cov = lookback.InputCoverage(hub, ladder=lad)
     t0 = 1_900_000_000
-    for s in range(t0, t0 + 3605):
+    for s in range(t0, t0 + 3607):
         feed(hub, lad, s * 1000)
         cov.check(s * 1000)
-    assert cov.check((t0 + 3604) * 1000).ok
-    # the index's connection ends at +3604.4 s and is mended at +3604.9 s, both between two ticks
-    hub.latch.trip("kalshi", (t0 + 3604) * NS + 400_000_000, "closed", "reset by peer")
-    feed(hub, lad, (t0 + 3604) * 1000 + 900)
-    h = cov.check((t0 + 3605) * 1000)
+    assert cov.check((t0 + 3606) * 1000).ok                                   # the hour and its boundary sample (5.001 s before it)
+    # the index's connection ends at +3606.4 s and is mended at +3606.9 s, both between two ticks
+    hub.latch.trip("kalshi", (t0 + 3606) * NS + 400_000_000, "closed", "reset by peer")
+    feed(hub, lad, (t0 + 3606) * 1000 + 900)
+    h = cov.check((t0 + 3607) * 1000)
     assert not h.ok and "kalshi: received unbroken from" in h.reason and cov.restarts["kalshi"] == 1
-    for s in range(t0 + 3605, t0 + 3605 + 3600):                              # every later tick is healthy on the feed: still blocked
+    for s in range(t0 + 3607, t0 + 3607 + 3606):                              # every later tick is healthy on the feed: still blocked
         feed(hub, lad, s * 1000)
         assert not cov.check(s * 1000).ok
-    feed(hub, lad, (t0 + 7205) * 1000)
-    assert cov.check((t0 + 7205) * 1000).ok                                   # an hour after it was noticed again
+    feed(hub, lad, (t0 + 7213) * 1000)
+    assert cov.check((t0 + 7213) * 1000).ok                                   # an hour and 6 s after it was noticed again
     # a break in Kalshi's numbering, a venue's connection ending and a break in the ladder's numbering each restart theirs
-    hub.gaps.append({"recv_ms": (t0 + 7205) * 1000 + 10, "conn": 1, "sid": 9, "expected": 5, "got": 7})
-    hub.latch.trip("kraken", (t0 + 7205) * NS + 20_000_000, "failed", "timeout")
+    hub.gaps.append({"recv_ms": (t0 + 7213) * 1000 + 10, "conn": 1, "sid": 9, "expected": 5, "got": 7})
+    hub.latch.trip("kraken", (t0 + 7213) * NS + 20_000_000, "failed", "timeout")
     lad.breaks += 1
-    feed(hub, lad, (t0 + 7206) * 1000)
-    out = cov.short((t0 + 7206) * 1000)
+    feed(hub, lad, (t0 + 7214) * 1000)
+    out = cov.short((t0 + 7214) * 1000)
     assert {line.split(":")[0] for line in out} == {"kalshi", "kraken", "kalshi_hourly"}
 
 
@@ -177,9 +179,9 @@ def test_pings_never_count_and_the_first_message_is_counted_from_the_tick_that_n
         hub.on_raw("kalshi", json.dumps({"type": "pong"}), s * 1_000_000_000, conn=1)
         assert not cov.check(s * 1000).ok
     hub.on_raw("kalshi", index(t0 + 30), (t0 + 30) * NS - 999_000_000, conn=1)  # received at +29.001 s, noticed at the +30 s tick
-    for s in range(t0 + 30, t0 + 41):
+    for s in range(t0 + 30, t0 + 47):
         hub.on_raw("kalshi", index(s), s * NS, conn=1)
-        assert cov.check(s * 1000).ok == (s >= t0 + 40), s
+        assert cov.check(s * 1000).ok == (s >= t0 + 46), s                       # 10 s back, and the index's boundary 5.001 s before
 
 
 def test_the_check_is_one_of_the_pilot_process_s_health_checks_and_blocks_its_decisions():

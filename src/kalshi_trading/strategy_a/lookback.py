@@ -25,12 +25,19 @@ the hourly ladder's numbering (`pump.LadderFeed.breaks`). Pings and answers are 
 first message is seen at the second it is first noticed, never earlier: the coverage claimed is never more than the
 coverage had.
 
-THE HAND-OVER. The pilot's process opens its sources only after the read-only shadow run has stopped (one process
-holds them at a time; `modes/pilot_live.py`), and the shadow run reports its eighth market only after that market has
-closed. Nothing carries what the shadow run received over to the pilot's process. So the pilot's process can have
-received nothing from before it started, and `handover_blockers` refuses a pilot whose first decision reads further
-back than that. With at most one quarter-hour between the eighth market and the pilot's (the owner's limit), the
-index's hour can never be covered: that is the missing hand-over capability, reported, not worked around.
+THE BOUNDARY SAMPLE. The index's value at a grid point g is the last one received at or before g, used only if it is
+no more than 5000 ms old (`strategy_a/chain.py`: `idx_sec` is NaN when `idx_age_ms > 5000`; the frozen
+`e018/struct.index_seconds` the same; `replay/table.py`'s row: `idx_age_ms = (T - idx_t) // MS`). So the value at
+t - 3600 s is one received in (t - 3605.001 s, t - 3600 s], and a process must have been receiving the index unbroken
+from t - 3605.001 s (`BOUNDARY_MS`) for its value there to be the one a continuous record gives. The venues' flow
+counts trades received in (t - 30 s, t] and the ladder's quote is the book at the minute's end: neither reads before
+its window.
+
+THE HAND-OVER. The pilot's decisions are made by the evaluator of the continuous read-only feed owner
+(`modes/evaluator.py`), which receives every source from the feed owner's start, so its coverage is what it has
+received since then, broken by nothing: `InputCoverage` per decision, and `evaluator_blockers` for its published
+coverage before an arm. A process that receives its sources only from its own start is judged by `handover_blockers`;
+no attestation, elapsed time or shortened window stands in for the coverage itself.
 """
 from __future__ import annotations
 
@@ -38,6 +45,8 @@ from ..engine import Health
 
 INDEX_S = 3600                    # e018/struct.level_features: the 1-hour mean's grid, t - 3600 s ... t
 FLOW_S = 30                       # e021/policy.py: flow_30, the last 30 seconds
+INDEX_AGE_MS = 5000               # chain.py idx_sec / e018/struct.index_seconds: a value older than 5000 ms is NaN
+BOUNDARY_MS = {"kalshi": INDEX_AGE_MS + 1}   # the boundary sample of the hour's first grid point: received in (g - 5.001 s, g]
 LADDER = "kalshi_hourly"
 REQUIRED = {"kalshi": INDEX_S, "coinbase": FLOW_S, "kraken": FLOW_S, "bitstamp": FLOW_S, LADDER: None}
 WHAT = {"kalshi": "the index (the 1-hour and 15-minute means on the 60-second grid, and the strike's sixty values)",
@@ -57,12 +66,24 @@ def needed_from(source: str, t_s: int, required=None) -> int:
     return t_s - look
 
 
+def needed_from_ms(source: str, t_s: int, required=None) -> int:
+    """The first millisecond a decision at second `t_s` reads of `source`, its boundary sample included: a process
+    received the source unbroken over the look-back if it did so from this moment on."""
+    return needed_from(source, t_s, required) * 1000 - BOUNDARY_MS.get(source, 0)
+
+
 def first_coverable(source: str, observable_from_s: int, required=None) -> int:
-    """The first decision second whose look-back of `source` begins at or after `observable_from_s`."""
+    """The first decision second whose look-back of `source`, its boundary sample included, begins at or after
+    `observable_from_s`."""
     look = (REQUIRED if required is None else required)[source]
     if look is None:
         return (-(-observable_from_s // 60) + 1) * 60
-    return observable_from_s + look
+    return -(-(observable_from_s * 1000 + look * 1000 + BOUNDARY_MS.get(source, 0)) // 1000)
+
+
+def _ms(ms: int) -> str:
+    s, r = divmod(int(ms), 1000)
+    return f"{s}.{r:03d} s"
 
 
 def handover_blockers(first_s: int, last_s: int, observable_from_s: int, *, required=None) -> list[str]:
@@ -72,18 +93,40 @@ def handover_blockers(first_s: int, last_s: int, observable_from_s: int, *, requ
     required = REQUIRED if required is None else required
     short = []
     for source in required:
-        need = needed_from(source, first_s, required)
-        if need < observable_from_s:
-            gap = observable_from_s - need
+        need = needed_from_ms(source, first_s, required)
+        if need < observable_from_s * 1000:
+            gap = observable_from_s * 1000 - need
             covered_from = first_coverable(source, observable_from_s, required)   # the first decision second it could cover
             tail = ("no second of this market" if covered_from > last_s
                     else f"its seconds from {covered_from} on (the {covered_from - first_s} s before are not)")
-            short.append(f"{WHAT.get(source, source)}: the market's first decision at {first_s} reads it from {need}, {gap} s before this "
+            short.append(f"{WHAT.get(source, source)}: the market's first decision at {first_s} reads it from {_ms(need)}, {_ms(gap)} before this "
                          f"process can receive anything ({observable_from_s}); it could cover {tail}")
     if not short:
         return []
     return [f"input coverage: {line}" for line in short] + [f"input coverage: {MISSING_CAPABILITY}. The frozen rule's candle fallback "
                                                             "is never used in its place, and no window is shortened"]
+
+
+def evaluator_blockers(first_s: int, last_s: int, since_ms: dict | None, *, required=None) -> list[str]:
+    """Why the evaluator's coverage, as it stands (`InputCoverage.report()["received_unbroken_from_ms"]`: per source,
+    the first data message after its latest break, or None), does not cover the market's first decision second
+    `first_s`: one line per source. Every later decision reads less far back than the first, so covering the first
+    covers them all, until a new break, which the evaluator's own per-decision check sees. No evidence, no coverage."""
+    required = REQUIRED if required is None else required
+    if not isinstance(since_ms, dict):
+        return ["input coverage: the evaluator's coverage is not known (no evaluator is running, or it published nothing)"]
+    out = []
+    for source in required:
+        need, since = needed_from_ms(source, first_s, required), since_ms.get(source)
+        if since is None:
+            out.append(f"{WHAT.get(source, source)}: nothing received unbroken by the evaluator")
+        elif int(since) > need:
+            covered_from = first_coverable(source, -(-int(since) // 1000), required)
+            tail = ("no second of this market" if covered_from > last_s
+                    else f"its seconds from {covered_from} on (the {covered_from - first_s} s before are not)")
+            out.append(f"{WHAT.get(source, source)}: the market's first decision at {first_s} reads it from {_ms(need)}; the evaluator has "
+                       f"received it unbroken only from {_ms(int(since))}, {_ms(int(since) - need)} short; it could cover {tail}")
+    return [f"input coverage: {line}" for line in out]
 
 
 class InputCoverage:
@@ -138,7 +181,7 @@ class InputCoverage:
         t = now_ms // 1000
         out = []
         for source, since in self.since.items():
-            need = needed_from(source, t, self.required) * 1000
+            need = needed_from_ms(source, t, self.required)
             if since is None:
                 out.append(f"{source}: nothing received unbroken" + ("" if self.broke[source] is None else f" since its break at {self.broke[source]}"))
             elif since > need:

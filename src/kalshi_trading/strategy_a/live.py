@@ -288,11 +288,18 @@ class BreakLatch:
         self._lock = threading.Lock()
         self._breaks: deque = deque(maxlen=self.KEEP)
         self.count = 0
+        self.listeners: list = []                     # each `break -> None`, told at once in the noting thread (`modes/evaluator.py`)
 
     def trip(self, source: str, stamp_ns: int, kind: str, why) -> None:
+        b = {"source": source, "ts_ms": stamp_ns // 1_000_000, "kind": kind, "why": str(why)[:200]}
         with self._lock:
-            self._breaks.append({"source": source, "ts_ms": stamp_ns // 1_000_000, "kind": kind, "why": str(why)[:200]})
+            self._breaks.append(b)
             self.count += 1
+        for fn in list(self.listeners):
+            try:
+                fn(dict(b))
+            except Exception:  # noqa: BLE001 - a listener must never stop a reader from noting a break
+                pass
 
     def first_within(self, lo_ms: int, hi_ms: int) -> dict | None:
         """The first break noted from `lo_ms` (included) to `hi_ms` (excluded), or None."""

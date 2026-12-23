@@ -74,6 +74,7 @@ class ShadowPermit:
     resume_after_restart: bool = False
     phase: str = "paper"
     five_pm_policy: str | None = None    # the 5 pm policy the owner was shown (`fivepm.POLICY`); a run refuses any other, or none
+    evaluator: bool = False              # the preview showed the pilot's read-only evaluator on this run (`modes/evaluator.py`)
 
     CAN_SEND_ORDERS = False
 
@@ -155,8 +156,16 @@ def phrase(run_id: str, preview_hash: str) -> str:
     return f"SHADOW {run_id} {preview_hash[:16]}"
 
 
+EVALUATOR_NOTE = ("a second, independent strategy process on the same received inputs, for the BTC micro-pilot: it holds no key, "
+                  "no ledger of money and no write permit; until a separately previewed, approved and armed pilot sender (another OS "
+                  "user, the only process with the execution key) connects to it, it only observes. Its strategy process is started for "
+                  "real-money use and so refuses to start unless the model is approved for real money. It writes the evidence the "
+                  "sender's own gates read. The market it is handed is closed to this run's paper pilot for good")
+
+
 def preview(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, env: str, account: str, end_ts: int,
-            feed_status: dict | None = None, resume_after_restart: bool = False, phase: str = "paper", history_from_s: int | None = None) -> dict:
+            feed_status: dict | None = None, resume_after_restart: bool = False, phase: str = "paper", history_from_s: int | None = None,
+            evaluator: bool = False) -> dict:
     """What the owner is asked to authorize. Read-only; creates an unused authorization that expires in five minutes.
     `history_from_s` is where the spot record's candle history may begin (observe phase): never inside the protected
     window, and by default not before the owner's release acknowledgment."""
@@ -179,6 +188,10 @@ def preview(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, env:
              exposure="the observed interval is recorded as exposed for future research; shadow results never feed a registered test",
              five_pm_exclusion=fivepm.scope(now // 1000, int(end_ts) // 1000),
              expires_ts=now + ARM_WITHIN_MS)
+    if evaluator:
+        if phase != "paper":
+            raise ShadowBlocked("the pilot's evaluator runs in a paper-phase shadow run only")
+        p["pilot_evaluator"] = dict(configured=True, can_send_orders=False, holds_a_key=False, what=EVALUATOR_NOTE)
     if phase == "observe":
         ack_s = -(-int(guards.require_release(control_ledger)["ts"]) // 1000)
         first = ack_s if history_from_s is None else int(history_from_s)
@@ -221,7 +234,8 @@ def arm(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, run_id: 
         raise ShadowBlocked(str(e)) from e
     now = shadow_ledger.now()
     permit = ShadowPermit(run_id, env, account, stored["series"], now, stored["window_end_ts"], stored["model_pin"],
-                          stored["resume_after_restart"], stored.get("phase", "paper"), stored["five_pm_exclusion"]["policy"])
+                          stored["resume_after_restart"], stored.get("phase", "paper"), stored["five_pm_exclusion"]["policy"],
+                          bool((stored.get("pilot_evaluator") or {}).get("configured")))
     shadow_ledger.set_meta("shadow_run", json.dumps(asdict(permit), sort_keys=True))
     if stored.get("candle_history_from_s") is not None:
         shadow_ledger.set_meta("candle_history_from_s", int(stored["candle_history_from_s"]))

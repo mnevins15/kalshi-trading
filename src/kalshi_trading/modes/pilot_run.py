@@ -95,7 +95,7 @@ def same_orders(frozen: dict, paper: dict) -> dict:
 class MarketRun:
     def __init__(self, *, strategy, market: dict, paper: PilotSession, clock, actual: PilotSession | None = None, hub=None,
                  control_ledger=None, parity_verified: bool = False, shadow_permit=None, frozen_sim=frozen_simulation,
-                 max_decision_lag_ms: int = 300, extra_safeguard=None, handoff=None):
+                 max_decision_lag_ms: int = 300, extra_safeguard=None, handoff=None, live_session=None):
         self.strategy, self.market, self.ticker = strategy, market, market["ticker"]
         self.paper, self.actual, self.clock = paper, actual, clock
         if guards.is_crypto_ticker(self.ticker) and actual is None:
@@ -119,6 +119,9 @@ class MarketRun:
         self.extra_safeguard = extra_safeguard
         # The actual session's last check at the transport (`modes/handoff.py`), told when each second was decided.
         self.handoff = handoff
+        # The evaluator's link to the isolated sender (`modes/evaluator.LiveSession`): an eligible decision is offered
+        # to it as an instruction; it holds no key and no money. None everywhere else.
+        self.live = live_session
         self.break_seen: dict | None = None       # the first connection break inside the market's life (`live.BreakLatch`)
         # LiveLoop keeps its own gates: a BTC ticker needs the release acknowledgment, the real strategy and verified parity.
         self.loop = LiveLoop(strategy=strategy, sync=self.hub, ticker=self.ticker, sink=self._sink, control_ledger=control_ledger,
@@ -170,6 +173,9 @@ class MarketRun:
                 s.ledger.halt(f"feed_unhealthy: {reason}")
                 s.stop("fault")
                 stopped.append(which)
+        if self.live is not None and not self.live.stopped:
+            self.live.fault(now_ms, f"feed_unhealthy: {reason}")
+            stopped.append("live")
         if stopped or not self.feed_faults:
             self.feed_faults.append({"ts": now_ms, "reason": reason, "stopped": stopped})
 
@@ -208,6 +214,8 @@ class MarketRun:
                 s.ledger.block(run_id=s.engine.run_id, ticker=d.ticker, side=d.side, decision_ts=d.ts, reason="safeguard", detail=blocked["why"])
             return
         self.queue.append((d, health))
+        if self.live is not None:                  # at most an instruction to the sender: never waited for, never repeated
+            self.live.offer(d, health, now)
         if self.handoff is not None:               # the decision's own lateness, for the order's last check and its record
             self.handoff.note_decided(d.ts, now)
         if self.actual is not None:                # feed health goes to the engine, which blocks, halts and records
@@ -246,6 +254,8 @@ class MarketRun:
                     settlement_read_errors.append(f"{which}: {type(e).__name__}: {e}"[:200])
         paper = measure.engine_opportunities(self.paper.ledger)
         actual = measure.engine_opportunities(self.actual.ledger) if self.actual is not None else None
+        if actual is None and self.live is not None:
+            actual = self.live.opportunities()     # as the sender reported them; the sender's own ledger is the record
         led = self.paper.ledger
         led.put_opportunities("decision", run_id, [(d.ticker, d.ts, d.side or "", None, d.as_dict()) for d, _ in self.loop.record])
         led.put_opportunities("frozen_sim", run_id, [(k[0], k[1], k[2], None, o) for k, o in (frozen or {}).items()])
@@ -269,6 +279,7 @@ class MarketRun:
                     unhealthy_seconds_in_market=self.unhealthy_seconds, numbering_breaks=list(self.hub.gaps),
                     connection_break_in_market=self.break_seen,
                     handoff=self.handoff.summary() if self.handoff is not None else None,
+                    live=self.live.summary() if self.live is not None else None,
                     frozen_ledger=frozen_note or f"{len(frozen)} orders through the frozen one-second code",
                     paper_vs_frozen_on_the_same_orders=same_orders(frozen, paper) if frozen is not None else None,
                     paper_stopped=self.paper.stopped, actual_stopped=self.actual.stopped if self.actual is not None else None,

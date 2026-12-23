@@ -1007,3 +1007,33 @@ def test_a_confirmed_empty_side_is_a_quote_and_a_book_never_seen_or_gone_stale_i
     assert book.asks("SYN-A") is None
     book.on_raw(snap(1, "SYN-A", [["0.4000", "5.00"]], []))
     assert book.asks("SYN-A") == ([], [(Decimal("0.6000"), Decimal("5.00"))])     # no NO bid: nothing to buy YES from; NO at 0.60
+
+
+# ------------------------------------------------------------------------------------------ the bounded inbox
+def test_a_full_inbox_loses_a_message_notes_a_break_at_once_and_ends_that_connection_and_the_others_are_untouched():
+    clock, run = Hand(), Recorder()
+    p = pump.Pump(run, clock, inbox_max=3)
+    k = p.add_reader("kalshi", None, stream="kalshi")
+    c = p.add_reader("coinbase", None, stream="coinbase")
+    for src in (k, c):
+        src.gen, src._live, src._why = 1, True, None
+    clock.at(T0, 100)
+    assert [k._emit("raw", kmsg(i)) is not None for i in (1, 2, 3)] == [True, True, True]
+    assert k._emit("raw", kmsg(4)) is None and k.lost == 1 and p.room.overflowed == 1   # the fourth: no room, lost
+    assert c._emit("raw", '{"n":1}') is None and c.lost == 1                            # the room is shared: another source's too
+    n = p.inbox.qsize()
+    k._emit("connected", None)
+    assert p.inbox.qsize() == n + 1                                                     # what a source says of its connection always goes in
+    trips = [b for b in [run.hub.latch.latest("kalshi", (T0 + 1) * 1000), run.hub.latch.latest("coinbase", (T0 + 1) * 1000)]]
+    assert all(t is not None for t in trips) and run.hub.latch.count == 2               # noted at once, once per connection
+    k.overflow()
+    assert run.hub.latch.count == 2                                                     # a second loss on the same connection: no new note
+    assert k._why == "the pump's inbox was full: a message was lost" and c._why == k._why   # each connection is ended
+    assert not p._health(T0 * 1000 + 200).ok and "lost to the pump's full inbox" in p._health(T0 * 1000 + 200).reason
+    rep = p.report()
+    assert rep["messages_lost_to_a_full_inbox"] == {"kalshi": 1, "coinbase": 1} and rep["inbox_bound"] == 3
+    clock.at(T0 + 1, 50)
+    p.round()                                                                           # taken: the room is free again
+    assert p.room.used == 0 and k._emit("raw", kmsg(5)) is not None
+    k.gen, c.gen = 2, 2                                                                 # new connections: healthy again, nothing bridged
+    assert p._health(T0 * 1000 + 1200).ok

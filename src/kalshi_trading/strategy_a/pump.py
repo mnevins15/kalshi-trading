@@ -72,6 +72,31 @@ MAX_FAILURES = 30                # attempts in a row without a lasting connectio
 #                                  PROVISIONAL (owner, 22 December 2026), unverified on real feeds ((c) of `sources.PROVISIONAL_CONNECTION_LIMITS`)
 STABLE_MS = sources.SETTLED_AFTER_MS  # a connection that lived longer than this is replaced at once and clears the count
 POLL_S = 0.1                     # a reader looks this often for something to send or a request to end its connection
+INBOX_MAX = 200_000              # PROVISIONAL: messages handed over and not yet taken by the pump. Past it a message is LOST:
+                                 # its reader notes a break on the latch, ends its connection and makes a new one (fresh snapshots)
+
+
+class Room:
+    """How many messages the sources may have handed to the pump and the pump not yet taken (`INBOX_MAX`). Shared by
+    every source of one pump; thread-safe. Only messages count: what a source says of its connection always goes in."""
+
+    def __init__(self, limit: int = INBOX_MAX):
+        self.limit, self.used, self.overflowed = int(limit), 0, 0
+        self._lock = threading.Lock()
+
+    def take(self) -> bool:
+        with self._lock:
+            if self.used >= self.limit:
+                self.overflowed += 1
+                return False
+            self.used += 1
+            return True
+
+    def give(self) -> None:
+        with self._lock:
+            self.used = max(0, self.used - 1)
+
+
 # Error codes of Kalshi's WebSocket that say the connection or a subscription broke, not that the request was wrong
 # (10 channel error, 18 command timeout, 25 buffer overflow, 27 commands sent too fast): a new connection, subscribed
 # afresh, is the remedy. Every other code means asking again would be refused again.
@@ -119,6 +144,8 @@ class _Source(threading.Thread):
         self.gen = 0                                     # this source's own count of its connections
         self.screen = None                               # fn(text) -> text or None (`Pump.screen`), applied to every message here
         self.screened_out = 0
+        self.room: Room | None = None                    # the pump's bound on messages in flight (`Pump._add`)
+        self.lost = 0                                    # messages lost to a full inbox
 
     def screened(self, text):
         """`text` as the screen lets it go on, or None when it is discarded (counted): nothing else ever sees it."""
@@ -130,10 +157,15 @@ class _Source(threading.Thread):
         return out
 
     def _emit(self, kind: str, payload=None):
-        """Hand one event to the pump. For a message, returns the text that went on (None when the screen discarded it)."""
+        """Hand one event to the pump. For a message, returns the text that went on (None when the screen discarded it,
+        or the inbox was full and it was lost: `overflow`)."""
         if kind == "raw":
             payload = self.screened(payload)
             if payload is None:
+                return None
+            if self.room is not None and not self.room.take():
+                self.lost += 1
+                self.overflow()
                 return None
         self._count += 1
         self.inbox.put((self.clock.now_ns(), self.index, self._count, kind, self.source, self.gen, payload, self.clock.wall_ns()))
@@ -153,6 +185,9 @@ class _Source(threading.Thread):
 
     def send(self, gen: int, text: str) -> bool:
         return False
+
+    def overflow(self) -> None:
+        """A message was lost to a full inbox. A poll's next answer is whole again; a stream's state is not (`Reader`)."""
 
 
 class Reader(_Source):
@@ -175,6 +210,7 @@ class Reader(_Source):
                  latch=None, **kw):
         super().__init__(name, index, inbox, clock, **kw)
         self.latch = latch
+        self.lost_on = None                              # the connection a lost message was noted for (once each)
         self.opener, self.stable_ns, self.poll_s = opener, stable_ms * MS, poll_s
         k = sources.keepalive(name)
         stale = k["stale_after_ms"] if stale_after_ms is self._UNSET else stale_after_ms
@@ -202,6 +238,17 @@ class Reader(_Source):
         """The wait before attempt number `failures` + 1 after `failures` in a row: doubling to its cap, then jittered."""
         lo, width = JITTER
         return self.backoff.delay(failures) / 1000 * (lo + width * self.rand())
+
+    def overflow(self) -> None:
+        """A message of this connection was lost: noted on the break latch at once, as any end of a connection is (the
+        state built from the stream is no longer what the venue sent), and the connection is ended so that a new one
+        starts from fresh snapshots. Nothing is bridged: coverage restarts from the new connection's first message."""
+        if self.latch is not None and self.lost_on != self.gen:
+            self.latch.trip(self.source, self.clock.now_ns(), "overflow", "the pump's inbox was full: a message was lost")
+        self.lost_on = self.gen
+        with self._lock:
+            if self._live and self._why is None:
+                self._why = "the pump's inbox was full: a message was lost"
 
     def _keep(self, ws, now: int, state: dict) -> str | None:
         """The keep-alive of one connection, between two reads. Returns why the connection must end, or None."""
@@ -368,8 +415,9 @@ class Pump:
     """The one thread that owns the strategy's input. `run` is a `MarketRun` (or anything with `on_raw`, `tick` and
     `hub`): the pump calls nothing else on it."""
 
-    def __init__(self, run, clock, *, grace_ms: int = GRACE_MS, max_step_ms: int = MAX_STEP_MS, lag_ms: int = 300):
+    def __init__(self, run, clock, *, grace_ms: int = GRACE_MS, max_step_ms: int = MAX_STEP_MS, lag_ms: int = 300, inbox_max: int = INBOX_MAX):
         self.run, self.hub, self.clock = run, run.hub, clock
+        self.room = Room(inbox_max)
         self.grace_ns, self.max_step_ms, self.lag_ms = grace_ms * MS, max_step_ms, lag_ms
         self.inbox: queue.Queue = queue.Queue()
         self.sources: dict[str, _Source] = {}
@@ -392,6 +440,7 @@ class Pump:
     def _add(self, src: _Source, stream, handler) -> _Source:
         if src.source in self.sources:
             raise ValueError(f"source {src.source!r} is already attached")
+        src.room = self.room
         self.sources[src.source], self.routes[src.source] = src, (stream, handler)
         return src
 
@@ -406,6 +455,10 @@ class Pump:
     def _health(self, now_ms: int) -> Health:
         for name, why in self.ended.items():
             return Health(False, f"{name}: {why}")
+        lost = {n: s.lost for n, s in self.sources.items() if s.lost and isinstance(s, Reader)}
+        for name in lost:                                # a stream that lost a message is unhealthy until its new connection's books
+            if self.sources[name].lost_on == self.sources[name].gen:
+                return Health(False, f"{name}: a message was lost to the pump's full inbox; waiting for a new connection")
         step = self.clock.stepped_ms()
         if abs(step) > self.max_step_ms:
             return Health(False, f"the machine's clock moved {step} ms away from this run's timeline; restart to take a new offset")
@@ -419,6 +472,8 @@ class Pump:
                 item = self.inbox.get_nowait()
             except queue.Empty:
                 return
+            if item[3] == "raw":
+                self.room.give()
             if self.decided_ns is not None and item[0] <= self.decided_ns:
                 if item[3] == "raw":
                     self.counts["late_handoffs"] += 1
@@ -549,6 +604,7 @@ class Pump:
 
     def report(self) -> dict:
         return dict(self.counts, messages_screened_out=sum(s.screened_out for s in self.sources.values()),
+                    messages_lost_to_a_full_inbox={n: s.lost for n, s in self.sources.items() if s.lost}, inbox_bound=self.room.limit,
                     keepalive={n: dict(s.kept) for n, s in self.sources.items() if isinstance(s, Reader)},
                     worst_handoff_ms=self.worst_handoff_ns / MS, ended=dict(self.ended), connections=dict(self.hub.conn),
                     reconnections=dict(self.hub.reconnects), clock_stepped_ms=self.clock.stepped_ms(), numbering_breaks=len(self.hub.gaps),

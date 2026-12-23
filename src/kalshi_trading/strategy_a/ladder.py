@@ -216,6 +216,16 @@ class Coverage:
         v["whole"] = not v["unknown"]
         return v
 
+    def verdict(self, row: dict) -> dict | None:
+        """The verdict `on_row` gives for this row, with nothing counted, cached or stored: for a second consumer of the
+        same ladder (the pilot's evaluator, `modes/evaluator.py`), whose rows must leave the shadow run's record as it is."""
+        hour_s, minute_end_s, k = row.get("hourly_close_s"), row.get("minute_read_end_s"), row.get("strike_from_the_frame")
+        if hour_s is None or minute_end_s is None or k is None or fivepm.protected_close(hour_s):
+            return None
+        key = (row["ticker"], minute_end_s, hour_s, k, self.listing.version)
+        v = self.cache.get(key)
+        return v if v is not None else self.judge(row["ticker"], k, hour_s, minute_end_s)
+
     def on_row(self, row: dict) -> dict | None:
         hour_s, minute_end_s, k = row.get("hourly_close_s"), row.get("minute_read_end_s"), row.get("strike_from_the_frame")
         if hour_s is None or minute_end_s is None or k is None:
