@@ -45,7 +45,7 @@ jobs:
     # The same tests with the live extras installed (hash-locked): every test that signs a request or makes a key runs
     # here, and the job fails if one of them is skipped, failed or missing.
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20    # the end-to-end pilot takes about five minutes
     env:
       KT_OFFLINE: "1"
     steps:

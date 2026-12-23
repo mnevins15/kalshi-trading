@@ -3,7 +3,7 @@ connection runner, two independent copies of the scripted stand-in (the shadow c
 the sender's half of the link played by the test on a real Unix socket in this process.
 
 PURE IN-PROCESS: no venue, no key, no second process. What the isolated sender itself checks is in
-tests/test_sender.py; the two across real processes, over TLS to a local fake venue, in tests/test_pilot_e2e.py; the
+tests/test_sender.py; the two across real processes, over TLS to a local fake venue, in tests/test_sender_e2e.py; the
 frozen strategy through the hand-over in the private test below."""
 import glob
 import json

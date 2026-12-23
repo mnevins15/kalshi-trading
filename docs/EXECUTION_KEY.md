@@ -436,6 +436,17 @@ before every order, made one after another: the pool could carry them at once, t
 reconciliation's waits (0.5 s, then 1 s) in the same thread, which can make the next second's decision late; that is
 blocked and recorded.
 
+**MEASURED, loopback only** (`tests/test_sender_e2e.py`, the forty through the actual sender in its own process,
+TLS to the stand-in in this container; no network round trip, so this measures the engine, not the venue): 33 sent
+and 7 late, the seven all slow seconds; the first order handed over 21 ms after its second; 11.7 to 24.2 ms in the
+sender for an ordinary second (receipt of the instruction to its outcome, first-order proof included), 210 to 218 ms
+with the slow read; the data key opened 4 connections and reused them 312 times, the execution key opened 1 and
+reused it 34 times, 1.8 to 3.0 ms to open one. The first measurement showed every other request on a kept
+connection waiting about 40 ms: the stand-in had not set TCP_NODELAY (Nagle's algorithm and a delayed ACK). The
+engine's own connections set it (`http.client`; `tests/test_https_pool.py`); the stand-in now does too. The server's
+real round trip to Kalshi is still unmeasured, and the earlier 10.8 ms HTTP GET figure is not one either (the owner,
+23 December 2026).
+
 **Which processes can read which key** (the server, as `deploy/` installs it):
 
 | process | data key | execution key |
@@ -444,8 +455,8 @@ blocked and recorded.
 | `kt-shadow.service` (shadow, observe, paper) | reads it | **cannot**: the same, tested the same way |
 | `kt-strategy@.service` (the frozen rule) | **cannot**: `/etc/kt` inaccessible, no network | **cannot** (tested) |
 | `sudo kt-offline …` (import, parity, rehearsal) | hidden | hidden |
-| `kt pilot preview`, `kt pilot run` (owner, SSH, `tmux`) | loads it | loads it: the only BTC path that does. Signs only its own balance read and this market's orders |
-| feed threads inside `kt pilot run` | the data client only | **no reference** to the execution client (tested), but the same process memory: not isolated by the operating system |
+| `kt pilot preview`, `kt pilot run`: the isolated sender (user kt-exec, `kt-exec-sender@.service`, after the migration in "The isolated order sender" below) | loads it | loads it, from its unit's credentials: the only BTC path that does. Signs only its own balance proofs and this market's orders. It runs no feed |
+| the pilot's evaluator (inside `kt-shadow.service`, user kt) | reads it (its feeds) | **cannot**: the same sandbox; it holds no execution client and never calls the order endpoint |
 | `kt resolve-unknown`, `kt rebind` with `--key execution` | loads it (all reads) | **not loaded**: its id names the ledger's account (tested) |
 | Stage A of the execution key, Stage B's preview and execute | loads it | loads it |
 | every other `kt` command (`status`, `reconcile`, `fees`, `disarm`, `recover`, `shadow …`, `warmup …`, data-key Stage A, …) | as configured | **settings not given**: removed from its environment before it runs (tested) |
@@ -459,10 +470,11 @@ commands still opens the key file only when it signs.
 **What remains open to the same user.** The engine user `kt` owns the key file (600) and can read the settings file
 (640 root:kt). The two always-on services run as `kt` but cannot see `/etc/kt/exec` (`InaccessiblePaths`, tested
 under systemd in CI). Outside those sandboxes, any process running as `kt` can read both files by their permissions:
-every `kt` command typed through the wrapper, `sudo -u kt` shells, and `kt pilot run`, whose feed threads share the
-process that holds the key. The wrapper change removes the settings from commands that do not need them. It does not
-stop a process running as `kt` from opening the files. Operating-system isolation (below) is required before a real
-BTC pilot (the owner, 22 December 2026).
+every `kt` command typed through the wrapper and `sudo -u kt` shells. The wrapper change removes the settings from
+commands that do not need them. It does not stop a process running as `kt` from opening the files. Operating-system
+isolation (the isolated sender, below) is required before a real BTC pilot (the owner, 22 December 2026). After its
+migration the key file is root's alone and only the sender's unit gets a copy; while that unit runs, another process
+of user kt-exec can read the copy (CI, `systemd-sandbox`), and only root starts kt-exec processes.
 
 ### The isolated order sender: built and tested offline, not installed
 
@@ -513,17 +525,21 @@ ledgers are records). `kt-emergency-stop` sets both STOP switches and stops a ru
 
 **Where each check runs.**
 
-| Check | Pure mock (in one process) | Real systemd (CI, disposable machine) |
-| --- | --- | --- |
-| Instructions refused (token, market, before open, part second, limit, count, deadline, late decision, replay) | `tests/test_sender.py` |  |
-| Shadow-only authority, a rehearsal or an old preview cannot arm | `tests/test_sender.py` |  |
-| STOP during the checks, late at the sender, a slow read: not sent, ledger and budget agree | `tests/test_sender.py`, `tests/test_handoff.py` |  |
-| Lost acknowledgement: one POST, UNKNOWN, no resend | `tests/test_sender.py` |  |
-| One allowed order, filled and reconciled | `tests/test_sender.py` |  |
-| Keys from the unit's credentials; systemd's own modes | `tests/test_execution_key.py` | `tests/systemd/sender_isolation.sh` |
-| Only the sender's unit reads the key; kt, kt-strategy and kt-exec outside it cannot |  | `tests/systemd/sender_isolation.sh` |
-| Only `kt-shadow.service` reaches the socket; a kt process in `kt.service` is refused | `tests/test_link.py` (fake `/proc`) | `tests/systemd/sender_isolation.sh` |
-| The migration: apply, check, rollback | `tests/test_exec_migrate.py` (dry run) | `tests/systemd/sender_isolation.sh` |
+| Check | Pure mock (in one process) | Real processes over TLS to a local fake venue (`tests/test_sender_e2e.py`, signing job) | Real systemd (CI, disposable machine) |
+| --- | --- | --- | --- |
+| Instructions refused (token, market, before open, part second, limit, count, deadline, late decision, replay) | `tests/test_sender.py` | a forged session token; a replayed instruction | |
+| Shadow-only authority, a rehearsal or an old preview cannot arm | `tests/test_sender.py` | shadow-only authority and a plausible paper signal: no request, no socket | |
+| A look-back 1 ms short, a feed owner restarted before the arm, a 5 pm market | `tests/test_lookback.py`, `tests/test_sender.py`, `tests/test_evaluator.py` | each refused before anything is asked | |
+| STOP during the checks, late at the sender, a slow read: not sent, ledger and budget agree | `tests/test_sender.py`, `tests/test_handoff.py` | STOP during the first order's checks; a first order past its deadline, then a fresh one sent; the forty seconds | |
+| A brief feed break after the hand-over | `tests/test_evaluator.py`, `tests/test_sender.py` | the pilot ends at once; nothing later is acted on | |
+| Lost acknowledgement: one POST, UNKNOWN, no resend | `tests/test_sender.py` | one POST, UNKNOWN, found read-only by the data key, never resent | |
+| One allowed order, filled and reconciled | `tests/test_sender.py` | sent by the sender itself, the execution key signing only its balance proofs and the POST | |
+| A sender killed after the arm | `tests/test_pilot_live.py` (a restart after a fault arms nothing) | never re-armed; the budget never reset | |
+| Keys from the unit's credentials; systemd's own modes | `tests/test_execution_key.py` | (keys given as files) | `tests/systemd/sender_isolation.sh` |
+| The key file: only the sender's unit gets it; kt, kt-strategy and kt-exec outside the unit cannot read it |  |  | `tests/systemd/sender_isolation.sh` |
+| The unit's credential copy while it runs: kt and kt-strategy cannot read it; **kt-exec outside the unit can** (only root starts kt-exec processes) |  |  | `tests/systemd/sender_isolation.sh` |
+| Only `kt-shadow.service` reaches the socket; a kt process in `kt.service` is refused | `tests/test_link.py` (fake `/proc`) | the peer's uid only (one user, no units) | `tests/systemd/sender_isolation.sh` |
+| The migration: apply, check, rollback | `tests/test_exec_migrate.py` (dry run) | | `tests/systemd/sender_isolation.sh` |
 
 Limits, as built:
 
@@ -534,8 +550,8 @@ Limits, as built:
   later has to cover the look-backs again.
 * After the hand-over the paper path for that market is closed, and the market counts as faulty for later gates.
 * `ProtectProc=default` in the sender's unit, so it can read the peer's cgroup; the feed units keep `invisible`.
-* While a sender runs, another process of user kt-exec could read its credential copy (CI says whether it can; only
-  root starts kt-exec processes: the sender's unit and `kt-exec-run`).
+* While a sender runs, another process of user kt-exec can read its credential copy (CI shows it can). Only root
+  starts kt-exec processes: the sender's unit and `kt-exec-run`.
 
 ## 10. Your decisions
 
@@ -544,4 +560,4 @@ Limits, as built:
 * Before Stage B: re-read the four pages of §1.
 * Decided on 22 December 2026: operating-system isolation of the execution key is required before a real BTC pilot,
   and the wrapper reads the execution settings only for the commands that use them (built, §9). The isolated
-  sender of §9 is designed, not built.
+  sender of §9 is built and tested offline (`c51782e`), not installed: its migration waits for your review.
