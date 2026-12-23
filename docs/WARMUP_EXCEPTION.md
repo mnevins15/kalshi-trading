@@ -231,11 +231,50 @@ written. The earlier limits are unchanged: the preview's five minutes, the seven
   on (`/proc/sys/kernel/random/boot_id`, which Linux draws anew at every boot) and is in force on that boot only. A
   server restored from a snapshot is a new instance booted afresh: its copy of the approval, revoked or not, is never
   in force there, and its first `kt recover` revokes it for good. A plain reboot ends an approval the same way. A
-  machine whose boot cannot be read makes no approval. **The one limit:** an old `control.db` copied back by hand onto
-  the same running machine, without a reboot, would bring back an approval revoked since. The server guide keeps no
-  file-level backup and has no such step.
+  machine whose boot cannot be read makes no approval. **The same-boot rollback** (an old `control.db` copied back
+  onto the same running machine, without a reboot) no longer brings an approval back: see the next section.
 
 `test_restart_expiry_and_revocation_never_bring_back_a_stale_approval`.
+
+## Same-boot rollback: the limit, and its mitigation (built, inert while not adopted)
+
+The owner, 23 December 2026: a reboot ends an approval, and a restored or manually copied ledger must never authorize
+anything by itself; the same-boot limit and a mitigation are to be documented before adoption.
+
+**The limit, until this change.** The boot binding sees a reboot and a restored snapshot (both have a new boot id). It
+cannot see a ledger written back onto the same running machine: the copy holds the same boot id, so an approval
+revoked after the copy was made was in force again (the earlier test showed it).
+
+**The mitigation.** An approval is in force only while this boot's runtime record shows it approved and not revoked.
+That record is a folder in `/run` (`warmup.RUN_DIR`, `/run/kt-warmup`): memory, emptied at every boot, outside every
+ledger and in no snapshot or file backup, so copying ledgers back cannot touch it.
+
+* `kt warmup approve` writes `approved-<run id>`, holding the approval record's digest, once, after the ledger has it.
+  A crash between the two leaves the approval not in force. Without the folder, or with a link in its place, no
+  approval is made.
+* `kt warmup revoke`, `kt disarm` and `kt recover` write `revoked-<run id>` first, then the ledger.
+* In force needs both the ledger and the runtime record: a revocation in either, an approval the runtime record never
+  saw (a ledger copied from another folder or machine), a digest that differs, or a folder that cannot be read: not in
+  force. The next `kt recover` or `kt disarm` revokes such an approval in the ledger too, for good.
+* `kt warmup status` shows the runtime record: approved, REVOKED on this boot, NOT THERE, or cannot be read.
+
+**What adoption must add (not done; nothing is installed by this change).** The folder at every boot, user kt, mode
+0700: one systemd-tmpfiles line (`d /run/kt-warmup 0700 kt kt -`) and write access to it for the units that run
+`kt recover` and `kt disarm` (`ReadWritePaths=/run/kt-warmup`). Until then no approval can be made, and none is in
+force: the failure is closed.
+
+**What it does not cover.**
+
+* The candle backfill's own authorization (`modes/backfill.py`) is single-use and expires 5 minutes after its preview.
+  A control ledger copied back inside those 5 minutes, from before its arm, shows it unused; a second arm still needs
+  its phrase typed again, the exception in force, and the same interval and request budget. No other minute can be
+  asked for.
+* The trading ledgers: `docs/EXECUTION_KEY.md` §9 ("Its lifetime"). A restored or copied ledger arms nothing there
+  either; its residual is named in that section.
+
+Tests: `test_restart_expiry_and_revocation_never_bring_back_a_stale_approval` (the copy written back after a
+revocation stays revoked), `test_a_ledger_copied_or_restored_onto_the_running_machine_never_brings_an_approval_back`
+and `test_without_this_boot_s_runtime_record_no_approval_is_made_and_none_is_in_force`.
 
 ## Retention and removal plan, including snapshots (a plan only: nothing is removed now)
 

@@ -18,8 +18,10 @@ Everything it takes, before a single minute of the window can be asked for (`doc
   5. the owner's approval of the exception for ONE forward start: a preview that shows the exact interval and its
      count, then its exact phrase within five minutes, once (`preview`, `approve`). The forward start must lie ahead.
      The approval holds on the boot of this machine it was made on, and only there: a reboot, or a server restored
-     from a snapshot, ends it for good (`boot_id`). Unused, it lapses 15 minutes after its forward start: a strategy
-     process must have started under it by then (`LAPSE_UNUSED_S`, `record_use`);
+     from a snapshot, ends it for good (`boot_id`). On that boot it holds only while this boot's runtime record
+     (`RUN_DIR`, in memory, outside every ledger, in no snapshot or backup) shows it approved and not revoked: a ledger
+     copied or restored onto the running machine never brings an approval back. Unused, it lapses 15 minutes after its
+     forward start: a strategy process must have started under it by then (`LAPSE_UNUSED_S`, `record_use`);
   6. the existing, separate candle-backfill authorization (`modes/backfill.py`, `kt backfill preview --warmup-exception`),
      with its own preview, phrase, budget of requests, configuration switch and gates at every request.
 
@@ -53,6 +55,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -74,6 +77,9 @@ ARM_WITHIN_MS = 300_000                  # the approval within five minutes of i
 LEAD_MOST_S = 7 * 86_400                 # a forward start at most a week after the approval: PROVISIONAL (owner, 22 December 2026)
 LAPSE_UNUSED_S = 900                     # unused, an approval lapses 15 minutes after its forward start (owner, 22 December 2026)
 BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"   # Linux draws a new one at every boot
+RUN_DIR = "/run/kt-warmup"   # THIS BOOT'S RUNTIME RECORD: /run is memory, emptied at every boot and in no snapshot or file backup.
+                             # Not created by any install yet: adopting the exception adds it (user kt, mode 0700); until then no
+                             # approval can be made, and none is in force (docs/WARMUP_EXCEPTION.md, "Same-boot rollback")
 STATED_LEAST = 20
 DAY_S = store.DAY_S
 WINDOW_FIRST_S = guards.PROTECTED_START_MS // 1000                       # 2026-12-07T00:00Z
@@ -108,6 +114,46 @@ def boot_id() -> str | None:
 
 def _hash(d: dict) -> str:
     return hashlib.sha256(json.dumps(d, sort_keys=True).encode()).hexdigest()
+
+
+def _run_name(run_id: str, what: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", str(run_id)):
+        raise WarmupBlocked("an approval's run id is not one this build makes")
+    return os.path.join(RUN_DIR, f"{what}-{run_id}")
+
+
+def _runtime_ok() -> bool:
+    """This boot's runtime record can be read and written: a directory of its own, not a link."""
+    try:
+        st = os.lstat(RUN_DIR)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and os.access(RUN_DIR, os.R_OK | os.W_OK | os.X_OK)
+
+
+def _runtime_write(run_id: str, what: str, text: str) -> None:
+    """One marker of this boot's runtime record, written once (never replaced): raises OSError when it cannot be."""
+    fd = os.open(_run_name(run_id, what), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.write(fd, text.encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def runtime_marks(run_id: str) -> tuple[str | None, bool] | None:
+    """What this boot's runtime record says of one approval: (the record digest it was approved with, or None;
+    revoked on this boot). None when the record cannot be read: then no approval is in force."""
+    if not _runtime_ok():
+        return None
+    try:
+        with open(_run_name(run_id, "approved")) as fh:
+            approved = fh.read().strip() or None
+    except FileNotFoundError:
+        approved = None
+    except OSError:
+        return None
+    return approved, os.path.lexists(_run_name(run_id, "revoked"))
 
 
 def phrase(run_id: str, preview_hash: str) -> str:
@@ -232,6 +278,18 @@ def why_not(control, *, now_ms: int | None = None) -> str:
     if not rec.get("boot_id") or rec.get("boot_id") != boot_id():
         return (f"the approval {rec.get('run_id')} was made on another boot of this machine (a reboot, or a server restored from a "
                 "snapshot): it is never in force again, whatever its record says; approve afresh")
+    try:
+        marks = runtime_marks(rec["run_id"])
+    except WarmupBlocked as e:
+        return f"the approval on record names {e}: it is not used"
+    if marks is None:
+        return f"this boot's runtime record ({RUN_DIR}) cannot be read: no approval is in force"
+    if marks[1]:
+        return (f"the approval {rec['run_id']} was revoked on this boot (this boot's runtime record says so, whatever a ledger holds): "
+                "it is never in force again; approve afresh")
+    if marks[0] != rec["record_hash"]:
+        return (f"the approval {rec['run_id']} is not in this boot's runtime record: a ledger copied or restored onto this machine never "
+                "brings an approval back; approve afresh")
     used = use_on_record(control, rec["run_id"])
     now = control.now() if now_ms is None else int(now_ms)
     lapse = int(rec["forward_start_s"]) + LAPSE_UNUSED_S
@@ -321,6 +379,9 @@ def approve(control, *, run_id: str, approval: str) -> Lift:
     if boot is None:
         raise WarmupBlocked(f"this machine's boot cannot be identified ({BOOT_ID_PATH}): an approval holds only on the boot it is made "
                             "on, so none is made")
+    if not _runtime_ok():
+        raise WarmupBlocked(f"this boot's runtime record ({RUN_DIR}) cannot be written: an approval holds only while it is there, so "
+                            "none is made")
     rec = dict(run_id=run_id, product=PRODUCT, venue=VENUE, granularity_s=GRANULARITY_S, source=SOURCE, forward_start_s=iv["forward_start_s"],
                interval_first_s=iv["first_minute_s"], interval_end_s=iv["end_s"], first_s=iv["held_under_the_exception"]["range_s"][0],
                end_s=iv["held_under_the_exception"]["range_s"][1], minutes_expected=iv["minutes_expected"],
@@ -337,6 +398,11 @@ def approve(control, *, run_id: str, approval: str) -> Lift:
         control.consume_authorization(run_id=run_id, kind=KIND, preview_hash=row["preview_hash"], account=ACCOUNT, env=ENV, then=put)
     except L.AuthorizationError as e:
         raise WarmupBlocked(str(e)) from e
+    try:                                                                 # after the record: a crash between them leaves it not in force
+        _runtime_write(run_id, "approved", rec["record_hash"])
+    except OSError as e:
+        raise WarmupBlocked(f"the approval was recorded but this boot's runtime record could not be written ({e.__class__.__name__}): "
+                            "it is not in force; revoke it and approve afresh") from e
     lift = current(control)
     if lift is None or lift.run_id != run_id:                            # never: the record above is what `current` reads
         raise WarmupBlocked(f"the approval was recorded but is not in force: {why_not(control)}")
@@ -347,7 +413,13 @@ def revoke(control, why: str) -> str | None:
     """End the approval on record, whatever its state: its run id, or None when there is none or it was revoked. Its
     record of minutes stays on disk, read by nothing, until the owner removes it (`STORE`)."""
     rec = on_record(control)
-    if rec is None or control.get_meta(REVOKED + str(rec.get("run_id"))):
+    if rec is None:
+        return None
+    try:                                                                 # first in this boot's runtime record: no ledger copied back undoes it
+        _runtime_write(str(rec.get("run_id")), "revoked", json.dumps({"why": str(why)[:300], "ts": control.now()}))
+    except (OSError, WarmupBlocked):                                     # already there, or no runtime record: the ledger still says so
+        pass
+    if control.get_meta(REVOKED + str(rec.get("run_id"))):
         return None
     control.set_meta(REVOKED + str(rec["run_id"]), json.dumps({"why": str(why)[:300], "ts": control.now()}))
     control.journal("warmup_exception_revoked", {"run_id": rec["run_id"], "why": str(why)[:300]})
@@ -374,7 +446,7 @@ def revoke_ended(control, why: str) -> tuple[str, str] | None:
     if rec is None or control.get_meta(REVOKED + str(rec.get("run_id"))):
         return None
     why_now = why_not(control)
-    if "another boot" in why_now or "lapsed unused" in why_now:
+    if any(w in why_now for w in ("another boot", "lapsed unused", "runtime record")):
         revoke(control, f"{why}: {why_now}")
         return rec["run_id"], why_now
     return None
@@ -502,6 +574,12 @@ def status(state_dir: str, now_s: int) -> dict:
         out["approval"]["forward_start"] = _utc(rec["forward_start_s"]) if "forward_start_s" in rec else None
         out["approval"]["lapses_unused_at"] = _utc_s(rec["lapses_unused_s"]) if "lapses_unused_s" in rec else None
         out["approval"]["made_on_this_boot"] = bool(rec.get("boot_id")) and rec.get("boot_id") == boot_id()
+        try:
+            marks = runtime_marks(rec["run_id"])
+        except WarmupBlocked:
+            marks = None
+        out["approval"]["in_this_boot_s_runtime_record"] = (None if marks is None else
+                                                            "revoked" if marks[1] else "approved" if marks[0] == rec.get("record_hash") else "absent")
         out["approval"]["used_by_a_process_started_at"] = _utc_s(used["process_start_s"]) if used else None
     path = os.path.join(state_dir, STORE)
     out["record_on_disk"] = os.path.exists(path)
@@ -542,6 +620,10 @@ def render(s: dict) -> str:
         used = a.get("used_by_a_process_started_at")
         lines.append(f"  used: {'by a process started at ' + used if used else 'not yet; unused, it lapses at ' + str(a.get('lapses_unused_at'))}; "
                      f"made on this boot: {'yes' if a.get('made_on_this_boot') else 'NO (a reboot or a restored snapshot ends it)'}")
+        rt = a.get("in_this_boot_s_runtime_record")
+        lines.append("  this boot's runtime record: " + {"approved": "approved", "revoked": "REVOKED on this boot",
+                                                        "absent": "NOT THERE (a ledger copied or restored onto this machine brings nothing back)"}
+                     .get(rt, f"cannot be read ({RUN_DIR})"))
     if s.get("record_refused"):
         lines.append(f"  its record is REFUSED and read by nothing: {s['record_refused']}")
     r = s.get("record")

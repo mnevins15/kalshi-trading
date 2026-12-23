@@ -5,6 +5,7 @@ every socket). The tests that use the exception set `warmup.ADOPTED` for themsel
 False, and the first test shows what that leaves in force."""
 import json
 import os
+import shutil
 from datetime import datetime, timezone
 
 import pytest
@@ -37,11 +38,16 @@ THIS_BOOT, OTHER_BOOT = "11111111-2222-4333-8444-555555555555", "99999999-8888-4
 
 
 @pytest.fixture
-def adopted(monkeypatch):
+def adopted(monkeypatch, tmp_path_factory):
     """As if a reviewed change had adopted the exception. Every other gate still applies. The machine's boot is a
-    made-up one, so that a test can reboot it or restore a snapshot onto another (`OTHER_BOOT`)."""
+    made-up one, so that a test can reboot it or restore a snapshot onto another (`OTHER_BOOT`); its runtime record
+    (/run, emptied at every boot) a folder apart from the state folder."""
     monkeypatch.setattr(warmup, "ADOPTED", True)
     monkeypatch.setattr(warmup, "boot_id", lambda: THIS_BOOT)
+    run = tmp_path_factory.mktemp("run")
+    os.chmod(run, 0o700)
+    monkeypatch.setattr(warmup, "RUN_DIR", str(run))
+    return run
 
 
 @pytest.fixture
@@ -716,13 +722,15 @@ def test_restart_expiry_and_revocation_never_bring_back_a_stale_approval(tmp_pat
     assert warmup.for_process(w.state, F, starting=True) is None and backfill.history_evidence(w.state, F)["blockers"]
     assert f"warm-up exception {lift.run_id} revoked for good: the approval {lift.run_id} was made on another boot" in restart()
     assert "was revoked" in w.with_control(warmup.why_not) and "warm-up exception" not in restart()
-    # The limit: that same old file copied back by hand onto the SAME running machine (no restore of the server
-    # guide does this; it keeps no file-level backup) would be in force again. The boot binding cannot see it.
+    # That same old file copied back by hand onto the SAME running machine, without a reboot: the boot binding cannot
+    # see it, and this boot's runtime record (outside every ledger, never in a snapshot or backup) still says revoked.
+    # Before this record existed, this was the one limit: the approval came back.
     monkeypatch.setattr(warmup, "boot_id", lambda: THIS_BOOT)
     shutil.copy(snapshot, os.path.join(w.state, "control.db"))
-    assert w.with_control(warmup.current) == lift
-    w.with_control(warmup.revoke, "revoked again after copying an old ledger back")
-    assert w.with_control(warmup.current) is None
+    assert w.with_control(warmup.current) is None and "was revoked on this boot" in w.with_control(warmup.why_not)
+    assert warmup.for_process(w.state, F, starting=True) is None and backfill.history_evidence(w.state, F)["blockers"]
+    assert f"warm-up exception {lift.run_id} revoked for good" in restart()          # and the copied ledger then says so too
+    assert "was revoked" in w.with_control(warmup.why_not) and "was revoked on this boot" not in w.with_control(warmup.why_not)
     # a build that does not adopt the exception revokes an approval on record at its first restart, for good
     lift2 = w.approve()
     assert lift2.run_id != lift.run_id
@@ -829,3 +837,62 @@ def test_a_reboot_ends_an_approval_and_a_machine_whose_boot_cannot_be_read_makes
     import re
     assert re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", warmup.boot_id() or "")
     assert warmup.ADOPTED is False
+
+
+
+def test_a_ledger_copied_or_restored_onto_the_running_machine_never_brings_an_approval_back(tmp_path, adopted, monkeypatch):
+    """The same-boot rollback (owner, 23 December 2026: a restored or copied ledger never authorizes by itself)."""
+    w = World(tmp_path / "a")
+    lift = w.approve(F)
+    assert w.with_control(warmup.current) == lift and warmup.status(w.state, F)["approval"]["in_this_boot_s_runtime_record"] == "approved"
+    copy = tmp_path / "control-with-an-approval.db"
+    shutil.copy(os.path.join(w.state, "control.db"), copy)
+    # 1. revoked, then the copy written back on the same boot: still revoked (above, through restart and the CLI)
+    w.with_control(warmup.revoke, "the owner withdrew it")
+    shutil.copy(copy, os.path.join(w.state, "control.db"))
+    assert w.with_control(warmup.current) is None and "revoked on this boot" in w.with_control(warmup.why_not)
+    # 2. the copy put into another state folder on the same boot, as if it were that folder's own ledger: refused too
+    other = World(tmp_path / "b")
+    shutil.copy(copy, os.path.join(other.state, "control.db"))
+    assert other.with_control(warmup.current) is None and "revoked on this boot" in other.with_control(warmup.why_not)
+    # 3. an approval this boot never made (its runtime record has no marker for it): a ledger from elsewhere, same boot id
+    shutil.rmtree(adopted)
+    os.mkdir(adopted, 0o700)                                                   # as if this boot's record never saw it (a fresh /run)
+    assert w.with_control(warmup.current) is None and "is not in this boot's runtime record" in w.with_control(warmup.why_not)
+    assert warmup.status(w.state, F)["approval"]["in_this_boot_s_runtime_record"] == "absent"
+    why3 = w.with_control(warmup.why_not)
+    assert w.with_control(warmup.revoke_ended, "restart") == (lift.run_id, why3)              # the next restart revokes it for good
+    assert "was revoked" in w.with_control(warmup.why_not)
+    # 4. a marker written for another record (a forged ledger with the same run id and another digest): refused
+    w2 = World(tmp_path / "c")
+    lift2 = w2.approve(F)
+    rec = w2.with_control(warmup.on_record)
+    forged = dict(rec, minutes_expected=rec["minutes_expected"] + 1)
+    body = {k: v for k, v in forged.items() if k != "record_hash"}
+    forged["record_hash"] = warmup._hash(body)
+    w2.with_control(lambda c: c.set_meta(warmup.META, json.dumps(forged, sort_keys=True)))
+    assert w2.with_control(warmup.current) is None and "is not in this boot's runtime record" in w2.with_control(warmup.why_not)
+    assert lift2.run_id != lift.run_id
+
+
+def test_without_this_boot_s_runtime_record_no_approval_is_made_and_none_is_in_force(tmp_path, adopted, monkeypatch):
+    w = World(tmp_path)
+    lift = w.approve(F)
+    monkeypatch.setattr(warmup, "RUN_DIR", str(tmp_path / "no-such-folder"))   # an install without it, or /run unreadable
+    assert w.with_control(warmup.current) is None and "cannot be read" in w.with_control(warmup.why_not)
+    assert warmup.status(w.state, F)["approval"]["in_this_boot_s_runtime_record"] is None
+    assert "cannot be read" in warmup.render(warmup.status(w.state, F))
+    w.with_control(warmup.revoke, "to approve afresh")
+    p = w.with_control(warmup.preview, forward_start_s=F, evaluation_archived=ARCHIVED, permission_scope=SCOPE)
+    with pytest.raises(warmup.WarmupBlocked, match="runtime record .* cannot be written"):
+        w.with_control(warmup.approve, run_id=p["run_id"], approval=p["approval_phrase"])
+    link = tmp_path / "run-link"
+    os.symlink(adopted, link)                                                  # a link in its place is not this boot's record
+    monkeypatch.setattr(warmup, "RUN_DIR", str(link))
+    assert not warmup._runtime_ok()
+    with pytest.raises(warmup.WarmupBlocked, match="cannot be written"):
+        w.with_control(warmup.approve, run_id=p["run_id"], approval=p["approval_phrase"])
+    assert lift.run_id
+    # the build as it is: not adopted, so nothing of this is read at all
+    monkeypatch.setattr(warmup, "ADOPTED", False)
+    assert w.with_control(warmup.why_not).startswith("not adopted in this build")

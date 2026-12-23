@@ -508,7 +508,12 @@ stand-in feeds, and a sender preview cannot arm it.
   `/run/kt-exec/arm/<run>` and starts the unit. The sender reads the file once and removes it, refuses a used ledger,
   and ends at the market's close, a cap, a fault, STOP, `kt disarm` or a stale link. The unit is never enabled and
   never restarted. A restored or copied ledger arms nothing: an arm needs a fresh preview, its phrase typed again,
-  both keys' fresh Stage A and the proofs at the arm.
+  both keys' fresh Stage A and the proofs at the arm. **The residual (owner, 23 December 2026: a restored or copied
+  ledger must never authorize trading by itself).** A pilot ledger copied back, or restored with a snapshot, from
+  before its run no longer shows that the run was used or what it spent. It still arms nothing by itself, but a new
+  preview of that run would be accepted, and the owner's phrase would then give it a second $5. Before the BTC pilot
+  (not built): the preview reads the account's KXBTC15M orders and fills with the data key and refuses any that this
+  sender's ledgers do not hold, so the exchange's own record, which no copy can roll back, decides.
 
 **Migration (not run).** Owner, on the server, with STOP set and after reviewing an update that contains it:
 
