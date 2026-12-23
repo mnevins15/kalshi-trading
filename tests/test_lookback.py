@@ -48,7 +48,8 @@ def test_the_00_15_opening_cannot_be_covered_the_index_s_hour_is_the_exact_block
     assert lookback.needed_from_ms("kalshi", first) == need                      # received in (23:14:54.999, 23:15:00]: no older than 5000 ms
     assert why[0].startswith("input coverage: the index") and f"reads it from {need // 1000}.{need % 1000:03d} s, 2835.001 s before" in why[0]
     assert CHECKED * 1000 - need == (47 * 60 + 15) * 1000 + 1 and "it could cover no second of this market" in why[0]
-    assert len(why) == 2 and "missing hand-over capability" in why[1] and "candle fallback is never used" in why[1]
+    assert len(why) == 2 and "missing hand-over capability in this route" in why[1] and "candle fallback is never used" in why[1]
+    assert "the feed owner's own evaluator, with the isolated sender" in why[1]
     # everything else the market reads, the pilot's own process can receive in time: the ladder's minute and the 30-second flows
     others = {s: v for s, v in lookback.REQUIRED.items() if s != "kalshi"}
     assert lookback.handover_blockers(first, first + Q, CHECKED, required=others) == []
@@ -57,7 +58,7 @@ def test_the_00_15_opening_cannot_be_covered_the_index_s_hour_is_the_exact_block
     late = lookback.handover_blockers(first, first + Q, first - 59, required=others)
     assert [line.split(":")[1].strip() for line in late[:-1]] == ["the hourly ladder's books (the quote at the end of the last whole minute)"]
     assert f"it could cover its seconds from {first + 60} on (the 60 s before are not)" in late[0]
-    # with a hand-over that carried the index unbroken from 23:14 (not built), the same arm would be covered
+    # with the index received unbroken from 23:14, as the feed owner's own evaluator receives it (the 00:15 timeline below), it is covered
     assert lookback.handover_blockers(first, first + Q, first - 3660) == []
 
 

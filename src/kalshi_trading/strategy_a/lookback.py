@@ -53,9 +53,10 @@ WHAT = {"kalshi": "the index (the 1-hour and 15-minute means on the 60-second gr
         "coinbase": "Coinbase's trades (the 30-second flow)", "kraken": "Kraken's trades (the 30-second flow)",
         "bitstamp": "Bitstamp's trades (the 30-second flow)", LADDER: "the hourly ladder's books (the quote at the end of the last whole minute)"}
 HEARD = {"kalshi": "kalshi_index"}  # the hub's key for a source's data, where it differs from the source's own name
-MISSING_CAPABILITY = ("missing hand-over capability: nothing carries what the shadow run received (the index's seconds, the hourly books, the "
-                      "venues' trades) over to the pilot's process with a proof that nothing between them was missed, and the pilot's process "
-                      "receives its sources only from its own start")
+MISSING_CAPABILITY = ("missing hand-over capability in this route: nothing carries what the shadow run received (the index's seconds, the hourly "
+                      "books, the venues' trades) over to the pilot's own process with a proof that nothing between them was missed, and that "
+                      "process receives its sources only from its own start; the route that covers it keeps the inputs in one process: the feed "
+                      "owner's own evaluator, with the isolated sender (modes/evaluator.py, modes/sender.py)")
 
 
 def needed_from(source: str, t_s: int, required=None) -> int:

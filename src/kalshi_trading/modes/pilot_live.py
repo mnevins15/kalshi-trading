@@ -36,7 +36,8 @@ What the gates read. These are defaults chosen here; the owner may change them (
                                  the ladder's preceding minute, the venues' 30 seconds), at the preview, the run and the arm,
                                  and at every decision (`lookback.InputCoverage`). The process receives its sources only
                                  from its own start and nothing carries the shadow run's over, so the index's hour is never
-                                 covered: BLOCKED, the missing hand-over capability reported
+                                 covered: BLOCKED, the missing hand-over capability reported. The route that covers it is the
+                                 feed owner's own evaluator with the isolated sender (`modes/evaluator.py`, `modes/sender.py`)
   safety tests                   `kt safety-check` for the code as it is on disk (`safety.py`)
   account reconciled             no ledger of the state folder unresolved or halted, the balance readable, the market
                                  flat with no resting order

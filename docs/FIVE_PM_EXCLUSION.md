@@ -128,13 +128,18 @@ Two more rules, at the preview, the run and the arm:
   hourly ladder's preceding minute and the venues' 30 seconds. `lookback.InputCoverage` checks it at every decision;
   a break restarts that source's count, and later healthy seconds do not shorten it.
 
-The pilot's process starts only after the shadow run stops, which is after the eighth market's report, and nothing
-carries the shadow run's received inputs over. For the 00:15 opening it could receive the index from about 00:02:10:
-its first decision reads the index from 23:15, 47 min 10 s earlier. **No arm can therefore meet both rules.** The
-ladder's minute and the venues' 30 seconds could be met if the process started 60 s before the open. The missing
-capability is a hand-over of the shadow run's received index, ladder and venue inputs to the pilot's process, with
-continuity proven. It is not built. The frozen rule's candle fallback is never used in its place, and no window is
-shortened. `tests/test_lookback.py`.
+Until this round the pilot's process started only after the shadow run stopped, and nothing carried the shadow
+run's received inputs over, so no arm could meet both rules for the 00:15 opening. That design is retired. The feed
+owner (`kt shadow run`, the data key only) keeps every source running and holds the pilot's evaluator
+(`modes/evaluator.py`) in the same process and hub: each source's coverage is counted from the feed owner's own
+start, and no input is handed between processes, relabeled or carried across a restart. For the 00:15 opening the
+feed owner must have run since 23:14:54.999 at the latest (the index's need, with the 23:15 boundary sample).
+Started at 21:30 on a block day, with the hourly ladder from 22:00:01 (after the protected 22:00 event's close,
+never subscribed), it covers every look-back; started one millisecond after the index's need, the arm is refused
+with the shortfall named; a reconnection, a lost or repeated message, a silence, a queue overflow or a ladder break
+restarts that source and refuses the arm; a restart of the feed owner starts every count afresh. The frozen rule's
+candle fallback is never used in its place, and no window is shortened. `tests/test_lookback.py` (the 00:15
+timeline) and, across real processes, `tests/test_sender_e2e.py`.
 
 ### A synthetic timeline of an affected evening (UTC)
 
