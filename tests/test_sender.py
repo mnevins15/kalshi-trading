@@ -1,0 +1,568 @@
+"""The isolated sender (`modes/sender.py`) in this process: the REAL sender over a REAL Unix socket, its peer (the
+evaluator's half of the link) played by the test, the two keys' clients over the in-process mock exchange
+(`twokeys.pair`). What reaches the exchange is counted at the exchange (`MockExchange.create_calls`).
+
+These are mocks of the transports, not of the sender: every refusal here is the sender's own code. The process
+boundaries, the TLS stand-in of the exchange and the disposable keys are in `test_sender_e2e.py`."""
+from __future__ import annotations
+
+import json
+import os
+import queue
+import threading
+import time
+from decimal import Decimal as D
+
+import pytest
+import test_pilot_live as tpl
+from kit import MS
+
+from kalshi_trading import ledger as L
+from kalshi_trading.engine import NotYet
+from kalshi_trading.kalshi_client import BalanceSpacing
+from kalshi_trading.modes import evaluator as evm
+from kalshi_trading.modes import handoff, link, pilot, pilot_live, prodcheck, sender, shadow
+from kalshi_trading.strategy_a import lookback
+
+BTC = tpl.BTC
+PIN = f"strategy-a-v1 outer={tpl.DIGEST[:16]} config=made-up model=made-up"
+
+
+@pytest.fixture
+def gates(monkeypatch):
+    """The gates whose own tests are elsewhere, met by stand-ins: parity (none of it exists in CI) and Stage B
+    (test_stages). The process stays offline (KT_OFFLINE=1): the sender needs no network here, and the transports are
+    fakes. The look-backs are the frozen ones: the published coverage below meets them, or the test says otherwise."""
+    monkeypatch.setattr(shadow, "parity_blocker", lambda artifacts_dir, pin: None)
+    monkeypatch.setattr(prodcheck, "stage_b_passed", lambda led: True)
+
+
+class World(tpl.PilotWorld):
+    """`PilotWorld`'s records, and what the feed owner publishes for the sender: the eight markets, the history and
+    the evaluator's own coverage of every look-back from hours before the market."""
+
+    def __init__(self, tmp_path, **kw):
+        super().__init__(tmp_path, **kw)
+        self.published = os.path.join(self.state, "published")
+        self.sock = str(tmp_path / "p.sock")
+        self.approval = str(tmp_path / "approval")
+        self.publish()
+
+    def coverage(self, **over):
+        since = {s: (self.open_s - 4 * 3600) * 1000 for s in lookback.REQUIRED}
+        since.update(over)
+        return since
+
+    def publish(self, *, evaluator=None, at_ms=None, **cov):
+        snap = dict(started_ms=self.clock() - 5 * 3600 * 1000, pid=os.getpid(), fault=None, model_pin=PIN, received_unbroken_from_ms=self.coverage(**cov),
+                    latest_break_ms={}, restarts={}, handed_over=None)
+        if evaluator is not None:
+            snap.update(evaluator)
+        evm.publish(self.published, now_ms=self.clock() if at_ms is None else at_ms, owner={"pid": os.getpid(), "run_id": "shadow-x"},
+                    evaluator=snap, shadow_ev=pilot_live.shadow_evidence(self.state, self.clock() // 1000),
+                    history=dict(blockers=[], history=dict(tpl.WHOLE_HISTORY)), control_path=self.control)
+
+    def where(self, **kw):
+        return dict(state_dir=self.state, feed_state_dir=self.state, published_dir=self.published, artifacts_dir=self.art,
+                    connect_api=self.connect_api, fees=self.fees, enabled=True, socket_path=self.sock, clock=self.clock, **kw)
+
+    def preview(self, **kw):
+        return sender.preview(ticker=BTC, **self.where(**kw))
+
+    def approve(self, phrase: str) -> str:
+        fd = os.open(self.approval, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(phrase + "\n")
+        return self.approval
+
+    def run(self, p, *, phrase=None, **kw):
+        kw.setdefault("handover_within_s", 10.0)
+        return sender.run(run_id=p["run_id"], approval_file=self.approve(phrase or p["approval_phrase"]), peer_uid=os.getuid(), signals=False,
+                          say=lambda line: None, **self.where(**kw))
+
+    def open_market(self):
+        self.ex.set_status(BTC, "active")
+        self.ex.set_book(BTC, yes_asks=[(D("0.50"), D("10"))])
+
+
+class Peer(threading.Thread):
+    """The evaluator's half of the link, played by the test: it connects, answers the hello, sends a health line every
+    quarter-second, and sends the instructions put in `todo` (each a dict of fields over a valid order for a second,
+    or a callable given this peer). It records every message the sender sends."""
+
+    def __init__(self, w: World, *, accept=True, answer=None, health=True, opens=True):
+        super().__init__(daemon=True)
+        self.w, self.accept, self.answer, self.healthy, self.opens = w, accept, answer, health, opens
+        self.todo: queue.Queue = queue.Queue()
+        self.got: list = []
+        self.hello = None
+        self.ep = None
+        self.quit = threading.Event()
+        self.error = None
+
+    def order(self, second_s: int, **over) -> dict:
+        ts = second_s * 1000
+        m = {"v": link.VERSION, "type": "order", "session": self.hello["session"], "run_id": self.hello["run_id"], "ticker": self.hello["ticker"],
+             "decision_ts": ts, "decided_ms": ts + 20, "deadline_mono_ns": ts * MS - self.w.clock.offset_ns + handoff.HANDOFF_CEILING_MS * MS,
+             "side": "yes", "count": "1", "limit": "0.60", "fair_value": "0.66"}
+        m.update(over)
+        return m
+
+    def health(self, ok=True, why=None, brk=None) -> dict:
+        s = self.w.clock() // 1000 * 1000
+        return {"v": link.VERSION, "type": "health", "session": self.hello["session"], "second": s, "ok": ok, "why": why, "break": brk,
+                "mono_ns": time.monotonic_ns()}
+
+    def outcomes(self) -> list:
+        return [m for m in self.got if m["type"] == "outcome"]
+
+    def run(self):
+        try:
+            end = time.monotonic() + 20
+            while not os.path.exists(self.w.sock) and time.monotonic() < end:
+                time.sleep(0.01)
+            self.ep = link.connect(self.w.sock, timeout_s=2.0)
+            while self.hello is None and time.monotonic() < end:
+                for m in self.ep.wait(0.1):
+                    self.got.append(m)
+                    self.hello = m if m["type"] == "hello" else self.hello
+            if self.answer is not None:
+                self.ep.send(self.answer(self))
+            elif self.accept:
+                self.ep.send({"v": link.VERSION, "type": "accept", "session": self.hello["session"],
+                              "evaluator": {"started_ms": 0, "pid": os.getpid(), "model_pin": PIN, "received_unbroken_from_ms": self.w.coverage()}})
+            else:
+                self.ep.send({"v": link.VERSION, "type": "refuse", "why": "input coverage: test"})
+            opened, beat = False, 0.0
+            while not self.quit.is_set() and self.ep.closed is None:
+                if self.opens and not opened and self.w.clock() >= self.w.open_s * 1000:
+                    self.w.open_market()
+                    opened = True
+                if self.healthy and time.monotonic() >= beat:
+                    self.ep.send(self.health())
+                    beat = time.monotonic() + 0.25
+                try:
+                    item = self.todo.get_nowait()
+                except queue.Empty:
+                    item = None
+                if item is not None:
+                    msg = item(self) if callable(item) else self.order(**item)
+                    if msg is not None:
+                        self.ep.send(msg)
+                self.got += self.ep.wait(0.02)
+        except Exception as e:  # noqa: BLE001
+            self.error = e
+
+
+def start(w: World, p, peer: Peer, **kw):
+    """The sender in a thread (`sender.run`, everything as on the server but the transports), its peer in another."""
+    box: dict = {}
+
+    def go():
+        try:
+            box["out"] = w.run(p, **kw)
+        except BaseException as e:  # noqa: BLE001
+            box["error"] = e
+    t = threading.Thread(target=go, daemon=True)
+    t.start()
+    peer.start()
+    return t, box
+
+
+def at_open(w: World, plus_s: float = 0.0):
+    while w.clock() < w.open_s * 1000 + plus_s * 1000:
+        time.sleep(0.01)
+
+
+def finish(w, t, box, peer, *, within_s=15.0):
+    t.join(within_s)
+    peer.quit.set()
+    peer.join(2)
+    assert not t.is_alive(), "the sender did not end"
+    return box
+
+
+def blocks(w) -> list:
+    led = L.Ledger(os.path.join(w.state, "pilot.db"), readonly=True)
+    try:
+        return [(r["reason"], r["detail"]) for r in led.blocked()]
+    finally:
+        led.close()
+
+
+def journal(w, kind) -> list:
+    led = L.Ledger(os.path.join(w.state, "pilot.db"), readonly=True)
+    try:
+        return [json.loads(r["body"]) for r in led.db.execute("SELECT body FROM journal WHERE kind=? ORDER BY id", (kind,))]
+    finally:
+        led.close()
+
+
+# ------------------------------------------------------------------------------------------ the positive path
+def test_one_valid_instruction_is_sent_once_by_the_sender_itself_and_the_market_is_reconciled(tmp_path, gates):
+    w = World(tmp_path)
+    p = w.preview()
+    assert p["isolated_sender"]["decides"] is False and p["isolated_sender"]["signs_for_others"] is False
+    peer = Peer(w)
+    t, box = start(w, p, peer)
+    at_open(w, 1.2)
+    peer.todo.put(dict(second_s=w.open_s + 1))
+    end = time.monotonic() + 10
+    while not peer.outcomes() and time.monotonic() < end:
+        time.sleep(0.02)
+    peer.todo.put(lambda pr: {"v": link.VERSION, "type": "done", "session": pr.hello["session"], "result": None})
+    box = finish(w, t, box, peer)
+    assert "error" not in box, box.get("error")
+    out = box["out"]
+    assert w.ex.create_calls == 1 and out["orders_sent"] == 1                   # one instruction, one order, sent by the sender
+    o = peer.outcomes()[0]
+    assert o["status"] == L.FILLED and D(o["filled"]) == 1 and o["intent_id"]
+    assert o["timing"]["received_after_ms"] >= 0 and o["timing"]["margin_at_receipt_ms"] > 0
+    assert out["reconciled"] and not out["unresolved"] and out["pilot_stopped"] == "process_ended"
+    assert out["sender"]["submitted_to_the_engine"] == 1 and out["sender"]["late_at_the_sender"] == 0
+    # the order: the rule's own limit, one contract, immediate-or-cancel, signed by the execution key alone
+    assert [c for r, c in w.calls if c == "create_order"] == ["create_order"] and all(r == "execution" for r, c in w.calls if c == "create_order")
+    hand = out["handoff"]
+    assert hand["handed_over"] == 1 and hand["refused"] == 0
+    # nothing re-arms: the ledger is used, the authorization revoked, a second process refused
+    with pytest.raises(pilot.PilotBlocked, match="already been used"):
+        w.run(p)
+    assert not os.path.exists(w.approval)                                       # the one-time approval file is gone each time
+
+
+def test_the_sender_s_preview_and_arm_prove_the_binding_and_the_hand_over_needs_the_evaluator_s_acceptance(tmp_path, gates):
+    w = World(tmp_path)
+    p = w.preview()
+    peer = Peer(w, accept=False)                                                 # the evaluator refuses: its own coverage, say
+    t, box = start(w, p, peer)
+    box = finish(w, t, box, peer)
+    assert isinstance(box.get("error"), pilot.PilotBlocked) and "the evaluator refused the hand-over" in str(box["error"])
+    assert w.ex.create_calls == 0 and journal(w, "handover_refused")
+    led = L.Ledger(os.path.join(w.state, "pilot.db"), readonly=True)
+    try:
+        assert led.get_meta("pilot_armed") is None                               # nothing was armed
+        row = led.db.execute("SELECT * FROM authorizations WHERE run_id=?", (p["run_id"],)).fetchone()
+        assert row["revoked_ts"] is not None and row["consumed_ts"] is None
+    finally:
+        led.close()
+    with pytest.raises(pilot.PilotBlocked):                                     # revoked: a new preview proves everything again
+        w.run(p)
+
+
+# ------------------------------------------------------------------------------------------ refusals before anything connects
+def test_nothing_connects_while_the_published_evidence_or_the_evaluator_s_coverage_is_missing(tmp_path, gates):
+    w = World(tmp_path)
+    p = w.preview()
+    n = w.connected
+    w.publish(kalshi=(w.open_s - 600) * 1000)                                    # the index received unbroken for ten minutes only
+    with pytest.raises(pilot.PilotBlocked, match="input coverage: the index"):
+        w.run(p)
+    os.remove(os.path.join(w.published, evm.EVIDENCE))
+    with pytest.raises(pilot.PilotBlocked, match="published"):
+        w.run(p)
+    w.publish(at_ms=w.clock() - 91_000)                                          # older than 90 s
+    with pytest.raises(pilot.PilotBlocked, match="not current"):
+        w.run(p)
+    w.publish(evaluator={"fault": "the strategy process failed"})
+    with pytest.raises(pilot.PilotBlocked, match="faulted"):
+        w.run(p)
+    w.publish(evaluator={"handed_over": "KXBTC15M-OTHER"})
+    with pytest.raises(pilot.PilotBlocked, match="another market"):
+        w.run(p)
+    w.publish()
+    with open(os.path.join(w.published, evm.CONTROL_SNAPSHOT), "ab") as fh:     # the control copy is not the one the evidence names
+        fh.write(b"x")
+    with pytest.raises(pilot.PilotBlocked, match="not the one its evidence names"):
+        w.run(p)
+    assert w.connected == n and w.ex.create_calls == 0                          # not one request, not one key loaded for any of them
+
+
+def test_a_shadow_only_authority_or_a_rehearsal_preview_can_never_arm_the_sender(tmp_path, gates, monkeypatch):
+    tpl.whole_history(monkeypatch)                                               # the in-process path's own preview reads the history itself
+    w = World(tmp_path)
+    n = w.connected
+    with pytest.raises(pilot.PilotBlocked, match="unknown pilot run id|no preview"):
+        sender.run(run_id="shadow-x", approval_file=w.approve("SHADOW shadow-x 0000"), peer_uid=os.getuid(), signals=False, **w.where())
+    with monkeypatch.context() as m:                                             # the in-process path's own coverage refuses it (its process
+        m.setattr(lookback, "REQUIRED", {})                                     # starts with the pilot): lifted for its preview alone
+        old = tpl.PilotWorld.preview(w)                                          # a preview of the in-process path: not the sender's
+    with pytest.raises(pilot.PilotBlocked, match="does not match this exact preview"):
+        w.run(old)
+    with pytest.raises(pilot.PilotBlocked, match="does not match this exact preview"):
+        w.run(w.preview(), phrase="ARM wrong 0000")
+    p = w.preview()
+    with pytest.raises(pilot.PilotBlocked, match="in-process pilot"):            # and the in-process path refuses outside a test's stand-in feeds
+        pilot_live.start(stop_file=os.path.join(w.state, "STOP"), run_id=p["run_id"], approval=p["approval_phrase"], state_dir=w.state,
+                         artifacts_dir=w.art, connect_api=w.connect_api, fees=w.fees, enabled=True)
+    assert w.ex.create_calls == 0
+    assert w.connected - n == 3                                                  # the three previews; no run connected
+
+
+def test_the_approval_file_is_read_once_removed_and_must_be_this_user_s_alone(tmp_path):
+    path = str(tmp_path / "a")
+    for mode, why in ((0o644, "readable by it alone"), (0o600, None)):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        os.write(fd, b"ARM pilot-x 0123456789abcdef\n")
+        os.close(fd)
+        os.chmod(path, mode)
+        if why:
+            with pytest.raises(pilot.PilotBlocked, match=why):
+                sender.read_approval(path)
+        else:
+            assert sender.read_approval(path) == "ARM pilot-x 0123456789abcdef"
+        assert not os.path.exists(path)                                          # removed, whatever followed
+    os.symlink(str(tmp_path / "elsewhere"), path)
+    with pytest.raises(pilot.PilotBlocked, match="cannot be read"):
+        sender.read_approval(path)
+    with open(path + "big", "w") as fh:
+        fh.write("x" * 500)
+    os.chmod(path + "big", 0o600)
+    with pytest.raises(pilot.PilotBlocked, match="small regular file"):
+        sender.read_approval(path + "big")
+
+
+def test_in_production_the_sender_refuses_to_run_as_the_feed_owner_s_user(tmp_path, gates, monkeypatch):
+    w = World(tmp_path)
+    p = w.preview()
+    monkeypatch.delenv("KT_OFFLINE")
+    n = w.connected
+    with pytest.raises(pilot.PilotBlocked, match="its own user"):
+        w.run(p)
+    assert w.connected == n
+
+
+def test_one_sender_at_a_time_and_a_stop_switch_of_either_process_refuses_the_start(tmp_path, gates):
+    w = World(tmp_path)
+    p = w.preview()
+    import fcntl
+    with open(os.path.join(w.state, "sender.lock"), "a+") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(pilot.PilotBlocked, match="another sender"):
+            w.run(p)
+    other = tmp_path / "feed"
+    other.mkdir()
+    (other / "STOP").write_text("stop\n")
+    kw = w.where()
+    kw["feed_state_dir"] = str(other)
+    with pytest.raises(pilot.PilotBlocked, match="STOP"):
+        sender.run(run_id=p["run_id"], approval_file=w.approve(p["approval_phrase"]), peer_uid=os.getuid(), signals=False, **kw)
+    assert w.ex.create_calls == 0
+
+
+# ------------------------------------------------------------------------------------------ instructions that never reach the exchange
+@pytest.mark.parametrize("case", ["token", "market", "before_open", "not_whole", "limit", "count", "deadline_disagrees", "decided_late"])
+def test_a_forged_replayed_or_malformed_instruction_ends_the_pilot_and_reaches_nothing(tmp_path, gates, case):
+    w = World(tmp_path)
+    p = w.preview()
+    peer = Peer(w)
+    t, box = start(w, p, peer)
+    at_open(w, 1.2)
+    s = w.open_s + 1
+    bad = {"token": dict(session="f" * 32), "market": dict(ticker="KXBTC15M-27JAN051530-00"), "before_open": dict(second_s=w.open_s - 1),
+           "not_whole": None, "limit": dict(limit="1.20"), "count": dict(count="-1"), "deadline_disagrees": None, "decided_late": None}[case]
+    if case == "not_whole":
+        peer.todo.put(lambda pr: dict(pr.order(s), decision_ts=s * 1000 + 500))
+    elif case == "deadline_disagrees":
+        peer.todo.put(lambda pr: dict(pr.order(s), deadline_mono_ns=pr.order(s)["deadline_mono_ns"] + 200 * MS))
+    elif case == "decided_late":
+        peer.todo.put(lambda pr: dict(pr.order(s), decided_ms=s * 1000 + 900))
+    else:
+        peer.todo.put(dict(second_s=bad.pop("second_s", s), **bad))
+    box = finish(w, t, box, peer)
+    out = box["out"]
+    assert w.ex.create_calls == 0 and out["orders_sent"] == 0
+    assert out["ended"].startswith("violation:") and journal(w, "instruction_refused")
+    assert ("instruction_refused" in [r for r, _ in blocks(w)])
+
+
+def test_a_replayed_or_earlier_instruction_is_refused_after_a_valid_one_and_nothing_is_sent_twice(tmp_path, gates):
+    w = World(tmp_path)
+    p = w.preview()
+    peer = Peer(w)
+    t, box = start(w, p, peer)
+    at_open(w, 1.2)
+    peer.todo.put(dict(second_s=w.open_s + 1))
+    end = time.monotonic() + 10
+    while not peer.outcomes() and time.monotonic() < end:
+        time.sleep(0.02)
+    peer.todo.put(dict(second_s=w.open_s + 1))                                    # the same instruction again
+    box = finish(w, t, box, peer)
+    out = box["out"]
+    assert w.ex.create_calls == 1 and out["orders_sent"] == 1
+    assert "not later than the last instruction" in out["ended"]
+
+
+# ------------------------------------------------------------------------------------------ the feed, the switch, the deadline
+def test_a_brief_break_reported_after_the_hand_over_latches_and_no_later_healthy_line_undoes_it(tmp_path, gates):
+    w = World(tmp_path)
+    p = w.preview()
+    peer = Peer(w)
+    t, box = start(w, p, peer)
+    at_open(w, 1.1)
+    brk = {"source": "coinbase", "ts_ms": w.clock(), "kind": "down", "why": "a brief disconnect"}
+    peer.todo.put(lambda pr: pr.health(ok=False, why="coinbase connection ended (down)", brk=brk))
+    peer.todo.put(lambda pr: pr.health())                                          # healthy again at once
+    peer.todo.put(dict(second_s=w.open_s + 2))
+    box = finish(w, t, box, peer)
+    out = box["out"]
+    assert w.ex.create_calls == 0 and out["ended"].startswith("feed:") and "coinbase" in out["ended"]
+    assert out["pilot_stopped"] == "process_ended" and out["reconciled"]
+
+
+def test_no_health_line_for_two_and_a_half_seconds_ends_the_pilot(tmp_path, gates):
+    w = World(tmp_path)
+    p = w.preview()
+    peer = Peer(w, health=False)
+    t, box = start(w, p, peer)
+    box = finish(w, t, box, peer, within_s=20)
+    assert box["out"]["ended"].startswith("feed: the evaluator's last health line came") and w.ex.create_calls == 0
+
+
+def test_stop_set_while_an_order_s_checks_run_leaves_it_unsent_and_the_ledger_consistent(tmp_path, gates):
+    w = World(tmp_path)
+    p = w.preview()
+    peer = Peer(w)
+    real = w.ex.get_market
+
+    def market_then_stop(ticker):
+        if w.clock() >= w.open_s * 1000:
+            open(os.path.join(w.state, "STOP"), "a").close()                      # set in the middle of the engine's checks
+        return real(ticker)
+    w.ex.get_market = market_then_stop
+    t, box = start(w, p, peer)
+    at_open(w, 1.2)
+    peer.todo.put(dict(second_s=w.open_s + 1))
+    box = finish(w, t, box, peer)
+    out = box["out"]
+    assert w.ex.create_calls == 0 and out["orders_sent"] == 0 and not out["unresolved"]
+    led = L.Ledger(os.path.join(w.state, "pilot.db"), readonly=True)
+    try:
+        rows = led.intents()
+        assert rows and all(r["status"] == L.UNSENT for r in rows)               # a proven unsent order: released, never ambiguous
+    finally:
+        led.close()
+    assert all(D(b["charged"]) == 0 for b in out["budgets"].values())          # nothing of either budget is spent
+
+
+def test_an_instruction_past_its_deadline_is_recorded_and_never_sent_and_a_slow_check_is_refused_at_the_hand_over(tmp_path, gates):
+    w = World(tmp_path)
+    p = w.preview()
+    peer = Peer(w)
+    real = w.ex.get_market
+    slow = {"on": False}
+
+    def maybe_slow(ticker):
+        if slow["on"]:
+            time.sleep(0.35)                                                     # one slow read: the order's checks pass its deadline
+        return real(ticker)
+    w.ex.get_market = maybe_slow
+    t, box = start(w, p, peer)
+    at_open(w, 2.5)
+    peer.todo.put(dict(second_s=w.open_s + 1))                                    # arrives 1.5 s after its second: past its deadline
+    time.sleep(0.5)
+    slow["on"] = True
+    peer.todo.put(lambda pr: pr.order(w.clock() // 1000))                         # on time at receipt; the slow read makes it late
+    time.sleep(1.5)
+    peer.todo.put(lambda pr: {"v": link.VERSION, "type": "done", "session": pr.hello["session"], "result": None})
+    box = finish(w, t, box, peer)
+    out = box["out"]
+    assert w.ex.create_calls == 0
+    reasons = [r for r, _ in blocks(w)]
+    assert "late_at_the_sender" in reasons and "handoff_late" in reasons
+    assert out["sender"]["late_at_the_sender"] == 1 and out["handoff"]["refused_late"] == 1
+
+
+def test_a_lost_acknowledgment_is_one_submission_left_unknown_and_never_resent(tmp_path, gates):
+    w = World(tmp_path)
+    p = w.preview()
+    peer = Peer(w)
+    w.ex.inject.append("lost_ack")                                                # the order is made; its answer never arrives
+    t, box = start(w, p, peer)
+    at_open(w, 1.2)
+    peer.todo.put(dict(second_s=w.open_s + 1))
+    peer.todo.put(dict(second_s=w.open_s + 2))
+    peer.todo.put(dict(second_s=w.open_s + 3))
+    box = finish(w, t, box, peer)
+    out = box["out"]
+    assert w.ex.create_calls == 1                                                # one submission; nothing was resent, later ones never sent
+    led = L.Ledger(os.path.join(w.state, "pilot.db"), readonly=True)
+    try:
+        statuses = [r["status"] for r in led.intents()]
+        assert statuses.count(L.UNKNOWN) + statuses.count(L.FILLED) == 1 and len([s for s in statuses if s != L.UNSENT]) == 1
+        assert led.halted()
+    finally:
+        led.close()
+    assert out["pilot_stopped"] in ("fault", "process_ended")
+
+
+def test_disarm_from_outside_ends_the_pilot_within_the_watch_interval(tmp_path, gates):
+    w = World(tmp_path)
+    p = w.preview()
+    peer = Peer(w)
+    t, box = start(w, p, peer)
+    end = time.monotonic() + 5
+    while not peer.got[1:] and time.monotonic() < end:
+        time.sleep(0.02)
+    time.sleep(0.3)
+    led = L.Ledger(os.path.join(w.state, "pilot.db"))
+    pilot_live._stop(led, "disarm")
+    led.close()
+    box = finish(w, t, box, peer)
+    assert "stopped from outside (disarm)" in box["out"]["ended"] and w.ex.create_calls == 0
+
+
+# ------------------------------------------------------------------------------------------ the parts
+def test_feed_view_latches_and_goes_stale():
+    now = {"t": 0}
+    v = sender.FeedView(lambda: now["t"], stale_ms=2500)
+    assert v.status().ok is False                                                # nothing heard: not healthy
+    v.on_health({"ok": True, "second": 0, "why": None, "break": None})
+    assert v.status().ok
+    v.on_health({"ok": False, "second": 1000, "why": "coinbase", "break": {"source": "coinbase", "ts_ms": 1500, "kind": "down", "why": "x"}})
+    v.on_health({"ok": True, "second": 2000, "why": None, "break": None})
+    assert v.status().ok is False and "coinbase" in v.status().reason             # latched
+    assert v.first_within(1000, 2000)["source"] == "coinbase" and v.first_within(0, 1000) is None
+    w = sender.FeedView(lambda: now["t"], stale_ms=2500)
+    w.on_health({"ok": True, "second": 0, "why": None, "break": None})
+    now["t"] = 2_600 * MS
+    assert w.stale() and w.status().ok is False
+
+
+def test_stop_set_fails_closed(tmp_path):
+    f = tmp_path / "file"
+    f.write_text("")
+    assert handoff.stop_set(str(tmp_path / "STOP")) is False
+    (tmp_path / "STOP").write_text("")
+    assert handoff.stop_set(str(tmp_path / "STOP")) is True
+    assert handoff.stop_set(str(f / "STOP")) is True                              # cannot be examined (its folder is a file): set
+
+
+def test_the_balance_limit_is_one_request_a_second_across_processes(tmp_path):
+    import subprocess
+    import sys
+    path = str(tmp_path / "balance.stamp")
+    code = ("import sys; sys.path.insert(0, %r); from kalshi_trading.kalshi_client import BalanceSpacing; BalanceSpacing(%r).take()"
+            % (os.path.join(os.path.dirname(__file__), "..", "src"), path))
+    subprocess.run([sys.executable, "-c", code], check=True, env=dict(os.environ, PYTHONPATH=os.path.join(os.path.dirname(__file__), "..", "src")))
+    s = BalanceSpacing(path, wait_s=0.0)
+    gap = s.since_s()
+    assert gap is not None and gap < 1.0                                         # another process's request is seen here
+    with pytest.raises(NotYet):
+        s.take()                                                                 # never waited for: refused, and counted
+    assert s.refused == 1
+    w = BalanceSpacing(path, wait_s=1.5)
+    w.take()                                                                     # before the arm: waited for, at most once
+    assert 0 < w.waited_s <= 1.1
+    other = BalanceSpacing(path, boot_id="another-boot")
+    assert other.since_s() is None                                               # a stamp of another boot says nothing
+
+
+def test_order_violation_reasons():
+    base = dict(session="a" * 32, run_id="r", ticker="T", decision_ts=10_000, decided_ms=10_020, side="yes", count="1", limit="0.60", fair_value="0.66")
+    kw = dict(session="a" * 32, run_id="r", ticker="T", open_ms=5_000, close_ms=905_000, armed_ms=3_000, last_ts=None, ceiling_ms=300)
+    assert sender.order_violation(base, **kw) is None
+    for over, why in ((dict(limit="0"), "limit"), (dict(limit="NaN"), "limit"), (dict(count="1.005"), "count"), (dict(fair_value="2"), "fair"),
+                      (dict(side="buy"), "side"), (dict(decision_ts=4_000), "open life"), (dict(decided_ms=10_400), "window")):
+        assert why in sender.order_violation(dict(base, **over), **kw), over
+    assert "not later" in sender.order_violation(base, **dict(kw, last_ts=10_000))
+    assert "before the arm" in sender.order_violation(base, **dict(kw, armed_ms=11_000))

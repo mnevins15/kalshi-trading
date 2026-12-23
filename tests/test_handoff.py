@@ -350,3 +350,30 @@ def test_the_latch_is_safe_across_threads_and_keeps_the_first_break_of_a_market(
     for t in threads:
         t.join()
     assert latch.count == 800 and latch.first_within(0, 10_000)["ts_ms"] == 1_000 and latch.first_within(5_000, 6_000) is None
+
+
+# ------------------------------------------------------------------------------------------ the isolated sender's additions
+def test_the_deadline_anchored_to_its_second_on_the_monotonic_clock_refuses_at_the_hand_over_and_is_never_reset(tmp_path):
+    """The sender is told each second's deadline, made where the second was decided: the scheduled second on
+    CLOCK_MONOTONIC plus the ceiling. Noted again (a later deadline for the same second), the earlier is kept."""
+    w = World(tmp_path, ms=10)
+    w.h.mono = lambda: w.clock.t * 1_000_000                                   # the test clock in milliseconds, as nanoseconds
+    nxt = w.second + 1000
+    w.h.note_deadline(nxt, (nxt + 60) * 1_000_000)                             # tighter than the 300 ms of the single process
+    w.h.note_deadline(nxt, (nxt + 900) * 1_000_000)                            # never replaces the earlier
+    assert w.h.deadlines[nxt] == (nxt + 60) * 1_000_000
+    out = w.order(20)                                                           # decided 20 ms in; six reads of 10 ms each: handed over at 80
+    assert out.status == L.UNSENT and w.rig.ex.create_calls == 0
+    assert w.h.counts["refused_late"] == 1
+    w.h.note_deadline(w.second + 1000, (w.second + 1000 + 300) * 1_000_000)
+    ok = w.order(20)
+    assert ok.status == L.FILLED and w.rig.ex.create_calls == 1
+
+
+def test_every_stop_switch_named_is_checked_at_the_hand_over(tmp_path):
+    w = World(tmp_path, ms=10)
+    other = tmp_path / "feed-STOP"
+    w.h.stop_files = (w.h.stop_files[0], str(other))
+    other.write_text("stop\n")                                                  # the feed owner's switch, not the engine's own
+    out = w.order(20)
+    assert out.status == L.UNSENT and w.rig.ex.create_calls == 0

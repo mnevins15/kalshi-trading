@@ -171,6 +171,7 @@ class FakeWorld(kx.World):
         self.exchange, self.answers, self.root, self.tty = exchange, list(answers), root, tty
         self.admin_scopes, self.out, self.chowns, self.restarts, self.t = admin_scopes, [], [], 0, 1_900_000_000.0
         self.admin_name, self.admin_lock, self.pauses = admin_name or kx.ADMIN_NAME, admin_lock, []
+        self.users = {"kt", "kt-strategy", "kt-deploy"}          # a server before the sender's migration
 
     def is_root(self):
         return self.root
@@ -206,6 +207,9 @@ class FakeWorld(kx.World):
 
     def chown(self, path, user, group):
         self.chowns.append((os.path.basename(path), user, group))
+
+    def user_exists(self, name):
+        return name in self.users
 
     def request(self, method, path, headers, body):
         return self.exchange(method, path, headers, body)
@@ -307,6 +311,26 @@ def test_install_binds_the_key_id_the_owner_types_and_nothing_else(tmp_path):
     assert kx.main(["new"], FakeWorld(tmp_path, ex)) == 2                               # never over an installed key
     assert kx.main(["install"], FakeWorld(tmp_path, ex, ["exec-key-99999999", "INSTALL"])) == 2
     assert ex.calls == []
+
+
+@needs_crypto
+def test_after_the_sender_migration_the_private_key_is_root_s_alone_and_its_settings_are_the_sender_s(tmp_path):
+    """With the user kt-exec (deploy/admin/kt-exec-migrate), the key tool writes the private half root:root 0600 (systemd
+    hands it to the sender's unit alone) and its settings root:kt-exec 0640; the engine's user kt is given neither."""
+    etc = server(tmp_path)
+    ex = FakeKalshi()
+    w = FakeWorld(tmp_path, ex)
+    w.users.add("kt-exec")
+    assert kx.main(["new"], w) == 0
+    assert ("pending.key", "root", "root") in w.chowns and ("pending.pub", "root", "kt-exec") in w.chowns
+    assert ("exec", "root", "kt-exec") in w.chowns and not any(u == "kt" or g == "kt" for _, u, g in w.chowns)
+    w = FakeWorld(tmp_path, ex, ["exec-key-12345678", "INSTALL"])
+    w.users.add("kt-exec")
+    assert kx.main(["install"], w) == 0
+    assert ("env.new", "root", "kt-exec") in w.chowns and ("installed.json.new", "root", "kt-exec") in w.chowns
+    assert not any(u == "kt" or g == "kt" for _, u, g in w.chowns)
+    assert mode(etc / "exec" / "kalshi-exec.key") == "0o600"
+    no_secret(w)
 
 
 # ------------------------------------------------------------------------------------------------ register through the API

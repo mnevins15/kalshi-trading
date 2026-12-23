@@ -444,44 +444,78 @@ process that holds the key. The wrapper change removes the settings from command
 stop a process running as `kt` from opening the files. Operating-system isolation (below) is required before a real
 BTC pilot (the owner, 22 December 2026).
 
-### The isolated order sender: design, not built
+### The isolated order sender: built and tested offline, not installed
 
-* **Its own user and unit.** A new user `kt-exec`, the only one that can read `/etc/kt/exec` (directory 750
-  root:kt-exec, key 600 kt-exec). The engine user `kt` loses read access to the key by file permissions, not only by
-  sandbox. A unit `kt-exec-sender@<run>.service`, not enabled at boot, no `Restart=`, started by the pilot's arm and
-  stopped at the market's end, at STOP, at a fault or at disarm. No always-on execution access.
-* **It sends; it never signs for anyone.** The pilot process sends one order request over a Unix socket in
-  `/run/kt-exec/` (owner kt-exec, group kt, mode 660; the peer's uid checked with `SO_PEERCRED`). The request holds
-  run id, intent id, client order id, ticker, side, count, the YES-perspective limit, the decision second and the
-  monotonic handoff deadline. The sender validates it against the approved arm itself: the exact market and close,
-  count 1, the limit not worse than the economic limit on the market's ticks, the documented IOC body and nothing else.
-  It then journals and reserves in its own ledger, checks STOP and the deadline, signs and sends the POST, and returns
-  only the outcome. There is no "sign this" request, and no signature or signed header ever leaves it.
-* **Its own protections.** It holds its own budget ledger ($5 per market and $5 for the pilot, including fees, never
-  reset on restart), so a pilot process that misbehaves cannot spend more. It refuses a repeated intent or client order
-  id. After an uncertain outcome it records UNKNOWN, refuses everything else on that market and never resends. It
-  proves the binding itself at its start and before the market's first order (both keys, `pilot_keys.prove`; it may
-  read the data key too). On start it needs a fresh arm token; a restart comes up disarmed.
-* **What stays in the pilot process.** Market data, the rule, the decision checks, the data-key reads and
-  reconciliation. Reconciliation also reads the sender's journal, read-only. CLOCK_MONOTONIC is one clock for the whole
-  machine, so the deadline means the same in both processes.
+`src/kalshi_trading/modes/sender.py`, run as `kt pilot run --run-id <run> --approval-file <file>` inside
+`deploy/systemd/kt-exec-sender@.service`. The old in-process pilot path is retired: it refuses unless a test hands it
+stand-in feeds, and a sender preview cannot arm it.
 
-Tests to write with it:
+* **Who holds what.** The shadow run (user kt, `kt-shadow.service`) owns the feeds and runs the pilot's evaluator,
+  which decides; it holds no execution key and never calls the order endpoint. The sender (user kt-exec) decides
+  nothing: it reads the evaluator's instruction, checks it, and sends the order itself. After the migration the
+  execution key file is root's (600 root:root); systemd hands a copy to the sender's unit alone
+  (`LoadCredential=`), and the engine reads it from `$CREDENTIALS_DIRECTORY` (`Credentials._credential`). kt cannot
+  open `/etc/kt/exec` at all.
+* **The interface.** One Unix socket, `/run/kt-pilot/pilot.sock` (660 kt-exec:kt in a 2750 folder). The sender
+  accepts one peer: uid kt (`SO_PEERCRED`) inside `kt-shadow.service` (its `/proc/<pid>/cgroup`). Messages: hello,
+  accept or refuse, health every second, order, outcome, stopped, done. No message asks for a signature, and none
+  carries one.
+* **What the sender checks itself, for every order.** The run's session token; the market and run it was armed for;
+  a whole second inside the market's life, after the arm and after the last one; side, count 1, a limit inside (0, 1)
+  and a fair value inside [0, 1], as decimals of at most 32 characters; the decision made within 300 ms of its second;
+  and a deadline that agrees with its own (the scheduled second + 300 ms on CLOCK_MONOTONIC, within 100 ms). Anything
+  else ends the run, nothing sent. Then the engine's own checks (STOP, halts, unresolved orders, the market, the fee
+  row, the margin, the account drift, the binding, the caps) and the last check at the hand-over, after the connection
+  is taken and the request signed: STOP (either folder), a latched break, stale health, the market, the authorization,
+  the key, and the deadline. Past it: not sent, recorded, the budget untouched.
+* **Its ledger.** `/var/lib/kt-exec/state`: its own pilot ledger, its own check ledger (both keys' Stage A and Stage
+  B), its STOP, its balance stamp, its reports. The feed owner publishes its evidence and a copy of its control ledger
+  (the release, the approvals) in `/var/lib/kt/state/published`; the sender uses the copy only if its digest is the
+  one the evidence names, and records the pilot's exposure in its own ledger (`sudo kt-exec-run exposure`).
+* **Its lifetime.** `sudo kt-pilot-start <run id>` asks for the preview's phrase, writes it for kt-exec alone in
+  `/run/kt-exec/arm/<run>` and starts the unit. The sender reads the file once and removes it, refuses a used ledger,
+  and ends at the market's close, a cap, a fault, STOP, `kt disarm` or a stale link. The unit is never enabled and
+  never restarted. A restored or copied ledger arms nothing: an arm needs a fresh preview, its phrase typed again,
+  both keys' fresh Stage A and the proofs at the arm.
 
-1. Under systemd: the pilot unit, `kt.service` and `kt-shadow.service` cannot read the key; the sender can (CI job
-   `systemd-sandbox`, extended).
-2. A request for another market, side, count or run, or with a worse limit or an extra body field: refused without
-   signing.
-3. The response schema carries the outcome only; no request type returns a signature (a fuzzed request set).
-4. An order that would pass a cap by a fraction of a cent, across a sender restart: refused.
-5. A repeated intent or client order id, or a request replayed after a restart: refused.
-6. STOP set, or the deadline passed, between the request and the POST: not sent, and the ledger and budget agree.
-7. A lost acknowledgement after the POST: UNKNOWN, later requests refused, nothing resent.
-8. A changed key id, scope, lock or account, or a 401 or 403: the binding is void and nothing more is sent.
-9. Lifecycle: no start without a fresh arm token; it exits at the market's end; a restart is disarmed; it is never
-   enabled at boot.
-10. A connection from another uid: refused.
-11. Timing: the extra hop measured against the 300 ms handoff ceiling on the fake transport.
+**Migration (not run).** Owner, on the server, with STOP set and after reviewing an update that contains it:
+
+    sudo bash /opt/kalshi-trading/deploy/admin/kt-exec-migrate plan
+    sudo bash /opt/kalshi-trading/deploy/admin/kt-exec-migrate apply
+    (add the [pilot] lines it prints to /etc/kt/local.toml)
+    sudo bash /opt/kalshi-trading/deploy/admin/kt-exec-migrate check
+
+Afterwards both keys' Stage A are run again as kt-exec (`sudo kt-exec-run prod read-check --key data|execution
+--ticker ...`), and Stage B's preview and execute also run through `sudo kt-exec-run`, unchanged otherwise. Rollback:
+`sudo bash /opt/kalshi-trading/deploy/admin/kt-exec-migrate rollback` puts every owner and mode back as the bootstrap
+and `kt-exec-key` left them and removes the unit and the two scripts; the user kt-exec and its folder stay (its
+ledgers are records). `kt-emergency-stop` sets both STOP switches and stops a running sender.
+
+**Where each check runs.**
+
+| Check | Pure mock (in one process) | Real systemd (CI, disposable machine) |
+| --- | --- | --- |
+| Instructions refused (token, market, before open, part second, limit, count, deadline, late decision, replay) | `tests/test_sender.py` |  |
+| Shadow-only authority, a rehearsal or an old preview cannot arm | `tests/test_sender.py` |  |
+| STOP during the checks, late at the sender, a slow read: not sent, ledger and budget agree | `tests/test_sender.py`, `tests/test_handoff.py` |  |
+| Lost acknowledgement: one POST, UNKNOWN, no resend | `tests/test_sender.py` |  |
+| One allowed order, filled and reconciled | `tests/test_sender.py` |  |
+| Keys from the unit's credentials; systemd's own modes | `tests/test_execution_key.py` | `tests/systemd/sender_isolation.sh` |
+| Only the sender's unit reads the key; kt, kt-strategy and kt-exec outside it cannot |  | `tests/systemd/sender_isolation.sh` |
+| Only `kt-shadow.service` reaches the socket; a kt process in `kt.service` is refused | `tests/test_link.py` (fake `/proc`) | `tests/systemd/sender_isolation.sh` |
+| The migration: apply, check, rollback | `tests/test_exec_migrate.py` (dry run) | `tests/systemd/sender_isolation.sh` |
+
+Limits, as built:
+
+* The sender trusts the feed owner's data-quality claims (the eight markets, the ladder comparison, the history, the
+  evaluator's coverage): it cannot see the feeds and does not say it does. Its own checks are about money and
+  authorization.
+* The evaluator must be running inside the shadow run from before the input coverage begins; a shadow run restarted
+  later has to cover the look-backs again.
+* After the hand-over the paper path for that market is closed, and the market counts as faulty for later gates.
+* `ProtectProc=default` in the sender's unit, so it can read the peer's cgroup; the feed units keep `invisible`.
+* While a sender runs, another process of user kt-exec could read its credential copy (CI says whether it can; only
+  root starts kt-exec processes: the sender's unit and `kt-exec-run`).
 
 ## 10. Your decisions
 

@@ -504,6 +504,11 @@ def preview(*, state_dir: str, artifacts_dir: str, connect_api, fees, ticker: st
 
 
 # ----------------------------------------------------------------------------------- the armed process
+IN_PROCESS_RETIRED = ("the in-process pilot holds the execution key in the process that reads the feeds; in BTC mode only the isolated "
+                      "sender may hold it (`kt pilot run`, started by `sudo kt-pilot-start <run>`: modes/sender.py). This path runs "
+                      "only on a test's stand-in feeds, for the tests of its gates, and never consumes a preview made for the sender")
+
+
 def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: str, run_id: str, approval: str, enabled: bool,
           repo_root: str | None = None, notify=None, halt: threading.Event | None = None, signals: bool = True, say=None, **fakes) -> dict:
     """`kt pilot run`: arm the previewed pilot and be it until its market is reported. Every refusal is raised before
@@ -511,6 +516,8 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
     the process ended. `**fakes` goes on to `series.live_run` so that a test can stand fake transports in."""
     if not enabled:
         raise pilot.PilotBlocked(DISABLED)
+    if fakes.get("connect") is None or fakes.get("get") is None:   # its feeds are a test's stand-ins, or it does not run
+        raise pilot.PilotBlocked(IN_PROCESS_RETIRED)
     notify = notify or (lambda msg: None)
     say = say or (lambda line: print(line, flush=True))
     halt = halt or threading.Event()
@@ -541,7 +548,7 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
         if row is None:
             raise pilot.PilotBlocked("unknown pilot run id")
         stored = json.loads(row["preview"])
-        if stored.get("rehearsal") or approval.strip() != pilot.phrase(run_id, row["preview_hash"]):
+        if stored.get("rehearsal") or "isolated_sender" in stored or approval.strip() != pilot.phrase(run_id, row["preview_hash"]):
             raise pilot.PilotBlocked("approval does not match this exact preview")
         _refuse_late_arm(stored, led.now())                      # before any request; again at the arm itself
         _refuse(excluded_since_the_eight(ev["shadow"], stored["end_ts"]))     # the market's close, as previewed: before anything connects

@@ -30,7 +30,7 @@ DEFAULT_FIXTURE = os.path.join(os.path.dirname(__file__), "..", "..", "fixtures"
 _SWITCHES = (("prodcheck", "enabled"), ("production", "read_enabled"), ("pilot", "enabled"), ("pilot", "evaluator"), ("backfill", "enabled"),
              ("fee_schedule", "membership_confirmed"))
 PILOT_SOCKET = "/run/kt-pilot/pilot.sock"        # the isolated sender listens here (made by `sudo kt-pilot-start`, mode 2750 kt-exec:kt)
-PILOT_PUBLISHED = "/var/lib/kt/state/published"  # the feed owner's evidence for the sender (2750 kt:kt-exec, after the migration)
+PILOT_PUBLISHED = "/var/lib/kt/state/published"  # the feed owner's evidence for the sender (2750 kt:kt, made by the migration; kt-exec is in group kt)
 
 
 def _evaluator(cfg) -> dict | None:
@@ -80,7 +80,72 @@ def _p(obj):
 
 
 def _db(cfg, name, **kw):
-    return Ledger(os.path.join(cfg["state_dir"], name), **kw)
+    folder = _check_state(cfg) if name == "prodcheck.db" else cfg["state_dir"]
+    return Ledger(os.path.join(folder, name), **kw)
+
+
+def _check_state(cfg) -> str:
+    """Where the execution key's records live: the isolated sender's own folder once the server is migrated
+    (`[pilot] sender_state_dir`, user kt-exec: both keys' Stage A, Stage B and the pilot's ledger) for the user who
+    owns that folder, else the state folder, as before. So each user reads and writes its own records only: the
+    feed owner (kt) keeps its own check ledger, which the sender never takes for its own."""
+    other = cfg["pilot"].get("sender_state_dir")
+    if other:
+        try:
+            if os.stat(str(other)).st_uid == os.getuid():
+                return str(other)
+        except OSError:
+            pass
+    return str(cfg["state_dir"])
+
+
+def _owned_state_dirs(cfg) -> list[str]:
+    """The state folders this command acts on for `kt stop` and `kt disarm`: the feed owner's and, once configured,
+    the isolated sender's. A folder of another user is that user's to stop (`kt-emergency-stop` runs both); a folder
+    that does not exist yet is left alone, except the main one."""
+    out = [cfg["state_dir"]]
+    other = cfg["pilot"].get("sender_state_dir")
+    if other and os.path.realpath(str(other)) != os.path.realpath(cfg["state_dir"]):
+        out.append(str(other))
+    mine = []
+    for i, d in enumerate(out):
+        try:
+            if os.stat(d).st_uid == os.getuid():
+                mine.append(d)
+        except FileNotFoundError:
+            if i == 0:
+                mine.append(d)
+        except OSError:
+            pass
+    return mine
+
+
+def _sender_link(cfg) -> dict:
+    """The isolated sender's side of the link and its folders: `[pilot] socket`, `publish_dir`, `peer_user` (the feed
+    owner's user, kt; offline tests may leave it out: this process's own), `peer_unit` (optional, kt-shadow.service)."""
+    import pwd
+    p = cfg["pilot"]
+    peer = p.get("peer_user")
+    if peer is None and guards.offline():
+        uid = os.getuid()
+    else:
+        try:
+            uid = pwd.getpwnam(str(peer or "kt")).pw_uid
+        except KeyError:
+            raise guards.IsolationError(f"the feed owner's user {peer or 'kt'!r} does not exist on this machine") from None
+    return dict(state_dir=_check_state(cfg), feed_state_dir=cfg["state_dir"], published_dir=str(p.get("publish_dir", PILOT_PUBLISHED)),
+                socket_path=str(p.get("socket", PILOT_SOCKET)), peer_uid=uid, peer_unit=p.get("peer_unit"))
+
+
+def _clocks():
+    """The sender's timeline (`SteadyClock`) and its clients' clock in seconds, both moved by the offline tests'
+    clock offset alone (`guards.test_clock_offset_ms`: refused unless offline)."""
+    import time as _t
+    from .strategy_a.pump import SteadyClock
+    off = guards.test_clock_offset_ms()
+    if not off:
+        return SteadyClock(), None
+    return SteadyClock(wall_ns=lambda: _t.time_ns() + off * 1_000_000), (lambda: _t.time() + off / 1000)
 
 
 def _fees(cfg):
@@ -292,9 +357,11 @@ def cmd_status(a, cfg):
 
 
 def cmd_stop(a, cfg):
-    with open(_stop_file(cfg), "a") as fh:
-        fh.write("stop\n")
-    print(f"STOP switch set at {_stop_file(cfg)}. No engine will send a new order while it exists.")
+    for folder in _owned_state_dirs(cfg):
+        path = os.path.join(folder, "STOP")
+        with open(path, "a") as fh:
+            fh.write("stop\n")
+        print(f"STOP switch set at {path}. No engine will send a new order while it exists.")
     return 0
 
 
@@ -317,7 +384,12 @@ def _disarm_all(cfg, why: str) -> tuple[list[str], list[str]]:
     folder, the names of those in which nothing is known to be revoked). A file that is not a ledger (the spot-minute
     record) is left exactly as it is."""
     from .modes import backfill, shadow, warmup
-    ledgers, other, unreadable = _state_files(cfg)
+    ledgers, other, unreadable = [], [], {}
+    for folder in _owned_state_dirs(cfg):
+        lg, ot, un = _state_files(dict(cfg, state_dir=folder))
+        ledgers += lg
+        other += ot
+        unreadable.update(un)
     out, failed = [], []
     for path in ledgers:
         name, led = os.path.basename(path), None
@@ -531,7 +603,7 @@ def cmd_demo(a, cfg):
 
 
 def _check_ledger(cfg):
-    path = os.path.join(cfg["state_dir"], "prodcheck.db")
+    path = os.path.join(_check_state(cfg), "prodcheck.db")
     return Ledger(path, readonly=True) if os.path.exists(path) else None
 
 
@@ -921,35 +993,38 @@ def _pilot_rehearsal_through_the_runner(cfg) -> int:
 
 
 def _pilot_live(a, cfg) -> int:
-    """`preview`, `run`, `report`. The first two are refused while `pilot.enabled` is false and while any gate is
-    unmet, before anything connects; `run` is the only command of this engine that arms Strategy A."""
+    """`preview`, `run`, `report`: the isolated sender (`modes/sender.py`). The first two are refused while
+    `pilot.enabled` is false and while any gate is unmet, before anything connects; `run` is the only command of this
+    engine that arms Strategy A, and on the server only `sudo kt-pilot-start <run>` starts it."""
     import time
     from .engine import PermitError
-    from .modes import pilot, pilot_live
+    from .modes import pilot, pilot_live, sender
+    where = _sender_link(cfg)
     if a.pl_cmd == "report":
-        _p(pilot_live.report(cfg["state_dir"], a.run_id))
+        _p(pilot_live.report(where["state_dir"], a.run_id))
         return 0
     enabled = bool(cfg["pilot"].get("enabled"))
-    # Both keys: the read-only data key for the market data and every read, the execution key for the orders alone
-    # (`modes/pilot_keys.py`). Loaded only after every offline gate has passed.
-    common = dict(state_dir=cfg["state_dir"], artifacts_dir=cfg["artifacts_dir"], connect_api=lambda: _connect(cfg, "prod", role="execution"),
-                  fees=_fees(cfg), enabled=enabled)
+    clock, client_clock = _clocks()
+    # Both keys: the read-only data key for every read, the execution key for its own balance read and the order alone
+    # (`modes/pilot_keys.py`), each over its own pool of connections. Loaded only after every offline gate has passed.
+    common = dict(state_dir=where["state_dir"], feed_state_dir=where["feed_state_dir"], published_dir=where["published_dir"],
+                  artifacts_dir=cfg["artifacts_dir"], connect_api=lambda: _connect(cfg, "prod", role="execution", pooled=True, clock=client_clock),
+                  fees=_fees(cfg), enabled=enabled, socket_path=where["socket_path"], clock=clock)
     if a.pl_cmd == "preview":
-        p = pilot_live.preview(ticker=a.ticker, **common)
+        p = sender.preview(ticker=a.ticker, **common)
         _p(p)
-        print("\nThis is a preview; nothing was sent. THE NEXT COMMAND MOVES MONEY: it arms the rule on this one market, with at most "
-              f"${pilot.PER_MARKET_CAP} of gross purchases including fees. To run it, within five minutes and before the market opens:\n"
-              f"  kt --config <cfg> pilot run --run-id {p['run_id']} --approve \"{p['approval_phrase']}\"")
+        print("\nThis is a preview; nothing was sent. THE NEXT STEP MOVES MONEY: it arms the rule on this one market, with at most "
+              f"${pilot.PER_MARKET_CAP} of gross purchases including fees. To run it, within five minutes and before the market opens, as root:\n"
+              f"  sudo kt-pilot-start {p['run_id']}\n(it asks for this exact phrase: {p['approval_phrase']})")
         return 0
     try:
-        out = pilot_live.start(stop_file=_stop_file(cfg), run_id=a.run_id, approval=a.approve, notify=_sd_notify, **common)
+        out = sender.run(run_id=a.run_id, approval_file=a.approval_file, notify=_sd_notify, peer_uid=where["peer_uid"],
+                         peer_unit=where["peer_unit"], **common)
     except (pilot.PilotBlocked, guards.IsolationError, PermitError):   # a refusal: nothing was armed
         raise
-    _p({k: out.get(k) for k in ("run_id", "ticker", "ended", "pilot_stopped", "halted", "market_reported", "orders_sent", "blocked_signals", "budgets",
-                               "reconciled", "unresolved", "notes", "frozen_ledger", "ledger")})
+    _p({k: out.get(k) for k in ("run_id", "ticker", "ended", "pilot_stopped", "halted", "orders_sent", "blocked_signals", "budgets",
+                               "reconciled", "unresolved", "notes", "ledger")})
     print(out["reconciliation"])
-    if out.get("measurement_text"):
-        print(out["measurement_text"])
     print(f"pilot ended: {out['ended']}. It is stopped for good; nothing is armed. Report: kt --config <cfg> pilot report   (at {int(time.time())})")
     return 0 if out["reconciled"] and not out["unresolved"] else 1
 
@@ -992,7 +1067,22 @@ def cmd_pilot(a, cfg):
 
 
 def cmd_exposure(a, cfg):
-    _p([dict(r) for r in _db(cfg, "control.db").exposures()])
+    """Every interval recorded as exposed for future research: the control ledger's and, for the user who owns it,
+    the isolated sender's (its pilot's market is recorded in its own ledger). Each user sees its own records:
+    `kt exposure` and, after the migration, `sudo kt-exec-run exposure`."""
+    rows = []
+    control = os.path.join(cfg["state_dir"], "control.db")
+    if os.access(control, os.R_OK):
+        rows += [dict(r) for r in _db(cfg, "control.db").exposures()]
+    sender = _check_state(cfg)
+    pilot_db = os.path.join(sender, "pilot.db")
+    if os.path.realpath(sender) != os.path.realpath(cfg["state_dir"]) and os.path.exists(pilot_db):
+        led = Ledger(pilot_db, readonly=True)
+        try:
+            rows += [dict(r, recorded_in="the isolated sender's pilot ledger") for r in led.exposures()]
+        finally:
+            led.close()
+    _p(rows)
     return 0
 
 
@@ -1135,9 +1225,9 @@ def parser() -> argparse.ArgumentParser:
                    help="the pilot's LIVE run as its process makes it (listing, subscriptions, report at the result), stand-in and mock exchange")
     o = d.add_parser("preview", help="READ-ONLY preview of the pilot on one listed, not-yet-open market (refused until every gate is met)")
     o.add_argument("--ticker", required=True, help="the one KXBTC15M market you approve; it must be listed and not yet open")
-    o = d.add_parser("run", help="REAL MONEY: arm the previewed pilot and run it until its market is reported (single use)")
+    o = d.add_parser("run", help="REAL MONEY: the isolated sender; arms the previewed pilot for its one market (single use; `sudo kt-pilot-start`)")
     o.add_argument("--run-id", required=True)
-    o.add_argument("--approve", required=True, help="the exact phrase of the preview")
+    o.add_argument("--approval-file", required=True, help="the one-time file holding the preview's exact phrase (read, then removed)")
     o = d.add_parser("report", help="the report a pilot process wrote, and what its ledger says (files only)")
     o.add_argument("--run-id", default=None)
     s.set_defaults(fn=cmd_pilot)
@@ -1237,7 +1327,7 @@ def execution_settings(a, environ=os.environ) -> list[str]:
     names = tuple(EXEC_SETTING)
     path = environ.pop(EXEC_SETTINGS_FILE, None)
     if not needs_execution_settings(a):
-        for n in names:
+        for n in names + ("KALSHI_PROD_EXEC_PRIVATE_KEY_CREDENTIAL",):
             environ.pop(n, None)
         return []
     if path is None:                                             # not the server: the environment as given

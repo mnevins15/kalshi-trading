@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+# kt-exec-migrate: give the execution key to the isolated sender's own user, kt-exec, or take it back.
+#
+#     sudo bash /opt/kalshi-trading/deploy/admin/kt-exec-migrate plan        what apply would change (changes nothing)
+#     sudo bash /opt/kalshi-trading/deploy/admin/kt-exec-migrate apply       make the change
+#     sudo bash /opt/kalshi-trading/deploy/admin/kt-exec-migrate check       is the server in the migrated layout?
+#     sudo bash /opt/kalshi-trading/deploy/admin/kt-exec-migrate rollback    back to the layout before apply
+#
+# NOT run by anything: the owner runs it, on the server, after reviewing an update that contains it, with the STOP
+# switch set and no sender running (it refuses otherwise). docs/EXECUTION_KEY.md section 9.
+#
+# apply:   user kt-exec (system user, no login, in groups kt and kt-strategy); its folder /var/lib/kt-exec/state
+#          (0700, STOP set); the feed owner's folder /var/lib/kt/state 0700 -> 0710 (kt-exec may look up its STOP by
+#          name, never list it); the published folder /var/lib/kt/state/published (2750 kt:kt); the execution key's
+#          folder and files: the private key root:root 0600 (systemd hands a copy to the sender's unit alone), its
+#          settings root:kt-exec 0640; the sender's unit and kt-pilot-start, kt-exec-run. It prints the [pilot] lines
+#          to add to /etc/kt/local.toml and never edits that file.
+# rollback: every mode and owner back as deploy/bootstrap.sh and kt-exec-key made them, the unit and the two scripts
+#          removed. The user kt-exec and its folder are LEFT: its ledgers are records of what was sent, never deleted.
+#
+# Test hook: with KT_MIGRATE_DRYROOT=<a folder> every path is under that folder, users are not looked up, and the
+# commands that would change the system are only listed in <folder>/.would-run (tests/test_exec_migrate.py).
+set -Eeuo pipefail
+SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+ROOT="${KT_MIGRATE_DRYROOT:-}"
+case "$ROOT" in "" | /*) ;; *) ROOT="$PWD/$ROOT" ;; esac
+cd /
+
+say()  { printf '%s\n' "$*"; }
+die()  { say "kt-exec-migrate: $*" >&2; exit 2; }
+sys()  { if [ -n "$ROOT" ]; then printf '%s\n' "$*" >> "$ROOT/.would-run"; else "$@"; fi; }
+mode() { sys chmod "$1" "$ROOT$2"; [ -z "$ROOT" ] || chmod "$1" "$ROOT$2"; }
+own()  { if [ -n "$ROOT" ]; then printf 'chown %s %s\n' "$1" "$2" >> "$ROOT/.would-run"; else chown "$1" "$2"; fi; }
+mkd()  { mkdir -p "$ROOT$3"; chmod "$1" "$ROOT$3"; own "$2" "$3"; }
+put()  { mkdir -p "$(dirname "$ROOT$4")"; install -m "$1" "$3" "$ROOT$4"; own "$2" "$4"; }
+user_exists() { [ -z "$ROOT" ] && id -u "$1" >/dev/null 2>&1; }
+running() {
+    [ -z "$ROOT" ] || return 1
+    systemctl list-units --no-legend --state=active,activating,deactivating 'kt-exec-sender@*' 2>/dev/null | grep -q .
+}
+
+EXEC=/etc/kt/exec
+STATE=/var/lib/kt/state
+SENDER=/var/lib/kt-exec
+PUBLISHED=$STATE/published
+SBIN=/usr/local/sbin
+UNIT=/etc/systemd/system/kt-exec-sender@.service
+CONFIG_LINES='[pilot]
+sender_state_dir = "/var/lib/kt-exec/state"
+peer_user = "kt"
+peer_unit = "kt-shadow.service"
+socket = "/run/kt-pilot/pilot.sock"
+publish_dir = "/var/lib/kt/state/published"'
+
+preflight() {
+    if [ -n "$ROOT" ]; then
+        touch "$ROOT/.would-run"
+    else
+        [ "$(id -u)" = 0 ] || die "run it with sudo"
+        [ -d /run/systemd/system ] || die "systemd is not running here"
+    fi
+    [ -f "$ROOT$STATE/.kt-state" ] || die "$STATE is not the engine's folder: run deploy/bootstrap.sh first"
+    [ -e "$ROOT$STATE/STOP" ] || die "the STOP switch is not set: set it first (sudo kt-emergency-stop), then run this again"
+    ! running || die "a sender is running (systemctl status 'kt-exec-sender@*'): stop it first"
+    [ ! -e "$ROOT$EXEC/pending.key" ] || die "an execution key is half made ($EXEC/pending.key): finish it or remove it with sudo kt-exec-key, first"
+    [ -f "$SRC/deploy/systemd/kt-exec-sender@.service" ] || die "this checkout has no sender unit"
+}
+
+plan() {
+    say "apply would:"
+    user_exists kt-exec && say "  - keep the user kt-exec (it exists)" || say "  - make the system user kt-exec (no login), in groups kt and kt-strategy"
+    say "  - make $SENDER (0750) and $SENDER/state (0700 kt-exec:kt-exec) with its STOP switch set"
+    say "  - change $STATE from 0700 to 0710 (kt-exec can look up the STOP switch by name; never list the folder)"
+    say "  - make $PUBLISHED (2750 kt:kt): the feed owner's evidence for the sender"
+    say "  - change $EXEC to root:kt-exec 0750; kalshi-exec.key to root:root 0600; env and installed.json to root:kt-exec 0640"
+    say "  - install $UNIT, $SBIN/kt-pilot-start, $SBIN/kt-exec-run, and reload systemd"
+    say "  - change nothing in /etc/kt/local.toml (it prints the lines for you to add)"
+}
+
+apply() {
+    preflight
+    if user_exists kt-exec; then
+        say "user kt-exec exists"
+    else
+        sys useradd --system --user-group --home-dir "$SENDER" --no-create-home --shell /usr/sbin/nologin kt-exec
+    fi
+    sys usermod -a -G kt,kt-strategy kt-exec
+    mkd 0750 kt-exec:kt-exec "$SENDER"
+    mkd 0700 kt-exec:kt-exec "$SENDER/state"
+    if [ ! -e "$ROOT$SENDER/state/.kt-exec-state" ]; then
+        printf 'state folder of the isolated sender (user kt-exec); the sender refuses to start without this file\n' > "$ROOT$SENDER/state/.kt-exec-state"
+        : >> "$ROOT$SENDER/state/STOP"
+        own kt-exec:kt-exec "$SENDER/state/.kt-exec-state"
+        own kt-exec:kt-exec "$SENDER/state/STOP"
+    fi
+    mode 0710 "$STATE"
+    mkd 2750 kt:kt "$PUBLISHED"
+    if [ -d "$ROOT$EXEC" ]; then
+        own root:kt-exec "$EXEC"
+        mode 0750 "$EXEC"
+        if [ -e "$ROOT$EXEC/kalshi-exec.key" ]; then own root:root "$EXEC/kalshi-exec.key"; mode 0600 "$EXEC/kalshi-exec.key"; fi
+        for f in env installed.json; do
+            if [ -e "$ROOT$EXEC/$f" ]; then own root:kt-exec "$EXEC/$f"; mode 0640 "$EXEC/$f"; fi
+        done
+    fi
+    put 0644 root:root "$SRC/deploy/systemd/kt-exec-sender@.service" "$UNIT"
+    put 0755 root:root "$SRC/deploy/bin/kt-pilot-start" "$SBIN/kt-pilot-start"
+    put 0755 root:root "$SRC/deploy/bin/kt-exec-run" "$SBIN/kt-exec-run"
+    sys systemctl daemon-reload
+    say
+    say "Applied. Add these lines to /etc/kt/local.toml (in its [pilot] table if it has one), then run: sudo bash $0 check"
+    say "$CONFIG_LINES"
+    say
+    say "From now on the execution key is used through: sudo kt-exec-run ...   (both keys' Stage A must be run again there)."
+}
+
+check() {
+    local bad=0 got
+    stat_of() { stat -c '%a %U:%G' "$ROOT$1" 2>/dev/null || echo missing; }
+    expect() {          # expect <path> <mode owner:group...>
+        got=$(stat_of "$1")
+        if [ -n "$ROOT" ]; then got=${got%% *}; set -- "$1" "${2%% *}"; fi
+        if [ "$got" = "$2" ]; then say "  ok       $1  $got"; else say "  DIFFERS  $1  $got (wanted $2)"; bad=1; fi
+    }
+    say "check:"
+    expect "$STATE" "710 kt:kt"
+    expect "$SENDER/state" "700 kt-exec:kt-exec"
+    expect "$PUBLISHED" "2750 kt:kt"
+    expect "$EXEC" "750 root:kt-exec"
+    [ ! -e "$ROOT$EXEC/kalshi-exec.key" ] || expect "$EXEC/kalshi-exec.key" "600 root:root"
+    [ ! -e "$ROOT$EXEC/env" ] || expect "$EXEC/env" "640 root:kt-exec"
+    [ -f "$ROOT$UNIT" ] && say "  ok       $UNIT" || { say "  MISSING  $UNIT"; bad=1; }
+    if [ -z "$ROOT" ]; then
+        if python3 -I -c 'import sys, tomllib; p = tomllib.load(open("/etc/kt/local.toml", "rb")).get("pilot", {}); sys.exit(0 if p.get("sender_state_dir") == "/var/lib/kt-exec/state" and p.get("publish_dir") == "/var/lib/kt/state/published" else 1)'; then
+            say "  ok       /etc/kt/local.toml [pilot] names the sender's folder"
+        else
+            say "  MISSING  /etc/kt/local.toml [pilot] lines:"; say "$CONFIG_LINES"; bad=1
+        fi
+    fi
+    [ "$bad" = 0 ] && say "the migrated layout is in place" || say "NOT the migrated layout"
+    return "$bad"
+}
+
+rollback() {
+    preflight
+    if [ -d "$ROOT$EXEC" ]; then
+        own root:kt "$EXEC"
+        mode 0750 "$EXEC"
+        if [ -e "$ROOT$EXEC/kalshi-exec.key" ]; then own kt:kt "$EXEC/kalshi-exec.key"; mode 0600 "$EXEC/kalshi-exec.key"; fi
+        for f in env installed.json; do
+            if [ -e "$ROOT$EXEC/$f" ]; then own root:kt "$EXEC/$f"; mode 0640 "$EXEC/$f"; fi
+        done
+    fi
+    mode 0700 "$STATE"
+    for f in "$UNIT" "$SBIN/kt-pilot-start" "$SBIN/kt-exec-run"; do
+        if [ -e "$ROOT$f" ]; then sys rm -f "$ROOT$f"; [ -z "$ROOT" ] || rm -f "$ROOT$f"; fi
+    done
+    sys systemctl daemon-reload
+    say
+    say "Rolled back: the execution key is the engine user's again, as kt-exec-key installed it; no sender can start."
+    say "LEFT IN PLACE: the user kt-exec and $SENDER (its ledgers are records), and $PUBLISHED."
+    say "Remove the [pilot] sender lines from /etc/kt/local.toml if you added them (harmless if left: no unit can start)."
+}
+
+case "${1:-}" in
+    plan) plan ;;
+    apply) apply ;;
+    check) check ;;
+    rollback) rollback ;;
+    *) sed -n '4,7p' "$0" >&2; exit 2 ;;
+esac

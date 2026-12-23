@@ -98,6 +98,13 @@ class World:
     def chown(self, path: str, user: str, group: str) -> None:
         os.chown(path, pwd.getpwnam(user).pw_uid, grp.getgrnam(group).gr_gid)
 
+    def user_exists(self, name: str) -> bool:
+        try:
+            pwd.getpwnam(name)
+            return True
+        except KeyError:
+            return False
+
     def request(self, method: str, path: str, headers: dict, body: bytes | None):
         """ONE HTTPS request: no retry, no redirect, no proxy."""
         conn = http.client.HTTPSConnection(HOST, 443, timeout=15, context=ssl.create_default_context())
@@ -113,14 +120,24 @@ class World:
         subprocess.run(["systemctl", "try-restart", "kt.service"], check=False)
 
 
+def owners(world: World) -> dict:
+    """Who owns each file. Before the isolated sender's migration: the engine's user kt reads the key (its sandboxed
+    units cannot see the folder). After it (the user kt-exec exists, deploy/admin/kt-exec-migrate): the private key is
+    root's alone, handed by systemd to the sender's unit only (LoadCredential=), and its settings are kt-exec's to read;
+    kt cannot even open the folder."""
+    if world.user_exists("kt-exec"):
+        return {"key": ("root", "root"), "shared": ("root", "kt-exec")}
+    return {"key": ("kt", "kt"), "shared": ("root", "kt")}
+
+
 class Paths:
     def __init__(self, etc: str):
         self.etc = etc
         self.dir = os.path.join(etc, "exec")
-        self.key = os.path.join(self.dir, "kalshi-exec.key")          # kt:kt 600, the installed private key
+        self.key = os.path.join(self.dir, "kalshi-exec.key")          # 600, the installed private key (owners())
         self.env = os.path.join(self.dir, "env")                      # root:kt 640, read by the `kt` command
         self.record = os.path.join(self.dir, "installed.json")        # root:kt 640, public facts only
-        self.pending = os.path.join(self.dir, "pending.key")          # kt:kt 600, made by `new`, not yet registered
+        self.pending = os.path.join(self.dir, "pending.key")          # 600, made by `new`, not yet registered
         self.pending_pub = os.path.join(self.dir, "pending.pub")      # root:kt 640, its public half
         self.data_env = os.path.join(etc, "env")                      # the read-only DATA key's settings (kt-set-key)
         self.conf = os.path.join(etc, "local.toml")
@@ -190,7 +207,7 @@ def ensure_dir(world: World, p: Paths) -> None:
     if not os.path.isdir(p.dir):
         os.mkdir(p.dir, 0o750)
     os.chmod(p.dir, 0o750)
-    world.chown(p.dir, "root", "kt")
+    world.chown(p.dir, *owners(world)["shared"])
 
 
 def read_env(path: str) -> dict:
@@ -429,8 +446,9 @@ def _make_pending(world: World, p: Paths):
     for path in (p.pending, p.pending_pub):
         if os.path.lexists(path):
             os.unlink(path)
-    write_new(world, p.pending, pem, 0o600, ("kt", "kt"))
-    write_new(world, p.pending_pub, public_pem(key).encode(), 0o640, ("root", "kt"))
+    who = owners(world)
+    write_new(world, p.pending, pem, 0o600, who["key"])
+    write_new(world, p.pending_pub, public_pem(key).encode(), 0o640, who["shared"])
     return key
 
 
@@ -480,12 +498,12 @@ def _install(world: World, p: Paths, key_id: str, how: str, subaccount: int, loc
     os.replace(p.pending, p.key)
     os.unlink(p.pending_pub)
     replace(world, p.env, (f"KALSHI_PROD_EXEC_KEY_ID={key_id}\nKALSHI_PROD_EXEC_PRIVATE_KEY_FILE={p.key}\n").encode(),
-            0o640, ("root", "kt"))
+            0o640, owners(world)["shared"])
     rec = dict(key_fingerprint=id_fingerprint(key_id), registered_via=how, requested_scopes="read write::trade",
                configured_subaccount=subaccount,
                subaccount_lock_reported=lock if how == "api" else "not read here (the engine reads it from Kalshi's list)",
                installed_utc=datetime.datetime.fromtimestamp(world.now(), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%MZ"))
-    replace(world, p.record, json.dumps(rec, sort_keys=True).encode(), 0o640, ("root", "kt"))
+    replace(world, p.record, json.dumps(rec, sort_keys=True).encode(), 0o640, owners(world)["shared"])
     world.restart_engine()
     world.say(f"""
 Installed: Key ID {key_id} (fingerprint {id_fingerprint(key_id)}) in {p.dir}, readable by the engine's user only.

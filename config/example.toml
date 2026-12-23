@@ -31,6 +31,10 @@ evaluator = false              # the pilot's READ-ONLY evaluator on the shadow r
                                # and bound to that authorization: a run whose authorization and this setting disagree is refused.
 # socket = "/run/kt-pilot/pilot.sock"            # where an armed pilot sender listens (defaults shown)
 # publish_dir = "/var/lib/kt/state/published"     # the evidence the sender's gates read
+# After `kt-exec-migrate apply` only (it prints these; docs/EXECUTION_KEY.md section 9):
+# sender_state_dir = "/var/lib/kt-exec/state"     # the isolated sender's own ledgers (user kt-exec)
+# peer_user = "kt"                                # the feed owner's user, the only peer the sender accepts
+# peer_unit = "kt-shadow.service"                 # ... and only from inside this unit
 
 [backfill]
 enabled = false                # the spot-minute history (`kt backfill preview` / `arm` / `run`): ONE public host, no key, no orders.

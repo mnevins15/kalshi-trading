@@ -18,6 +18,7 @@ for p in /etc/kt /var/lib/kt /opt/kalshi-trading; do
 done
 if id kt >/dev/null 2>&1; then echo "the user kt exists: this is not a disposable CI machine"; exit 2; fi
 [ "$(cat /proc/1/comm)" = systemd ] || { echo "PID 1 is not systemd"; exit 2; }
+: > /run/kt-ci-disposable          # tests/systemd/sender_isolation.sh runs only after these checks passed here
 
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 . /etc/os-release

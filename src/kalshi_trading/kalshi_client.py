@@ -34,6 +34,7 @@ import base64
 import http.client
 import json
 import os
+import stat
 import re
 import socket
 import time
@@ -42,7 +43,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from . import CODE_ROOT, fivepm, guards, keyscope
-from .engine import PermitError, WritePermit
+from .engine import NotYet, PermitError, WritePermit
 from .exchange import (AmbiguousSubmit, ExchangeError, Fill, MarketInfo, NotSent, OfflineError, OrderAck, OrderRequest, OrderState,
                        RateLimited, Rejected, hand_over)
 from .money import ONE, ZERO, TickTable, dec, fmt_count, fmt_price
@@ -90,6 +91,10 @@ class Credentials:
     PEM_VARS = {"demo": "KALSHI_DEMO_PRIVATE_KEY_PEM", "prod": "KALSHI_PROD_PRIVATE_KEY_PEM"}
     # The execution key (read + write::trade), production only, from a file only (deploy/bin/kt-exec-key installs it).
     EXEC_VARS = ("KALSHI_PROD_EXEC_KEY_ID", "KALSHI_PROD_EXEC_PRIVATE_KEY_FILE")
+    # Under systemd, a key handed to one unit alone (`LoadCredential=`): the NAME of the credential, read from the unit's
+    # own credential folder ($CREDENTIALS_DIRECTORY), in place of the file the settings name. The isolated sender's unit
+    # (kt-exec-sender@.service) gets both keys this way; no other unit is given either.
+    CREDENTIAL_VARS = {"data": "KALSHI_PROD_PRIVATE_KEY_CREDENTIAL", "execution": "KALSHI_PROD_EXEC_PRIVATE_KEY_CREDENTIAL"}
 
     def __init__(self, env: str, key_id: str, key_file: str | None, subaccount: int = 0, pem: bytes | None = None,
                  role: str = keyscope.DATA):
@@ -116,11 +121,48 @@ class Credentials:
             raise PermitError(f"unknown key role {role!r}")
         kid_var, file_var = cls.ENV_VARS[env]
         kid, path, pem = os.environ.get(kid_var), os.environ.get(file_var), os.environ.get(cls.PEM_VARS[env])
+        cred = cls._credential(env, keyscope.DATA)
+        if cred is not None:
+            if not kid:
+                raise PermitError(f"{env} credentials not configured ({kid_var})")
+            return cls(env, kid, cred, subaccount)
         if kid and pem and not path:
             return cls(env, kid, None, subaccount, cls.normalize_pem(pem))      # held in memory only, never written
         if not kid or not path:
             raise PermitError(f"{env} credentials not configured ({kid_var} plus {file_var} or {cls.PEM_VARS[env]})")
         return cls(env, kid, cls._private_file(path, repo_root), subaccount)
+
+    @classmethod
+    def _credential(cls, env: str, role: str) -> str | None:
+        """The path of a key given to this unit alone by systemd, or None when no credential is named."""
+        name = os.environ.get(cls.CREDENTIAL_VARS[role])
+        if not name:
+            return None
+        if env != "prod":
+            raise PermitError("a systemd credential names a production key only")
+        folder = os.environ.get("CREDENTIALS_DIRECTORY", "")
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", name) or name in (".", "..") or not os.path.isabs(folder):
+            raise PermitError(f"{cls.CREDENTIAL_VARS[role]} names no credential of this unit (systemd's LoadCredential=)")
+        path = os.path.join(folder, name)
+        if not os.path.isfile(path):
+            raise PermitError(f"the credential {name!r} is not in this unit's credential folder")
+        return cls._credential_file(folder, path)
+
+    @staticmethod
+    def _credential_file(folder: str, path: str) -> str:
+        """A key handed to this unit by systemd. systemd writes it 0400 in the unit's own credential folder and, where
+        the file system has ACLs, gives the unit's user read access by an ACL, which the mode shows as group read (the
+        ACL's mask): so group READ is not taken as access here, as it is for an ordinary key file (`_private_file`).
+        Refused: a link, anything but a regular file, any access for others, any write access but the owner's, an
+        owner other than root or this user, and the same of the folder."""
+        uid = os.getuid()
+        for p, want_dir in ((folder, True), (path, False)):
+            st = os.lstat(p)
+            if (stat.S_ISDIR(st.st_mode) if want_dir else stat.S_ISREG(st.st_mode)) is not True:
+                raise PermitError("a credential must be a regular file in this unit's credential folder (no link)")
+            if st.st_mode & 0o027 or st.st_uid not in (0, uid):
+                raise PermitError("a credential, and its folder, must be this unit's alone (systemd's LoadCredential=)")
+        return os.path.realpath(path)
 
     @staticmethod
     def _private_file(path: str, repo_root: str | None) -> str:
@@ -138,14 +180,17 @@ class Credentials:
             raise PermitError("the execution key exists for production only")
         kid_var, file_var = cls.EXEC_VARS
         kid, path = os.environ.get(kid_var), os.environ.get(file_var)
-        if not kid or not path:
+        cred = cls._credential(env, keyscope.EXECUTION)
+        if not kid or not (cred or path):
             raise PermitError(f"no execution key is installed ({kid_var} and {file_var}; sudo kt-exec-key, docs/EXECUTION_KEY.md)")
-        real = cls._private_file(path, repo_root)
+        real = cred or cls._private_file(path, repo_root)
         data_kid, data_path = os.environ.get(cls.ENV_VARS["prod"][0]), os.environ.get(cls.ENV_VARS["prod"][1])
         if data_kid and data_kid == kid:
             raise PermitError("the execution key id is the data key's id: the two roles need two different keys")
-        if data_path and os.path.exists(data_path) and os.path.realpath(data_path) == real:
-            raise PermitError("the execution key file is the data key's file: the two roles need two different keys")
+        data_cred = cls._credential(env, keyscope.DATA)
+        for other in (data_path, data_cred):
+            if other and os.path.exists(other) and os.path.realpath(other) == real:
+                raise PermitError("the execution key file is the data key's file: the two roles need two different keys")
         return cls(env, kid, real, subaccount, role=keyscope.EXECUTION)
 
     @property
@@ -242,6 +287,71 @@ def _first(d: dict, *names):
     return None
 
 
+class BalanceSpacing:
+    """Kalshi's balance limit (one request a second at the Basic tier, no burst: getting_started/rate_limits), kept
+    for every process of this machine that signs a balance request, both keys counted together (whether the limit is
+    per key or per account is not documented: `request_budget.BALANCE_SHARED_ACROSS_KEYS`). One file holds when the
+    last balance request was made: the boot it was made in and CLOCK_MONOTONIC, which every process of a boot shares.
+    It is taken under an exclusive lock, so two processes cannot both believe the second is free.
+
+    `take()`: before the request. If less than a second has passed, it waits for the rest of the second while the
+    wait is at most `wait_s`, and otherwise raises `NotYet` (the request is not made). The isolated sender sets
+    `wait_s = 0` once it is armed: an order's proof never waits, it is blocked and a later signal makes it."""
+
+    def __init__(self, path: str, *, spacing_ms: int = 1_000, wait_s: float = 1.0, mono=time.monotonic_ns, sleep=time.sleep, boot_id=None):
+        self.path, self.spacing_ns, self.wait_s = path, int(spacing_ms) * 1_000_000, float(wait_s)
+        self.mono, self.sleep = mono, sleep
+        self.boot_id = boot_id if boot_id is not None else _boot_id()
+        self.waited_s = 0.0
+        self.refused = 0
+
+    def _read(self, fh) -> int | None:
+        fh.seek(0)
+        parts = fh.read().split()
+        return int(parts[1]) if len(parts) == 2 and parts[0] == self.boot_id and parts[1].isdigit() else None
+
+    def since_s(self) -> float | None:
+        """Seconds since the machine's last balance request, or None if none this boot (or the file is unreadable,
+        which `take` will say)."""
+        import fcntl
+        try:
+            with open(self.path, "a+") as fh:
+                fcntl.flock(fh, fcntl.LOCK_SH)
+                last = self._read(fh)
+        except OSError:
+            return 0.0                                       # cannot tell: as if one had just been made
+        return None if last is None else (self.mono() - last) / 1e9
+
+    def take(self) -> None:
+        import fcntl
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "r+") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            last = self._read(fh)
+            if last is not None:
+                rest = self.spacing_ns - (self.mono() - last)
+                if rest > 0:
+                    if rest / 1e9 > self.wait_s:
+                        self.refused += 1
+                        raise NotYet(f"the balance was asked {round((self.spacing_ns - rest) / 1e6)} ms ago by a process of this machine; "
+                                     "Kalshi allows one balance request a second (taken as shared by both keys): not asked now")
+                    self.sleep(rest / 1e9)
+                    self.waited_s += rest / 1e9
+            fh.seek(0)
+            fh.truncate()
+            fh.write(f"{self.boot_id} {self.mono()}\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+
+
+def _boot_id() -> str:
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as fh:
+            return fh.read().strip() or "unknown"
+    except OSError:
+        return "unknown"
+
+
 class KalshiClient:
     def __init__(self, env: str, account: str, key_id: str, sign, *, transport=https_transport, clock=time.time,
                  subaccount: int = 0, key_role: str = keyscope.DATA, data_key_id: str | None = None):
@@ -258,6 +368,7 @@ class KalshiClient:
         self.subaccount = int(subaccount)
         self.requests_made = 0
         self.balance_read_at: float | None = None  # this client's clock when it last asked the balance (its own limit)
+        self.balance_spacing: BalanceSpacing | None = None   # the machine's balance limit, across processes (the isolated sender)
         self._write_gate: dict | None = None        # a passing Stage A record; None = writes refused
         # Called with (key role, method, path, HTTP status) after every answer. They only look: the pilot's key guard
         # notes a 401 or 403 here, and the next order is then refused before it is reserved (`modes/pilot_keys.py`).
@@ -318,6 +429,8 @@ class KalshiClient:
         headers = signed if getattr(self._transport, "signs_late", False) else signed()
         full = path + ("?" + urllib.parse.urlencode({k: v for k, v in (query or {}).items() if v is not None}) if query else "")
         if path == API_PREFIX + "/portfolio/balance":
+            if self.balance_spacing is not None:
+                self.balance_spacing.take()              # NotYet, before anything is written, if this second is taken
             self.balance_read_at = self._clock()         # its own limit, one request a second: counted when asked (`request_budget`)
         if handoff is not None:
             if not getattr(self._transport, "takes_handoff", False):
@@ -625,7 +738,15 @@ class TwoKeyClient:
         or per account is not documented: the pilot treats it as the account's, shared by both keys
         (`request_budget.BALANCE_SHARED_ACROSS_KEYS`)."""
         seen = [t for t in (self.data.balance_read_at, self.execution.balance_read_at) if t is not None]
-        return None if not seen else self.execution._clock() - max(seen)
+        mine = None if not seen else self.execution._clock() - max(seen)
+        shared = {id(sp): sp for sp in (getattr(c, "balance_spacing", None) for c in (self.data, self.execution)) if sp is not None}
+        theirs = [g for g in (sp.since_s() for sp in shared.values()) if g is not None]
+        gaps = [g for g in ([mine] if mine is not None else []) + theirs]
+        return None if not gaps else min(gaps)
+
+    def share_balance_limit(self, spacing: BalanceSpacing) -> None:
+        """Both keys' balance requests are counted in the machine's one file (`BalanceSpacing`)."""
+        self.data.balance_spacing = self.execution.balance_spacing = spacing
 
     def execution_read(self) -> Decimal:
         return self.execution.get_balance()
@@ -677,13 +798,32 @@ def _signs_nothing(message: bytes) -> str:
 
 
 def pooled_transport(env: str, role: str):
-    """The BTC pilot's transport: bounded persistent connections, one pool per key (`https_pool`)."""
+    """The BTC pilot's transport: bounded persistent connections, one pool per key (`https_pool`). In an offline test
+    alone, `KT_TEST_VENUE` (host:port on this machine) and `KT_TEST_VENUE_CA` (the test's own authority) point it at
+    the local stand-in of the exchange; the certificate is still checked, for the exchange's own host name."""
     from .https_pool import PooledTransport
-    return PooledTransport(HOSTS[env], role=role)
+    to, ca = _test_venue()
+    if to is None:
+        return PooledTransport(HOSTS[env], role=role)
+    import ssl
+    return PooledTransport(HOSTS[env], role=role, connect_to=to, context=ssl.create_default_context(cafile=ca))
+
+
+def _test_venue():
+    v = os.environ.get("KT_TEST_VENUE")
+    if not v:
+        return None, None
+    if not guards.offline():
+        raise PermitError("KT_TEST_VENUE is for the offline tests' local stand-in of the exchange only")
+    host, _, port = v.rpartition(":")
+    ca = os.environ.get("KT_TEST_VENUE_CA")
+    if not ca or not port.isdigit():
+        raise PermitError("KT_TEST_VENUE is host:port, with KT_TEST_VENUE_CA naming the test's authority")
+    return (host, int(port)), ca
 
 
 def connect(env: str, repo_root: str | None = None, subaccount: int = 0, role: str = keyscope.DATA, *, execution_signs: bool = True,
-            pooled: bool = False):
+            pooled: bool = False, clock=None):
     """A client for `role`. "data": the data key alone. "execution": a `TwoKeyClient`, the execution key AND the data
     key (both must be installed: the data key is how the execution key's scopes, lock and account are proven).
     `execution_signs=False`: for commands that only read a ledger bound to the execution key's account (`kt
@@ -703,11 +843,11 @@ def connect(env: str, repo_root: str | None = None, subaccount: int = 0, role: s
                            f"account: {e}")
         if missing:
             raise PermitError("; and ".join(missing))
-        tr = (lambda r: {"transport": pooled_transport(env, r)}) if pooled else (lambda r: {})
+        tr = (lambda r: dict({"transport": pooled_transport(env, r)} if pooled else {}, **({"clock": clock} if clock else {})))
         data = KalshiClient(env, dc.account, dc.key_id, dc.signer(), subaccount=dc.subaccount, key_role=keyscope.DATA, **tr(keyscope.DATA))
         execution = KalshiClient(env, ec.account, ec.key_id, ec.signer() if execution_signs else _signs_nothing, subaccount=ec.subaccount,
                                  key_role=keyscope.EXECUTION, data_key_id=dc.key_id, **tr(keyscope.EXECUTION))
         return TwoKeyClient(data, execution)
     creds = Credentials.from_environment(env, repo_root, subaccount, role=role)
-    extra = {"transport": pooled_transport(env, creds.role)} if pooled else {}
+    extra = dict({"transport": pooled_transport(env, creds.role)} if pooled else {}, **({"clock": clock} if clock else {}))
     return KalshiClient(env, creds.account, creds.key_id, creds.signer(), subaccount=creds.subaccount, key_role=creds.role, **extra)

@@ -1,0 +1,63 @@
+#!/bin/bash
+# /usr/local/sbin/kt-exec-run: run ONE engine command as the isolated sender's user kt-exec. After the migration only
+# (sudo kt-exec-migrate apply, docs/EXECUTION_KEY.md section 9). Before it, nothing here exists and `kt` is used.
+#
+#   sudo kt-exec-run prod read-check --key data --ticker <the unrelated market>        (Stage A, data key)
+#   sudo kt-exec-run prod read-check --key execution --ticker <the unrelated market>   (Stage A, execution key)
+#   sudo kt-exec-run prodcheck preview ...           (Stage B, the unrelated one-order check: its preview, then
+#   sudo kt-exec-run prodcheck execute ...            separately its execute, exactly as before, as kt-exec)
+#   sudo kt-exec-run pilot preview --ticker <market> (the BTC pilot; then, separately: sudo kt-pilot-start <run id>)
+#   sudo kt-exec-run status | exposure | disarm | stop | pilot report | prodcheck status
+#
+# The command runs in a transient systemd unit with the sender's user, groups and sandbox, and gets the keys as
+# credentials of that unit alone (LoadCredential=): the data key always, the execution key only for the commands that
+# use it (below; the engine checks again, cli.needs_execution_settings). Nothing secret is on a command line: the
+# keys are files systemd reads as root. `pilot run` is refused here: only kt-pilot-start starts the sender.
+set -eu
+if [ "$(id -u)" != 0 ]; then
+    echo "kt-exec-run: run it with sudo" >&2
+    exit 1
+fi
+if [ "$#" = 0 ]; then
+    sed -n '4,10p' "$0" >&2
+    exit 2
+fi
+if [ "${1:-}" = pilot ] && [ "${2:-}" = run ]; then
+    echo "kt-exec-run: the sender is started by \`sudo kt-pilot-start <run id>\` only" >&2
+    exit 2
+fi
+id -u kt-exec >/dev/null 2>&1 || { echo "kt-exec-run: no user kt-exec: the migration has not been applied" >&2; exit 2; }
+[ -f /var/lib/kt-exec/state/.kt-exec-state ] || { echo "kt-exec-run: the sender's folder is not set up" >&2; exit 2; }
+
+# The execution key's credential: only for the commands that sign with it.
+exec_key=no
+args=" $* "
+case "$args" in
+    *" --key execution "* | *" --key=execution "*) exec_key=yes ;;
+esac
+case "${1:-} ${2:-}" in
+    "prodcheck preview" | "prodcheck execute" | "pilot preview") exec_key=yes ;;
+esac
+props=(
+    --uid=kt-exec --gid=kt-exec
+    -p "SupplementaryGroups=kt kt-strategy"
+    -p UMask=0077
+    -p WorkingDirectory=/var/lib/kt-exec
+    -p EnvironmentFile=/etc/kt/env
+    -p LoadCredential=kalshi-data.key:/etc/kt/kalshi.key
+    -E KALSHI_PROD_PRIVATE_KEY_CREDENTIAL=kalshi-data.key
+    -E KT_EXEC_ENV_FILE=/etc/kt/exec/env
+    -E PYTHONDONTWRITEBYTECODE=1
+    -p ProtectSystem=strict
+    -p ReadWritePaths=/var/lib/kt-exec/state
+    -p ProtectHome=yes
+    -p PrivateTmp=yes
+    -p NoNewPrivileges=yes
+    -p "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6"
+)
+if [ "$exec_key" = yes ]; then
+    props+=(-p LoadCredential=kalshi-exec.key:/etc/kt/exec/kalshi-exec.key -E KALSHI_PROD_EXEC_PRIVATE_KEY_CREDENTIAL=kalshi-exec.key)
+fi
+if [ -t 0 ] && [ -t 1 ]; then io=--pty; else io=--pipe; fi
+exec systemd-run --quiet --wait --collect "$io" "${props[@]}" \
+    /opt/kalshi-trading/.venv/bin/kt --config /etc/kt/local.toml "$@"

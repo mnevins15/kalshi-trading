@@ -761,7 +761,8 @@ def _attach_evaluator(run, a, cfg: dict, *, core, view, clock, permit, control, 
         try:
             shadow_ev = pilot_live.shadow_evidence(state_dir, now_ms // 1000)
             hist = history_evidence(state_dir, now_ms // 1000)
-            ev.publish(cfg["publish_dir"], now_ms=now_ms, owner=owner, evaluator=snap, shadow_ev=shadow_ev, history=hist)
+            ev.publish(cfg["publish_dir"], now_ms=now_ms, owner=owner, evaluator=snap, shadow_ev=shadow_ev, history=hist,
+                       control_path=os.path.join(state_dir, "control.db"))
         except Exception as err:  # noqa: BLE001 - evidence not published is no evidence: the sender's gate refuses
             e.log.append({"ts": now_ms, "what": "publish_failed", "why": f"{type(err).__name__}: {err}"[:200]})
 

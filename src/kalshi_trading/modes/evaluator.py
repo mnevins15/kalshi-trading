@@ -370,19 +370,52 @@ class Evaluator:
 
 
 EVIDENCE = "evidence.json"
+CONTROL_SNAPSHOT = "control.snapshot.db"
 PUBLISH_EVERY_S = 30            # how often the feed owner writes what the sender's preview and arm read
 FRESH_WITHIN_S = 90             # older evidence is no evidence
 
 
-def publish(folder: str, *, now_ms: int, owner: dict, evaluator: dict | None, shadow_ev: dict, history: dict) -> str:
+def snapshot_control(control_path: str, folder: str) -> dict:
+    """A consistent copy of the feed owner's control ledger (the release acknowledgment, the approvals, the safety
+    record) for the sender, who cannot read the feed owner's folder: SQLite's own backup, in rollback-journal mode so
+    that a reader needs no write access anywhere, written atomically at `0640`. Returns its digest and size, which the
+    evidence names: the sender uses this copy only if it is the one the evidence it read names."""
+    import hashlib
+    import sqlite3
+    path = os.path.join(folder, CONTROL_SNAPSHOT)
+    tmp = path + ".tmp"
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    src = sqlite3.connect(f"file:{control_path}?mode=ro", uri=True)
+    try:
+        dst = sqlite3.connect(tmp)
+        try:
+            src.backup(dst)
+            dst.execute("PRAGMA journal_mode=DELETE")
+        finally:
+            dst.close()
+    finally:
+        src.close()
+    os.chmod(tmp, 0o640)
+    with open(tmp, "rb") as fh:
+        data = fh.read()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+    return {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+
+
+def publish(folder: str, *, now_ms: int, owner: dict, evaluator: dict | None, shadow_ev: dict, history: dict,
+            control_path: str | None = None) -> str:
     """Write the evidence the sender reads (atomically; readable by the sender's group, `0640` in a setgid folder).
     Data-quality claims of the feed owner, computed from its own records by the same functions as before: the eight
-    markets, the ladder comparison, the spot history, the evaluator's coverage. The sender's own checks are about money
-    and authorization; it cannot see the input and does not claim to."""
-    doc = dict(written_ms=int(now_ms), owner=owner, evaluator=evaluator,
+    markets, the ladder comparison, the spot history, the evaluator's coverage; and, with `control_path`, a copy of
+    the control ledger (`snapshot_control`), first. The sender's own checks are about money and authorization; it
+    cannot see the input and does not claim to."""
+    os.makedirs(folder, exist_ok=True)
+    control = snapshot_control(control_path, folder) if control_path else None
+    doc = dict(written_ms=int(now_ms), owner=owner, evaluator=evaluator, control_snapshot=control,
                shadow={k: shadow_ev.get(k) for k in ("healthy", "blockers", "feed_status", "run_id", "markets_read", "last_market", "last_close_ts")},
                history={k: history.get(k) for k in ("blockers", "history")})
-    os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, EVIDENCE)
     tmp = path + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
@@ -413,4 +446,4 @@ def read_evidence(folder: str, now_ms: int) -> tuple[dict | None, list[str]]:
     return doc, []
 
 
-__all__ = ["Evaluator", "EvaluatorHub", "LiveSession", "publish", "read_evidence"]
+__all__ = ["Evaluator", "EvaluatorHub", "LiveSession", "publish", "read_evidence", "snapshot_control"]

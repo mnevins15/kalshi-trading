@@ -10,6 +10,7 @@
 # immediate-or-cancel, so nothing rests on the exchange; positions already held stay until the market settles.
 # Check the account in the Kalshi app. Each step below is independent: a step that fails never stops the next one.
 STATE=/var/lib/kt/state
+SENDER_STATE=/var/lib/kt-exec/state        # the isolated sender's folder: only after kt-exec-migrate apply
 KT=/opt/kalshi-trading/.venv/bin/kt
 CONF=/etc/kt/local.toml
 keep=no
@@ -37,11 +38,18 @@ if [ "$keep" = no ]; then
 fi
 # 3. Durable disarm: every outstanding authorization is revoked in the ledgers; an armed pilot is stopped for good.
 step "every authorization revoked (kt disarm)" sudo -u kt -H "$KT" --config "$CONF" disarm
+if [ -d "$SENDER_STATE" ] && id -u kt-exec >/dev/null 2>&1; then
+    step "every authorization of the sender revoked (kt disarm, as kt-exec)" sh -c "cd /var/lib/kt-exec && sudo -u kt-exec -H '$KT' --config '$CONF' disarm"
+fi
 sync
 
 say
 say "State now:"
 [ -e "$STATE/STOP" ] && say "  STOP switch        present" || say "  STOP switch        MISSING"
+if [ -d "$SENDER_STATE" ]; then
+    [ -e "$SENDER_STATE/STOP" ] && say "  sender's STOP      present" || say "  sender's STOP      MISSING"
+    say "  BTC pilot sender   $(systemctl list-units --no-legend --state=active,activating,deactivating 'kt-exec-sender@*' 2>/dev/null | grep -q . && echo RUNNING || echo 'not running')"
+fi
 say "  engine service     $(systemctl is-active kt.service 2>/dev/null)"
 say "  shadow run         $(systemctl is-active kt-shadow.service 2>/dev/null)"
 say "  strategy socket    $(systemctl is-active kt-strategy.socket 2>/dev/null)"

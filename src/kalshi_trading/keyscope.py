@@ -50,7 +50,7 @@ from __future__ import annotations
 
 import hashlib
 
-from .engine import PermitError
+from .engine import NotYet, PermitError
 
 DATA, EXECUTION = "data", "execution"
 ROLES = (DATA, EXECUTION)
@@ -263,7 +263,7 @@ def execution_read(api) -> None:
     (401: deleted, or the private half does not match; 403: refused) refuses, and nothing broader is tried."""
     try:
         api.execution_read()
-    except PermitError:
+    except (PermitError, NotYet):                # NotYet: the machine's balance second is taken; the read was not made
         raise
     except Exception as e:  # noqa: BLE001
         raise KeyScopeError(f"the execution key's own read failed ({type(e).__name__}: {e}): it may have been deleted, its "

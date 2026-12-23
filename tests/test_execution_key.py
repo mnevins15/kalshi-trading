@@ -18,7 +18,8 @@ from conftest import Clock
 PC = "KXHIGHNY-TEST-1"
 EXEC = ["read", "write::trade"]
 KEY_VARS = ("KALSHI_PROD_KEY_ID", "KALSHI_PROD_PRIVATE_KEY_FILE", "KALSHI_PROD_PRIVATE_KEY_PEM",
-            "KALSHI_PROD_EXEC_KEY_ID", "KALSHI_PROD_EXEC_PRIVATE_KEY_FILE")
+            "KALSHI_PROD_EXEC_KEY_ID", "KALSHI_PROD_EXEC_PRIVATE_KEY_FILE",
+            "KALSHI_PROD_PRIVATE_KEY_CREDENTIAL", "KALSHI_PROD_EXEC_PRIVATE_KEY_CREDENTIAL", "CREDENTIALS_DIRECTORY")
 
 
 def rig(path, env="prod"):
@@ -267,6 +268,72 @@ def keyfile(tmp_path, name, mode=0o600):
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
     os.chmod(p, mode)
     return str(p)
+
+
+def test_under_systemd_each_key_comes_from_the_unit_s_own_credential_folder_before_any_file(tmp_path, no_keys):
+    """The isolated sender's unit gets both keys by LoadCredential=: the credential named is read from
+    $CREDENTIALS_DIRECTORY, in place of the key files the settings name (which kt-exec cannot open after the migration).
+    systemd's own modes pass: 0400 of this user, or 0440 of root (an ACL grants this user read access). Anything else
+    is refused, and the two roles are still two keys."""
+    mp = no_keys
+    creds = tmp_path / "credentials"
+    creds.mkdir(mode=0o500)
+    os.chmod(creds, 0o750)
+    data_cred = keyfile(creds, "kalshi-data.key", 0o400)
+    exec_cred = keyfile(creds, "kalshi-exec.key", 0o440)                  # as systemd shows an ACL's mask
+    elsewhere = keyfile(tmp_path, "data-file.key")
+    mp.setenv("KALSHI_PROD_KEY_ID", "data-kid")
+    mp.setenv("KALSHI_PROD_PRIVATE_KEY_FILE", elsewhere)
+    mp.setenv("KALSHI_PROD_EXEC_KEY_ID", "exec-kid")
+    mp.setenv("KALSHI_PROD_EXEC_PRIVATE_KEY_FILE", "/etc/kt/exec/kalshi-exec.key")   # not readable after the migration: not used
+    mp.setenv("KALSHI_PROD_PRIVATE_KEY_CREDENTIAL", "kalshi-data.key")
+    mp.setenv("KALSHI_PROD_EXEC_PRIVATE_KEY_CREDENTIAL", "kalshi-exec.key")
+    with pytest.raises(PermitError, match="names no credential of this unit"):        # no folder: not under systemd
+        kc.Credentials.from_environment("prod")
+    mp.setenv("CREDENTIALS_DIRECTORY", str(creds))
+    d = kc.Credentials.from_environment("prod")
+    e = kc.Credentials.from_environment("prod", role="execution")
+    assert (d.key_file, e.key_file) == (os.path.realpath(data_cred), os.path.realpath(exec_cred))
+    c = kc.connect("prod", role="execution")
+    assert (c.key_id, c.data_key_id) == ("exec-kid", "data-kid")
+    for bad in ("../kalshi-data.key", "a/b", "..", ""):
+        mp.setenv("KALSHI_PROD_EXEC_PRIVATE_KEY_CREDENTIAL", bad)
+        if bad:
+            with pytest.raises(PermitError, match="names no credential"):
+                kc.Credentials.from_environment("prod", role="execution")
+    mp.setenv("KALSHI_PROD_EXEC_PRIVATE_KEY_CREDENTIAL", "missing.key")
+    with pytest.raises(PermitError, match="not in this unit's credential folder"):
+        kc.Credentials.from_environment("prod", role="execution")
+    mp.setenv("KALSHI_PROD_EXEC_PRIVATE_KEY_CREDENTIAL", "kalshi-data.key")            # one key under both names
+    with pytest.raises(PermitError, match="the data key's file"):
+        kc.Credentials.from_environment("prod", role="execution")
+    mp.setenv("KALSHI_PROD_EXEC_PRIVATE_KEY_CREDENTIAL", "kalshi-exec.key")
+    for mode, what in ((0o444, "others may read"), (0o460, "group may write")):
+        os.chmod(exec_cred, mode)
+        with pytest.raises(PermitError, match="this unit's alone"):
+            kc.Credentials.from_environment("prod", role="execution")
+    os.chmod(exec_cred, 0o400)
+    os.chmod(creds, 0o755)                                                             # the folder too
+    with pytest.raises(PermitError, match="this unit's alone"):
+        kc.Credentials.from_environment("prod", role="execution")
+    os.chmod(creds, 0o500)
+    link = creds / "link.key"
+    os.chmod(creds, 0o700)
+    link.symlink_to(elsewhere)
+    os.chmod(creds, 0o500)
+    mp.setenv("KALSHI_PROD_EXEC_PRIVATE_KEY_CREDENTIAL", "link.key")
+    with pytest.raises(PermitError, match="no link"):
+        kc.Credentials.from_environment("prod", role="execution")
+    with pytest.raises(PermitError, match="production key only"):
+        kc.Credentials._credential("demo", "execution")
+    os.chmod(creds, 0o700)
+
+
+def test_commands_that_do_not_use_the_execution_key_lose_its_credential_name_too(no_keys):
+    env = {"KALSHI_PROD_EXEC_PRIVATE_KEY_CREDENTIAL": "kalshi-exec.key", "KALSHI_PROD_PRIVATE_KEY_CREDENTIAL": "kalshi-data.key"}
+    a = cli.parser().parse_args(["status"])
+    assert cli.execution_settings(a, env) == []
+    assert env == {"KALSHI_PROD_PRIVATE_KEY_CREDENTIAL": "kalshi-data.key"}        # the data key stays; the execution key's name goes
 
 
 def test_the_execution_key_comes_only_from_its_own_file_and_is_never_the_data_key(tmp_path, no_keys):

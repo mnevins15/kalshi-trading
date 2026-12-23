@@ -18,7 +18,13 @@ all of them, inside the transport, with the connection open and not one byte of 
   key            a 401 or 403 seen on either key, or Stage A records that  refused; a fault
                  no longer bind the two keys (the local half: no request)
   late           LAST: more than HANDOFF_CEILING_MS after the scheduled   refused; not a fault
-                 decision second, on the run's monotonic timeline
+                 decision second, on the run's monotonic timeline, or past
+                 the deadline the decision was given (`note_deadline`: the
+                 scheduled second on CLOCK_MONOTONIC plus the ceiling, made
+                 where the second was decided and carried unchanged across
+                 the process boundary; nothing resets it on arrival)
+
+Every STOP switch named is checked, and fails closed (`stop_set`): a switch that cannot be examined counts as set.
 
 A refusal raises inside the transport, which raises `NotSent`: the intent becomes UNSENT and its reservation is
 released, the signal is recorded as blocked with this reason (`handoff_<kind>`), and a fault halts the ledger, which
@@ -34,6 +40,7 @@ ledger; nothing here is measured against it."""
 from __future__ import annotations
 
 import os
+import time
 from collections import deque
 
 from .. import fivepm
@@ -41,6 +48,18 @@ from .. import fivepm
 HANDOFF_CEILING_MS = 300      # PROVISIONAL and conservative (owner, 22 December 2026): from the scheduled second to the handoff
 KINDS = ("stop", "break", "feed", "market", "authorization", "key", "late")
 FAULTS = frozenset({"break", "feed", "market", "authorization", "key"})
+
+
+def stop_set(path: str) -> bool:
+    """Is the STOP switch at `path` set? Fail closed: only a clean "no such file" says it is not. A path this process
+    cannot examine (a folder it may not enter, an I/O error) counts as set."""
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
 
 
 class Refused(Exception):
@@ -57,8 +76,11 @@ class Handoff:
     monotonic deadline anchored to the scheduled second. Every other input is read, never changed."""
 
     def __init__(self, *, clock, stop_file: str, ledger, permit, env: str, account: str, ticker: str, open_ms: int, close_ms: int,
-                 ceiling_ms: int = HANDOFF_CEILING_MS, guard=None, health=None, latch=None):
+                 ceiling_ms: int = HANDOFF_CEILING_MS, guard=None, health=None, latch=None, stop_files=(), mono=time.monotonic_ns):
         self.clock, self.stop_file, self.ledger, self.permit = clock, stop_file, ledger, permit
+        self.stop_files = (stop_file, *[p for p in stop_files if p != stop_file])
+        self.mono = mono
+        self.deadlines: dict[int, int] = {}          # decision second (ms) -> its deadline on CLOCK_MONOTONIC (ns)
         self.env, self.account, self.ticker, self.open_ms, self.close_ms = env, account, ticker, open_ms, close_ms
         self.ceiling_ms, self.guard, self.health, self.latch = int(ceiling_ms), guard, health, latch
         self.decided: dict[int, int] = {}            # decision second (ms) -> when it was decided (ms)
@@ -74,9 +96,17 @@ class Handoff:
             for k in sorted(self.decided)[:1000]:
                 del self.decided[k]
 
+    def note_deadline(self, decision_ts: int, deadline_mono_ns: int) -> None:
+        """The deadline the decision was given where its second was decided: never later, never reset."""
+        self.deadlines[decision_ts] = min(int(deadline_mono_ns), self.deadlines.get(decision_ts, int(deadline_mono_ns)))
+        if len(self.deadlines) > 2000:
+            for k in sorted(self.deadlines)[:1000]:
+                del self.deadlines[k]
+
     def _check(self, sig) -> None:
-        if os.path.exists(self.stop_file):
-            raise Refused("stop", "the STOP switch is set")
+        for path in self.stop_files:
+            if stop_set(path):
+                raise Refused("stop", "the STOP switch is set" if path == self.stop_file else f"a STOP switch is set ({os.path.basename(os.path.dirname(path)) or path})")
         if self.latch is not None:
             b = self.latch.first_within(self.open_ms, self.close_ms)
             if b is not None:
@@ -105,11 +135,17 @@ class Handoff:
         late = self.clock() - sig.decision_ts
         if late > self.ceiling_ms:
             raise Refused("late", f"handed over {late} ms after its second; the ceiling is {self.ceiling_ms} ms")
+        deadline = self.deadlines.get(sig.decision_ts)
+        if deadline is not None:
+            over = self.mono() - deadline
+            if over > 0:
+                raise Refused("late", f"handed over {over / 1e6:.3f} ms after the deadline anchored to its second (CLOCK_MONOTONIC)")
 
     def __call__(self, sig, intent_id: str) -> None:
         decided = self.decided.get(sig.decision_ts)
         rec = dict(decision_ts=sig.decision_ts, decided_after_ms=None if decided is None else decided - sig.decision_ts,
                    ceiling_ms=self.ceiling_ms)
+        deadline = self.deadlines.get(sig.decision_ts)
         try:
             self._check(sig)
         except Refused as e:
@@ -122,6 +158,8 @@ class Handoff:
             self._keep(intent_id, rec)
             raise
         rec.update(handoff_after_ms=self.clock() - sig.decision_ts, result="handed_over")
+        if deadline is not None:
+            rec["deadline_margin_ms"] = round((deadline - self.mono()) / 1e6, 3)
         self.counts["handed_over"] += 1
         self._keep(intent_id, rec)
 

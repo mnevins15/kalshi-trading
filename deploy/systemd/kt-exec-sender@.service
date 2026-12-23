@@ -1,0 +1,92 @@
+# The BTC pilot's ISOLATED SENDER, for one run (the instance name is the run id). REAL MONEY.
+#
+# NOT installed by deploy/bootstrap.sh. It is installed only by the owner's migration (sudo kt-exec-migrate apply,
+# deploy/admin/kt-exec-migrate, docs/EXECUTION_KEY.md section 9), and started only by
+#     sudo kt-pilot-start <run id>
+# which asks the owner for the preview's exact phrase, writes it to /run/kt-exec/arm/<run id> for this unit alone,
+# and starts it. It is never enabled, never started at boot and NEVER restarted: a sender that ended for any reason
+# (its market closed, a cap, a fault, STOP, `kt disarm`, a crash) is over, and its ledger refuses a second start.
+#
+# This unit is the only one given the execution key, and it gets it from systemd (LoadCredential=): the key file
+# stays root's own (0600 root:root after the migration), and this process reads a copy in its own credential folder,
+# which exists while it runs and which no other user can open. It also gets the read-only data key the same way, for
+# every read. It decides nothing: the instructions come from the pilot's evaluator, inside the shadow run (user kt),
+# over /run/kt-pilot/pilot.sock, and every one is checked here before the order is sent from here.
+#
+# Logs:  journalctl -u 'kt-exec-sender@*'       Report:  sudo kt-exec-run pilot report
+[Unit]
+Description=Kalshi BTC pilot: isolated sender of run %i (REAL MONEY; one market; never restarted)
+Documentation=file:/opt/kalshi-trading/docs/EXECUTION_KEY.md
+After=network-online.target time-sync.target
+Wants=network-online.target
+# The one-time approval kt-pilot-start wrote for this run (the sender reads it and removes it), and its own folder.
+AssertPathExists=/run/kt-exec/arm/%i
+AssertPathIsDirectory=/var/lib/kt-exec/state
+AssertPathExists=/var/lib/kt-exec/state/.kt-exec-state
+# Never again after a failure: no start limit to reset, no restart.
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=kt-exec
+Group=kt-exec
+# kt: the configuration (/etc/kt/local.toml), the link's socket and the feed owner's published evidence, read only;
+# nothing of the feed owner's folder is listed or written (it is 0710 after the migration, its files 0600).
+# kt-strategy: the verified handoff's records (the model's approval), read only, as the strategy sandbox reads them;
+# nothing of it is run here.
+SupplementaryGroups=kt kt-strategy
+UMask=0077
+WorkingDirectory=/var/lib/kt-exec
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+# The data key's id (its private half comes as a credential below, never from its file).
+EnvironmentFile=/etc/kt/env
+Environment=KALSHI_PROD_PRIVATE_KEY_CREDENTIAL=kalshi-data.key
+Environment=KALSHI_PROD_EXEC_PRIVATE_KEY_CREDENTIAL=kalshi-exec.key
+# The execution key's two settings (its id; the path is not used: the credential is).
+Environment=KT_EXEC_ENV_FILE=/etc/kt/exec/env
+LoadCredential=kalshi-data.key:/etc/kt/kalshi.key
+LoadCredential=kalshi-exec.key:/etc/kt/exec/kalshi-exec.key
+ExecStart=/opt/kalshi-trading/.venv/bin/kt --config /etc/kt/local.toml pilot run --run-id %i --approval-file /run/kt-exec/arm/%i
+
+Restart=no
+WatchdogSec=60
+# READY=1 once armed: the hand-over waits up to 30 s for the evaluator, the arm proves the binding.
+TimeoutStartSec=90
+# On SIGTERM it ends the pilot, reconciles read-only and writes its report.
+TimeoutStopSec=90
+KillSignal=SIGTERM
+KillMode=control-group
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=kt-exec-sender
+
+# Storage: its own folder, the link's folder (its socket) and the approval file's folder (removed once read).
+ProtectSystem=strict
+ReadWritePaths=/var/lib/kt-exec/state /run/kt-pilot /run/kt-exec/arm
+ProtectHome=yes
+PrivateTmp=yes
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+# NOT invisible: the link's peer check reads the connecting process's cgroup (/proc/<pid>/cgroup), to see that the
+# evaluator is the shadow run's (kt-shadow.service). The feed owner's units keep ProtectProc=invisible.
+ProtectProc=default
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

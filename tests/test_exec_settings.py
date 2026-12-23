@@ -20,7 +20,7 @@ DATA_ONLY = [["status"], ["reconcile", "--db", "x.db"], ["fees", "--ticker", "KX
              ["rebind", "--db", "x.db", "--env", "prod", "--by", "me"], ["resolve-unknown", "--db", "x.db", "--intent", "i", "--evidence", "e", "--by", "me"],
              ["disarm"], ["recover"], ["shadow", "status"], ["warmup", "status"], ["backfill", "status"], ["exposure"]]
 EXECUTION = [["prod", "read-check", "--ticker", "KXFED-X", "--key", "execution"], ["prodcheck", "preview", "--ticker", "KXFED-X", "--side", "yes", "--count", "1", "--limit", "0.10"],
-             ["prodcheck", "execute", "--run-id", "r", "--approve", "a"], ["pilot", "preview", "--ticker", "KXBTC15M-X"], ["pilot", "run", "--run-id", "r", "--approve", "a"],
+             ["prodcheck", "execute", "--run-id", "r", "--approve", "a"], ["pilot", "preview", "--ticker", "KXBTC15M-X"], ["pilot", "run", "--run-id", "r", "--approval-file", "a"],
              ["rebind", "--db", "x.db", "--env", "prod", "--by", "me", "--key", "execution"],
              ["resolve-unknown", "--db", "x.db", "--intent", "i", "--evidence", "e", "--by", "me", "--key", "execution"]]
 

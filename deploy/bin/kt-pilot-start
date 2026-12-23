@@ -1,0 +1,71 @@
+#!/bin/bash
+# /usr/local/sbin/kt-pilot-start: arm ONE previewed BTC pilot run, by starting its isolated sender. REAL MONEY.
+#
+#   sudo kt-pilot-start <run id>
+#
+# Installed only by the owner's migration (sudo kt-exec-migrate apply). It takes the run id alone as an argument:
+# the preview's approval phrase is asked here, typed by the owner, and never reaches a command line, an environment,
+# a log or the shell's history. It is written to /run/kt-exec/arm/<run id> (kt-exec's alone, in memory: /run), which
+# the sender reads once and removes, and the sender's unit (kt-exec-sender@<run id>.service) is started. The sender
+# then checks everything itself: this script decides nothing and holds no key.
+#
+# It refuses before anything is written if: the run id is not one; the sender's unit, user or folders are missing; a
+# sender is already running; a STOP switch is set (either the feed owner's or the sender's).
+set -eu
+umask 077
+if [ "$(id -u)" != 0 ]; then
+    echo "kt-pilot-start: run it with sudo" >&2
+    exit 1
+fi
+run=${1:-}
+case "$run" in
+    pilot-[0-9a-f]*) ;;
+    *) echo "kt-pilot-start: give the run id of a preview (pilot-...): sudo kt-pilot-start <run id>" >&2; exit 2 ;;
+esac
+if ! printf '%s' "$run" | grep -Eq '^pilot-[0-9a-f]{16}$'; then
+    echo "kt-pilot-start: not a run id: $run" >&2
+    exit 2
+fi
+id -u kt-exec >/dev/null 2>&1 || { echo "kt-pilot-start: no user kt-exec: the migration has not been applied (docs/EXECUTION_KEY.md section 9)" >&2; exit 2; }
+[ -f /etc/systemd/system/kt-exec-sender@.service ] || { echo "kt-pilot-start: the sender's unit is not installed" >&2; exit 2; }
+[ -f /var/lib/kt-exec/state/.kt-exec-state ] || { echo "kt-pilot-start: the sender's folder is not set up" >&2; exit 2; }
+for stop in /var/lib/kt/state/STOP /var/lib/kt-exec/state/STOP; do
+    if [ -e "$stop" ]; then
+        echo "kt-pilot-start: the STOP switch is set ($stop): nothing is armed while it is" >&2
+        exit 2
+    fi
+done
+if systemctl list-units --no-legend --state=active,activating 'kt-exec-sender@*' 2>/dev/null | grep -q .; then
+    echo "kt-pilot-start: a sender is already running (systemctl status 'kt-exec-sender@*'): one at a time" >&2
+    exit 2
+fi
+if ! systemctl is-active --quiet kt-shadow.service; then
+    echo "kt-pilot-start: the shadow run is not running: the pilot's evaluator runs in it" >&2
+    exit 2
+fi
+
+echo "THIS ARMS REAL MONEY on the one market of preview $run (at most \$5 including fees)."
+printf 'Type the approval phrase of that preview exactly (ARM %s ...): ' "$run"
+IFS= read -r phrase
+case "$phrase" in
+    "ARM $run "????????????????) ;;
+    *) echo "kt-pilot-start: that is not the phrase of this preview; nothing was armed" >&2; exit 2 ;;
+esac
+
+install -d -m 0700 -o kt-exec -g kt-exec /run/kt-exec /run/kt-exec/arm
+install -d -m 2750 -o kt-exec -g kt /run/kt-pilot
+f=/run/kt-exec/arm/$run
+rm -f -- "$f"
+( umask 077; printf '%s\n' "$phrase" > "$f" )
+chown kt-exec:kt-exec "$f"
+chmod 0600 "$f"
+unset phrase
+echo "Starting the isolated sender (kt-exec-sender@$run). It arms only if every check passes; it says why if not."
+if systemctl start "kt-exec-sender@$run.service"; then
+    echo "ARMED: the sender is running. Follow it:   journalctl -u kt-exec-sender@$run -f"
+    echo "Stop it at once:   sudo kt-emergency-stop"
+    exit 0
+fi
+rm -f -- "$f"
+echo "NOT ARMED: the sender refused or failed. Why:   journalctl -u kt-exec-sender@$run -n 50 --no-pager" >&2
+exit 1

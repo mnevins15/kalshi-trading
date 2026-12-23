@@ -977,7 +977,7 @@ def test_the_commands_are_disabled_in_configuration_and_the_rehearsal_runs_offli
     called = []
     monkeypatch.setattr(cli, "_connect", lambda cfg, env, **kw: called.append(env))
     assert cli.main(base + ["pilot", "preview", "--ticker", BTC]) == 2
-    assert cli.main(base + ["pilot", "run", "--run-id", "pilot-x", "--approve", "ARM pilot-x 0000"]) == 2
+    assert cli.main(base + ["pilot", "run", "--run-id", "pilot-x", "--approval-file", str(tmp_path / "no-such-file")]) == 2
     err = capsys.readouterr().err
     assert err.count("the pilot is disabled in configuration (pilot.enabled is false)") == 2 and called == []
     assert cli.main(base + ["pilot", "gates"]) == 1

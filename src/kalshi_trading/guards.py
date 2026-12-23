@@ -35,6 +35,21 @@ class IsolationError(Exception):
     pass
 
 
+def test_clock_offset_ms() -> int:
+    """`KT_TEST_CLOCK_OFFSET_MS`: a shift of this process's wall clock, for the offline end-to-end tests whose made-up
+    markets lie outside the protected dates while real time passes. Refused unless the process is offline (it then
+    reaches this machine only); 0 when unset."""
+    v = os.environ.get("KT_TEST_CLOCK_OFFSET_MS", "").strip()
+    if not v:
+        return 0
+    if not offline():
+        raise IsolationError("KT_TEST_CLOCK_OFFSET_MS is for offline tests only")
+    try:
+        return int(v)
+    except ValueError:
+        raise IsolationError("KT_TEST_CLOCK_OFFSET_MS is a whole number of milliseconds") from None
+
+
 def offline() -> bool:
     """Whether this process is forbidden every use of a network. The switch is written `KT_OFFLINE=1` everywhere
     (tests, CI, the offline wrapper on the server); it is read as set for ANY value but the empty one and `0`, so

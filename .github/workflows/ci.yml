@@ -102,11 +102,19 @@ jobs:
   systemd-sandbox:
     # The repository's unit files under a real systemd: can the engine, shadow and strategy processes read the
     # execution key? A stand-in file (no key) sits where the key would; tests/systemd/key_isolation.sh explains.
+    # Then the isolated sender's layout: the migration applied for real on this disposable machine, the sender's unit
+    # started by kt-pilot-start, who reads the key and who reaches its socket, and the rollback
+    # (tests/systemd/sender_isolation.sh).
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
       - name: The services cannot read the execution key
         run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" bash tests/systemd/key_isolation.sh
+      - name: The isolated sender alone reads the execution key, and only the shadow run reaches it
+        run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" KT_CI_PYTHON="$(command -v python3)" bash tests/systemd/sender_isolation.sh
