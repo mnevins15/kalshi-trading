@@ -162,3 +162,52 @@ jobs:
           fetch-depth: 0
       - name: Install 4b567bd, update to this commit with 4b567bd's own kt-update, plan, emergency stop, roll back
         run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" GITHUB_WORKSPACE="$GITHUB_WORKSPACE" GITHUB_SHA="$GITHUB_SHA" bash tests/systemd/update_path.sh
+
+  stage-b-review:
+    # `sudo kt-exec-run prodcheck review` (Stage B's terms without an approval) under a real systemd, through the
+    # wrapper the migration installed, with Stage B switched off and both STOP switches set, on a local fake exchange
+    # (tests/systemd/stage_b_review.sh says what is real and what is a stand-in). Each leg on a machine of its own:
+    # "base" the installed commit b3e31b9 (the disabled preview's refusal reproduced; no review command), "review" the
+    # review alone, "preview" the preview alone and the approval it stores, then disarm. Nothing leaves this machine.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [base, review, preview]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install the locked signing dependency (cryptography)
+        run: |
+          python -m pip install --require-hashes -r requirements/live.lock
+          python -c 'import cryptography, sys; print("Python", sys.version.split()[0], "cryptography", cryptography.__version__)'
+      - name: The machine as key_isolation.sh leaves it (users, folders, unit files)
+        run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" bash tests/systemd/key_isolation.sh
+      - name: The review through kt-exec-run (${{ matrix.leg }})
+        run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" KT_CI_PYTHON="$(command -v python3)" bash tests/systemd/stage_b_review.sh ${{ matrix.leg }}
+
+  review-update:
+    # The disarmed code-only update from an ALREADY MIGRATED b3e31b9 to THE COMMIT UNDER TEST (GITHUB_SHA) by the
+    # kt-update b3e31b9 installed, and the rollback: b3e31b9 installed and migrated by its own scripts from a local copy
+    # of this repository, both keys' Stage A on a local fake exchange, the review through the installed wrapper after
+    # the update. The migration is never run again. tests/systemd/review_update.sh says what is real and a stand-in.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install the locked signing dependency (cryptography), for the fake exchange
+        run: python -m pip install --require-hashes -r requirements/live.lock
+      - name: Install and migrate b3e31b9, update to this commit with b3e31b9's own kt-update, review, roll back
+        run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" GITHUB_WORKSPACE="$GITHUB_WORKSPACE" GITHUB_SHA="$GITHUB_SHA" KT_CI_PYTHON="$(command -v python3)" bash tests/systemd/review_update.sh

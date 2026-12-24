@@ -11,7 +11,9 @@ no fills and no position. Its one market is the unrelated KXHIGHNY one, with 5 Y
 FOLDER gets `ca.pem` (the authority the engine is told to trust), `port`, and `state.json`, rewritten after every
 request: each request with the key that signed it (by role), its method, path and status, then the orders and fills.
 While `FOLDER/hold` exists, an order is made and filled as usual but its answer is held back until the file is
-removed: the test stops the engine meanwhile. Nothing here reaches beyond this machine."""
+removed: the test stops the engine meanwhile. While `FOLDER/hold-get` exists and holds part of a path, a read of such a
+path is held, before it is answered, until the file is removed (tests/systemd/stage_b_review.sh interrupts a review
+there). Nothing here reaches beyond this machine."""
 from __future__ import annotations
 
 import json
@@ -46,6 +48,7 @@ def main(folder: str, data_pem: str, exec_pem: str) -> None:
         dst.write(src.read())
     os.chmod(os.path.join(folder, "ca.pem"), 0o644)
     hold, state, lock = os.path.join(folder, "hold"), os.path.join(folder, "state.json"), threading.Lock()
+    hold_get = os.path.join(folder, "hold-get")
 
     def write_state():
         st = {"requests": [{"key": ROLES.get(k, k), "method": m, "path": p, "status": s} for k, m, p, _q, _b, s in venue.log],
@@ -57,6 +60,15 @@ def main(folder: str, data_pem: str, exec_pem: str) -> None:
 
     def serve(method, path, headers, body, conn_no):
         h = {k.upper(): v for k, v in headers.items()}
+        try:
+            part = open(hold_get).read().strip() if method == "GET" else ""
+        except OSError:
+            part = ""
+        if part and part in path.split("?")[0]:
+            print(f"venue: a read of {part} is held while {hold_get} exists", flush=True)
+            while os.path.exists(hold_get):
+                time.sleep(0.05)
+            print("venue: the read hold was lifted; answering now (the client may be gone)", flush=True)
         with lock:
             status, data = venue(method, HOST, path, h, body or None)
             write_state()
