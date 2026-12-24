@@ -42,7 +42,7 @@ from kalshi_trading import kalshi_client as kc
 from kalshi_trading import keyscope, safety
 from kalshi_trading import ledger as L
 from kalshi_trading.fees import FeeBook, FeeSchedule
-from kalshi_trading.modes import pilot, prodcheck, prodread
+from kalshi_trading.modes import link, pilot, prodcheck, prodread
 from kalshi_trading.strategy_a import client, lookback
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -587,7 +587,15 @@ def test_forty_synthetic_seconds_through_the_actual_sender_measured_on_loopback(
     sent = [ts for ts, h in handoffs.items() if h["result"] == "handed_over"]
     late = [ts for ts, h in handoffs.items() if h["result"] == "refused_late"]
     assert len(rig.posts()) == len(sent) and len(sent) + len(late) == len(handoffs)
-    assert all(handoffs[ts]["handoff_after_ms"] <= 300 for ts in sent) and all(handoffs[ts]["handoff_after_ms"] > 300 for ts in late)
+    assert all(handoffs[ts]["handoff_after_ms"] <= 300 for ts in sent)
+    # The sender holds the EARLIER of two deadlines for each second: its own, on the run clock this record is kept on,
+    # and the feed owner's, which crossed the link as CLOCK_MONOTONIC and must agree with it within
+    # link.CLOCK_AGREEMENT_MS (100 ms, provisional). A refusal by the feed owner's earlier deadline can therefore read
+    # 300 ms or less on the sender's own clock (seen once in CI, on c3e7a16). Its reason names that deadline, and it can
+    # come at most CLOCK_AGREEMENT_MS before the sender's own.
+    by_deadline = [ts for ts in late if handoffs[ts]["handoff_after_ms"] <= 300]
+    assert all("after the deadline anchored to its second" in handoffs[ts]["why"] for ts in by_deadline), [handoffs[ts] for ts in by_deadline]
+    assert all(handoffs[ts]["handoff_after_ms"] >= 300 - link.CLOCK_AGREEMENT_MS for ts in by_deadline), [handoffs[ts] for ts in by_deadline]
     assert all(outcomes[ts]["status"] == "UNSENT" for ts in late)
     for i, (d, slow) in enumerate(cases):
         ts = (OPEN_S + 1 + i) * 1000
@@ -605,6 +613,7 @@ def test_forty_synthetic_seconds_through_the_actual_sender_measured_on_loopback(
         first_order=dict(decision_ts_offset_s=(min(sent) // 1000 - OPEN_S) if sent else None,
                          handoff_after_ms=handoffs[min(sent)]["handoff_after_ms"] if sent else None),
         later_sent=max(0, len(sent) - 1), late_slow=sum(1 for ts in late if ts // 1000 in slow_seconds), late_not_slow=sum(1 for ts in late if ts // 1000 not in slow_seconds),
+        late_by_the_feed_owners_earlier_deadline=len(by_deadline),
         handoff_after_ms_worst_sent=max((handoffs[ts]["handoff_after_ms"] for ts in sent), default=None),
         in_the_sender_ms=sorted(t["in_the_sender_ms"] for t in timings if t.get("in_the_sender_ms") is not None),
         received_after_ms=sorted(t["received_after_ms"] for t in timings),
