@@ -269,10 +269,10 @@ activity it has no record of, but do not rely on that alone.
 
 ## 8. Stage B on the server: one real order (later; `execute` moves money)
 
-On a server migrated to the isolated sender (docs/EXECUTION_KEY.md section 9), Stage B's commands run through
-`sudo kt-exec-run`. There, with Stage B still switched off and both STOP switches set, the terms can be seen without
-storing any approval: `sudo kt-exec-run prodcheck review --ticker ... --side ... --count ... --limit ...` (REVIEW
-ONLY; docs/EXECUTION_KEY.md section 10).
+On a server migrated to the isolated sender (docs/EXECUTION_KEY.md section 9), Stage B's commands run through the
+sender's wrapper, `kt-exec-run`, which the migration installs (not the set-up in this guide). There, with Stage B still
+switched off and both STOP switches set, the terms can be seen without storing any approval: the review command in
+docs/EXECUTION_KEY.md section 10 (REVIEW ONLY).
 
 1. Read that market's series on `kalshi.com/fee-schedule`. Edit the four values below in Notes first, then
    paste the block. Nothing is assumed for any series.
