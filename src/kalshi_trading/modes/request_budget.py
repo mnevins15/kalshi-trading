@@ -229,8 +229,47 @@ def forty_cases() -> list[tuple[int, bool]]:
     return [(10 + (i * 37) % 271, i % 5 == 4) for i in range(40)]
 
 
+# The two earlier forty-case results, reconciled (Prompt 16). tests/test_handoff.py counted 11 of 40 late at its
+# handoff; `run_cases` on the earlier path at a 10 ms round trip sent none. Same forty cases (`forty_cases`), same
+# 10 ms round trip, same 300 ms ceiling; each step adds ONE difference to the step before it. SIMULATED throughout.
+RECONCILIATION = (
+    ("A", "tests/test_handoff.py's trace: six reads of 10 ms each (the market's three 200 ms in all every fifth second), "
+          "nothing else on its clock: no time for the exchange's own work, the commits, the signature or any connection; no proof",
+     dict(server_ms=0.0, commits_ms=0.0, sign_ms=0.0, rtts_per_new_connection=0), dict(pooled=False, first_order_proof=False, balance_spacing_ms=0)),
+    ("B", "+ the exchange's own work: 5 ms a read",
+     dict(commits_ms=0.0, sign_ms=0.0, rtts_per_new_connection=0), dict(pooled=False, first_order_proof=False, balance_spacing_ms=0)),
+    ("C", "+ the reservation and SENT commits (4 ms) and the order's signature (2 ms)",
+     dict(rtts_per_new_connection=0), dict(pooled=False, first_order_proof=False, balance_spacing_ms=0)),
+    ("D", "+ the first-order proof (the key list and the execution key's balance) before the market's first SENT order, asked "
+          "again after every late one (a late order sent nothing, so the market is still unproven)",
+     dict(rtts_per_new_connection=0), dict(pooled=False, first_order_proof=True, balance_spacing_ms=0)),
+    ("E", "+ the balance's own limit, one request a second: a proof inside that second is not asked (not_yet)",
+     dict(rtts_per_new_connection=0), dict(pooled=False, first_order_proof=True, balance_spacing_ms=1000)),
+    ("F", "+ a new HTTPS connection for every request, two round trips before each (the earlier path, `run_cases(pooled=False)`)",
+     dict(), dict(pooled=False, first_order_proof=True, balance_spacing_ms=1000)),
+    ("G", "the pooled path instead of F: kept connections per key, 1 ms to the isolated sender (`run_cases(pooled=True)`)",
+     dict(), dict(pooled=True, first_order_proof=True, balance_spacing_ms=1000)),
+)
+OUTCOME_LETTER = {"sent": "S", "late": "L", "not_yet": "N"}
+
+
+def reconcile_forty(rtt_ms: float = 10.0) -> list[dict]:
+    """The steps of `RECONCILIATION` on `forty_cases()`: per step its counts, each case's one primary outcome (S sent,
+    L late at the handoff, N not yet: its proof's balance read would break the one-a-second limit), and the cases whose
+    outcome changed from the step before. SIMULATED: nothing here is measured."""
+    out, prev = [], None
+    for step, change, assume, kw in RECONCILIATION:
+        r = run_cases(forty_cases(), Assumptions(rtt_ms=rtt_ms, **assume), **kw)
+        letters = "".join(OUTCOME_LETTER[x["status"]] for x in r["rows"])
+        out.append(dict(step=step, change=change, simulated=True, sent=r["sent"], late=r["late"], not_yet=r["not_yet"],
+                        first_order_attempts=r["first_order_attempts"], worst_at_handoff_ms=r["worst_at_handoff_ms"],
+                        outcomes=letters, changed=[i for i, (x, y) in enumerate(zip(prev, letters)) if x != y] if prev else None))
+        prev = letters
+    return out
+
+
 def run_cases(cases, a: Assumptions, *, pooled: bool, ipc_ms: float = 1.0, slow_market_ms: float = 200.0, ceiling_ms: int = 300,
-              idle_close_ms: float | None = None, balance_spacing_ms: int = 1000) -> dict:
+              idle_close_ms: float | None = None, balance_spacing_ms: int = 1000, first_order_proof: bool = True) -> dict:
     """One market's orders, one a second, the same cases and the same assumptions through either path. SIMULATED:
     every time here is an assumption (`Assumptions`), none a measurement.
 
@@ -241,7 +280,8 @@ def run_cases(cases, a: Assumptions, *, pooled: bool, ipc_ms: float = 1.0, slow_
     a pooled one pays them only when its pool has no connection used within `idle_close_ms` (None: the server keeps
     idle connections longer than a second). The order's last check comes then: on time if within `ceiling_ms` of its
     second. As in the code: an order refused late sent nothing, so the next one is proven again; a proof whose balance
-    read would come within `balance_spacing_ms` of the last one is not asked: that signal is blocked (`not_yet`)."""
+    read would come within `balance_spacing_ms` of the last one is not asked: that signal is blocked (`not_yet`).
+    `first_order_proof=False` leaves the proof out, as tests/test_handoff.py's trace did (`reconcile_forty`)."""
     new = a.rtts_per_new_connection * a.rtt_ms
     last_used: dict[str, float | None] = {"data": None, "execution": None}
     last_balance: float | None = None
@@ -264,7 +304,7 @@ def run_cases(cases, a: Assumptions, *, pooled: bool, ipc_ms: float = 1.0, slow_
             own = (slow_market_ms / len(TERMS)) if (slow and k < len(TERMS)) else None
             t, s = request(role, t, own)
             setup += s
-        first = not proven
+        first = first_order_proof and not proven
         status = None
         if first:
             t, s = request("data", t)                                  # the key list

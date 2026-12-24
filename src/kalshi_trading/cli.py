@@ -28,7 +28,7 @@ DEFAULT_FIXTURE = os.path.join(os.path.dirname(__file__), "..", "..", "fixtures"
 
 
 _SWITCHES = (("prodcheck", "enabled"), ("production", "read_enabled"), ("pilot", "enabled"), ("pilot", "evaluator"), ("backfill", "enabled"),
-             ("fee_schedule", "membership_confirmed"))
+             ("fee_schedule", "membership_confirmed"), ("timing_diagnostic", "enabled"))
 PILOT_SOCKET = "/run/kt-pilot/pilot.sock"        # the isolated sender listens here (made by `sudo kt-pilot-start`, mode 2750 kt-exec:kt)
 PILOT_PUBLISHED = "/var/lib/kt/state/published"  # the feed owner's evidence for the sender (2750 kt:kt, made by the migration; kt-exec is in group kt)
 
@@ -46,7 +46,8 @@ def _read_cfg(path) -> dict:
     the TOML boolean `true`: a quoted "false", a 1 or any other value is an error here, before any command runs,
     because code that asked only whether the value was "truthy" would have read each of them as on."""
     cfg = {"state_dir": "state", "artifacts_dir": "artifacts", "fees": [], "fee_schedule": {}, "account": {},
-           "prodcheck": {"enabled": False}, "production": {"read_enabled": False}, "pilot": {"enabled": False}, "backfill": {"enabled": False}}
+           "prodcheck": {"enabled": False}, "production": {"read_enabled": False}, "pilot": {"enabled": False}, "backfill": {"enabled": False},
+           "timing_diagnostic": {"enabled": False}}
     if path:
         with open(path, "rb") as fh:
             cfg.update(tomllib.load(fh, parse_float=Decimal))
@@ -820,6 +821,41 @@ def cmd_prod(a, cfg):
     return 0 if r["passed"] else 1
 
 
+def cmd_timing_diagnostic(a, cfg):
+    """OPT-IN and READ-ONLY (modes/timing_diagnostic.py): the pilot's six pre-order reads on the data key's own
+    connection pool, timed. No order capability, no ledger, no Stage A record, no STOP change; it works with STOP set
+    and Stage B off. Every check that needs no request runs before the data key is loaded."""
+    from .modes import timing_diagnostic as td
+    if cfg["timing_diagnostic"].get("enabled") is not True:
+        print("REFUSED: the timing diagnostic is off (timing_diagnostic.enabled is false in config). Nothing was requested.")
+        return 2
+    if not cfg["production"].get("read_enabled"):
+        print("REFUSED: production read access is disabled (production.read_enabled is false in config). Nothing was requested.")
+        return 2
+    try:
+        held = td.single_instance()
+    except td.Blocked as e:
+        print(f"BLOCKED: {e}")
+        return 2
+    api = None
+    try:
+        td.preflight(a.ticker, a.samples, a.interval, a.balance_once)
+        api = _connect(cfg, "prod", role="data", pooled=True)
+        r = td.run(api, ticker=a.ticker, samples=a.samples, interval_s=a.interval, balance_once=a.balance_once)
+    except td.Blocked as e:
+        print(f"BLOCKED: {e}")
+        return 2
+    finally:
+        close = getattr(getattr(api, "_transport", None), "close", None)
+        if close is not None:
+            close()
+        held.close()
+    print(json.dumps(r, indent=2, sort_keys=True, default=str))
+    print("TIMING DIAGNOSTIC: " + ("complete" if r["stopped"] is None else f"stopped ({r['stopped']['kind']})")
+          + "; 0 writes attempted; nothing recorded; it qualifies nothing")
+    return 0 if r["stopped"] is None else 1
+
+
 def _prodcheck_recover(cfg) -> int:
     """`kt prodcheck recover`: read-only on the exchange, with the DATA key only; with STOP set and Stage B switched
     off. It settles Stage B's uncertain order from the exchange's records into the record, and nothing more: no write
@@ -1367,6 +1403,13 @@ def parser() -> argparse.ArgumentParser:
     o.add_argument("--key", choices=("data", "execution"), default="data",
                    help="data: the read-only key (the default); execution: the read + write::trade key Stage B needs")
     s.set_defaults(fn=cmd_prod)
+    s = sub.add_parser("timing-diagnostic", help="OPT-IN, READ-ONLY, data key only: time the pilot's six pre-order reads on its connection "
+                                                 "pool, on one unrelated market (no order, no record; off in config by default)")
+    s.add_argument("--ticker", required=True, help="one unrelated, non-crypto market you chose")
+    s.add_argument("--samples", type=int, default=20, help="1 to 30 (default 20)")
+    s.add_argument("--interval", type=float, default=2.0, help="seconds between samples, 1 to 10 (default 2)")
+    s.add_argument("--balance-once", action="store_true", help="also read the balance once, with the data key (its value is not shown)")
+    s.set_defaults(fn=cmd_timing_diagnostic)
     s = sub.add_parser("prodcheck", help="Stage B: one real IOC on an unrelated market, $5 ceiling incl. fees")
     d = s.add_subparsers(dest="pc_cmd", required=True)
     o = d.add_parser("preview", help="READ-ONLY preview of the exact order (loads the execution key; sends nothing)")

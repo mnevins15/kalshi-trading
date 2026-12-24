@@ -447,6 +447,62 @@ engine's own connections set it (`http.client`; `tests/test_https_pool.py`); the
 real round trip to Kalshi is still unmeasured, and the earlier 10.8 ms HTTP GET figure is not one either (the owner,
 23 December 2026).
 
+**The two earlier forty-case results, reconciled (Prompt 16; SIMULATED, nothing measured)**
+(`request_budget.reconcile_forty`, `tests/test_request_budget.py`). `tests/test_handoff.py` counted 11 of 40 late;
+`run_cases` on the earlier path at a 10 ms round trip sent none. The same forty cases, the same 10 ms, the same
+300 ms ceiling anchored to the same scheduled second; one outcome per decision; each step adds one difference:
+
+| step | adds to the step before | sent | late | not yet | cases changed |
+|---|---|---|---|---|---|
+| A | `test_handoff`'s own trace: six reads of 10 ms each (the market's three 200 ms in all every fifth second); its clock moved for nothing else | 29 | 11 | 0 | |
+| B | the exchange's own work, 5 ms a read | 25 | 15 | 0 | 4 (6, 13, 28, 35) |
+| C | the reservation and SENT commits (4 ms) and the signature (2 ms) | 24 | 16 | 0 | 1 (20) |
+| D | the first-order proof (2 more reads), asked again after every late order | 24 | 16 | 0 | none: the first case is sent and proves the market |
+| E | the balance's own limit, one a second | 24 | 16 | 0 | none: one proof only |
+| F | a new HTTPS connection for every request, two round trips first (the earlier path) | 0 | 30 | 10 | 26 |
+| G | instead of F, the pooled path (1 ms to the sender) | 24 | 16 | 0 | the same 26, back to E's outcomes |
+
+The differences: the trace (a read was 10 ms in all there, a round trip plus 5 ms of the exchange's work here, and
+35 ms on the earlier path with its two round trips to open a connection); the first-order checks (none there; here
+two more reads before the market's first order and after each late one, so on the earlier path, where no order is
+ever sent, every order is a first order: eight reads at 35 ms, the 6 ms of local work and the order's own 20 ms
+connection make 306 ms before any decision time); the clock (there only reads moved it; here the commits, the
+signature and the order's connection come before the last check too; the decision times, 10 to 270 ms after the
+second, are the same in both); and the balance spacing (none there; on the earlier path one proof in four would read
+the balance within a second of the last, and that second is held back). The decision's own 30 ms in `Assumptions`
+belongs to the single-order table above, not to these cases, whose decision times are given.
+
+**The read-only timing diagnostic: built and tested offline, not installed, never run against Kalshi**
+(`modes/timing_diagnostic.py`, `kt timing-diagnostic`, `tests/test_timing_diagnostic.py`). It makes the six reads
+the sender makes before every order, on one unrelated market the owner names, through the pilot's own connection pool
+and with the data key alone; then the data key's key list once and, with `--balance-once`, the balance once (its
+value is not shown). It reports, MEASURED in its own process: each new connection's setup, the wait for a pooled
+connection, requests on new and on kept connections, reconnections, the client's own work, each sample's six reads,
+and each path, as n, median, 95th percentile and maximum, with the errors; and, DERIVED from its 95th percentile and
+the assumed 6 ms of local work, how late a later order's decision could come. A request's time includes the
+exchange's own work: no round trip is derived from it, and no earlier figure is divided to make one.
+
+* It cannot order or write: no order method, no POST, no ledger, no Stage A record, no STOP change. It qualifies
+  nothing and works with STOP set and Stage B off.
+* Bounds, checked before the first request: 1 to 30 samples, 1 to 10 s apart, 90 s in all, at most 182 requests,
+  one at a time. At Kalshi's documented default of 10 tokens a read (an assumption: `GET /account/endpoint_costs` is
+  not read) that is at most 60 tokens a second of Basic's 200 (30 at the default 2 s), leaving at least 140 for
+  everything else. The balance at most once, after a 1.1 s pause. It stops at the first 429, at any other failure, and
+  when an order list answers in pages (more requests than it counted). It never starts beside a running kt-exec unit
+  (the sender, a `kt-exec-run` command), or when that cannot be told, and one run at a time.
+* Isolation: it refuses to start as root, with either execution setting in its environment, or when it can enter
+  `/etc/kt/exec` or read the key or its settings file. **Before the migration the engine's own user owns the
+  execution key and enters its folder, so the diagnostic stays BLOCKED until `kt-exec-migrate apply`**; after it the
+  folder is root:kt-exec 0750 and the key root:root 0600, and the diagnostic runs as `kt`.
+
+An owner-run plan, for later (nothing to do now: 5de978a does not contain the diagnostic, and it needs the migration):
+1. After a reviewed update that contains it and after the migration, add to `/etc/kt/local.toml`:
+   `[timing_diagnostic]` and `enabled = true` (production reads stay as they are for Stage A).
+2. `systemctl list-units 'kt-exec-*'` must list nothing.
+3. As the engine's user, through the wrapper: `kt timing-diagnostic --ticker <your unrelated market> --samples 20
+   --interval 2` (about 40 s, 121 reads, read-only). Optionally once more with `--balance-once`.
+4. Set `enabled = false` again, and share the JSON: it holds no balance, position, order, key or account detail.
+
 **Which processes can read which key** (the server, as `deploy/` installs it):
 
 | process | data key | execution key |
@@ -459,6 +515,7 @@ real round trip to Kalshi is still unmeasured, and the earlier 10.8 ms HTTP GET 
 | the pilot's evaluator (inside `kt-shadow.service`, user kt) | reads it (its feeds) | **cannot**: the same sandbox; it holds no execution client and never calls the order endpoint |
 | `kt resolve-unknown`, `kt rebind` with `--key execution` | loads it (all reads) | **not loaded**: its id names the ledger's account (tested) |
 | Stage A of the execution key, Stage B's preview and execute | loads it | loads it |
+| `kt timing-diagnostic` (opt-in, read-only; not installed) | loads it, on a connection pool | **settings not given**, and it refuses to start while it could read the key, its settings or its folder: blocked until the migration (tested) |
 | every other `kt` command (`status`, `reconcile`, `fees`, `disarm`, `recover`, `shadow …`, `warmup …`, data-key Stage A, …) | as configured | **settings not given**: removed from its environment before it runs (tested) |
 
 **Since 22 December 2026 the wrapper no longer reads `/etc/kt/exec/env`.** It only names the file

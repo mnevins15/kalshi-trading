@@ -36,6 +36,11 @@ evaluator = false              # the pilot's READ-ONLY evaluator on the shadow r
 # peer_user = "kt"                                # the feed owner's user, the only peer the sender accepts
 # peer_unit = "kt-shadow.service"                 # ... and only from inside this unit
 
+[timing_diagnostic]
+enabled = false                # `kt timing-diagnostic`: READ-ONLY, data key only, on demand, no order, no record. It refuses
+                               # to start until the execution key is out of the engine user's reach (after `kt-exec-migrate
+                               # apply`; docs/EXECUTION_KEY.md section 9).
+
 [backfill]
 enabled = false                # the spot-minute history (`kt backfill preview` / `arm` / `run`): ONE public host, no key, no orders.
                                # Leave false. Setting it true asks nothing of anyone: the release acknowledgment, a fresh preview

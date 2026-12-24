@@ -119,6 +119,7 @@ source = "CI stand-in, not the exchange's schedule"
 as_of = "2026-12-01"
 verified = true
 EOF
+printf '\n# CI ONLY: the read-only timing diagnostic switched on, to show it blocked before the migration and data-key-only after\n[timing_diagnostic]\nenabled = true\n' >> /etc/kt/local.toml
 chown root:kt /etc/kt/local.toml && chmod 0640 /etc/kt/local.toml
 "$PY" -I -c 'import tomllib; c = tomllib.load(open("/etc/kt/local.toml", "rb")); print("  configuration:", c["production"], c["prodcheck"], {k: c["fee_schedule"][k] for k in ("version", "membership_confirmed")}, [f["series"] for f in c["fees"]])'
 : > "$OLD/STOP" && chown kt:kt "$OLD/STOP"
@@ -139,6 +140,12 @@ cd /
 echo "== 2. before the migration, as kt (the installed layout): the execution key's Stage A, into the old ledger"
 kt prod read-check --key execution --ticker "$T" > "$W/a-old.out" 2>&1
 check "Stage A of the execution key passed as kt (an old record, which the sender will not count)" passed_a "$W/a-old.out"
+n0=$(venue 'len(s["requests"])')
+kt timing-diagnostic --ticker "$T" --samples 2 --interval 1 > "$W/td-before.out" 2>&1
+check "the timing diagnostic, as kt before the migration: BLOCKED (exit 2), the engine's user can read the execution key" is "$?" 2
+grep -q "not kept from the execution key" "$W/td-before.out" || bad "  it does not say why"
+show "$W/td-before.out" 3
+check "  ... and it asked the exchange nothing" is "$(venue 'len(s["requests"])')" "$n0"
 
 echo "== 3. the migration (plan, apply, check), with the STOP switch set"
 bash "$REPO/deploy/admin/kt-exec-migrate" plan > "$W/plan.out" 2>&1; show "$W/plan.out" 60
@@ -163,6 +170,19 @@ echo "  what the two Stage A signed, by key:"
 since "$n0"
 check "the account still holds no order: who it is came from the data key's key list and the execution key's own balance read, not a trade" \
     is "$(venue 'len(s["orders"])')" 0
+
+echo "== 4b. the timing diagnostic after the migration, as kt: data-key GETs only, no ledger or STOP change"
+n0=$(venue 'len(s["requests"])')
+ledger_bytes() { sha256sum "$OLD"/prodcheck.db* "$NEW"/prodcheck.db* 2>/dev/null | grep -v -e '-shm$' -e '\.lock$' | sort; }   # read as bytes; no ledger is opened
+before=$(ledger_bytes)
+kt timing-diagnostic --ticker "$T" --samples 2 --interval 1 > "$W/td-after.out" 2>&1
+check "the timing diagnostic ran as kt after the migration (exit 0)" is "$?" 0
+grep '"connections"\|TIMING DIAGNOSTIC' -A 6 "$W/td-after.out" | head -8 | sed 's/^/           | /'
+since "$n0"
+check "  ... two samples of six reads and the key list: 13 requests, every one a GET signed by the data key" \
+    is "$(venue "(len(s['requests']) - $n0, all(r['key'] == 'data' and r['method'] == 'GET' for r in s['requests'][$n0:]))")" "(13, True)"
+check "  ... no order was sent and no ledger changed" is "$(venue 's["posts"]'):$(ledger_bytes)" "0:$before"
+check "  ... both STOP switches are still set" test -e "$OLD/STOP" -a -e "$NEW/STOP"
 
 echo "== 5. both STOP switches and the emergency stop, before the one order: each refusal spends no attempt"
 preview "$W/p1.out"

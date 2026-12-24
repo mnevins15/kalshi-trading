@@ -205,6 +205,33 @@ def test_the_timing_table_and_the_first_bottleneck():
     assert reads / rb.handoff_ms(a, first=False) > 0.75                           # the reads are three quarters of the time
 
 
+def test_the_11_late_of_tests_test_handoff_and_the_0_sent_of_the_earlier_path_reconciled_one_difference_at_a_time():
+    """SIMULATED (no measurement). The same forty cases at the same 10 ms round trip, one primary outcome per decision
+    (S sent, L late at the handoff, N not yet: its proof's balance read would break the one-a-second limit). Step A
+    is tests/test_handoff.py's own trace and gives its 11 late; each later step adds one difference. The 0 sent of
+    the earlier path comes almost wholly from its new connection per request (F): at 35 ms a read, the six reads and
+    the order's own connection leave no case within 300 ms, so the market is never proven, every order is a first
+    order with eight reads, and the balance's limit holds back one in four. The trace's other differences (the
+    exchange's own 5 ms a read, the 6 ms of commits and signature) make five more cases late; the proof itself changes
+    nothing while the connections are kept, because the first case is sent and proves the market at once."""
+    steps = {s["step"]: s for s in rb.reconcile_forty()}
+    counts = {k: (s["sent"], s["late"], s["not_yet"], s["first_order_attempts"]) for k, s in steps.items()}
+    assert counts == {"A": (29, 11, 0, 0), "B": (25, 15, 0, 0), "C": (24, 16, 0, 0), "D": (24, 16, 0, 1), "E": (24, 16, 0, 1),
+                      "F": (0, 30, 10, 40), "G": (24, 16, 0, 1)}
+    # A is exactly test_handoff's count: late when decided + (230 if slow else 60) > 300
+    expected = "".join("L" if d + (230 if slow else 60) > 300 else "S" for d, slow in rb.forty_cases())
+    assert steps["A"]["outcomes"] == expected and expected.count("L") == 11
+    assert steps["B"]["changed"] == [6, 13, 28, 35] and steps["C"]["changed"] == [20]               # +5 ms a read; +6 ms local work
+    assert steps["D"]["changed"] == [] and steps["E"]["changed"] == []                              # the proof, then its spacing: no change
+    assert steps["F"]["outcomes"].count("S") == 0 and len(steps["F"]["changed"]) == 26
+    assert steps["G"]["outcomes"] == steps["E"]["outcomes"]                                         # pooling takes F's cost back, all of it
+    assert all(s["simulated"] for s in steps.values()) and [s["step"] for s in rb.reconcile_forty()] == list("ABCDEFG")
+    # the arithmetic of F, a later order that is no first order (it never happens on F: no order is ever sent)
+    a = rb.Assumptions(rtt_ms=10)
+    read = (1 + a.rtts_per_new_connection) * a.rtt_ms + a.server_ms
+    assert read == 35 and 8 * read + a.commits_ms + a.sign_ms + a.rtts_per_new_connection * a.rtt_ms == 306   # > 300 before any decision time
+
+
 def test_the_forty_synthetic_seconds_before_and_after_on_identical_assumptions():
     """SIMULATED (no measurement): the forty seconds of tests/test_handoff.py, each decided 10 to 270 ms after its
     second and every fifth with its market's reads 200 ms slow, through the old path (one new HTTPS connection a
