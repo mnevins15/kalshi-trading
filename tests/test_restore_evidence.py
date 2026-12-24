@@ -18,12 +18,16 @@ the ledger, synced before anything is sent:
   (test_stage_b_record.py::test_a_whole_folder_restore_is_not_seen_by_any_local_record): independent evidence only
   (the off-host record, docs/EXECUTION_KEY.md section 10).
 
-THE BTC PILOT has no witness. Its budget is covered by: a single-use ledger (any intent, arm or stop refuses another
-preview: "budgets never reset"), scopes per run and per market reserved before every order, a fresh preview and phrase
-for exactly one listed market that has not opened, a flat position and no resting order there on the exchange, a stop
-for good at any restart and the revocation of every authorization at each start. A pilot ledger restored alone from
-before its use (or missing: it is then made anew) shows nothing spent: only the exchange's flat-position check for the
-SAME market, the owner's fresh approval and the off-host record stand then.
+THE BTC PILOT. Its budget is covered by: a single-use ledger (any intent, arm or stop refuses another preview:
+"budgets never reset"), scopes per run and per market reserved before every order, a fresh preview and phrase for
+exactly one listed market that has not opened, a flat position and no resting order there on the exchange, a stop for
+good at any restart, the revocation of every authorization at each start, and since P2 (Prompt 17) its own record
+beside the ledger (`pilot_record.py`: the run, written at its arm, and each order, written before its reservation).
+Reproduced here first, before the record: a pilot ledger restored alone from before its use (or missing: it is then
+made anew) showed nothing spent, and another market previewed with a fresh $5. The record now refuses it, for the same
+market and another (below; the record's own tests: test_pilot_record.py). What it cannot see is a restore of the whole
+folder or machine (test_pilot_record.py::test_the_limitation_a_whole_folder_restore_is_not_seen_by_the_record): the
+off-host record, Kalshi's order history and the owner's fresh approval stand then.
 """
 import gc
 import os
@@ -31,7 +35,7 @@ from decimal import Decimal as D
 
 import pytest
 
-from kalshi_trading import exchange, kalshi_client as kc, ledger as L, stage_b_record as sbr
+from kalshi_trading import exchange, kalshi_client as kc, ledger as L, pilot_record, stage_b_record as sbr
 from kalshi_trading.modes import pilot, pilot_run, standin
 from kalshi_trading.modes.pilot_run import Rehearsal
 from test_stage_b_record import PC2, Server, _migrated_with_stage_a, _restore, _snapshot
@@ -186,7 +190,7 @@ def rehearsal(tmp_path):
         r.close()
 
 
-def test_what_covers_the_pilots_budget_and_what_a_pilot_ledger_restored_alone_hides(rehearsal, tmp_path):
+def test_what_covers_the_pilots_budget_and_a_pilot_ledger_restored_alone_now_opens_no_fresh_one(rehearsal, tmp_path):
     r = rehearsal()
     p = r.start()
     for t in range(r.first_s, T0 + 62):                           # two qualifying seconds, two orders
@@ -215,19 +219,20 @@ def test_what_covers_the_pilots_budget_and_what_a_pilot_ledger_restored_alone_hi
     fresh = L.Ledger(path, writer=True, clock=r.clock)
     try:
         assert fresh.intents() == [] and not fresh.get_meta("pilot_stopped")      # nothing spent, as far as it knows
-        # what still stands for the SAME market: the exchange's flat-position check (the first run's fills are held)
-        with pytest.raises(pilot.PilotBlocked, match="flat"):
-            pilot.preview(r.ex, None, fresh, "artifacts", ticker=TK, account=r.ACCOUNT, end_ts=r.market["close_ts"],
-                          rehearsal=True, model_pin="x")
         # the earlier authorization is not in it: the old phrase arms nothing
         with pytest.raises(pilot.PilotBlocked, match="unknown pilot run id"):
             pilot.arm(r.ex, None, fresh, "artifacts", run_id=p["run_id"], approval=p["approval_phrase"], account=r.ACCOUNT)
-        # THE LIMITATION: another market previews with a fresh $5 as if no pilot had run. Only a fresh owner approval
-        # of that preview (and, for a real pilot, every BTC gate again) and the off-host record stand between.
+        # BEFORE P2, THE LIMITATION: another market previewed with a fresh $5 as if no pilot had run (and the SAME market
+        # stood only on the exchange's flat-position check). Now the pilot's own record refuses both, listing the orders
+        # the ledger lacks for comparison with Kalshi's order history.
         r.ex.add_market(OTHER, category="Synthetic", title="another synthetic market", close_ts=r.market["close_ts"])
-        q = pilot.preview(r.ex, None, fresh, "artifacts", ticker=OTHER, account=r.ACCOUNT, end_ts=r.market["close_ts"],
-                          rehearsal=True, model_pin="x")
-        assert q["pilot_total_cap"] == str(pilot.PILOT_TOTAL_CAP) and q["approval_phrase"] != p["approval_phrase"]
+        sent = [e["client_order_id"] for e in pilot_record.entries(path) if e["kind"] == "reserved"]
+        assert len(sent) == 2
+        for ticker in (TK, OTHER):
+            with pytest.raises(pilot.PilotBlocked, match="shows the initial pilot armed") as e:
+                pilot.preview(r.ex, None, fresh, "artifacts", ticker=ticker, account=r.ACCOUNT, end_ts=r.market["close_ts"],
+                              rehearsal=True, model_pin="x")
+            assert "does not hold 2 order(s)" in str(e.value) and all(c in str(e.value) for c in sent)
         assert r.ex.create_calls == 2                             # nothing more was sent
     finally:
         fresh.close()

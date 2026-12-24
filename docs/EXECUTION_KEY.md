@@ -569,10 +569,15 @@ stand-in feeds, and a sender preview cannot arm it.
   never restarted. A restored or copied ledger arms nothing: an arm needs a fresh preview, its phrase typed again,
   both keys' fresh Stage A and the proofs at the arm. **The residual (owner, 23 December 2026: a restored or copied
   ledger must never authorize trading by itself).** A pilot ledger copied back, or restored with a snapshot, from
-  before its run no longer shows that the run was used or what it spent. It still arms nothing by itself, but a new
-  preview of that run would be accepted, and the owner's phrase would then give it a second $5. Before the BTC pilot
-  (not built): the preview reads the account's KXBTC15M orders and fills with the data key and refuses any that this
-  sender's ledgers do not hold, so the exchange's own record, which no copy can roll back, decides.
+  before its run no longer shows that the run was used or what it spent. Since P2 (Prompt 17) the pilot keeps its own
+  record beside its ledger, `pilot-run.record` (`pilot_record.py`): the run, written and synced when its authorization
+  is consumed and before any permit exists, and each order, written before its reservation commits. Any run on it
+  refuses every later preview and arm, for any market; an order on it that the ledger lacks, or the reverse, refuses
+  and halts; a record that cannot be read or written does the same. What it cannot see: the record and the ledger
+  restored together (a whole folder or machine), or removed together. Then Kalshi's order history (the client order
+  ids the record listed), your off-machine record and a fresh preview and phrase stand. Not built, for later review:
+  a data-key read of the account's KXBTC15M orders at the preview, which would also catch a restore of the whole
+  machine for every order that reached the exchange.
 
 **Migration (not run).** Owner, on the server, with STOP set and after reviewing an update that contains it:
 
@@ -786,11 +791,12 @@ otherwise, writing nothing. Not there: the real exchange, a settlement (the in-p
   preview (`tests/test_restore_evidence.py`). What remains: a witness that could not be written at all (a full disk:
   the attempt is then reserved, proven unsent, and halted) AND a restore of the ledger alone from before it. Nothing
   was sent in that case either; your off-machine record is what shows it.
-* The BTC pilot's ledger (`pilot.db`) has no witness. Used once, it refuses every later preview ("budgets never
-  reset"). Restored alone or deleted, it looks unused: what then still stands is the market's own flat-position check at
-  the exchange (data key), a fresh preview and phrase, and every BTC gate; a preview for a different market would offer
-  a fresh $5 (the same test shows it). Proposed, for review: the same write-ahead witness for the pilot, or a read-only
-  check of the account's engine orders with the data key.
+* The BTC pilot's ledger (`pilot.db`). Used once, it refuses every later preview ("budgets never reset"). Restored
+  alone or deleted, it looked unused, and a preview for a different market offered a fresh $5 (reproduced in
+  `tests/test_restore_evidence.py` before the fix). Since P2 the pilot's own record beside it (`pilot-run.record`, the
+  run and each order written ahead) refuses that preview for every market and lists the orders the ledger lacks
+  (`tests/test_pilot_record.py`). What remains: the record and the ledger restored or removed together, as with
+  Stage B's witness. The pilot's budget is separate from Stage B's: neither record counts the other's.
 
 **Your off-machine record** (on the iPad, not on the server; no keys, key ids, account or user ids, or balances).
 Write it after each Stage B step (preview, execute, recover) and after any migration:
@@ -803,6 +809,7 @@ each attempt: run id | client order id (kt-...) | order id | status | filled | c
 Stage A, data key (time):     Stage A, execution key (time):
 STOP switches: feed owner's present?   sender's present?
 halts (their text):
+BTC pilot (when one is ever armed): run id | market | each order's client order id (kt-...) | status | cost | fee
 ```
 
 **The rule.** If this record is missing, or it disagrees with the machine or with Kalshi's order history (the website,

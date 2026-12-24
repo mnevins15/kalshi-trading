@@ -4,7 +4,9 @@ market from raw messages to the order engine lives in pilot_run.
 Defaults that cannot be changed from the command line in this build:
 one market, one contract per qualifying second, $5 gross (including fees,
 both sides) for the market AND $5 for the whole initial pilot. Multi-market
-runs are not enabled.
+runs are not enabled. The run and each reservation are also written to the
+pilot's own record beside its ledger (`pilot_record.py`, P2): a ledger deleted
+or restored alone is not a fresh budget.
 
 A REHEARSAL is the same preview -> phrase -> arm -> run path on the in-process mock exchange with a synthetic,
 non-crypto ticker. It needs none of the BTC gates and can never arm a real exchange.
@@ -20,7 +22,7 @@ import json
 import uuid
 from decimal import Decimal
 
-from .. import fivepm, guards, safety
+from .. import fivepm, guards, pilot_record, safety
 from .. import ledger as L
 from ..engine import Engine, WritePermit
 from ..importer import REAL_MONEY
@@ -103,6 +105,9 @@ def refuse_excluded_name(ticker: str) -> None:
 def _check_market(api, pilot_ledger: L.Ledger, ticker: str, *, not_yet_open: bool = False):
     if pilot_ledger.intents() or pilot_ledger.get_meta("pilot_stopped") or pilot_ledger.get_meta("pilot_armed"):
         raise PilotBlocked("this pilot ledger has already been used; budgets never reset")
+    used = pilot_record.blockers(pilot_ledger)               # the pilot's own record beside it (P2): a ledger deleted or restored
+    if used:                                                 # alone from an earlier copy is not a fresh budget. Files only
+        raise PilotBlocked("; ".join(used))
     m = api.get_market(ticker)
     if m.close_ts is None or m.close_ts <= pilot_ledger.now():
         raise PilotBlocked("market is not an open, future market")
@@ -186,6 +191,12 @@ def arm(api, control_ledger, pilot_ledger: L.Ledger, artifacts_dir: str, *, run_
     now = pilot_ledger.now()
     pilot_ledger.set_meta("pilot_armed", json.dumps(dict(run_id=run_id, ticker=stored["ticker"], armed_ts=now,
                                                          end_ts=stored["end_ts"], rehearsal=stored["rehearsal"])))
+    try:                                                     # the run on its own record, before any permit exists
+        pilot_record.armed(pilot_ledger, run_id=run_id, ticker=stored["ticker"], account=account, env=api.env, preview_hash=row["preview_hash"],
+                           caps={"pilot": PILOT_TOTAL_CAP, "market": PER_MARKET_CAP}, ts=now, rehearsal=stored["rehearsal"])
+    except Exception as e:  # noqa: BLE001 - no record, no permit: the run is spent and stopped, nothing can be sent
+        pilot_ledger.set_meta("pilot_stopped", f"the pilot's record could not be written ({type(e).__name__})")
+        raise PilotBlocked(f"armed nothing: the pilot's record could not be written ({type(e).__name__}: {e}); this run is stopped") from e
     if not stored["rehearsal"]:
         record_exposure(control_ledger, now, stored["end_ts"], stored["ticker"])
     return WritePermit(api.env, account, "pilot", frozenset([stored["ticker"]]), authorization_run_id=run_id), stored
@@ -199,9 +210,10 @@ def session(api, pilot_ledger: L.Ledger, fees, permit: WritePermit, stored: dict
     if required_margin != REQUIRED_MARGIN:
         raise PilotBlocked(f"the strategy reports a minimum edge of {required_margin}, not {REQUIRED_MARGIN}; refusing to guess")
     run_id, ticker = stored["run_id"], stored["ticker"]
-    engine = Engine(ledger=pilot_ledger, api=api, mode="pilot", account=stored["account"], fees=fees,
-                    scopes={f"pilot:{run_id}": PILOT_TOTAL_CAP, f"market:{ticker}": PER_MARKET_CAP}, permit=permit,
-                    stop_file=stop_file, run_id=run_id, model_pin=model_pin, expected_user_id=expected_user_id, pre_send=pre_send)
+    scopes = {f"pilot:{run_id}": PILOT_TOTAL_CAP, f"market:{ticker}": PER_MARKET_CAP}
+    engine = Engine(ledger=pilot_ledger, api=api, mode="pilot", account=stored["account"], fees=fees, scopes=scopes, permit=permit,
+                    stop_file=stop_file, run_id=run_id, model_pin=model_pin, expected_user_id=expected_user_id, pre_send=pre_send,
+                    before_reserve=lambda intent: pilot_record.reserve(pilot_ledger, intent, scopes, run_id=run_id, ticker=ticker))
     return PilotSession(engine, ticker, expiry_ts=stored["end_ts"], required_margin=required_margin)
 
 
@@ -217,9 +229,10 @@ def recover(api, pilot_ledger: L.Ledger, fees, *, account: str, stop_file: str) 
                     permit=WritePermit(api.env, account, "pilot", frozenset()), stop_file=stop_file,
                     run_id=armed["run_id"] if armed else "recovery", model_pin="recovery (read-only)")
     unresolved = engine.reconcile()
-    pilot_ledger.journal("recovery", {"revoked": revoked, "unresolved": unresolved})
+    record = pilot_record.summary(pilot_ledger)
+    pilot_ledger.journal("recovery", {"revoked": revoked, "unresolved": unresolved, "record_lost": record.get("lost")})
     return dict(engine=engine, armed=armed, pilot_stopped=pilot_ledger.get_meta("pilot_stopped"), revoked=revoked,
-                unresolved=unresolved, halted=pilot_ledger.halted())
+                unresolved=unresolved, halted=pilot_ledger.halted(), record=record)
 
 
 def record_exposure(control_ledger, start_ts: int, end_ts: int, ticker: str):

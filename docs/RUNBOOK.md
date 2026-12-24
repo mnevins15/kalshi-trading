@@ -521,7 +521,10 @@ kt --config $CFG pilot report                 # files only
   are in place and the sources are about to be attached. It lives in the process. However the process ends
   (market reported, cap, fault, STOP switch, `kt disarm`, a signal, a closed SSH session, a crash) the pilot is
   stopped for good; `kt recover` at every service start stops a pilot whose process died. `state/pilot.db` is
-  never used for a second pilot.
+  never used for a second pilot, and its own record beside it (`pilot-run.record`: the run, written at the arm, and
+  each order, written before its reservation) refuses every later preview and arm even if the ledger is deleted or
+  restored alone from an earlier copy. Never delete or edit that record; a restore of the whole folder defeats it,
+  and Kalshi's order history and your off-machine record then decide (docs/EXECUTION_KEY.md section 10).
 * **The process keeps reading after the pilot stops**, until the market's result is listed (or fifteen minutes
   after its close), so that it can reconcile and write the three-ledger report. The STOP switch, `kt disarm` and
   a signal end it at once; settlement is then read later, read-only.
