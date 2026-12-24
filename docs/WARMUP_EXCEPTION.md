@@ -323,3 +323,89 @@ digests, no price. They are the record that the interval was exposed.
 and the service's first start has revoked the approval for good. If the file had been removed after the snapshot,
 removing it again follows step 4, at the owner's decision. Then the reconciliation the server guide asks for after
 any restore (`SERVER_SETUP.md` §6).
+
+## 4 January 2027, on invented data (Prompt 16; `tests/test_january.py`)
+
+What the pilot's gate would allow on 4 January 2027: under the build as shipped, and under this exception adopted in
+a test only (`ADOPTED` stays False in the build). Every candle, option trade, listing, paper market and time is made
+up; nothing is fetched or measured. The feed owner starts at F = 15:00:20 UTC. Every other input is taken as healthy
+all day, paper markets as otherwise clean, results 60 s and candle comparisons 130 s after a close. The options
+input runs on the disabled adapter's fake rig, its record starting 24 hours before the first decision (3 January
+15:15:00.001). The eight markets, the one quarter-hour between, the arm while not yet open, the 5 pm exclusion and
+the pilot's own coverage are read through the gate's own functions.
+
+**The build as shipped (the owner's date policy).** No pilot on 4 January.
+* The 63-day history is incomplete. The seven-day mean has no value: its window reaches 28 and 29 December.
+* The seven days are whole from 6 January 00:01:00. The 63 days and their preceding minute are whole from a start on
+  4 March 00:00:00.
+* The first pilot the gate then allows opens at **00:15 on 4 March**: eight markets 22:00 to 00:00 after the
+  3 March gap, checks done 00:02:10.
+* This is a calendar limit, not missing data.
+
+**With the exception.** The spot history is whole at F. That is all the exception decides: every other gate is
+unchanged.
+
+| options input on 4 January (invented) | options ready from | earliest pilot opening: gate as coded | ... stricter reading |
+|---|---|---|---|
+| (ii) an older expiry with a usable trade on 31 December (read back 78 windows, 104 requests) | 15:15, the first grid served | **17:30** | 18:30 |
+| (iii) a delayed block stamped after, or before, the record's start | unchanged (counted, never a fault) | 17:30 | 18:30 |
+| (iii) a delayed block stamped inside the window (29 December), published 16:20 | its batch refused; the 16:20 grid lost | 18:45 | 18:45 |
+| (i) an expiry made 4 December, no usable trade since 30 December (read-back cut at 30 December 00:00, 112 windows, under 200 requests), first trading at 16:52:30 | 16:55 | 19:15 | 19:15 |
+| (i) the same, first trading at 18:29:00 | 18:30 | 20:45, the last on 4 January | 20:45 |
+| (i) the same, first trading at 18:29:01 or later | 18:35 | 00:15 on 5 January | 00:15 on 5 January |
+| (i) the same, never trading | blocked while it can be one of the two expiries the rule reads (here through 8 January 07:00) | none | none |
+
+**FLAGGED for review: the gate as coded and the stricter reading.** The gate counts a paper market as clean when:
+* it is seen from its open;
+* its seconds are healthy;
+* it has an eligible second;
+* its ladder was read whole and compared.
+
+The gate does not ask that the market's own look-backs were received. The frozen rule gives a value while the
+index's hour is incomplete (`e018/struct.level_features` falls back to the spot candles' means), so the market
+opening 15:15 counts. Its first hour reads that fallback where an uninterrupted reference would read the index.
+
+The stricter reading counts a paper market only once the feed owner has received all of that market's own
+look-backs: the index's hour with its 5.001 s boundary sample, the ladder's preceding minute, and 30 s of flow. The
+first such market opens 16:15, so the earliest pilot is an hour later.
+
+The pilot's own market is covered either way. Nothing is changed here; it is your decision whether the gate should
+ask for the stricter reading.
+
+**Calendar constraints** (dates, whatever the data):
+* The release: no acknowledgment before 30 December 00:00.
+* The spot history under the policy: 4 March 2027.
+* The exception's approval: its seven-day planning horizon and five-minute approval window (both provisional), its
+  lapse 15 minutes after an unused forward start, and its end at a reboot.
+* The 5 pm exclusion on each New York close date from 16 December to 9 March:
+  * the markets closing 21:15, 21:30, 21:45 and 22:00 UTC are never run;
+  * the last pilot before them opens 20:45 (closing 21:00);
+  * the next opens 00:15 the following day.
+* The options record: it starts 24 hours before its first decision. No request touches 7–29 December, and a
+  read-back stops at 30 December 00:00.
+* The read-back's cost grows by 24 windows a day since 30 December. One expiry in doubt with no trade since then
+  would spend the 600-request ceiling (provisional) on its own once the record starts after 22 January 23:00.
+* The index look-back: 1 h and 5.001 s after the feed owner's start (16:00:26 for 15:00:20).
+* The gate's own sequence: eight markets, 130 s of checks, then one quarter-hour between, so the pilot opens no
+  sooner than 2 h 15 min after the first of the eight opens.
+
+**Missing data, not the calendar**, each of which blocks:
+* a missing spot minute (download tolerances never fill it);
+* an expiry in doubt that has not traded;
+* a protected stamp on the stream;
+* any feed break (it restarts the source and the run of eight);
+* any ladder difference;
+* a refused required ticker.
+
+**Unknowable without live observation:**
+* whether Deribit answers from Ohio, and its IV units;
+* the venue's listings, instrument creation times, and which expiries trade when;
+* how late block trades are published;
+* the real request counts and splits;
+* the candles' completeness for the 63 days;
+* feed gaps, reconnections and latency;
+* the ladder's agreement with the published candles;
+* whether the paper markets have eligible seconds on real inputs;
+* KXBTC15M's fees;
+* the BRTI channel's entitlement and field semantics;
+* the round trip to the exchange.
