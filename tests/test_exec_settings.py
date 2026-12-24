@@ -16,10 +16,11 @@ REPO = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
 NAMES = ("KALSHI_PROD_EXEC_KEY_ID", "KALSHI_PROD_EXEC_PRIVATE_KEY_FILE")
 DATA_ONLY = [["status"], ["reconcile", "--db", "x.db"], ["fees", "--ticker", "KXFED-X", "--count", "1", "--limit", "0.10"],
              ["prod", "read-check", "--ticker", "KXFED-X"], ["prod", "read-check", "--ticker", "KXFED-X", "--key", "data"],
-             ["prodcheck", "status", "--order-id", "o-1"], ["pilot", "report"], ["pilot", "gates"], ["pilot", "rehearse", "--stand-in"],
+             ["prodcheck", "status", "--order-id", "o-1"], ["prodcheck", "review-proof"], ["pilot", "report"], ["pilot", "gates"], ["pilot", "rehearse", "--stand-in"],
              ["rebind", "--db", "x.db", "--env", "prod", "--by", "me"], ["resolve-unknown", "--db", "x.db", "--intent", "i", "--evidence", "e", "--by", "me"],
              ["disarm"], ["recover"], ["shadow", "status"], ["warmup", "status"], ["backfill", "status"], ["exposure"]]
 EXECUTION = [["prod", "read-check", "--ticker", "KXFED-X", "--key", "execution"], ["prodcheck", "preview", "--ticker", "KXFED-X", "--side", "yes", "--count", "1", "--limit", "0.10"],
+             ["prodcheck", "review", "--ticker", "KXFED-X", "--side", "yes", "--count", "1", "--limit", "0.10"],
              ["prodcheck", "execute", "--run-id", "r", "--approve", "a"], ["pilot", "preview", "--ticker", "KXBTC15M-X"], ["pilot", "run", "--run-id", "r", "--approval-file", "a"],
              ["rebind", "--db", "x.db", "--env", "prod", "--by", "me", "--key", "execution"],
              ["resolve-unknown", "--db", "x.db", "--intent", "i", "--evidence", "e", "--by", "me", "--key", "execution"]]

@@ -970,8 +970,196 @@ def _prodcheck_proof(a, cfg) -> int:
         led.close()
 
 
+BALANCE_STAMP = "balance.stamp"   # the machine's balance limit, in the sender's folder: modes/sender.py's file (a test keeps them equal)
+
+
+def _review_blockers(path) -> list[str]:
+    """Every reason `kt prodcheck review` refuses, read from the files as they are NOW: the review asks before its
+    first request and again after its last. Nothing here waits, clears, repairs or makes anything."""
+    from .money import ZERO, dec
+    from .modes import stage_b_recovery
+    try:
+        cfg = _read_cfg(path)
+    except Exception as e:  # noqa: BLE001 - a configuration that cannot be read now refuses
+        return [f"the configuration cannot be read now ({type(e).__name__})"]
+    out = []
+    if cfg["prodcheck"].get("enabled") is True:
+        out.append("Stage B is switched on (prodcheck.enabled is true): a review runs only while it is off; with it on, the "
+                   "command is `prodcheck preview`, which stores an approval")
+    if cfg["production"].get("read_enabled") is not True:
+        out.append("production reads are off (production.read_enabled is false): a review reads the exchange")
+    folder = cfg["pilot"].get("sender_state_dir")
+    if not folder or not _sender_side(cfg):
+        return out + ["a review runs as the isolated sender's user, after the migration: `sudo kt-exec-run prodcheck review ...`"]
+    folder = str(folder)
+    for name, stop in (("the feed owner's", os.path.join(str(cfg["state_dir"]), "STOP")), ("the sender's", os.path.join(folder, "STOP"))):
+        try:
+            os.stat(stop)
+        except FileNotFoundError:
+            out.append(f"{name} STOP switch ({stop}) is not set: a review runs only with both set (`kt stop`; `sudo kt-exec-run stop`)")
+        except OSError as e:
+            out.append(f"{name} STOP switch ({stop}) cannot be examined ({type(e).__name__}): it is not verifiably set")
+    pointer = str(cfg.get("record_pointer") or stage_b_record.DEFAULT_POINTER)
+    if pointer != stage_b_record.POINTER:
+        return out + ["the configuration names another record pointer than when this command started"]
+    record = os.path.join(folder, stage_b_record.NAME)
+    ok, why = stage_b_record.decide(record, pointer, sender_side=True)
+    if not ok:
+        return out + [f"not Stage B's record: {why}"]
+    led = None
+    try:
+        led = Ledger(record, readonly=True)
+        s, proof = stage_b_record.summary(led), stage_b_recovery.proof_state(led)
+        fills, settlements = len(led.fills()), len(led.settlements())
+    except Exception as e:  # noqa: BLE001 - shown by name; nothing is assumed about what it holds
+        return out + [f"Stage B's record cannot be read ({type(e).__name__}): nothing is known about it"]
+    finally:
+        if led is not None:
+            led.close()
+    try:
+        seen = len(stage_b_record.witness_entries(folder))
+    except stage_b_record.RecordRefused as e:
+        return out + [str(e)]
+    spent = [f"{s['intents']} order(s) on record"] if s["intents"] else []
+    spent += [f"{seen} witness line(s) (each written before a reservation)"] if seen else []
+    spent += [f"the witness names order(s) the record does not hold, or cannot be read ({', '.join(s['lost'])})"] if s["lost"] else []
+    spent += [f"{fills} fill(s)"] if fills else []
+    spent += [f"{settlements} settlement(s)"] if settlements else []
+    spent += ["a Stage B proof"] if proof["proof"] else []
+    spent += ["an invalidated Stage B proof"] if proof["invalidated"] else []
+    spent += [f"a reservation of {s['charged']}"] if dec(s["charged"]) > ZERO else []
+    if spent:
+        out.append("Stage B was attempted on this record (" + "; ".join(spent) + "): no second attempt is authorized and there is "
+                   "nothing to review. `sudo kt-exec-run prodcheck recover` reads it")
+    if s["unresolved"]:
+        out.append(f"{s['unresolved']} unresolved order(s) on the record")
+    if s["halted"]:
+        out.append(f"the record is halted ({s['halted']})")
+    if s["armed"]:
+        out.append(f"{s['armed']} approval(s) armed on the record: `sudo kt-exec-run disarm` revokes them")
+    st = _ledgers_status(folder)
+    for name, why in sorted(st["unreadable"].items()):
+        out.append(f"{name} in the sender's folder cannot be read ({why})")
+    for name, v in sorted(st["ledgers"].items()):
+        if name == stage_b_record.NAME:
+            continue
+        if v["armed_authorizations"] or (v["pilot_armed"] and not v["pilot_stopped"]) or v["shadow_run"] or v.get("backfill_run"):
+            out.append(f"{name} in the sender's folder has an approval or a run armed: `sudo kt-exec-run disarm`")
+    return out
+
+
+class _HeldByAnother(Exception):
+    pass
+
+
+def _record_read_lock(record: str):
+    """Stage B's record's writer lock, held SHARED for a review: no command that writes the record (a preview, an execute,
+    either key's Stage A, a recovery, a migration step) can start while it is held, and none is under way when it is
+    taken. `kt disarm` and the emergency stop take no lock and are never held up. The lock file is opened read-only and
+    never made here: without one, no review. Returns the open descriptor; closing it releases the lock."""
+    import fcntl
+    try:
+        fd = os.open(record + ".lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        raise _HeldByAnother(f"Stage B's record has no writer lock file ({record}.lock): a review makes none. Both keys' Stage A "
+                             "make it; run them first") from None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise _HeldByAnother("another kt command holds Stage B's record (its writer lock): run the review again once it has ended") from None
+    return fd
+
+
+def _redactor(api=None, led=None):
+    """For everything a review prints: the two keys' ids, their fingerprints, the account bindings, the pinned exchange
+    user id, and any run id or approval phrase, replaced by [redacted]."""
+    from . import keyscope
+    secret = set()
+    for v in (getattr(api, "key_id", None), getattr(api, "data_key_id", None)):
+        if v:
+            secret |= {str(v), keyscope.fingerprint(v)}
+    for v in (getattr(api, "account", None), getattr(api, "data_account", None)):
+        if v:
+            secret.add(str(v))
+    try:
+        uid = led.get_meta("exchange_user_id") if led is not None else None
+    except Exception:  # noqa: BLE001
+        uid = None
+    if uid:
+        secret.add(str(uid))
+    pats = (re.compile(r"\bpc-[0-9a-f]{16}\b"), re.compile(r"APPROVE\s+\S+(\s+\S+)?"))
+
+    def redact(text) -> str:
+        text = str(text)
+        for s in sorted(secret, key=len, reverse=True):
+            text = text.replace(s, "[redacted]")
+        for p in pats:
+            text = p.sub("[redacted]", text)
+        return text
+    return redact
+
+
+def _prodcheck_review(a, cfg) -> int:
+    """`kt prodcheck review` (`sudo kt-exec-run prodcheck review ...`): the terms a preview would show, after every check a
+    preview makes, with Stage B switched OFF and both STOP switches set, on the migrated sender's record opened read-only
+    and a client that cannot write. Nothing is stored: no approval, phrase or run id, so nothing can be executed from it
+    (`modes/prodcheck.review`). Its one bookkeeping write is the machine's balance limit (balance.stamp: a boot id and a
+    clock reading, no account data), before the execution key's one balance read."""
+    from . import kalshi_client
+    from .modes import prodcheck
+    redact = _redactor()
+
+    def refuse(reasons, note="Nothing was stored. Nothing to execute: a review makes no approval.") -> int:
+        print("REVIEW ONLY: REFUSED\n  - " + "\n  - ".join(redact(r) for r in reasons) + f"\n{note}")
+        return 2
+    first = _review_blockers(a.config)
+    if first:
+        return refuse(first, "Nothing was read from the exchange and nothing was stored.")
+    record = os.path.join(str(cfg["pilot"]["sender_state_dir"]), stage_b_record.NAME)
+    try:
+        fd = _record_read_lock(record)
+    except _HeldByAnother as e:
+        return refuse([str(e)], "Nothing was read from the exchange and nothing was stored.")
+    led = None
+    try:
+        again = _review_blockers(a.config)           # the lock is held now: nothing that writes the record is running
+        if again:
+            return refuse(again, "Nothing was read from the exchange and nothing was stored.")
+        led = Ledger(record, readonly=True)
+        try:
+            api = kalshi_client.connect_review("prod", subaccount=int(cfg["account"].get("subaccount", 0)))
+        except Exception as e:  # noqa: BLE001 - message only; no request was made
+            return refuse([f"{type(e).__name__}: {e}"], "Nothing was read from the exchange and nothing was stored.")
+        redact = _redactor(api, led)
+        spacing = kalshi_client.BalanceSpacing(os.path.join(os.path.dirname(record), BALANCE_STAMP))
+        try:
+            r = prodcheck.review(api, led, _fees(cfg), ticker=a.ticker, side=a.side, count=a.count, limit=a.limit,
+                                 account=api.account, guard=lambda: _review_blockers(a.config), spacing=spacing)
+        except Exception as e:  # noqa: BLE001 - every failure refuses; nothing was stored either way
+            reqs = api.signed()
+            return refuse([f"{type(e).__name__}: {e}"], f"Nothing was stored (requests signed: data key {reqs['data']}, execution "
+                          f"key {reqs['execution']}, every one a read). Nothing to execute: a review makes no approval.")
+    finally:
+        if led is not None:
+            led.close()
+        os.close(fd)
+    t = r["terms"]
+    print(redact(json.dumps(r, indent=2, default=str, sort_keys=True)))
+    print(redact(f"\nREVIEW ONLY: {t['order']}, {t['count']} contract(s) of {t['ticker']}\n"
+                 f"  maximum purchase cost  {t['max_purchase_cost']}\n"
+                 f"  expected fee           {t['expected_fee_at_limit']}   (what the fee rule expects if it fills at the limit)\n"
+                 f"  fee reservation        {t['fee_bound']}   (the conservative bound a real order would reserve; not a cost)\n"
+                 f"  maximum all-in         {t['max_total_cost']}   (purchase plus reservation; the ceiling is 5.00)\n"
+                 "Nothing was stored: no approval, phrase or run id. It locks no price and does not qualify Stage B.\n"
+                 "Every request it made was a read; nothing was sent to the exchange."))
+    return 0
+
+
 def cmd_prodcheck(a, cfg):
     from .modes import prodcheck
+    if a.pc_cmd == "review":
+        return _prodcheck_review(a, cfg)
     if a.pc_cmd == "recover":
         return _prodcheck_recover(cfg)
     if a.pc_cmd in ("recheck", "review-proof", "reinstate-proof"):
@@ -1498,6 +1686,10 @@ def parser() -> argparse.ArgumentParser:
     o = d.add_parser("preview", help="READ-ONLY preview of the exact order (loads the execution key; sends nothing)")
     for n in ("ticker", "side", "count", "limit"):
         o.add_argument("--" + n, required=True)
+    o = d.add_parser("review", help="READ-ONLY, REVIEW ONLY: a preview's checks and terms with Stage B switched off and both STOP "
+                                    "switches set; stores nothing (no approval: nothing to execute); the migrated sender only")
+    for n in ("ticker", "side", "count", "limit"):
+        o.add_argument("--" + n, required=True)
     o = d.add_parser("execute", help="REAL MONEY: send the previewed order once, on the execution key")
     o.add_argument("--run-id", required=True)
     o.add_argument("--approve", required=True)
@@ -1624,12 +1816,12 @@ EXEC_SETTING = {"KALSHI_PROD_EXEC_KEY_ID": re.compile(r"[A-Za-z0-9-]{1,64}"),
 
 def needs_execution_settings(a) -> bool:
     """The commands that use the execution key, and only they, are given its two settings (its id and the path of its
-    file, never the key): Stage A of that key, Stage B's preview and execute, the pilot's preview and run, and the two
-    owner commands that name a ledger bound to its account (they load no key material: `execution_signs=False`)."""
+    file, never the key): Stage A of that key, Stage B's preview, review and execute, the pilot's preview and run, and
+    the two owner commands that name a ledger bound to its account (they load no key material: `execution_signs=False`)."""
     if a.cmd == "prod":
         return getattr(a, "key", "data") == "execution"
     if a.cmd == "prodcheck":
-        return a.pc_cmd in ("preview", "execute")
+        return a.pc_cmd in ("preview", "review", "execute")
     if a.cmd == "pilot":
         return a.pl_cmd in ("preview", "run")
     if a.cmd in ("rebind", "resolve-unknown"):

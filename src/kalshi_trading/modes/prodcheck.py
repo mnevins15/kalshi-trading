@@ -131,8 +131,10 @@ def _local_record(ledger: L.Ledger) -> None:
                            "was sent then). Nothing is previewed or sent; owner review (docs/EXECUTION_KEY.md section 10)")
 
 
-def preview(api, ledger: L.Ledger, fees: FeeBook, *, ticker, side, count, limit, account, ttl_ms=300_000) -> dict:
-    """Read-only. Stores a single-use authorization bound to these exact terms, account and expiry."""
+def _checks(api, ledger: L.Ledger, fees: FeeBook, *, ticker, side, count, limit, account, before_requests=None):
+    """Every check of a preview before it stores anything, in the preview's order: (the execution key's Stage A, the
+    binding as the exchange reports it now, the terms). `review` runs this same function. `before_requests`: the
+    review's own local check, run after the preview's local checks and before the first request."""
     if api.env not in ("prod", "mock"):
         raise CheckRefused("the production check does not run against the demo environment")
     if ledger.intents():
@@ -144,11 +146,18 @@ def preview(api, ledger: L.Ledger, fees: FeeBook, *, ticker, side, count, limit,
         stage_a = prodread.require_stage_a(ledger, env=api.env, account=account, role=keyscope.EXECUTION)
     except prodread.StageARequired as e:
         raise CheckRefused(str(e)) from e
+    if before_requests is not None:
+        before_requests()
     key = _key(api)
     if not _same_binding(key, stage_a):
         raise CheckRefused("the Stage A on record checked another execution key, data key, scope set or lock; run "
                            "`kt prod read-check --key execution` again")
-    p = _terms(api, fees, ticker, side, count, limit)
+    return stage_a, key, _terms(api, fees, ticker, side, count, limit)
+
+
+def preview(api, ledger: L.Ledger, fees: FeeBook, *, ticker, side, count, limit, account, ttl_ms=300_000) -> dict:
+    """Read-only. Stores a single-use authorization bound to these exact terms, account and expiry."""
+    _stage_a, key, p = _checks(api, ledger, fees, ticker=ticker, side=side, count=count, limit=limit, account=account)
     run_id = "pc-" + uuid.uuid4().hex[:16]
     p.update(run_id=run_id, env=api.env, account=account, expires_ts=ledger.now() + ttl_ms,
              subaccount=getattr(api, "subaccount", 0), **{k: key[k] for k in BINDING})
@@ -156,6 +165,81 @@ def preview(api, ledger: L.Ledger, fees: FeeBook, *, ticker, side, count, limit,
     ledger.create_authorization(run_id=run_id, kind=KIND, preview_hash=h, account=account, env=api.env,
                                 expires_ts=p["expires_ts"], preview=p)
     return dict(p, preview_hash=h, approval_phrase=phrase(run_id, h))
+
+
+# ------------------------------------------------------------------------------------------------- the review
+REVIEW_ONLY = "REVIEW ONLY"
+# What a review checks, in its order, and what it does not do: both are printed with it.
+REVIEW_CHECKS = (
+    "the guard, from the files as they are now: Stage B switched off; both STOP switches set, each examined; Stage B's "
+    "record is the migrated sender's ledger (the root-owned pointer and its marker agree), readable, not halted or "
+    "superseded; no attempt on it (no order, reservation, witness line, fill, settlement or Stage B proof; nothing "
+    "unresolved); no approval armed in any ledger of the sender's folder; no Stage B write under way (the record's "
+    "writer lock, held shared for the whole review)",
+    "the environment is production",
+    "the execution key's Stage A on record: passed, this account and subaccount, with the two-key binding, within 24 "
+    "hours, made after this ledger became the record (as the preview requires)",
+    "the data key's Stage A on record: passed, this data key, within 24 hours, made after this ledger became the record "
+    "(the review requires it; the preview does not)",
+    "the binding as the exchange reports it now (data key): the account's key list shows both keys, the execution key "
+    "with exactly read and write::trade and the integer lock 0, the data key read-only and account-wide, nothing left "
+    "over by the provisioning helper",
+    "the execution key's own balance read (the one request it signs here), within this machine's balance limit of one "
+    "a second",
+    "the binding equals the one the execution key's Stage A recorded",
+    "the market (data key): not crypto, not a protected 5 pm event, unrelated, active, its tick grid",
+    "the account on this market (data key): no position, no resting order in this subaccount or any other",
+    "the wire terms: the YES-perspective limit on the market's tick grid, never worse than the limit",
+    "the fee rule: in the configured schedule, marked verified, the exchange's fee type and multiplier agree, membership "
+    "confirmed; the expected fee and, apart from it, the fee reservation",
+    "the $5 ceiling: the maximum purchase cost plus the fee reservation",
+    "the guard again, after every read and before this was reported",
+)
+REVIEW_NOT_DONE = (
+    "no approval, phrase, run id or hash was made: nothing here can be executed, and execute refuses anything else",
+    "execute's own checks were not run (the approval and its expiry, Stage A, the binding and the terms read again, "
+    "both STOP switches, the engine's reservation and its last look): only a real order runs them",
+    "the price is not locked: a preview and an execute read the market again, and either can refuse",
+    "Stage B is not qualified and the attempt is not used: no order was sent and nothing was reserved",
+)
+
+
+def _data_stage_a(api, ledger: L.Ledger) -> dict:
+    """The review's own local check, before any request: the data key's Stage A, of this very data key (as the pilot
+    asks it, `pilot_keys.records`)."""
+    try:
+        rec = prodread.require_stage_a(ledger, env=api.env, account=api.data_account, role=keyscope.DATA)
+    except prodread.StageARequired as e:
+        raise CheckRefused(str(e)) from e
+    if rec.get("key_fingerprint") != keyscope.fingerprint(api.data_key_id):
+        raise CheckRefused("the data key's Stage A on record checked another key: run `prod read-check --key data` again")
+    return rec
+
+
+def _guarded(guard, when: str) -> None:
+    reasons = guard()
+    if reasons:
+        raise CheckRefused(f"{when}: " + "; ".join(reasons))
+
+
+def review(api, ledger: L.Ledger, fees: FeeBook, *, ticker, side, count, limit, account, guard, spacing=None) -> dict:
+    """READ-ONLY, and NOTHING is stored. The preview's own checks (`_checks`), in the preview's order, on Stage B's
+    record opened read-only and a client that cannot write (`kalshi_client.ReviewClient`), between two calls of
+    `guard` (the caller's conditions, read from the files each time: the reasons to refuse, none to go on). No
+    authorization, run id, hash or phrase is made: a review cannot be executed, locks no price and qualifies nothing.
+    `spacing`: the machine's balance limit (`kalshi_client.BalanceSpacing`), taken before the execution key's read."""
+    if not getattr(ledger, "readonly", False) or getattr(ledger, "is_writer", False):
+        raise CheckRefused("a review only reads Stage B's record: this ledger was opened to be written")
+    if any(hasattr(api, n) for n in ("create_order", "bind_permit", "open_write_gate")):
+        raise CheckRefused("a review runs on a client that cannot write (kalshi_client.ReviewClient); this one can")
+    _guarded(guard, "before any request")
+    if spacing is not None:
+        api.share_balance_limit(spacing)
+    _stage_a, _binding, terms = _checks(api, ledger, fees, ticker=ticker, side=side, count=count, limit=limit,
+                                        account=account, before_requests=lambda: _data_stage_a(api, ledger))
+    _guarded(guard, "after the reads")
+    return dict(review=REVIEW_ONLY, terms=terms, checks=list(REVIEW_CHECKS), not_done=list(REVIEW_NOT_DONE),
+                stored="nothing", requests_signed=api.signed())
 
 
 def execute(api, ledger: L.Ledger, fees: FeeBook, *, run_id: str, approval: str, account: str, stop_file: str,
