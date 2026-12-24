@@ -519,3 +519,168 @@ def test_after_the_migration_recover_runs_as_the_sender_on_the_record_only(srv):
     assert '"now": "FILLED"' in out
     rc, out, err = srv.run("kt", "prodcheck", "recover")                          # the superseded ledger: no record there
     assert rc == 2 and "REFUSED" in out + err and srv.ex.create_calls == 1
+
+
+# ------------------------------------------------------------------------------------------- Prompt 16: the edge cases
+def test_a_temporary_404_after_the_acknowledgement_blocks_and_is_settled_later_without_a_second_write(tmp_path):
+    """GET /portfolio/orders/{order_id} "can briefly return 404 not_found or its previous state" (the API reference; the
+    live client turns a 404 into None). The engine's reads after the acknowledgement all 404: the order stays ACKED,
+    its reservation held, the record halted. Recovery leaves it so while the order is in neither list, says "run again"
+    while it answers by its id only, and settles it once listed. One write in all."""
+    def acked_then_404(ex):
+        real = ex.create_order
+
+        def create(req, **kw):
+            ack = real(req, **kw)
+            ex.hide_orders_for = 5                                     # its reads 404 for a while
+            return ack
+        ex.create_order = create
+    ex, led, _, _, _ = attempt(tmp_path, before=acked_then_404)
+    i = only(led)
+    assert i["status"] == L.ACKED and i["order_id"] and "acknowledged but not reconciled" in led.halted()
+    assert D(i["charged"]) == D(i["reserved"]) and not prodcheck.stage_b_passed(led) and ex.create_calls == 1
+    notes = []
+    for _ in range(5):
+        x = recover(ex, led)["intents"][0]
+        notes.append(x.get("note", ""))
+        if x["now"] != L.ACKED:
+            break
+        assert led.intent(i["intent_id"])["charged"] == i["reserved"] and led.unresolved() and rec.proof(led) is None
+    assert x["now"] == L.FILLED and ex.create_calls == 1 and len(notes) == 4
+    assert "never taken as proof" in notes[0] and "answers by its id but is in neither list yet" in notes[2]
+
+
+def test_a_stale_pending_state_changes_nothing_and_adds_no_halt(tmp_path):
+    """The other stale answer: the order's previous state, not yet terminal. Nothing is written and no halt is added;
+    a stale RESTING state halts instead (an immediate-or-cancel order never rests:
+    test_records_that_contradict_the_intent_halt_and_leave_the_order_unresolved[a resting order])."""
+    ex, led, _, _, _ = attempt(tmp_path, fault="lost_ack")
+    i = only(led)
+    halts, before = len(journal(led, "halt")), sbr.digest(led)
+    ex.record_hook = lambda k, r: dict(r, status="pending", fill_count_fp="0", taker_fees_dollars="0",
+                                       taker_fill_cost_dollars="0") if k == "order" else r
+    x = recover(ex, led)["intents"][0]
+    assert x["now"] == L.UNKNOWN and "is pending, not yet terminal" in x["note"]
+    assert sbr.digest(led) == before and len(journal(led, "halt")) == halts and led.fills() == []
+    ex.record_hook = None
+    assert recover(ex, led)["intents"][0]["now"] == L.FILLED and ex.create_calls == 1 and only(led)["intent_id"] == i["intent_id"]
+
+
+def test_a_partial_fill_published_in_two_parts_is_settled_once_both_are_listed_and_never_resent(tmp_path):
+    """Two levels of the book fill 0.40 and 0.30 of one contract; the rest is canceled. The second fill is published
+    later: until it is listed, the order's filled count is not met and nothing is stored."""
+    ex, led, _, _, _ = attempt(tmp_path, fault="lost_ack", book=((D("0.10"), D("0.40")), (D("0.11"), D("0.30"))))
+    i = only(led)
+    late = {"n": 1}                                                    # the live list, once (it is not archived)
+
+    def second_fill_late(kind, raw):
+        if kind == "fill" and raw["yes_price_dollars"] == "0.11" and late["n"] > 0:
+            late["n"] -= 1
+            return None
+        return raw
+    ex.record_hook = second_fill_late
+    x = recover(ex, led)["intents"][0]
+    assert x["now"] == L.UNKNOWN and "0.40 of 0.70: not yet complete" in x["note"]
+    assert led.fills() == [] and led.intent(i["intent_id"])["charged"] == i["reserved"]
+    x = recover(ex, led)["intents"][0]
+    assert x["now"] == L.PARTIAL and D(x["filled"]) == D("0.70") and len(led.fills()) == 2 and ex.create_calls == 1
+    assert recover(ex, led)["intents"][0]["note"] == "already settled in the record" and ex.create_calls == 1
+
+
+@pytest.mark.parametrize("order_archived, fills_archived", [(True, False), (False, True)])
+def test_orders_and_fills_have_their_own_archive_cutoffs_and_both_tiers_are_always_read(tmp_path, order_archived, fills_archived):
+    """Kalshi archives each kind by its own cutoff (`orders_updated_ts` for orders, `trades_created_ts` for fills, RFC
+    3339 times): the order can be in the archive while its fills are live, or the other way round. Recovery never
+    decides by the cutoff (it is reported only): it reads both tiers of both kinds, every time."""
+    ex, led, _, _, _ = attempt(tmp_path, fault="lost_ack")
+    i = only(led)
+    oid = ex.by_client[i["client_order_id"]]
+    ex.archive(oid, order=order_archived, fills=fills_archived)
+    x = recover(ex, led)["intents"][0]
+    assert x["now"] == L.FILLED and x["tier"] == ("archive" if order_archived else "live") and len(led.fills()) == 1
+    cut = x["archive_cutoff"]
+    assert (cut["orders_updated_ts"] is not None, cut["trades_created_ts"] is not None) == (order_archived, fills_archived)
+    assert all(v.endswith("Z") and "T" in v for v in cut.values() if v is not None)
+    assert {("orders", PC, False), ("orders", PC, True), ("fills", PC, oid, False), ("fills", PC, None, True)} <= set(ex.record_reads)
+
+
+def _documented_fee(count, price, precision, acc):
+    """The fee rounding page, written out again here: the trade fee rounded up to $0.000001, the balance change floored
+    to the account's precision, the rounding kept per order and rebated in whole units, never below zero for a fill."""
+    from decimal import ROUND_CEILING, ROUND_FLOOR
+    trade = (D("0.07") * count * price * (1 - price)).quantize(D("0.000001"), rounding=ROUND_CEILING)
+    raw = -(count * price) - trade
+    aligned = (raw / precision).to_integral_value(rounding=ROUND_FLOOR) * precision
+    rounding = raw - aligned
+    acc += rounding
+    rebate = (min(acc, trade + rounding) / precision).to_integral_value(rounding=ROUND_FLOOR) * precision
+    return trade + rounding - rebate, acc - rebate
+
+
+@pytest.mark.parametrize("membership, precision", [("direct", D("0.0001")), ("non_direct", D("0.01"))])
+@pytest.mark.parametrize("path", ["the engine's own read", "recovery after a lost acknowledgement"])
+def test_fee_rounding_on_a_fragmented_ioc_fill_is_reconciled_fill_by_fill(tmp_path, membership, precision, path):
+    """One contract at a limit of 0.15 fills in three fragments (0.37 at 0.10, 0.33 at 0.11, 0.30 at 0.12). Each fill's
+    fee follows the documented per-order rounding at the account's precision; the record keeps each fill's own
+    `fee_cost`, their sum must equal the order's fee total, and it stays inside the order's fee reservation."""
+    levels = ((D("0.10"), D("0.37")), (D("0.11"), D("0.33")), (D("0.12"), D("0.30")))
+    clock = Clock()
+    ex = MockExchange(clock=clock, precision=precision)
+    ex.env = "prod"
+    ex.add_market(PC, category="Climate and Weather", title="Highest temperature in NYC today?")
+    ex.set_book(PC, yes_asks=list(levels))
+    led = L.Ledger(str(tmp_path / "prodcheck.db"), writer=True, clock=clock)
+    fees = FeeBook([FeeSchedule("KXHIGHNY", D("0.07"), "t", "n/a", verified=True, precision=precision)],
+                   membership=membership, membership_confirmed=True)
+    assert prodread.read_check(ex, led, fees, account="acct", ticker=PC, sleep=lambda s: None)["passed"]
+    p = prodcheck.preview(ex, led, fees, ticker=PC, side="yes", count="1", limit="0.15", account="acct")
+    if path.startswith("recovery"):
+        ex.inject.append("lost_ack")
+    prodcheck.execute(ex, led, fees, run_id=p["run_id"], approval=p["approval_phrase"], account="acct",
+                      stop_file=str(tmp_path / "STOP"))
+    if path.startswith("recovery"):
+        assert only(led)["status"] == L.UNKNOWN
+        recover(ex, led)
+    i = only(led)
+    want, acc = [], D("0")
+    for price, size in levels:
+        fee, acc = _documented_fee(size, price, precision, acc)
+        want.append(fee)
+    got = [D(f["fee"]) for f in sorted(led.fills(), key=lambda f: D(f["price"]))]
+    assert i["status"] == L.FILLED and got == want and D(i["actual_fee"]) == sum(want) and ex.create_calls == 1
+    assert D(i["actual_cost"]) == sum(s * px for px, s in levels) and D(i["charged"]) == D(i["actual_cost"]) + D(i["actual_fee"])
+    assert D(i["actual_fee"]) <= D(i["fee_ceiling"]) and D(i["charged"]) <= D(i["reserved"]) <= prodcheck.HARD_CEILING
+    cash_out = D(i["actual_cost"]) + D(i["actual_fee"])
+    assert all(((-(s * px) - f) / precision) % 1 == 0 for (px, s), f in zip(levels, want))   # each balance change is whole units
+    assert cash_out == {"direct": D("0.1162"), "non_direct": D("0.1200")}[membership]
+
+
+def test_an_order_whose_fee_total_differs_from_its_fragmented_fills_halts(tmp_path):
+    """If the order's fee total were figured as one fill (the model fee of the whole contract), it would not equal the
+    sum of its fills' fees. Neither figure is chosen: the record halts and the order stays unresolved."""
+    ex, led, _, _, _ = attempt(tmp_path, fault="lost_ack",
+                               book=((D("0.10"), D("0.37")), (D("0.11"), D("0.33")), (D("0.12"), D("0.30"))))
+    i = only(led)
+    ex.record_hook = lambda k, r: dict(r, taker_fees_dollars="0.0089") if k == "order" else r
+    x = recover(ex, led)["intents"][0]
+    assert x["now"] == L.UNKNOWN and "reports fees of 0.0089" in x["note"] and x["note"].startswith("HALTED")
+    assert led.intent(i["intent_id"])["charged"] == i["reserved"] and led.fills() == [] and rec.proof(led) is None
+
+
+def test_an_extra_fill_after_the_record_settled_is_not_read_again_and_only_the_settlement_shows_it(tmp_path):
+    """AS THE CODE STANDS (an assumption, reported): an immediate-or-cancel order's terminal record is final, so a
+    settled intent is never read again. A fill that appeared for it afterwards (which the exchange's own order record
+    would have to contradict) is not seen by recovery and leaves the stored proof as it was; the settlement comparison
+    then reports `settlement_reconciled` false. It halts nothing: that is a proposal for review, not done here."""
+    ex, led, _, _, r = attempt(tmp_path)
+    i = only(led)
+    assert i["status"] == L.FILLED and r["stage_b_proof"]["proven"] and prodcheck.stage_b_passed(led)
+    oid = i["order_id"]
+    ex._fills.append(Fill("LATE-F", oid, PC, "yes", D("1"), D("0.10"), D("0.01"), 0))
+    ex.pos[PC]["yes"] += 1
+    x = recover(ex, led)["intents"][0]
+    assert x["note"] == "already settled in the record" and len(led.fills()) == 1 and rec.proof(led)["position"] == "1"
+    ex.settle(PC, "yes")
+    out = prodcheck.follow_up(DataKey(ex), led, oid)
+    assert out["settlement_reconciled"] is False and ex.create_calls == 1
+    assert prodcheck.stage_b_passed(led)                               # unchanged: the gap the proposal would close

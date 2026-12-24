@@ -14,6 +14,12 @@ from .fees import OrderFeeTracker
 from .money import CENT, ONE, ZERO, TickTable
 
 
+def _rfc3339(ms) -> str:
+    """A time as `GET /historical/cutoff` gives it (RFC 3339, UTC)."""
+    import datetime as _dt
+    return _dt.datetime.fromtimestamp(int(ms) / 1000, tz=_dt.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
 class ExchangeError(Exception):
     pass
 
@@ -291,14 +297,20 @@ class MockExchange:
     def _served(self, kind, raw):
         return raw if self.record_hook is None else self.record_hook(kind, raw)
 
-    def archive(self, order_id, *, keep_live=False):
-        """Move an order and its fills to the archive tier (`GET /historical/...`). `keep_live`: listed in both for a
-        while, as the documentation allows ("Deduplicate")."""
-        self.archived[order_id] = keep_live
-        for f in self._fills:
-            if f.order_id == order_id:
-                self.archived[f.fill_id] = keep_live
-        self.cutoff = {"orders_updated_ts": self._clock(), "trades_created_ts": self._clock()}
+    def archive(self, order_id, *, keep_live=False, order=True, fills=True):
+        """Move an order and/or its fills to the archive tier (`GET /historical/...`). `keep_live`: listed in both for a
+        while, as the documentation allows ("Deduplicate"). Each kind has its own cutoff, as documented (orders by
+        `orders_updated_ts`, fills by `trades_created_ts`, RFC 3339 times): an order can be archived while its fills
+        are still live, or the other way round."""
+        now = _rfc3339(self._clock())
+        if order:
+            self.archived[order_id] = keep_live
+            self.cutoff = dict(self.cutoff, orders_updated_ts=now)
+        if fills:
+            for f in self._fills:
+                if f.order_id == order_id:
+                    self.archived[f.fill_id] = keep_live
+            self.cutoff = dict(self.cutoff, trades_created_ts=now)
 
     def _order_raw(self, o: OrderState) -> dict:
         t = self.terms.get(o.order_id, {})

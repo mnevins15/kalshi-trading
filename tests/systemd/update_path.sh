@@ -47,6 +47,9 @@ bad()     { echo "  FAIL     $*"; fail=1; }
 check()   { local what=$1; shift; if "$@"; then ok "$what"; else bad "$what"; fi; }
 is()      { [ "$1" = "$2" ] || { echo "           (got: $1; expected: $2)"; return 1; }; }
 not()     { ! "$@"; }
+cannot_write() {    # cannot_write <user> <path>: the test ran as that user (it printed) and said no
+    [ -e "$2" ] && [ "$(sudo -u "$1" /bin/sh -c 'test -w "$1"; echo "ran:$?"' sh "$2" 2>/dev/null)" = "ran:1" ]
+}
 not_active() { [ "$(systemctl is-active "$1" 2>/dev/null)" != active ]; }
 not_user()   { ! id -u "$1" >/dev/null 2>&1; }
 show()    { sed 's/^/           | /' "$1" | tail -n "${2:-25}"; }
@@ -143,6 +146,10 @@ for c in "$INSTALLED" "$CANDIDATE"; do
 done
 
 echo "== 1. install $INSTALLED as SERVER_SETUP.md step 5 does"
+# GitHub's runner image gives /opt a default ACL that makes every new file writable by everyone (other::rwx); an Ubuntu
+# server has none. Without this the clone's code would be world-writable here and kt-server-check would rightly say so.
+if command -v setfacl > /dev/null; then setfacl -b -k /opt; fi
+chmod 755 /opt
 install -d -o kt-deploy -g kt-deploy -m 755 "$REPO"
 sudo -u kt-deploy -H git clone --quiet --branch "$BRANCH" "file://$ORIGIN" "$REPO"
 sudo -u kt-deploy -H git -C "$REPO" -c advice.detachedHead=false checkout --quiet --detach "$INSTALLED"
@@ -153,6 +160,8 @@ check "the installed commit's bootstrap.sh (exit $rc)" is "$rc" 0
 check "HEAD is $INSTALLED" is "$(head_)" "$INSTALLED"
 check "kt.service active after the install" is "$(active kt.service)" active
 check "the STOP switch is set by the first install" test -e "$STATE/STOP"
+check "the engine's user cannot change the code" cannot_write kt "$REPO/src/kalshi_trading/engine.py"
+check "the strategy user cannot change the code" cannot_write kt-strategy "$REPO/src/kalshi_trading/strategy_a/worker.py"
 # For kt-server-check's lines below: what this runner gives the checkout (its umask, the code's modes, any ACL).
 echo "  (runner: umask $(umask); engine.py $(stat -c '%a %U:%G' "$REPO/src/kalshi_trading/engine.py"); src $(stat -c '%a %U:%G' "$REPO/src"))"
 command -v getfacl >/dev/null && getfacl -p /opt "$REPO" "$REPO/src/kalshi_trading/engine.py" 2>/dev/null | grep -v '^#' | grep -v '^$' | sed 's/^/           | acl /'

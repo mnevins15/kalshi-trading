@@ -646,8 +646,15 @@ attempt is authorized. A reconciled open position in that unrelated market does 
 checks its own market only).
 
 Not verified on real records (each fails closed): that an order's `taker_fees_dollars` always equals the sum of its
-fills' `fee_cost` (a difference halts for your review); the unit of `/historical/cutoff`'s two fields (reported, never
-used: both tiers are always read); whether the single-order read serves archived orders.
+fills' `fee_cost` (a difference halts for your review), and where a rebate shows (the fee-rounding page names no
+response field); whether the single-order read serves archived orders; that the lists read with `subaccount=0` hold
+every order of the execution key's subaccount (the single-order read takes no subaccount, `subaccount_number` may be
+omitted, and an order naming another subaccount halts). The cutoff's fields are RFC 3339 times (OpenAPI 3.42.0); they
+are reported, never relied on: both tiers are always read. A temporary 404, an order listed as not yet terminal, or
+fills that do not yet add up change nothing and are read again on the next run (`tests/test_stage_b_recovery.py`).
+Not covered: a fill published after the record settled its order is never read again; only the settlement shows it
+(`settlement_reconciled` false), and Stage B's pass is not withdrawn. Proposed, for review: a settlement that differs
+from the record halts and withdraws the pass.
 
 **The operator path under a real systemd** (CI job `stage-b-operator`, `tests/systemd/stage_b_operator.sh`, two
 runs: `complete` and `crash`). On a disposable GitHub ubuntu-24.04 machine, after `key_isolation.sh` has made the users
@@ -684,6 +691,33 @@ otherwise, writing nothing. Not there: the real exchange, a settlement (the in-p
   re-running an old `kt-exec-key` that installs a key for kt, takes both away.
 * An attempt that never reached the exchange, lost in a whole-machine restore, cannot be seen anywhere. Its money was
   never at risk, but your rule that an attempt is spent once an intent exists cannot be enforced across such a restore.
+* The ledger restored alone. An order that failed before any send (the connection never opened) spends the attempt,
+  and its witness line refuses the restored ledger. But a crash after the reservation is stored and before its witness
+  line is written (nothing sent) leaves no trace once the ledger is restored alone: a fresh preview is then allowed
+  (`tests/test_restore_evidence.py`). The fix, the witness line written before the reservation, is a separate change
+  for your review.
+* The BTC pilot's ledger (`pilot.db`) has no witness. Used once, it refuses every later preview ("budgets never
+  reset"). Restored alone or deleted, it looks unused: what then still stands is the market's own flat-position check at
+  the exchange (data key), a fresh preview and phrase, and every BTC gate; a preview for a different market would offer
+  a fresh $5 (the same test shows it). Proposed, for review: the same write-ahead witness for the pilot, or a read-only
+  check of the account's engine orders with the data key.
+
+**Your off-machine record** (on the iPad, not on the server; no keys, key ids, account or user ids, or balances).
+Write it after each Stage B step (preview, execute, recover) and after any migration:
+
+```
+UTC time:                     installed commit:
+record: /var/lib/kt-exec/state/prodcheck.db  (before the migration: /var/lib/kt/state/prodcheck.db)   pointer id:
+witness lines:                intents in the record:
+each attempt: run id | client order id (kt-...) | order id | status | filled | cost | fee
+Stage A, data key (time):     Stage A, execution key (time):
+STOP switches: feed owner's present?   sender's present?
+halts (their text):
+```
+
+**The rule.** If this record is missing, or it disagrees with the machine or with Kalshi's order history (the website,
+or `kt prodcheck status --order-id`, read-only), keep both STOP switches set and Stage B switched off, preview nothing,
+and treat any attempt that may have existed as spent: owner review, and no second attempt is authorized.
 
 ## 11. Your decisions
 

@@ -21,12 +21,15 @@ the sender's ledgers hold any history, because returning to the old path would l
 
 The WITNESS (`stage-b.witness`, next to the ledger) is a line written and synced for every Stage B order the moment its
 reservation is stored and before anything is sent. A ledger that no longer holds an order its witness names was
-replaced by an earlier copy, and nothing more is written to it.
+replaced by an earlier copy, and nothing more is written to it. Between the two writes (the reservation stored, its
+witness line not yet) a crash leaves no witness, and a restore of the ledger alone across that moment is not seen
+(nothing was sent then; tests/test_restore_evidence.py shows it).
 
 What no local record can do: survive a restore of the whole machine (the pointer, the markers and the witness all go
-back with it), or stop an old binary that ignores them (that binary obeys only the halt and the key's file modes). The
-preview therefore also asks the exchange, read-only and with the data key, whether the account holds an engine order
-this record does not. It refuses if so. An empty answer proves nothing. See docs/EXECUTION_KEY.md section 10.
+back with it), or stop an old binary that ignores them (that binary obeys only the halt and the key's file modes).
+Nothing here asks the exchange whether the account holds an engine order this record does not. After any restore what
+stands is the owner's own off-machine note compared with Kalshi's order history, a fresh preview and its phrase, and
+both STOP switches, which only the owner clears. See docs/EXECUTION_KEY.md section 10.
 """
 from __future__ import annotations
 

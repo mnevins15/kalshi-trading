@@ -564,6 +564,27 @@ def test_status_shows_which_ledger_is_the_record_on_each_side(srv):
     assert not st["kt"]["is_the_record"] and "Stage B's record is" in st["kt"]["why"] and st["kt"]["marker"]["role"] == "superseded"
 
 
+def test_after_a_clean_migration_both_stop_switches_are_set_and_only_the_old_ledger_carries_the_superseded_halt(srv):
+    """How a successful migration looks (Prompt 16), from each side's `kt status`: BOTH STOP switches present (the
+    migration asks for the feed owner's and sets the sender's); the engine user's old ledger halted with the migration's
+    own tombstone, "superseded by kt-exec-migrate m-...", which is expected and permanent (it is the record of where
+    Stage B went; never clear it); the sender's ledger, the record, not halted and with no Stage A until both keys'
+    are run again on it."""
+    assert srv.stage_a("kt")[0] == 0
+    assert srv.migrate("apply").returncode == 0
+    srv.configure_sender()
+    ptr = json.loads(srv.pointer.read_text())
+    kt, ex = (json.loads(srv.run(u, "status")[1]) for u in ("kt", "kt-exec"))
+    assert kt["stop_switch"] is True and ex["stop_switch"] is True and ex["feed_owner_stop_switch"] is True
+    old, new = kt["ledgers"]["prodcheck.db"], ex["ledgers"]["prodcheck.db"]
+    assert old["halted"] == sbr.TOMBSTONE.format(id=ptr["id"], where=srv.new_db) and old["unresolved"] == 0
+    assert new["halted"] is None and new["unresolved"] == 0
+    assert not kt["stage_b_record"]["is_the_record"] and ex["stage_b_record"]["is_the_record"]
+    led = srv.ledger(srv.new_db, readonly=True)
+    assert led.get_meta("stage_a:execution") is None and led.get_meta("stage_a:data") is None
+    led.close()
+
+
 def test_a_pointer_that_cannot_be_read_or_is_not_what_the_migration_writes_refuses(srv):
     assert srv.stage_a("kt")[0] == 0
     srv.pointer.parent.mkdir(parents=True, exist_ok=True)

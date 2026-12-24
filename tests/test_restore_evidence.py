@@ -1,0 +1,225 @@
+"""Prompt 16: what a restore of a ledger ALONE can hide, and what covers each budget.
+
+Every exchange is the in-process mock; every key is a made-up id. Stage B runs through the real `kt prodcheck`
+commands in-process (the Server harness of test_stage_b_record.py; who a command runs as is set by hand), the BTC
+pilot through its rehearsal on the mock (the same preview, phrase, arm and engine; none of the BTC gates).
+
+STAGE B (the unrelated $5 check). Its one attempt is spent once its intent exists, whatever follows (round 15R). What a
+ledger restored alone from before an attempt cannot take back is the WITNESS (`stage_b_record.witness`), a line beside
+the ledger, synced before anything is sent:
+- an order that failed before any network send (the transport could not open its connection: NotSent) is UNSENT and
+  charged nothing, and its witness line refuses the earlier copy, on either layout;
+- THE BOUNDARY, as this commit stands: the witness line is written after the reservation's commit. A process that dies
+  between the two leaves the intent in the ledger only. Unrestored, that ledger refuses a second preview, and recovery
+  shows the order was never sent (its SENT mark, and the one write after it, come only after the witness). Restored
+  alone from before the attempt, NOTHING local shows that attempt: the gap this file documents. Nothing was sent then.
+- a restore of the ledger AND its witness is invisible to every local record
+  (test_stage_b_record.py::test_a_whole_folder_restore_is_not_seen_by_any_local_record): independent evidence only
+  (the off-host record, docs/EXECUTION_KEY.md section 10).
+
+THE BTC PILOT has no witness. Its budget is covered by: a single-use ledger (any intent, arm or stop refuses another
+preview: "budgets never reset"), scopes per run and per market reserved before every order, a fresh preview and phrase
+for exactly one listed market that has not opened, a flat position and no resting order there on the exchange, a stop
+for good at any restart and the revocation of every authorization at each start. A pilot ledger restored alone from
+before its use (or missing: it is then made anew) shows nothing spent: only the exchange's flat-position check for the
+SAME market, the owner's fresh approval and the off-host record stand then.
+"""
+import gc
+import os
+from decimal import Decimal as D
+
+import pytest
+
+from kalshi_trading import exchange, kalshi_client as kc, ledger as L, stage_b_record as sbr
+from kalshi_trading.modes import pilot, pilot_run, standin
+from kalshi_trading.modes.pilot_run import Rehearsal
+from test_stage_b_record import PC2, Server, _migrated_with_stage_a, _restore, _snapshot
+from test_stage_b_recovery import DataKey
+
+
+@pytest.fixture
+def srv(tmp_path, monkeypatch):
+    """The data key reads (it can never write or sign the execution key's read: test_stage_b_recovery.DataKey); every
+    other role is the mock exchange itself."""
+    s = Server(tmp_path, monkeypatch)
+    monkeypatch.setattr(kc, "connect", lambda env, repo_root=None, subaccount=0, role="data", **kw:
+                        DataKey(s.ex) if role == "data" else s.ex)
+    return s
+
+
+class Crash(BaseException):
+    """The process dies here: no `except Exception` of the engine sees it (as with a kill or a power cut)."""
+
+
+def _layout(srv, layout):
+    """Both Stage A checks made, then (the user Stage B runs as, its ledger, its folder): the installed layout, or the
+    isolated sender's after the migration."""
+    if layout == "unmigrated":
+        assert srv.stage_a("kt")[0] == 0
+        return "kt", srv.old_db, srv.old_dir
+    _migrated_with_stage_a(srv)
+    return "kt-exec", srv.new_db, srv.new_dir
+
+
+def _no_network(srv):
+    """The transport could not open its connection: NotSent before one byte was written (`kalshi_client`,
+    `https_pool`). Returns the client ids it was asked to send."""
+    asked = []
+
+    def refused(req, **kw):
+        asked.append(req.client_order_id)
+        raise exchange.NotSent("the connection to the exchange could not be opened (ConnectionRefusedError); nothing was "
+                               "written", halt=True)
+    srv.mp.setattr(srv.ex, "create_order", refused)
+    return asked
+
+
+# --------------------------------------------------------------------------------------------- Stage B
+@pytest.mark.parametrize("layout", ["unmigrated", "migrated"])
+def test_an_order_that_failed_before_any_send_spends_the_attempt_and_its_witness_refuses_the_ledger_restored_alone(srv, layout):
+    user, db, folder = _layout(srv, layout)
+    before = srv.tmp / "before-the-attempt.db"
+    _snapshot(db, before)                                         # the ledger as a snapshot taken before the attempt holds it
+    srv.unstop()
+    asked = _no_network(srv)
+    srv.stage_b(user)
+    gc.collect()
+    led = srv.ledger(db, readonly=True)
+    [row] = led.intents()
+    assert len(asked) == 1 and srv.ex.create_calls == 0 and srv.ex.orders == {}      # asked once; the exchange saw nothing
+    assert row["status"] == L.UNSENT and D(row["charged"]) == 0 and led.halted().startswith("handoff_transport")
+    assert [w["intent_id"] for w in sbr.witness_entries(str(folder))] == [row["intent_id"]]
+    led.close()
+    rc, err = srv.preview(user, PC2)                              # spent: refused before anything is asked of the exchange
+    assert rc == 2 and "already contains an order" in err
+    _restore(before, db)                                          # the ledger alone, from before the attempt: no intent, no halt
+    rc, err = srv.preview(user, PC2)
+    assert rc == 2 and "the witness saw order(s)" in err and row["intent_id"] in err
+    assert srv.stage_b_on_record(user) is False and len(asked) == 1 and srv.ex.create_calls == 0
+
+
+@pytest.mark.parametrize("layout", ["unmigrated", "migrated"])
+def test_a_crash_just_after_the_witness_line_leaves_the_attempt_spent_even_if_the_ledger_is_restored_alone(srv, monkeypatch, layout):
+    user, db, folder = _layout(srv, layout)
+    before = srv.tmp / "before-the-attempt.db"
+    _snapshot(db, before)
+    srv.unstop()
+    asked = _no_network(srv)
+    real = sbr.witness
+
+    def written_then_killed(*a, **k):
+        real(*a, **k)
+        raise Crash("killed just after the witness line was synced")
+    monkeypatch.setattr(sbr, "witness", written_then_killed)
+    with pytest.raises(Crash):
+        srv.stage_b(user)
+    monkeypatch.setattr(sbr, "witness", real)
+    assert asked == [] and srv.ex.create_calls == 0               # killed before the transport was asked
+    assert len(sbr.witness_entries(str(folder))) == 1
+    _restore(before, db)
+    rc, err = srv.preview(user, PC2)
+    assert rc == 2 and "the witness saw order(s)" in err
+
+
+@pytest.mark.parametrize("layout", ["unmigrated", "migrated"])
+def test_the_boundary_a_crash_after_the_reservation_commit_and_before_its_witness_line(srv, monkeypatch, layout):
+    """The gap, shown as the code stands: the reservation is stored first, its witness line second."""
+    user, db, folder = _layout(srv, layout)
+    before = srv.tmp / "before-the-attempt.db"
+    _snapshot(db, before)
+    srv.unstop()
+    asked = _no_network(srv)
+    real = L.Ledger.reserve
+
+    def stored_then_killed(self, *a, **k):
+        real(self, *a, **k)
+        raise Crash("killed just after the reservation's commit")
+    monkeypatch.setattr(L.Ledger, "reserve", stored_then_killed)
+    with pytest.raises(Crash):
+        srv.stage_b(user)
+    monkeypatch.setattr(L.Ledger, "reserve", real)
+    gc.collect()
+    assert asked == [] and srv.ex.create_calls == 0
+    assert sbr.witness_entries(str(folder)) == []                 # the line was never written
+    led = srv.ledger(db, readonly=True)
+    assert [r["status"] for r in led.intents()] == [L.RESERVED]
+    led.close()
+    # unrestored: the attempt is spent, and recovery (data key, read-only) shows it never reached the exchange
+    rc, err = srv.preview(user, PC2)
+    assert rc == 2 and "already contains an order" in err
+    rc, out, err = srv.run(user, "prodcheck", "recover")
+    assert rc == 0, out + err
+    led = srv.ledger(db, readonly=True)
+    assert [(r["status"], D(r["charged"])) for r in led.intents()] == [(L.UNSENT, 0)]
+    led.close()
+    # restored alone, from before the attempt: nothing local shows it. THE GAP (nothing was sent).
+    _restore(before, db)
+    rc, p = srv.preview(user, PC2)
+    assert rc == 0 and p["approval_phrase"], p
+    assert srv.ex.create_calls == 0 and asked == []
+
+
+# --------------------------------------------------------------------------------------------- the BTC pilot
+T0 = standin.T0_S
+TK = standin.TICKER
+OTHER = "SYN15M-B"                                                # another synthetic market, never traded
+
+
+@pytest.fixture
+def rehearsal(tmp_path):
+    made = []
+
+    def _make(sub="state"):
+        r = Rehearsal(standin.scenario(), str(tmp_path / sub), standin.ScriptedStrategy, ticker=TK, label=pilot_run.STANDIN_LABEL)
+        made.append(r)
+        return r
+    yield _make
+    for r in made:
+        r.close()
+
+
+def test_what_covers_the_pilots_budget_and_what_a_pilot_ledger_restored_alone_hides(rehearsal, tmp_path):
+    r = rehearsal()
+    p = r.start()
+    for t in range(r.first_s, T0 + 62):                           # two qualifying seconds, two orders
+        r.step(t)
+    assert r.ex.create_calls == 2
+    spent = sum(D(i["charged"]) for i in r.ledger.intents())
+    assert D("0") < spent <= pilot.PILOT_TOTAL_CAP
+    path = r.ledger.path
+    r.crash()
+    rec = r.restart()                                             # a restart stops the pilot for good
+    assert rec["pilot_stopped"] == "restart"
+    # (1) the ledger is single use: no second preview, any market, and the old phrase arms nothing
+    for ticker in (TK, OTHER):
+        with pytest.raises(pilot.PilotBlocked, match="already been used"):
+            pilot.preview(r.ex, None, r.ledger, "artifacts", ticker=ticker, account=r.ACCOUNT, end_ts=r.market["close_ts"],
+                          rehearsal=True, model_pin="x")
+    with pytest.raises(pilot.PilotBlocked):
+        pilot.arm(r.ex, None, r.ledger, "artifacts", run_id=p["run_id"], approval=p["approval_phrase"], account=r.ACCOUNT)
+    r.ledger.close()
+    r.ledger = None
+    gc.collect()
+    # (2) the pilot ledger restored alone from before its use: here, the folder without it (a missing one is made anew)
+    for suffix in ("", "-wal", "-shm"):
+        if os.path.exists(path + suffix):
+            os.remove(path + suffix)
+    fresh = L.Ledger(path, writer=True, clock=r.clock)
+    try:
+        assert fresh.intents() == [] and not fresh.get_meta("pilot_stopped")      # nothing spent, as far as it knows
+        # what still stands for the SAME market: the exchange's flat-position check (the first run's fills are held)
+        with pytest.raises(pilot.PilotBlocked, match="flat"):
+            pilot.preview(r.ex, None, fresh, "artifacts", ticker=TK, account=r.ACCOUNT, end_ts=r.market["close_ts"],
+                          rehearsal=True, model_pin="x")
+        # the earlier authorization is not in it: the old phrase arms nothing
+        with pytest.raises(pilot.PilotBlocked, match="unknown pilot run id"):
+            pilot.arm(r.ex, None, fresh, "artifacts", run_id=p["run_id"], approval=p["approval_phrase"], account=r.ACCOUNT)
+        # THE LIMITATION: another market previews with a fresh $5 as if no pilot had run. Only a fresh owner approval
+        # of that preview (and, for a real pilot, every BTC gate again) and the off-host record stand between.
+        r.ex.add_market(OTHER, category="Synthetic", title="another synthetic market", close_ts=r.market["close_ts"])
+        q = pilot.preview(r.ex, None, fresh, "artifacts", ticker=OTHER, account=r.ACCOUNT, end_ts=r.market["close_ts"],
+                          rehearsal=True, model_pin="x")
+        assert q["pilot_total_cap"] == str(pilot.PILOT_TOTAL_CAP) and q["approval_phrase"] != p["approval_phrase"]
+        assert r.ex.create_calls == 2                             # nothing more was sent
+    finally:
+        fresh.close()

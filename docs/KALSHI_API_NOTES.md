@@ -94,6 +94,35 @@ and order_errors. No API host was called. What reconciliation and `kt prodcheck 
 Not stated anywhere read: the unit of `min_ts`/`max_ts`, which order field holds the archive's "cancellation or
 execution time", whether the single-order read serves archived orders, and how a V2 order fills the deprecated fields.
 
+## Get order, the cutoff, fee rounding and rate limits (read 24 December 2026, OpenAPI 3.42.0)
+
+Read by the same documentation-only helper session from get-order, historical_data, fee_rounding and rate_limits, and
+the OpenAPI file they link. No API host was called. No page shows a last-updated date.
+
+* `GET /portfolio/orders/{order_id}`: the path parameter only (no `subaccount`); 2 tokens; errors 401, 404 and 500.
+  Required on the order also: `no_price_dollars`, `maker_fees_dollars`, `maker_fill_cost_dollars`;
+  `subaccount_number` is optional ("0 for primary, 1-63 for subaccounts"). Dollar fields have up to 6 decimals in
+  responses; counts 2 ("minimum granularity is 0.01 contracts"). Reads lag writes: an order "created, amended, or
+  cancelled moments ago can briefly return `404 not_found` or its previous state"; the write's own response is the only
+  immediate result. Archived orders: not stated.
+* `GET /historical/cutoff`: `market_settled_ts`, `trades_created_ts`, `orders_updated_ts` (required) and
+  `market_positions_last_updated_ts` (optional, a backfill horizon, not an exact boundary), all RFC 3339 date-times.
+  Each data type has its own cutoff; they advance over time; a record can be in both tiers for a time ("Deduplicate").
+  Settlements have no cutoff and no historical endpoint. The historical lists' `min_ts`/`max_ts` are int64 Unix
+  timestamps (seconds or milliseconds not stated; this build never uses them).
+* Fee rounding: as in the table above (trade fee rounded up to $0.000001, the balance change floored to the member's
+  precision, the rounding fee into a per-order accumulator, rebates in whole precision units, capped so a fill's net fee
+  is never negative; "the total fee converges to what a single equivalent fill would cost"). The page names no
+  response field (neither `fee_cost` nor `taker_fees_dollars` nor a rebate field) and does not mention fractional
+  contracts.
+* Rate limits (Basic): Read 200 tokens a second, Write 100. Read buckets hold three seconds (a burst of 600); Basic
+  Write holds one second (no burst). Most requests cost 10 tokens; the single order 2; no per-endpoint table:
+  `GET /account/endpoint_costs` is the authoritative list of non-default costs. `GET /portfolio/balance` has its own
+  bucket, once a second, no burst, and does not draw on Read. Limits are the account's; public endpoints charge the IP
+  first, even when signed; WebSocket limits are per user; per key is not stated. A bucket's 429 carries
+  `X-RateLimit-Limit`, `-Remaining`, `-Reset` and `-Cost`, no `Retry-After`, and no penalty or cooldown; other 429s may
+  omit the headers. This build halts on any 429 and retries nothing.
+
 ## Not verified
 
 * **Fee schedule.** `kalshi.com/fee-schedule` returned a bot checkpoint, so the taker rate and

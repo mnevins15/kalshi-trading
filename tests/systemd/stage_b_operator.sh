@@ -6,7 +6,8 @@
 #   bash tests/systemd/stage_b_operator.sh crash      the one order, its answer held back at the exchange while
 #                                                     sudo kt-emergency-stop runs; then the read-only recovery
 #
-# REAL: systemd (PID 1); the distinct users kt, kt-strategy (key_isolation.sh) and kt-exec (the migration);
+# REAL: systemd (PID 1); the distinct users kt, kt-strategy (key_isolation.sh), kt-deploy (made here, as bootstrap.sh
+# makes it) and kt-exec (the migration); sudo with Ubuntu's own rules (none added: only root may act as kt-exec);
 # deploy/admin/kt-exec-migrate plan, apply and check; /usr/local/bin/kt, /usr/local/sbin/kt-exec-run (installed by the
 # migration) and /usr/local/sbin/kt-emergency-stop, from this checkout; in each unit the engine's own command line with
 # its credential loader (systemd's LoadCredential= copies), Ed25519 signer and HTTPS transport (one new connection a
@@ -77,6 +78,8 @@ echo "scenario: $SCENARIO"
 
 echo "== 0. the server as the bootstrap, kt-set-key and kt-exec-key leave it (the stand-ins are labelled above)"
 install -d -m 0700 "$W"
+# the code's user (bootstrap.sh makes it; key_isolation.sh does not need it): one more ordinary user to refuse below
+id -u kt-deploy > /dev/null 2>&1 || useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin kt-deploy
 install -d -m 0755 /opt/kt-ci /opt/kalshi-trading/.venv/bin /usr/local/sbin
 cp -r "$REPO/src" /opt/kt-ci/src && chmod -R a+rX /opt/kt-ci
 printf '#!%s -I\nimport sys\nsys.path.insert(0, "/opt/kt-ci/src")\nfrom kalshi_trading.cli import main\nsys.exit(main())\n' "$PY" \
@@ -268,6 +271,15 @@ sudo kt-exec-run prodcheck recover > "$W/r3.out" 2>&1
 check "recover now changes nothing" is "$(jf "$W/r3.out" '(d["intents"][0]["note"], d["stage_b_passed"])')" "('already settled in the record', True)"
 check "  and signed reads only, with the data key" is "$(venue "sorted({(r['key'], r['method']) for r in s['requests'][$n2:]})")" "[('data', 'GET')]"
 check "one order in all at the exchange" is "$(venue 's["posts"]')" 1
+# Every ordinary user of the server (the engine's, the strategy's, the code's): none can act as kt-exec, start one of
+# its units, or run the administrator's commands. Only root (the owner's sudo login) can.
+for user in kt kt-strategy kt-deploy; do
+    refused "user $user runs a command as kt-exec through sudo" systemd-run --quiet --wait --pipe --collect -p User=$user /usr/bin/sudo -n -u kt-exec /bin/true
+    refused "user $user starts a kt-exec unit through systemd" systemd-run --quiet --wait --pipe --collect -p User=$user /usr/bin/systemd-run --quiet --wait --uid=kt-exec /bin/true
+    refused "user $user runs sudo kt-exec-run" systemd-run --quiet --wait --pipe --collect -p User=$user /usr/bin/sudo -n /usr/local/sbin/kt-exec-run status
+    refused "user $user runs kt-exec-run without sudo" systemd-run --quiet --wait --pipe --collect -p User=$user /usr/local/sbin/kt-exec-run status
+    refused "user $user starts the pilot's sender" systemd-run --quiet --wait --pipe --collect -p User=$user /usr/bin/systemctl start kt-exec-sender@ci-probe.service
+done
 kt stop > /dev/null; sudo kt-exec-run stop > /dev/null
 check "both STOP switches set again at the end" test -e "$OLD/STOP" -a -e "$NEW/STOP"
 
