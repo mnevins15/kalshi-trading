@@ -17,7 +17,7 @@ from decimal import Decimal as D
 
 import pytest
 
-from kalshi_trading import kalshi_client as kc, keyscope, ledger as L
+from kalshi_trading import kalshi_client as kc, keyscope, ledger as L, pilot_record
 from kalshi_trading.engine import PermitError, WritePermit
 from kalshi_trading.exchange import ExchangeError
 from kalshi_trading.fees import FeeBook, FeeSchedule
@@ -128,6 +128,9 @@ class World:
         api.open_write_gate(local["execution"], self.clock())
         self.guard = pilot_keys.Guard(api, self.state, local, journal=lambda kind, p: self.journal.append((kind, p)), clock=self.clock)
         stored = dict(run_id="pilot-test0001", ticker=BTC, end_ts=CLOSE, account=api.account)
+        # what `pilot.arm` writes once the authorization is consumed (P2): without it the record refuses every reservation
+        pilot_record.armed(self.led, run_id=stored["run_id"], ticker=BTC, account=api.account, env=api.env, preview_hash="made-up",
+                           caps={"pilot": pilot.PILOT_TOTAL_CAP, "market": pilot.PER_MARKET_CAP}, ts=self.clock(), rehearsal=False)
         self.session = pilot.session(api, self.led, self.fees, permit, stored, stop_file=self.stop, model_pin="pin",
                                      required_margin=pilot.REQUIRED_MARGIN, expected_user_id=local["user_id"], pre_send=self.guard)
         return proof
