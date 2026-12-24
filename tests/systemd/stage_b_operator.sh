@@ -30,6 +30,7 @@ case "$SCENARIO" in complete | crash) ;; *) echo "usage: $0 complete|crash"; exi
 PY=${KT_CI_PYTHON:?the CI\'s Python 3.13, with the locked cryptography}
 "$PY" -I -c 'import cryptography' || { echo "no cryptography in $PY"; exit 2; }
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
+echo "code under test: $(git -c safe.directory='*' -C "$REPO" rev-parse HEAD) (this checkout, run in place of the server's)"
 T=KXHIGHNY-27JAN01-T50                      # the stand-in's one market: unrelated, not crypto
 V=/run/kt-ci-venue
 W=/run/kt-ci-work

@@ -149,9 +149,10 @@ jobs:
 
   update-path:
     # The disarmed code-only update as the server runs it, on this disposable machine: the last reported installation
-    # (4b567bd) set up by its own bootstrap.sh from a local copy of this repository, then moved to the 15R candidate
-    # (5de978a) by the kt-update that commit installed, the migration plan (read-only), the emergency stop, the
-    # rollback, and a partial failure. tests/systemd/update_path.sh says what is real and what is a stand-in.
+    # (4b567bd) set up by its own bootstrap.sh from a local copy of this repository, then moved to THE COMMIT UNDER
+    # TEST (GITHUB_SHA, printed in full and checked against the checkout and every installed file) by the kt-update
+    # that 4b567bd installed; the migration plan (read-only), the emergency stop, the rollback, and a partial failure.
+    # tests/systemd/update_path.sh says what is real and what is a stand-in.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -159,5 +160,5 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Install 4b567bd, update to 5de978a with its own kt-update, plan, emergency stop, roll back
-        run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" GITHUB_WORKSPACE="$GITHUB_WORKSPACE" bash tests/systemd/update_path.sh
+      - name: Install 4b567bd, update to this commit with 4b567bd's own kt-update, plan, emergency stop, roll back
+        run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" GITHUB_WORKSPACE="$GITHUB_WORKSPACE" GITHUB_SHA="$GITHUB_SHA" bash tests/systemd/update_path.sh
