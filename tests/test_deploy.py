@@ -149,6 +149,36 @@ def test_a_later_bootstrap_leaves_what_the_sender_migration_changed(tmp_path):
     assert "chown root:kt /etc/kt/exec" in back and oct(os.stat(root / "var/lib/kt/state").st_mode & 0o777) == "0o700"
 
 
+def test_an_update_puts_its_own_sender_wrapper_in_place_on_a_migrated_server_only(tmp_path):
+    """Prompt 20: kt-exec-migrate apply installs /usr/local/sbin/kt-exec-run, and an update never runs the migration
+    again, so the bootstrap an update runs puts the wrapper of the code it installs in its place, on a migrated server
+    only. Before the migration (and after its rollback) nothing of the sender is installed by the bootstrap."""
+    root = tmp_path / "root"
+    wrapper, mine = root / "usr/local/sbin/kt-exec-run", os.path.join(DEPLOY, "bin", "kt-exec-run")
+    first = bootstrap(root)
+    assert not wrapper.exists() and not any("kt-exec-run" in c for c in first)
+    os.makedirs(root / "var/lib/kt-exec/state")
+    (root / "var/lib/kt-exec/state/.kt-exec-state").write_text("the sender's folder\n")
+    pointer = root / "etc/kt/stage-b-record"
+    pointer.write_text(json.dumps(dict(authoritative=str(root / "var/lib/kt-exec/state/prodcheck.db"), by="kt-exec-migrate apply",
+                                       id="m-1", ts=1), sort_keys=True) + "\n")
+    wrapper.write_text("#!/bin/bash\n# the wrapper an earlier migration installed\n")
+    os.chmod(wrapper, 0o755)
+    again = bootstrap(root)
+    assert open(wrapper, "rb").read() == open(mine, "rb").read() and oct(os.stat(wrapper).st_mode & 0o777) == "0o755"
+    assert "chown root:root /usr/local/sbin/kt-exec-run" in again
+    assert not (root / "usr/local/sbin/kt-pilot-start").exists() and not (root / "etc/systemd/system/kt-exec-sender@.service").exists()
+    before = os.stat(wrapper).st_mtime_ns
+    same = bootstrap(root)                                       # the same code again: the file is left as it is
+    assert os.stat(wrapper).st_mtime_ns == before and open(wrapper, "rb").read() == open(mine, "rb").read()
+    assert "chown root:root /usr/local/sbin/kt-exec-run" in same     # its owner and mode are set again (`put`)
+    pointer.write_text(json.dumps(dict(authoritative=str(root / "var/lib/kt/state/prodcheck.db"), by="kt-exec-migrate rollback",
+                                       id="r-1", ts=2), sort_keys=True) + "\n")
+    os.remove(wrapper)                                           # what the migration's rollback removes
+    back = bootstrap(root)
+    assert not wrapper.exists() and not any("kt-exec-run" in c for c in back)
+
+
 def test_what_bootstrap_would_run_on_a_server_arms_nothing_and_contacts_no_exchange(tmp_path):
     cmds = bootstrap(tmp_path / "root")
     text = "\n".join(cmds)

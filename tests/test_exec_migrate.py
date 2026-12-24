@@ -166,8 +166,9 @@ def test_kt_exec_run_loads_the_execution_key_only_for_the_commands_that_sign_wit
     assert "LoadCredential=kalshi-data.key:/etc/kt/kalshi.key" in always
     assert 'only kt-pilot-start starts the sender' in text or "started by `sudo kt-pilot-start" in code
     assert "--uid=kt-exec" in code and "ProtectSystem=strict" in code and "ReadWritePaths=/var/lib/kt-exec/state" in code
-    for c in ('"prodcheck preview"', '"prodcheck execute"', '"pilot preview"', '" --key execution "'):
+    for c in ('"prodcheck preview"', '"prodcheck execute"', '"prodcheck review"', '"pilot preview"', 'if [ "$key" = execution ]'):
         assert c in code, c
+    assert '" --key execution "' not in code and 'args=" $* "' not in code      # whole words only (Prompt 20): no substring
 
 
 def test_kt_exec_run_names_its_units_so_the_emergency_stop_and_the_migration_find_them():

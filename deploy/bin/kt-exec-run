@@ -4,25 +4,54 @@
 #
 #   sudo kt-exec-run prod read-check --key data --ticker <the unrelated market>        (Stage A, data key)
 #   sudo kt-exec-run prod read-check --key execution --ticker <the unrelated market>   (Stage A, execution key)
+#   sudo kt-exec-run prodcheck review --ticker <market> --side yes|no --count <n> --limit <price>
+#                                                    (REVIEW ONLY, while Stage B is switched off and both STOP switches
+#                                                     are set: a preview's checks and terms; stores nothing, no approval)
 #   sudo kt-exec-run prodcheck preview ...           (Stage B, the unrelated one-order check: its preview, then
 #   sudo kt-exec-run prodcheck execute ...            separately its execute, exactly as before, as kt-exec)
 #   sudo kt-exec-run pilot preview --ticker <market> (the BTC pilot; then, separately: sudo kt-pilot-start <run id>)
 #   sudo kt-exec-run status | exposure | disarm | stop | pilot report | prodcheck status | prodcheck recover | prodcheck recheck | prodcheck review-proof | prodcheck reinstate-proof
 #
+# The command comes first and the configuration is always /etc/kt/local.toml: an option before the command, a
+# --config anywhere, a --key given twice, abbreviated or with any value but data or execution is refused here,
+# before anything runs.
 # The command runs in a transient systemd unit with the sender's user, groups and sandbox, and gets the keys as
 # credentials of that unit alone (LoadCredential=): the data key always, the execution key only for the commands that
 # use it (below; the engine checks again, cli.needs_execution_settings). Nothing secret is on a command line: the
 # keys are files systemd reads as root. `pilot run` is refused here: only kt-pilot-start starts the sender.
-# Its unit is named kt-exec-run-<time>-<pid>.service, so that kt-emergency-stop can find and stop it. Its sandbox
-# gives it a mount namespace, in which systemd shows it its own credentials and no other unit's.
+# Its unit is named kt-exec-run-<time>-<pid>.service, so that kt-emergency-stop can find and stop it, and its
+# description is fixed, so the journal's lines for it never repeat the command's arguments. Its sandbox gives it a
+# mount namespace, in which systemd shows it its own credentials and no other unit's.
 set -eu
 if [ "$(id -u)" != 0 ]; then
     echo "kt-exec-run: run it with sudo" >&2
     exit 1
 fi
 if [ "$#" = 0 ]; then
-    sed -n '4,10p' "$0" >&2
+    sed -n '4,13p' "$0" >&2
     exit 2
+fi
+refuse() {
+    echo "kt-exec-run: $1; nothing was run" >&2
+    exit 2
+}
+case "$1" in
+    -*) refuse "the command comes first (sudo kt-exec-run <command> ...): no option is taken before it, and the configuration is always /etc/kt/local.toml" ;;
+esac
+key= keys=0 prev=
+for arg in "$@"; do
+    if [ "$prev" = --key ]; then key=$arg; fi
+    case "$arg" in
+        --config | --config=*) refuse "--config is not taken: the configuration is always /etc/kt/local.toml" ;;
+        --key) keys=$((keys + 1)) ;;
+        --key=*) keys=$((keys + 1)); key=${arg#--key=} ;;
+        --k | --ke | --k=* | --ke=*) refuse "write --key in full" ;;
+    esac
+    prev=$arg
+done
+if [ "$keys" -gt 1 ]; then refuse "--key is given $keys times: give it once"; fi
+if [ "$keys" = 1 ]; then
+    case "$key" in data | execution) ;; *) refuse "--key is data or execution" ;; esac
 fi
 if [ "${1:-}" = pilot ] && [ "${2:-}" = run ]; then
     echo "kt-exec-run: the sender is started by \`sudo kt-pilot-start <run id>\` only" >&2
@@ -31,15 +60,13 @@ fi
 id -u kt-exec >/dev/null 2>&1 || { echo "kt-exec-run: no user kt-exec: the migration has not been applied" >&2; exit 2; }
 [ -f /var/lib/kt-exec/state/.kt-exec-state ] || { echo "kt-exec-run: the sender's folder is not set up" >&2; exit 2; }
 
-# The execution key's credential: only for the commands that sign with it.
+# The execution key's credential: only for the commands that sign with it, named by their first two words, or by
+# the one --key given (Stage A of the execution key).
 exec_key=no
-args=" $* "
-case "$args" in
-    *" --key execution "* | *" --key=execution "*) exec_key=yes ;;
-esac
 case "${1:-} ${2:-}" in
-    "prodcheck preview" | "prodcheck execute" | "pilot preview") exec_key=yes ;;
+    "prodcheck preview" | "prodcheck execute" | "prodcheck review" | "pilot preview") exec_key=yes ;;
 esac
+if [ "$key" = execution ]; then exec_key=yes; fi
 props=(
     --uid=kt-exec --gid=kt-exec
     -p "SupplementaryGroups=kt kt-strategy"
@@ -61,5 +88,6 @@ if [ "$exec_key" = yes ]; then
     props+=(-p LoadCredential=kalshi-exec.key:/etc/kt/exec/kalshi-exec.key -E KALSHI_PROD_EXEC_PRIVATE_KEY_CREDENTIAL=kalshi-exec.key)
 fi
 if [ -t 0 ] && [ -t 1 ]; then io=--pty; else io=--pipe; fi
-exec systemd-run --quiet --wait --collect "$io" --unit="kt-exec-run-$(date -u +%Y%m%dT%H%M%S)-$$" "${props[@]}" \
+exec systemd-run --quiet --wait --collect "$io" --unit="kt-exec-run-$(date -u +%Y%m%dT%H%M%S)-$$" \
+    --description="kt-exec-run: one engine command as kt-exec" "${props[@]}" \
     /opt/kalshi-trading/.venv/bin/kt --config /etc/kt/local.toml "$@"

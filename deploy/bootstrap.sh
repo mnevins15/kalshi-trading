@@ -287,6 +287,13 @@ configuration() {
     done
     # root's key tool runs from root's own copy (never from the code folder, which another user owns)
     put 0644 root:root "$SRC/deploy/admin/kt_exec_key.py" /usr/local/lib/kt-admin/kt_exec_key.py
+    # The sender's command wrapper: kt-exec-migrate apply installed it, and an update never runs the migration again,
+    # so on a migrated server (folders(): the record pointer names the sender's ledger) each update puts the wrapper
+    # of the code it installs in its place. Before the migration nothing is installed here. kt-pilot-start and the
+    # sender's unit are still the migration's alone (unchanged since it).
+    if [ "${migrated:-no}" = yes ]; then
+        put 0755 root:root "$SRC/deploy/bin/kt-exec-run" /usr/local/sbin/kt-exec-run
+    fi
 }
 
 services() {

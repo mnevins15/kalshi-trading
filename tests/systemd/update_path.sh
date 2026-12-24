@@ -108,7 +108,10 @@ all_from() {        # all_from COMMIT: every installed file is that commit's own
     return "$rc"
 }
 installs() {        # the lines of a commit's bootstrap.sh that install files or name the users and units they loop over
-    at "$1" deploy/bootstrap.sh | grep -E '^[[:space:]]*(put |for name in )' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+#.*$//'
+    # Left out: the sender's wrapper, which a bootstrap puts in place on a MIGRATED server only (Prompt 20); this job's
+    # server is never migrated, and no_migration checks that nothing of the sender is installed.
+    at "$1" deploy/bootstrap.sh | grep -E '^[[:space:]]*(put |for name in )' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+#.*$//' \
+        | grep -Fvx 'put 0755 root:root "$SRC/deploy/bin/kt-exec-run" /usr/local/sbin/kt-exec-run'
 }
 history_ok() {      # the stand-in order history, read by the code installed now: one FILLED order, its fill, its settlement
     as_kt_py 'import sys
