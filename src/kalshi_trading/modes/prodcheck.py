@@ -193,7 +193,7 @@ REVIEW_CHECKS = (
     "the fee rule: in the configured schedule, marked verified, the exchange's fee type and multiplier agree, membership "
     "confirmed; the expected fee and, apart from it, the fee reservation",
     "the $5 ceiling: the maximum purchase cost plus the fee reservation",
-    "the guard again, after every read and before this was reported",
+    "the guard again, after the last read and before this was reported",
 )
 REVIEW_NOT_DONE = (
     "no approval, phrase, run id or hash was made: nothing here can be executed, and execute refuses anything else",

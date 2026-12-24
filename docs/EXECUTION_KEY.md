@@ -840,14 +840,14 @@ other than `data` or `execution`, before anything runs.
 | The binding equals the one the execution key's Stage A recorded | yes | yes |
 | The market: not crypto, not a protected 5 pm event, unrelated, open, its ticks; no position and no resting order (this subaccount and account-wide) | yes | yes |
 | The wire terms (YES perspective, never worse than the limit); the fee rule (verified row, the exchange's fee type and multiplier, membership); the expected fee and, apart from it, the reservation; the $5 ceiling | yes | yes |
-| The guard above, again, after every read | yes | no (the preview has its own refusals) |
+| The guard above, again, after the last read | yes | no (the preview has its own refusals) |
 | An approval, a phrase, a run id, a hash | **no** | stored |
 | Execute's own checks (the approval and its expiry, the binding and terms read again, both STOP switches, the reservation, the last look) | no | no (execute runs them) |
 
 **Who signs what.** The same eight requests as the preview, every one a GET, refused by the client before it is signed
 otherwise (`kalshi_client.ReviewClient`, which has no order, permit or write-gate method at all): the data key's key
-list, market, event, series, position and two order lists (this subaccount, then account-wide), then the execution
-key's balance read. An order is impossible in a review: the client cannot make one, the record is opened read-only,
+list, the execution key's balance read, then the data key's market, event, series, position and two order lists
+(this subaccount, then account-wide). An order is impossible in a review: the client cannot make one, the record is opened read-only,
 nothing is stored for execute to accept, and the review runs only while Stage B is off and both switches are set.
 
 **What it shows.** The exact terms (the order, the wire price, the count), the maximum purchase cost, the expected fee,
@@ -860,10 +860,12 @@ qualify Stage B or use the attempt.
 
 * SQLite's side files. A read-only reader of a WAL database whose `-wal` and `-shm` files are absent creates them: an
   empty `-wal` and a 32 KiB `-shm`, beside each ledger the review reads in `/var/lib/kt-exec/state`, owned by kt-exec,
-  mode 0600 (the wrapper's umask). They hold no record; the next writer uses them, and its clean close, as the last
+  with the database file's own mode (SQLite gives them that), in that 0700 folder. They hold no record; the next writer uses them, and its clean close, as the last
   connection, removes them. The database files' bytes do not change.
-* The balance stamp, `/var/lib/kt-exec/state/balance.stamp`: the boot id and a monotonic clock reading, written under
-  an exclusive lock so that no process of this machine asks the balance twice in one second. No account data.
+* The balance stamp, `/var/lib/kt-exec/state/balance.stamp` (kt-exec, 0600): the boot id and a monotonic clock
+  reading, written under an exclusive lock before the execution key's balance read, so that the review never asks
+  the balance in the same second as the pilot's sender, which keeps the same file. No account data. The preview
+  and Stage A, unchanged, do not take it.
 * The journal. systemd's lines for the review's unit (started, finished), with the fixed description `kt-exec-run: one
   engine command as kt-exec`; before this change the description was the command line, which repeated execute's
   approval phrase in the journal. sudo itself still logs every command line it runs, execute's phrase included: that

@@ -44,9 +44,9 @@ RECORD=$NEW/prodcheck.db
 DISABLED="REFUSED: the Stage B production order test is disabled (prodcheck.enabled is false in config)."
 # The terms every review and preview of the one synthetic order must show (the stand-in's market and fee row).
 EXPECTED='{"book_side": "bid", "count": "1", "economic_limit": "0.05", "exchange_fee_model": "quadratic x1", "expected_fee_at_limit": "0.003400", "fee_bound": "0.03", "max_payout": "1", "max_purchase_cost": "0.0500", "max_total_cost": "0.0800", "order": "IOC bid (YES-perspective) at 0.0500", "possible_loss": "0.0800", "side": "yes", "ticker": "KXHIGHNY-27JAN01-T50", "wire_price": "0.0500"}'
-# What a review and a preview sign, in order: the data key's key list, market, event, series, position and two order
-# lists, then the execution key's balance read.
-SEQUENCE="[('data', 'GET', '/trade-api/v2/api_keys'), ('data', 'GET', '/trade-api/v2/markets/$T'), ('data', 'GET', '/trade-api/v2/events/KXHIGHNY-27JAN01'), ('data', 'GET', '/trade-api/v2/series/KXHIGHNY'), ('data', 'GET', '/trade-api/v2/portfolio/positions'), ('data', 'GET', '/trade-api/v2/portfolio/orders'), ('data', 'GET', '/trade-api/v2/portfolio/orders'), ('execution', 'GET', '/trade-api/v2/portfolio/balance')]"
+# What a review and a preview sign, in order: the data key's key list, the execution key's balance read, then the data
+# key's market, event, series, position and two order lists.
+SEQUENCE="[('data', 'GET', '/api_keys'), ('execution', 'GET', '/portfolio/balance'), ('data', 'GET', '/markets/$T'), ('data', 'GET', '/events/KXHIGHNY-27JAN01'), ('data', 'GET', '/series/KXHIGHNY'), ('data', 'GET', '/portfolio/positions'), ('data', 'GET', '/portfolio/orders'), ('data', 'GET', '/portfolio/orders')]"   # as the fake exchange logs them (paths after /trade-api/v2): the preview's order, tests/test_execution_binding.py PREVIEW
 fail=0
 ok()      { echo "  ok       $*"; }
 bad()     { echo "  FAIL     $*"; fail=1; }
@@ -64,7 +64,7 @@ jtrue()   { "$PY" -I -c 'import json, sys
 t = open(sys.argv[1]).read()
 d = json.loads(t[t.index("{"):t.rindex("}") + 1])
 sys.exit(0 if eval(sys.argv[2], {"d": d}) else 1)' "$1" "$2"; }
-terms()   { jf "$1" 'json.dumps({k: v for k, v in d["terms"].items() if k not in ("category", "market_title", "payout", "fee_schedule_version")}, sort_keys=True)'; }
+terms()   { jf "$1" 'json.dumps({k: d.get("terms", d).get(k) for k in ("book_side", "count", "economic_limit", "exchange_fee_model", "expected_fee_at_limit", "fee_bound", "max_payout", "max_purchase_cost", "max_total_cost", "order", "possible_loss", "side", "ticker", "wire_price")}, sort_keys=True)'; }   # a review nests its terms, a preview does not; only these keys, never its run id or phrase
 ledger() {   # an expression on the record, read as kt-exec through the engine's own read-only Ledger
     (cd / && sudo -u kt-exec "$PY" -I -c 'import json, sys
 sys.path.insert(0, "/opt/kt-ci/src")
@@ -256,7 +256,7 @@ if [ "$LEG" = review ]; then
     grep -v '^ *"' "$W/r1.out" | grep -v '^[][{}, ]*$' | sed 's/^/           | /'
     check "REVIEW ONLY, nothing stored" is "$(jf "$W/r1.out" '(d["review"], d["stored"])')" "('REVIEW ONLY', 'nothing')"
     check "the terms: YES 1 at 0.05; expected fee 0.0034, reservation 0.03, maximum reserved 0.08 (quadratic x1)" is "$(terms "$W/r1.out")" "$EXPECTED"
-    check "what it signed: the data key's seven reads, then the execution key's balance read" is "$(since "$n0")" "$SEQUENCE"
+    check "what it signed: the data key's key list, the execution key's balance read, then the data key's six reads of the market and the account" is "$(since "$n0")" "$SEQUENCE"
     check "  ... as it reports them" is "$(jf "$W/r1.out" 'd["requests_signed"]')" "{'data': 7, 'execution': 1}"
     check "no order sent" is "$(venue 's["posts"]')" 0
     check "the record's rows (every table, its journal too), the folder's files and the configuration unchanged" unchanged "$R0" "$F0" "$C0"
@@ -283,9 +283,11 @@ if [ "$LEG" = review ]; then
     check "  before any request" is "$(n_req)" "$n0"
     sudo kt-exec-run stop > /dev/null
     check "both set again" both_stops
-    hold /portfolio/balance
+    echo "  the sender's switch made again by sudo kt-exec-run stop: $(stat -c '%U:%G %a' "$NEW/STOP") (the migration made it 644; its folder is 700)"
+    F0=$(settled | sed 's/ [0-9]*$//')   # the switches were made again: compare from here on with the folder as it now is
+    hold /portfolio/orders
     review "$W/r-s3.out" & RV=$!
-    check "a review held at its last read (the execution key's balance)" held /portfolio/balance
+    check "a review held at its seventh read of eight (the first resting-order list)" held /portfolio/orders
     kt resume --confirm REMOVE-STOP > /dev/null
     release; wait "$RV"; rc=$?
     check "the feed owner's switch removed while it read: refused after the reads (exit $rc)" refused_with "$rc" "after the reads" "$W/r-s3.out"
@@ -316,7 +318,7 @@ led.set_meta("stage_a:execution", json.dumps(rec)); led.close()' "$RECORD")
     check "  nothing stored" nothing_stored
     hold /portfolio/balance
     review "$W/c3.out" & RV=$!
-    check "a review held at its last read" held /portfolio/balance
+    check "a review held at its execution-key read (the balance, its second request)" held /portfolio/balance
     timeout 30 sudo kt-exec-run prod read-check --key data --ticker "$T" > "$W/a-during.out" 2>&1; rc=$?
     echo "  a Stage A meanwhile: exit $rc; $(grep -m1 -o 'another kt command holds[^:]*\|another writer holds[^;]*' "$W/a-during.out" || echo 'no lock message')"
     check "  it was refused (the record's writer lock is held shared by the review)" not grep -q '^STAGE A: PASSED' "$W/a-during.out"
@@ -327,7 +329,7 @@ led.set_meta("stage_a:execution", json.dumps(rec)); led.close()' "$RECORD")
     echo "== 9. an interrupted review: the client disconnected, and the unit stopped"
     hold /portfolio/balance
     sudo kt-exec-run prodcheck review --ticker "$T" --side yes --count 1 --limit 0.05 > "$W/i1.out" 2>&1 & SU=$!
-    check "a review held at its last read" held /portfolio/balance
+    check "a review held at its execution-key read (the balance, its second request)" held /portfolio/balance
     unit=$(review_unit)
     echo "  its unit: ${unit:-NONE}; its credentials meanwhile: $(ls "/run/credentials/$unit" 2>/dev/null | tr '\n' ' ')"
     kill -HUP "$SU"
@@ -349,11 +351,11 @@ led.set_meta("stage_a:execution", json.dumps(rec)); led.close()' "$RECORD")
     # script(1) stands in for the terminal, and its hang-up for the dropped session.
     hold /portfolio/balance
     script -q -e -c "sudo kt-exec-run prodcheck review --ticker $T --side yes --count 1 --limit 0.05" /dev/null < <(sleep 120) > /dev/null 2>&1 & SC=$!
-    check "a review in a terminal held at its last read" held /portfolio/balance
+    check "a review in a terminal held at its execution-key read (the balance, its second request)" held /portfolio/balance
     unit=$(review_unit)
     echo "  its unit's standard input: $(systemctl show -p StandardInput --value "$unit" 2>/dev/null) (tty: the wrapper chose --pty)"
     kill -HUP "$SC"
-    exited "$SC" || echo "  NOTE     script(1) was still running 5 s after its hang-up"
+    exited "$SC" || echo "  (script(1) itself had not exited 5 s after its hang-up; what is checked is the unit)"
     for _ in $(seq 1 100); do systemctl is-active --quiet "$unit" || break; sleep 0.05; done
     if systemctl is-active --quiet "$unit"; then
         echo "  NOTE     the unit outlived the terminal's hang-up until its read was answered"
