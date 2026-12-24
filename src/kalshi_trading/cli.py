@@ -376,6 +376,14 @@ def _state_files(cfg) -> tuple[list[str], list[str], dict]:
 def _ledgers_status(folder: str) -> dict:
     """The ledgers of one state folder, read-only: what `kt status` shows of each (and of the files it could not read)."""
     from .modes import backfill, shadow
+    from . import pilot_record
+
+    def _run_record(led):                                        # the pilot's own record beside its ledger (P2), when there is one
+        if not os.path.lexists(pilot_record.path_for(led.path)):
+            return None
+        r = pilot_record.summary(led)
+        return r if not r.get("readable") else dict(runs=sorted(r["runs"]), orders=sum(len(v["orders"]) for v in r["runs"].values()),
+                                                    lost=r["lost"])
     ledgers, other, unreadable = _state_files(dict(state_dir=folder))
     out = {"stop_switch": os.path.exists(os.path.join(folder, "STOP")), "ledgers": {}, "not_ledgers": [os.path.basename(p) for p in other],
            "unreadable": unreadable}
@@ -388,7 +396,8 @@ def _ledgers_status(folder: str) -> dict:
                 binding=led.get_meta("binding"), halted=led.halted(), unresolved=len(led.unresolved()),
                 armed_authorizations=[dict(r) for r in led.armed()], pilot_armed=led.get_meta("pilot_armed"),
                 pilot_stopped=led.get_meta("pilot_stopped"), shadow_run=run and dict(run_id=run.run_id, end_ts=run.end_ts),
-                backfill_run=fill and dict(run_id=fill.run_id, end_ts=fill.end_ts, can_send_orders=False))
+                backfill_run=fill and dict(run_id=fill.run_id, end_ts=fill.end_ts, can_send_orders=False),
+                pilot_run_record=_run_record(led))
         except Exception as e:  # noqa: BLE001 - reported by name; nothing is assumed about what it holds
             unreadable[os.path.basename(path)] = f"{type(e).__name__}: {e}"
         finally:
