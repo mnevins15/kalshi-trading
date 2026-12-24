@@ -304,5 +304,19 @@ done
 kt stop > /dev/null; sudo kt-exec-run stop > /dev/null
 check "both STOP switches set again at the end" test -e "$OLD/STOP" -a -e "$NEW/STOP"
 
-if [ "$fail" = 0 ]; then echo "PASSED ($SCENARIO): migrated; both keys' Stage A and Stage B through kt-exec-run; both STOP switches and the emergency stop refused before any reservation; one order in all; never resent"; fi
+echo "== 9. Stage B's proof checked again (P1): both STOP switches set, Stage B switched off, the data key only"
+sed -i '/^\[prodcheck\]/,/^\[/ s/^enabled = true /enabled = false/' /etc/kt/local.toml
+n3=$(venue 'len(s["requests"])')
+sudo kt-exec-run prodcheck recheck > "$W/k1.out" 2>&1
+check "sudo kt-exec-run prodcheck recheck exited 0" is "$?" 0
+show "$W/k1.out" 30
+check "  its verdict: valid, and Stage B still passed" is "$(jf "$W/k1.out" '(d["verdict"], d["stage_b_passed"])')" "('valid', True)"
+check "  signed reads only, with the data key" is "$(venue "sorted({(r['key'], r['method']) for r in s['requests'][$n3:]})")" "[('data', 'GET')]"
+echo "  what it read:"
+since "$n3"
+refused "a review with no invalidated proof to review" sudo kt-exec-run prodcheck review-proof
+check "  both STOP switches still set" test -e "$OLD/STOP" -a -e "$NEW/STOP"
+check "  still one order in all at the exchange" is "$(venue 's["posts"]')" 1
+
+if [ "$fail" = 0 ]; then echo "PASSED ($SCENARIO): migrated; both keys' Stage A and Stage B through kt-exec-run; both STOP switches and the emergency stop refused before any reservation; one order in all; never resent; its proof checked again, valid"; fi
 exit "$fail"

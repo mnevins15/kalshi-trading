@@ -392,7 +392,9 @@ for Basic: Read 200 tokens a second with a bucket of 600, Write 100 a second wit
 tokens, and the balance on its own limit of one request a second with no burst. Assumed, the stricter way: all
 buckets are the account's, shared by both keys, and a candle request costs 50 tokens (research's handoff). The pilot
 makes 12 requests at the preview, 9 at the arm, 1 when its engine starts, 6 before every order (8 before the
-market's first), the POST, 2 after it (more while an order is not final), and 2 at the end; plus a listing every
+market's first), the POST, 2 after it (more while an order is not final), and 2 at the end; the sender (the production
+path) first checks Stage B's proof again at its preview and at its arm, 6 more data-key reads each (at most 11: two pages
+a list and the key list; `STAGE_B_RECHECK`), so 18 and 15, and none at a decision; plus a listing every
 15 s, a ladder listing every minute and 2 candle requests after the close. On a fake Basic account an order every
 second for a whole market never empties a bucket (Read stays above 400 tokens), and the balance is asked twice, at
 the arm and at the first order. Any 429 halts; nothing is retried. Not verified: the costs at
@@ -711,9 +713,37 @@ every order of the execution key's subaccount (the single-order read takes no su
 omitted, and an order naming another subaccount halts). The cutoff's fields are RFC 3339 times (OpenAPI 3.42.0); they
 are reported, never relied on: both tiers are always read. A temporary 404, an order listed as not yet terminal, or
 fills that do not yet add up change nothing and are read again on the next run (`tests/test_stage_b_recovery.py`).
-Not covered: a fill published after the record settled its order is never read again; only the settlement shows it
-(`settlement_reconciled` false), and Stage B's pass is not withdrawn. Proposed, for review: a settlement that differs
-from the record halts and withdraws the pass.
+**The proof checked again (P1, Prompt 17).** A stored proof cannot see a later fill by itself, and recovery never reads
+a settled order again. `stage_b_recovery.recheck` does: with the data key it reads the order's lists (live and
+archived), its fills (live and archived), the settlement, and while there is none the position, at most two pages a
+list, nothing retried, and compares them with the record. Reproduced before the change on 7633eb1: a fill shown after
+the record settled left `stage_b_passed` true (`tests/test_stage_b_proof.py`, its first test).
+
+| when it reads the exchange | what follows |
+|---|---|
+| `kt prodcheck recheck` (yours, any time; with STOP set and Stage B off) | valid: kept as the last check; incomplete: nothing; invalid: below |
+| `kt prodcheck status --order-id`, when Stage B is on and its record is here | the same, after the settlement is read |
+| the BTC pilot's preview, and again at its arm (the sender, before anything else there) | only `valid` lets either go on; a preview made while it was valid never stands in for the arm's own read |
+| no request: the sender's own check of the two keys' records, before every order and every 5 s | it reads the record's file: an invalidation written there by any of the above stops a running pilot before its next order, latched (`pilot_keys.records`) |
+| never: a decision, an order, a feed, `kt status` | `kt status` shows what the record holds |
+
+A contradiction invalidates the proof (meta `stage_b_proof_invalid`) and halts the record, in one transaction: a fill
+the record lacks or one that reads differently, the order's filled count, fees or cost, the settlement's payout against
+the record's fills, the position, a second order with its client id. The invalidation survives restarts, and clearing
+the halt does not touch it: `stage_b_passed` stays false, and with it every pilot gate that needs Stage B. Whatever
+could not be read, or reads as an earlier state (a 404, an order or fill listed late, a 429, a position of 0 while the
+settlement is not yet listed), is `incomplete`: nothing is concluded or invalidated, and the pilot refuses until a later
+check is valid. A partial fill with its remainder canceled, records moved to the archive or listed in both, and a
+normal settlement stay valid; an open, reconciled position needs no settlement first.
+
+Reinstating is yours alone. `kt prodcheck review-proof` (read-only) shows what a fresh read finds, what would be written
+and why it cannot be. It can be only when the order's own records agree with each other (its fills add up to its
+filled count, fees and cost, each within its terms and limit, the total within its reservation, no fill the record holds
+changed) and the settlement or the position matches them. `kt prodcheck reinstate-proof --approve "<the phrase>"` then
+writes exactly that in one transaction, if a new read still shows the same records; the halt stays for you to clear.
+Activity from outside the record (an order made on the website in that market), a fill beyond the order's size or
+reservation, and a changed fill are never reinstated: Stage B stays failed, the pilot blocked, and no second attempt is
+authorized. A market settled other than yes or no is invalid and this code cannot reinstate it.
 
 **The operator path under a real systemd** (CI job `stage-b-operator`, `tests/systemd/stage_b_operator.sh`, two
 runs: `complete` and `crash`). On a disposable GitHub ubuntu-24.04 machine, after `key_isolation.sh` has made the users

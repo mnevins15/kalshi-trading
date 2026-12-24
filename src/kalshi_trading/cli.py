@@ -764,7 +764,26 @@ def _record(cfg) -> dict:
             out["marker"] = mk and {k: mk.get(k) for k in ("role", "id", "ts", "by", "authoritative", "superseded")}
         except Exception as e:  # noqa: BLE001 - shown, never assumed
             out["marker"] = f"unreadable: {type(e).__name__}: {e}"
+        out["proof"] = _proof_state(path)
     return out
+
+
+def _proof_state(path) -> dict | str:
+    """Stage B's proof as the record holds it (files only): stored or not, invalidated or not, the last check."""
+    from .modes import stage_b_recovery
+    try:
+        led = Ledger(path, readonly=True)
+        try:
+            st = stage_b_recovery.proof_state(led)
+        finally:
+            led.close()
+    except Exception as e:  # noqa: BLE001 - shown, never assumed
+        return f"unreadable: {type(e).__name__}: {e}"
+    pr, inv = st["proof"], st["invalidated"]
+    return dict(stored=bool(pr and pr.get("proven")), order_id=pr and pr.get("order_id"),
+                invalidated=inv and {k: inv.get(k) for k in ("id", "ts", "by", "reasons")},
+                reinstated=st["reinstated"], last_check=st["last_check"],
+                note="a stored proof cannot see a later fill: `kt prodcheck recheck` reads the exchange (the pilot does at its preview and arm)")
 
 
 def _pilot_gates(cfg, control) -> list[str]:
@@ -893,10 +912,70 @@ def _prodcheck_recover(cfg) -> int:
         led.close()
 
 
+def _prodcheck_proof(a, cfg) -> int:
+    """`kt prodcheck recheck`, `review-proof` and `reinstate-proof`: Stage B's stored proof against the exchange's
+    records now, read-only on the exchange with the DATA key only; with STOP set and Stage B switched off. `recheck`
+    invalidates the proof (and halts the record) on a contradiction; `review-proof` reads and shows what a reinstatement
+    would write, changing nothing; `reinstate-proof` applies exactly that with the phrase the review showed. None of
+    them writes to the exchange, resends, arms or clears a halt (`modes/stage_b_recovery.py`)."""
+    from .modes import prodcheck, stage_b_recovery
+    if not cfg["production"].get("read_enabled"):
+        print("REFUSED: production reads are disabled in config (production.read_enabled is false); this reads the exchange "
+              "with the data key")
+        return 2
+    path = os.path.join(_check_state(cfg), stage_b_record.NAME)
+    if not os.path.exists(path):
+        print(f"REFUSED: there is no Stage B record at {path} (an empty one is never made)")
+        return 2
+    try:
+        led = _db(cfg, stage_b_record.NAME, writer=True)
+    except SingleWriterError:
+        print("REFUSED: another kt command holds Stage B's record (its writer lock): run this again once it has ended")
+        return 2
+    try:
+        try:
+            api = _connect(cfg, "prod", role="data")
+            if a.pc_cmd == "recheck":
+                r = stage_b_recovery.recheck(api, led, by="owner: kt prodcheck recheck")
+            elif a.pc_cmd == "review-proof":
+                r = stage_b_recovery.review(api, led)
+            else:
+                r = stage_b_recovery.reinstate(api, led, a.approve, by="owner: kt prodcheck reinstate-proof")
+        except stage_b_recovery.Refused as e:
+            print(f"REFUSED: {e}")
+            return 2
+        r["stage_b_passed"] = prodcheck.stage_b_passed(led)
+        r["halted"] = led.halted()
+        _p(r)
+        if a.pc_cmd == "recheck":
+            print({"valid": "\nVALID: every record the exchange shows agrees with Stage B's record.",
+                   "incomplete": "\nINCOMPLETE: something could not be read, or reads as an earlier state. Nothing was concluded and "
+                                 "nothing was changed; the pilot refuses until a check reads VALID. Run this again later.",
+                   "invalid": "\nINVALID: Stage B's proof is invalidated and the record is halted. Clearing the halt does not restore "
+                              "it. Read `kt prodcheck review-proof`; only your reviewed reinstatement can.",
+                   "no_proof": "\nThere is no Stage B proof on this record to check."}[r["verdict"]])
+            return 0 if r["verdict"] == "valid" else 1
+        if a.pc_cmd == "review-proof":
+            if r.get("approval_phrase"):
+                print("\nThis was READ-ONLY. If you have reviewed the records above and want exactly this written into Stage B's "
+                      "record (nothing is sent), run:\n"
+                      f"  kt --config <cfg> prodcheck reinstate-proof --approve \"{r['approval_phrase']}\"\n"
+                      "The halt stays after it, for you to clear.")
+                return 0
+            print("\nIt cannot be reinstated: " + "; ".join(r["cannot_reinstate"]) + ". Stage B stays failed and the pilot blocked.")
+            return 1
+        print(f"\nREINSTATED. {r['note']}")
+        return 0
+    finally:
+        led.close()
+
+
 def cmd_prodcheck(a, cfg):
     from .modes import prodcheck
     if a.pc_cmd == "recover":
         return _prodcheck_recover(cfg)
+    if a.pc_cmd in ("recheck", "review-proof", "reinstate-proof"):
+        return _prodcheck_proof(a, cfg)
     if a.pc_cmd == "status" and (_check_ledger(cfg) is None or not cfg["prodcheck"].get("enabled") or not _record(cfg)["is_the_record"]):
         if not cfg["production"].get("read_enabled") and not cfg["prodcheck"].get("enabled"):
             print("REFUSED: production access is disabled in config.")
@@ -930,7 +1009,11 @@ def cmd_prodcheck(a, cfg):
         else:
             print(f"\nNo order was sent ({r.get('reason')}): there is nothing to keep, and this approval is used up.")
     else:
-        led = _db(cfg, "prodcheck.db")
+        try:
+            led = _db(cfg, "prodcheck.db", writer=True)      # its check of the proof may record an invalidation
+        except SingleWriterError:
+            print("REFUSED: another kt command holds Stage B's record (its writer lock): run this again once it has ended")
+            return 2
         try:
             _p(prodcheck.follow_up(api, led, a.order_id))
         except prodcheck.CheckRefused:
@@ -1422,6 +1505,11 @@ def parser() -> argparse.ArgumentParser:
     o.add_argument("--order-id", required=True)
     d.add_parser("recover", help="READ-ONLY on the exchange (data key): settle an uncertain Stage B order from the exchange's "
                                  "records; never resends, arms or clears a halt; works with STOP set and Stage B off")
+    d.add_parser("recheck", help="READ-ONLY on the exchange (data key): check Stage B's proof against the exchange's records now; "
+                                 "a contradiction invalidates it and halts the record; works with STOP set and Stage B off")
+    d.add_parser("review-proof", help="READ-ONLY: what reinstating an invalidated Stage B proof would write, and its phrase")
+    o = d.add_parser("reinstate-proof", help="write the reviewed records into Stage B's record (nothing is sent; the halt stays)")
+    o.add_argument("--approve", required=True)
     s.set_defaults(fn=cmd_prodcheck)
     s = sub.add_parser("shadow", help="BTC shadow: READ-ONLY observation and paper trading; its authorization cannot send orders")
     d = s.add_subparsers(dest="sh_cmd", required=True)

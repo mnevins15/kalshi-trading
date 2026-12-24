@@ -17,7 +17,7 @@ from kalshi_trading.kalshi_client import RateLimited, TwoKeyClient
 
 DATA_CALLS = frozenset({"ws_headers", "markets_text", "candles_text", "get_market", "get_order", "find_order_by_client_id",
                         "resting_orders", "get_fills", "get_position", "get_balance", "get_settlement", "list_api_keys",
-                        "account_identity", "get_limits", "ping_market"})
+                        "account_identity", "get_limits", "ping_market", "order_records", "fill_records", "historical_cutoff"})
 EXECUTION_CALLS = frozenset({"get_balance", "create_order", "bind_permit", "open_write_gate"})   # its own read, the order
 LOCAL = frozenset({"ws_headers", "bind_permit", "open_write_gate"})            # sign or bind; no request is made
 
@@ -76,6 +76,16 @@ class Side:
 
     def find_order_by_client_id(self, ticker, client_order_id):
         return self._call("find_order_by_client_id", self.ex.find_order_by_client_id, ticker, client_order_id)
+
+    # The order and fill lists (live and archived) and the cutoff, as Stage B's checks read them.
+    def order_records(self, ticker, *, historical=False, pages=100):
+        return self._call("order_records", self.ex.order_records, ticker, historical=historical, pages=pages)
+
+    def fill_records(self, *, ticker, order_id=None, historical=False, pages=100):
+        return self._call("fill_records", self.ex.fill_records, ticker=ticker, order_id=order_id, historical=historical, pages=pages)
+
+    def historical_cutoff(self):
+        return self._call("historical_cutoff", self.ex.historical_cutoff)
 
     def resting_orders(self, ticker, account_wide=False):
         return self._call("resting_orders", self.ex.resting_orders, ticker)

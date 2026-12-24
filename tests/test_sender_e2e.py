@@ -365,6 +365,10 @@ def test_one_fresh_instruction_is_sent_once_by_the_sender_itself_over_tls_and_re
     assert {who for who, _m, _p in asked} == {"data", "execution"}
     assert all(m == "GET" for who, m, _p in asked if who == "data")
     assert any(path == "/portfolio/fills" for who, m, path in asked if who == "data")   # reconciled read-only, by the data key
+    # Stage B's proof checked against the venue's records twice, at the preview and at the arm, by the data key alone
+    assert [(who, path) for who, m, path in asked if path.startswith("/historical/")] == [
+        ("data", "/historical/orders"), ("data", "/historical/fills")] * 2, asked
+    assert sum(1 for who, m, path in asked if who == "data" and path == "/portfolio/settlements") >= 2
     # the sender's own ledger: one filled intent, charged at the actual cost; reconciled; stopped for good
     led = rig.ledger()
     try:

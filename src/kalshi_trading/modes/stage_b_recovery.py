@@ -27,10 +27,33 @@ nothing either, except for an order whose SENT mark was never stored: the one wr
 Stage B's proof (`stage_b_proof`), stored here or by `prodcheck.execute`, once: an exchange-confirmed fill or partial
 fill, reconciled, with the position matching the fills while the market was still open. It is kept through settlement.
 An attempt that filled nothing, was rejected or failed is spent and does not qualify. No second attempt is authorized.
+
+The proof checked again (`recheck`). A stored proof cannot see a later fill by itself: nothing reads the exchange
+unless a command asks. `recheck` reads, with the data key, at most two pages of each of the four lists (the order, live
+and archived; its fills, live and archived), then the settlement, and while there is none the position; and compares
+them with the record: the order's terms and totals, every fill (one the record lacks, one that reads differently),
+and the settlement's payout or the position against the record's fills. It runs on demand (`kt prodcheck recheck`),
+in `kt prodcheck status` (the follow-up), and at the BTC pilot's preview and again at its arm (`prodcheck.
+recheck_before_pilot`), never in a decision's path. Its verdicts:
+  valid       every record agrees with the record; stored as the last check (`stage_b_proof_checked`)
+  incomplete  something could not be read, or reads as an earlier state (a 404, an order or fill listed late, a rate
+              limit, a settlement not yet published while the position reads zero): nothing is concluded, nothing is
+              invalidated, and the pilot refuses
+  invalid     a contradiction: the proof is invalidated (`stage_b_proof_invalid`, durable) and the record halts. The
+              invalidation stands until the owner's reviewed reinstatement names it; clearing the halt does not touch
+              it, and `prodcheck.stage_b_passed` is false while it stands
+Reinstating (`review`, then `reinstate`): a fresh read must show the order's own records consistent (its fills add up
+to its filled count, fees and cost; every fill within its terms and limit; the cost with fees within the reservation;
+no fill the record holds changed), and the settlement or the position must match the order's fills as they read now.
+Then the owner's phrase, bound to the invalidation, to those records and to what will be written, applies them in one
+transaction (the fills the record lacked added, the order's totals updated, the proof restated) and records the
+reinstatement. The halt stays for the owner to clear. Nothing here writes to the exchange.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -187,13 +210,18 @@ def account_proof(api, ledger: L.Ledger, row) -> dict:
                   "execution key: it may read another account. Nothing about the order was read")
 
 
-def evidence(api, ticker: str) -> dict:
+def _records(fn, *a, pages: int | None = None, **k):
+    """A list read to its end, or to `pages` pages (then `ExchangeError`, never a partial list)."""
+    return fn(*a, **k) if pages is None else fn(*a, pages=pages, **k)
+
+
+def evidence(api, ticker: str, *, cutoff: bool = True, pages: int | None = None) -> dict:
     """Every order the exchange holds for this market in this subaccount, both tiers, each list read to its end.
     Raises (RateLimited, ExchangeError, Incomplete, Inconsistent) rather than return a partial picture."""
-    cutoff = api.historical_cutoff()
+    cut = api.historical_cutoff() if cutoff else None
     orders: dict[str, VenueOrder] = {}
     for tier, hist in (("live", False), ("archive", True)):
-        for d in api.order_records(ticker, historical=hist):
+        for d in _records(api.order_records, ticker, historical=hist, pages=pages):
             o = parse_order(d, tier)
             if o.order_id in orders:
                 if not _same(o, orders[o.order_id], ("client_order_id", "ticker", "side", "book_side", "yes_price", "count",
@@ -201,13 +229,13 @@ def evidence(api, ticker: str) -> dict:
                     raise Inconsistent(f"order {o.order_id} differs between the live list and the archive")
                 continue
             orders[o.order_id] = o
-    return dict(cutoff=cutoff, orders=orders)
+    return dict(cutoff=cut, orders=orders)
 
 
-def fills_of(api, ticker: str, order_id: str) -> list[VenueFill]:
+def fills_of(api, ticker: str, order_id: str, *, pages: int | None = None) -> list[VenueFill]:
     seen: dict[str, VenueFill] = {}
     for tier, hist in (("live", False), ("archive", True)):
-        for d in api.fill_records(ticker=ticker, order_id=None if hist else order_id, historical=hist):
+        for d in _records(api.fill_records, ticker=ticker, order_id=None if hist else order_id, historical=hist, pages=pages):
             f = parse_fill(d, tier)
             if f.order_id != order_id:
                 if not hist:
@@ -442,3 +470,350 @@ def recover(api, ledger: L.Ledger) -> dict:
     out["unresolved"] = [r["intent_id"] for r in ledger.unresolved()]
     out["halted"] = ledger.halted()
     return out
+
+
+# ------------------------------------------------------------------------------------- the proof checked again (P1)
+INVALID = "stage_b_proof_invalid"          # the latest contradiction found; it stands until a reinstatement names it
+REINSTATED = "stage_b_proof_reinstated"    # the owner's reviewed reinstatement of exactly one invalidation
+CHECKED = "stage_b_proof_checked"          # the last check that found the exchange's records and the record agreeing
+RECHECK_PAGES = 2                          # each of the four lists, at most two pages of 200 a check: bounded
+
+
+def current_invalidation(ledger: L.Ledger) -> dict | None:
+    """The invalidation that stands: the latest one, unless the owner's reviewed reinstatement names it. Clearing a
+    halt does not touch it."""
+    inv = ledger.get_meta(INVALID)
+    if not inv:
+        return None
+    inv = json.loads(inv)
+    rein = ledger.get_meta(REINSTATED)
+    if rein and json.loads(rein).get("invalidation_id") == inv.get("id"):
+        return None
+    return inv
+
+
+def proof_state(ledger: L.Ledger) -> dict:
+    """For `kt status`: the stored proof, any invalidation standing, the last reinstatement and the last check."""
+    out = dict(proof=proof(ledger), invalidated=current_invalidation(ledger))
+    for k, name in ((REINSTATED, "reinstated"), (CHECKED, "last_check")):
+        v = ledger.get_meta(k)
+        out[name] = json.loads(v) if v else None
+    if out["reinstated"]:
+        out["reinstated"] = {k: out["reinstated"].get(k) for k in ("invalidation_id", "ts", "by", "evidence_digest")}
+    return out
+
+
+def digest(obj) -> str:
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _sides(fills) -> tuple[Decimal, Decimal]:
+    """Open YES and NO contracts from (side, count) pairs, opposing contracts netted as `reconcile.ticker_economics`."""
+    yes = no = ZERO
+    for side, count in fills:
+        if side == "yes":
+            yes += count
+        else:
+            no += count
+    n = min(yes, no)
+    return yes - n, no - n
+
+
+def _payout(fills, result) -> Decimal:
+    yes, no = _sides(fills)
+    return yes if result == "yes" else no
+
+
+def _proven(ledger: L.Ledger):
+    """The stored proof and its intent, if the proof is a reconciled fill of the record's order."""
+    pr = proof(ledger)
+    if not pr or not pr.get("proven"):
+        return pr, None
+    row = next((r for r in ledger.intents() if r["intent_id"] == pr.get("intent_id")), None)
+    if row is None or row["status"] not in (L.FILLED, L.PARTIAL) or row["order_id"] != pr.get("order_id"):
+        return pr, None
+    return pr, row
+
+
+def _compare(api, ledger: L.Ledger, row, pinned, *, pages: int) -> dict:
+    """The exchange's records of the proven order now, beside the record. `material`: contradictions. `incomplete`:
+    what could not be read or reads as an earlier state. Every read failure is incomplete; nothing is retried."""
+    ticker, oid = row["ticker"], row["order_id"]
+    r: dict = dict(material=[], incomplete=[], order=None, fills=None, new=[], changed=[], missing=[], settlement=None,
+                   payout=None, position=None)
+    try:
+        ev = evidence(api, ticker, cutoff=False, pages=pages)
+    except Inconsistent as e:
+        r["material"].append(str(e))
+        return r
+    except (Incomplete, RateLimited, ExchangeError) as e:
+        r["incomplete"].append(f"the order lists could not be read in full ({type(e).__name__}: {e})")
+        return r
+    mine = [o for o in ev["orders"].values() if o.client_order_id == row["client_order_id"]]
+    if len(mine) > 1:
+        r["material"].append(f"more than one order carries client id {row['client_order_id']}: " + ", ".join(sorted(o.order_id for o in mine)))
+        return r
+    if not mine:
+        if oid in ev["orders"]:
+            r["material"].append(f"order {oid} carries client id {ev['orders'][oid].client_order_id!r}, not {row['client_order_id']!r}")
+            return r
+        try:
+            answer = "answers 404" if api.get_order(oid) is None else "answers"
+        except (RateLimited, ExchangeError) as e:
+            answer = f"could not be read ({type(e).__name__})"
+        r["incomplete"].append(f"order {oid} is in neither order list now and its id {answer} (reads may briefly show that): not "
+                               "finding it proves nothing; check again later")
+        return r
+    o = r["order"] = mine[0]
+    try:
+        check_order(o, row, pinned)
+    except Inconsistent as e:
+        r["material"].append(str(e))
+        return r
+    if o.status not in ("executed", "canceled"):
+        r["incomplete"].append(f"order {oid} reads {o.status!r} now, an earlier state (reads may briefly show one): check again later")
+        return r
+    try:
+        fills = fills_of(api, ticker, oid, pages=pages)
+    except Inconsistent as e:
+        r["material"].append(str(e))
+        return r
+    except (Incomplete, RateLimited, ExchangeError) as e:
+        r["incomplete"].append(f"the fills of order {oid} could not be read in full ({type(e).__name__}: {e})")
+        return r
+    r["fills"] = fills
+    held = {h["fill_id"]: h for h in ledger.fills("order_id=?", (oid,))}
+    got = {f.fill_id: f for f in fills}
+    for fid, h in sorted(held.items()):
+        f = got.get(fid)
+        if f is None:
+            r["missing"].append(fid)
+            r["incomplete"].append(f"fill {fid}, which the record holds, is in neither fill list now: check again later")
+        elif (h["ticker"], h["side"], dec(h["count"]), dec(h["price"]), dec(h["fee"])) != (f.ticker, f.side, f.count, f.paid, f.fee):
+            r["changed"].append(fid)
+            r["material"].append(f"fill {fid} reads differently now: {f.count} {f.side} at {f.paid}, fee {f.fee} (the record: "
+                                 f"{h['count']} {h['side']} at {h['price']}, fee {h['fee']})")
+    for f in fills:
+        if f.fill_id not in held:
+            r["new"].append(f)
+            r["material"].append(f"fill {f.fill_id} of order {oid} ({f.count} {f.side} at {f.paid}, fee {f.fee}) is not in the record")
+    if o.filled != dec(row["filled_count"]):
+        r["material"].append(f"order {oid} now reports {o.filled} filled; the record holds {row['filled_count']}")
+    if o.fees is not None and o.fees != dec(row["actual_fee"]):
+        r["material"].append(f"order {oid} now reports fees of {o.fees}; the record holds {row['actual_fee']}")
+    if o.fill_cost is not None and o.fill_cost != dec(row["actual_cost"]):
+        r["material"].append(f"order {oid} now reports a fill cost of {o.fill_cost}; the record holds {row['actual_cost']}")
+    # The market: its settlement once there is one; until then its position.
+    try:
+        st = api.get_settlement(ticker)
+    except (RateLimited, ExchangeError) as e:
+        r["incomplete"].append(f"the settlement of {ticker} could not be read ({type(e).__name__}: {e})")
+        return r
+    recorded = [(f["side"], dec(f["count"])) for f in ledger.fills("ticker=?", (ticker,))]
+    kept = next((x for x in ledger.settlements() if x["ticker"] == ticker), None)
+    if st:
+        r["settlement"] = st
+        try:
+            payout = r["payout"] = _d(st.get("payout"), "the settlement's payout")
+        except Incomplete as e:
+            r["incomplete"].append(str(e))
+            return r
+        result = st.get("result")
+        if result not in ("yes", "no"):
+            r["material"].append(f"{ticker} settled with result {result!r}, which this check does not reckon: the owner reviews it")
+        elif payout != _payout(recorded, result):
+            r["material"].append(f"{ticker} settled {result} and paid {payout}; the record's fills make {_payout(recorded, result)}")
+        if kept is not None and (kept["result"], dec(kept["payout"])) != (result, payout):
+            r["material"].append(f"the settlement of {ticker} reads differently now than the record holds it")
+        return r
+    if kept is not None:
+        r["incomplete"].append(f"the settlement of {ticker}, which the record holds, is not in the settlement list now: check again later")
+        return r
+    try:
+        pos = r["position"] = api.get_position(ticker)
+    except (RateLimited, ExchangeError) as e:
+        r["incomplete"].append(f"the position on {ticker} could not be read ({type(e).__name__}: {e})")
+        return r
+    want = expected_position(ledger, ticker)
+    if pos != want:
+        if pos == ZERO:
+            r["incomplete"].append(f"the position on {ticker} reads 0 and the record's fills make {want}: the market may be settling, "
+                                   "and its settlement decides; check again later")
+        else:
+            r["material"].append(f"the position on {ticker} is {pos}; the record's fills make {want}")
+    return r
+
+
+def _evidence(c: dict) -> dict:
+    """What the exchange showed, without tiers (a record moving to the archive changes nothing) or local times."""
+    o = c["order"]
+    return dict(order=None if o is None else dict(order_id=o.order_id, status=o.status, filled=str(o.filled),
+                                                    fees=None if o.fees is None else str(o.fees),
+                                                    fill_cost=None if o.fill_cost is None else str(o.fill_cost)),
+                fills=None if c["fills"] is None else sorted([f.fill_id, f.side, str(f.count), str(f.paid), str(f.fee)] for f in c["fills"]),
+                settlement=None if not c["settlement"] else [c["settlement"].get("result"), str(c["payout"])],
+                position=None if c["position"] is None else str(c["position"]))
+
+
+def invalidate(ledger: L.Ledger, reasons: list[str], ev: dict, *, by: str) -> dict:
+    """The proof invalidated, durably, and the record halted, in one transaction. While one invalidation stands, a
+    later contradiction is journalled against it and creates no other."""
+    standing = current_invalidation(ledger)
+    if standing is not None:
+        with ledger.tx():
+            ledger.journal("stage_b_proof_still_invalid", dict(id=standing["id"], by=by, reasons=list(reasons)[:10]))
+        return standing
+    inv = dict(id=uuid.uuid4().hex[:12], ts=ledger.now(), by=by, reasons=list(reasons)[:20], evidence=ev, evidence_digest=digest(ev))
+    halt = f"stage B proof invalidated ({inv['id']}): {reasons[0]}"[:500]
+    with ledger.tx() as db:
+        db.execute("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (INVALID, json.dumps(inv, sort_keys=True)))
+        db.execute("INSERT INTO meta(k,v) VALUES('halt',?) ON CONFLICT(k) DO NOTHING", (halt,))
+        ledger.journal(INVALID, inv)
+        ledger.journal("halt", {"reason": halt})
+    return inv
+
+
+def recheck(api, ledger: L.Ledger, *, by: str, pages: int = RECHECK_PAGES) -> dict:
+    """Stage B's stored proof against the exchange's records now (module docstring): `verdict` is valid, incomplete,
+    invalid or no_proof. Read-only on the exchange, with the data key; raises `Refused` before any order read when the
+    data key cannot be shown to read the attempt's account. Locally it writes only: a settlement it read and the record
+    lacks, the invalidation and its halt, the last check, and journal lines."""
+    pr, row = _proven(ledger)
+    if row is None:
+        return dict(verdict="no_proof", material=[], incomplete=[],
+                    why=["no Stage B proof is on record" if not pr or not pr.get("proven") else
+                         "the proof's order is not a reconciled fill of this record"])
+    acct = account_proof(api, ledger, row)
+    c = _compare(api, ledger, row, ledger.get_meta("exchange_user_id"), pages=pages)
+    ev = _evidence(c)
+    out = dict(intent_id=row["intent_id"], order_id=row["order_id"], ticker=row["ticker"], account=acct, by=by,
+               material=c["material"], incomplete=c["incomplete"], evidence_digest=digest(ev))
+    st = c["settlement"]
+    if st and c["payout"] is not None and st.get("result") in ("yes", "no"):
+        out["settlement_stored"] = ledger.add_settlement(row["ticker"], st["result"], c["payout"], st.get("ts"), st.get("raw") or st)
+    standing = current_invalidation(ledger)
+    if c["material"]:
+        out.update(verdict="invalid", invalidation=invalidate(ledger, c["material"], ev, by=by))
+    elif standing is not None:
+        out.update(verdict="invalid", invalidation=standing,
+                   note="the records agree now, but the invalidation stands until your reviewed reinstatement (`kt prodcheck review-proof`)")
+    elif c["incomplete"]:
+        out.update(verdict="incomplete")
+    else:
+        checked = dict(ts=ledger.now(), by=by, evidence_digest=out["evidence_digest"])
+        with ledger.tx() as db:
+            db.execute("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (CHECKED, json.dumps(checked, sort_keys=True)))
+            ledger.journal(CHECKED, checked)
+        out.update(verdict="valid", checked=checked)
+    if out["verdict"] == "incomplete" or (out["verdict"] == "invalid" and not c["material"]):
+        with ledger.tx():
+            ledger.journal("stage_b_proof_recheck", dict(verdict=out["verdict"], by=by, incomplete=c["incomplete"][:5]))
+    return out
+
+
+def _plan(ledger: L.Ledger, row, c: dict) -> tuple[dict | None, list[str]]:
+    """What a reinstatement would write, and every reason it cannot (module docstring)."""
+    why = [f"incomplete: {w}" for w in c["incomplete"]]
+    o, fills = c["order"], c["fills"]
+    if o is None or fills is None:
+        return None, why or [f"the order's own records contradict the record: {'; '.join(c['material'])}"]
+    if c["changed"]:
+        why.append("fills the record holds read differently now (" + ", ".join(c["changed"]) + "): a changed fill is never written over")
+    limit = dec(row["economic_limit"])
+    for f in fills:
+        if f.ticker != row["ticker"] or f.side != row["side"] or f.count <= ZERO or f.fee < ZERO or not ZERO < f.paid < ONE or f.paid > limit:
+            why.append(f"fill {f.fill_id} is not within the order's terms (market, side, size, a price within {limit}, a fee)")
+    filled = sum((f.count for f in fills), ZERO)
+    cost = sum((f.count * f.paid for f in fills), ZERO)
+    fee = sum((f.fee for f in fills), ZERO)
+    if filled != o.filled:
+        why.append(f"the order's fills add up to {filled}; it reports {o.filled} filled")
+    if filled > dec(row["count"]):
+        why.append(f"{filled} filled is more than the order's {row['count']}")
+    if filled <= ZERO:
+        why.append("the order shows no fill now")
+    if o.fees is not None and o.fees != fee:
+        why.append(f"the order reports fees of {o.fees}; its fills {fee}")
+    if o.fill_cost is not None and o.fill_cost != cost:
+        why.append(f"the order reports a fill cost of {o.fill_cost}; its fills {cost}")
+    charged = cost + fee
+    if charged > dec(row["reserved"]):
+        why.append(f"its cost with fees, {charged}, is beyond its reservation of {row['reserved']}: never reinstated")
+    others = [(f["side"], dec(f["count"])) for f in ledger.fills("ticker=? AND order_id<>?", (row["ticker"], row["order_id"]))]
+    sides = others + [(f.side, f.count) for f in fills]
+    if c["settlement"] is not None:
+        result, payout = c["settlement"].get("result"), c["payout"]
+        if result not in ("yes", "no") or payout != _payout(sides, result):
+            why.append(f"the settlement ({result}, {payout}) does not match the order's fills as they read now")
+    elif c["position"] is not None:
+        y, n = _sides(sides)
+        if c["position"] != y - n:
+            why.append(f"the position, {c['position']}, does not match the order's fills as they read now ({y - n})")
+    elif not c["incomplete"]:
+        why.append("neither the settlement nor the position was read")
+    status = L.FILLED if filled == dec(row["count"]) else L.PARTIAL
+    plan = dict(add_fills=[dict(fill_id=f.fill_id, side=f.side, count=str(f.count), price=str(f.paid), fee=str(f.fee)) for f in c["new"]],
+                status=status, filled=str(filled), cost=str(cost), fee=str(fee), charged=str(charged))
+    return plan, why
+
+
+def _review(api, ledger: L.Ledger, pages: int):
+    inv = current_invalidation(ledger)
+    if inv is None:
+        raise Refused("there is no invalidated Stage B proof to review")
+    pr, row = _proven(ledger)
+    if row is None:
+        raise Refused("the invalidated proof's order is not a reconciled fill of this record: there is nothing to reinstate")
+    acct = account_proof(api, ledger, row)
+    c = _compare(api, ledger, row, ledger.get_meta("exchange_user_id"), pages=pages)
+    ev = _evidence(c)
+    plan, why = _plan(ledger, row, c)
+    out = dict(invalidation=inv, account=acct, now=dict(material=c["material"], incomplete=c["incomplete"]), plan=plan,
+               cannot_reinstate=why, evidence_digest=digest(ev))
+    if not why:
+        out["approval_phrase"] = f"REINSTATE {inv['id']} {digest(dict(ev, plan=plan, invalidation=inv['id']))[:16]}"
+    return out, c, row, pr
+
+
+def review(api, ledger: L.Ledger, *, pages: int = RECHECK_PAGES) -> dict:
+    """`kt prodcheck review-proof`: READ-ONLY, on the exchange and here. What a fresh read shows, what a reinstatement
+    would write and why it cannot, or the phrase that would apply exactly that."""
+    return _review(api, ledger, pages)[0]
+
+
+def reinstate(api, ledger: L.Ledger, approval: str, *, by: str = "owner", pages: int = RECHECK_PAGES) -> dict:
+    """`kt prodcheck reinstate-proof --approve "<phrase>"`: read again; if the review shows the same records, the same
+    plan and the same invalidation as the phrase covers, apply the plan in one transaction and record the
+    reinstatement. The halt stays. Nothing is sent, and nothing is written when anything differs."""
+    out, c, row, pr = _review(api, ledger, pages)
+    if out["cannot_reinstate"]:
+        raise Refused("it cannot be reinstated now: " + "; ".join(out["cannot_reinstate"]))
+    if (approval or "").strip() != out["approval_phrase"]:
+        raise Refused("this phrase is not the one the review shows now: the exchange's records, what would be written or the "
+                      "invalidation changed since it was shown, or it was mistyped. Nothing was written: review again")
+    inv, plan, now = out["invalidation"], out["plan"], ledger.now()
+    note = f"reconciled again by the owner's reinstatement of invalidation {inv['id']}"
+    after = dict(pr, proven=True, filled=plan["filled"], cost=plan["cost"], fee=plan["fee"], ts=now, reinstated_from=inv["id"],
+                 position=None if c["position"] is None else str(c["position"]))
+    rein = dict(invalidation_id=inv["id"], ts=now, by=by, evidence_digest=out["evidence_digest"], plan=plan)
+    with ledger.tx() as db:
+        for f in c["new"]:
+            db.execute("INSERT OR IGNORE INTO fills(fill_id,order_id,intent_id,ticker,side,count,price,fee,ts,raw) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                       (f.fill_id, f.order_id, row["intent_id"], f.ticker, f.side, str(f.count), str(f.paid), str(f.fee), f.ts,
+                        json.dumps(f.raw, sort_keys=True, default=str)))
+        cur = db.execute("UPDATE intents SET status=?, filled_count=?, actual_cost=?, actual_fee=?, charged=?, detail=? "
+                         "WHERE intent_id=? AND order_id=? AND status IN (?,?)",
+                         (plan["status"], plan["filled"], plan["cost"], plan["fee"], plan["charged"], note, row["intent_id"],
+                          row["order_id"], L.FILLED, L.PARTIAL))
+        if cur.rowcount != 1:
+            raise L.LedgerError(f"intent {row['intent_id']} changed while it was being reinstated")
+        st = c["settlement"]
+        if st is not None:
+            db.execute("INSERT OR IGNORE INTO settlements(ticker,result,payout,ts,raw) VALUES(?,?,?,?,?)",
+                       (row["ticker"], st["result"], str(c["payout"]), st.get("ts"), json.dumps(st.get("raw") or st, default=str)))
+        db.execute("UPDATE meta SET v=? WHERE k=?", (json.dumps(after, sort_keys=True), PROOF))
+        db.execute("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (REINSTATED, json.dumps(rein, sort_keys=True)))
+        ledger.journal(REINSTATED, dict(rein, proof_before=pr, proof_after=after,
+                                        intent_before={k: row[k] for k in ("status", "filled_count", "actual_cost", "actual_fee", "charged")}))
+    return dict(reinstated=True, invalidation_id=inv["id"], plan=plan, proof=after, halted=ledger.halted(),
+                note="the halt stays: clear it yourself once you have reviewed this (`kt clear-halt`); nothing was sent")

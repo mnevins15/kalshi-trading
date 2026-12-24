@@ -341,7 +341,7 @@ class MockExchange:
         self._read(("cutoff",))
         return dict(self.cutoff)
 
-    def order_records(self, ticker, *, historical=False) -> list[dict]:
+    def order_records(self, ticker, *, historical=False, pages=None) -> list[dict]:
         """Every order of `ticker` in the tier, raw, each page read to its end (`page_size` a page)."""
         self._read(("orders", ticker, historical))
         if self.hide_orders_for > 0:
@@ -350,7 +350,7 @@ class MockExchange:
         rows = [self._order_raw(o) for o in self.orders.values() if o.ticker == ticker and self._tier(o.order_id, historical)]
         return [r for r in (self._served("order", r) for r in rows) if r is not None]
 
-    def fill_records(self, *, ticker, order_id=None, historical=False) -> list[dict]:
+    def fill_records(self, *, ticker, order_id=None, historical=False, pages=None) -> list[dict]:
         """The live tier filters by order; the archive cannot (as documented)."""
         self._read(("fills", ticker, order_id, historical))
         if self.hide_fills_for > 0:

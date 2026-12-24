@@ -7,7 +7,7 @@
 #   sudo kt-exec-run prodcheck preview ...           (Stage B, the unrelated one-order check: its preview, then
 #   sudo kt-exec-run prodcheck execute ...            separately its execute, exactly as before, as kt-exec)
 #   sudo kt-exec-run pilot preview --ticker <market> (the BTC pilot; then, separately: sudo kt-pilot-start <run id>)
-#   sudo kt-exec-run status | exposure | disarm | stop | pilot report | prodcheck status | prodcheck recover
+#   sudo kt-exec-run status | exposure | disarm | stop | pilot report | prodcheck status | prodcheck recover | prodcheck recheck | prodcheck review-proof | prodcheck reinstate-proof
 #
 # The command runs in a transient systemd unit with the sender's user, groups and sandbox, and gets the keys as
 # credentials of that unit alone (LoadCredential=): the data key always, the execution key only for the commands that

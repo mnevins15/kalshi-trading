@@ -59,6 +59,16 @@ BINDING = [("data", "GET", "/api_keys"), ("execution", "GET", "/portfolio/balanc
 IDENTITY = [("data", "GET", "/portfolio/orders")]                                             # the newest order, account-wide
 PREVIEW = TERMS + BINDING + IDENTITY + TERMS + FLAT                  # 12: `pilot_live.preview`, then `pilot.preview`
 ARM = BINDING + IDENTITY + TERMS + FLAT                              # 9: the proof at the arm, then `pilot.arm`
+# Stage B's proof checked against the exchange's records, at the sender's preview and again at its arm, never at a
+# decision (`prodcheck.recheck_before_pilot`, `stage_b_recovery.recheck`): the order's lists, live and archived, its
+# fills, live and archived, the settlement, and while there is none the position. Six when each list fits one page and
+# the data key is the one the attempt's preview proved; at most eleven (two pages a list, the key list, no position
+# once settled, or the order's own read when it is listed in neither: then no fills are read).
+STAGE_B_RECHECK = [("data", "GET", "/portfolio/orders"), ("data", "GET", "/historical/orders"), ("data", "GET", "/portfolio/fills"),
+                   ("data", "GET", "/historical/fills"), ("data", "GET", "/portfolio/settlements"), ("data", "GET", "/portfolio/positions")]
+STAGE_B_RECHECK_AT_MOST = 11
+SENDER_PREVIEW = STAGE_B_RECHECK + PREVIEW                           # 18: the production path (`sender.preview`)
+SENDER_ARM = STAGE_B_RECHECK + ARM                                   # 15: the production path (`sender.run`, at its arm)
 ENGINE_START = IDENTITY                                              # 1: the order engine pins the identity when made
 BEFORE_EVERY_ORDER = TERMS + FLAT                                    # 6: the terms, the position, the resting orders
 FIRST_ORDER_PROOF = BINDING                                          # 2: before the market's first order only
@@ -135,12 +145,13 @@ class FakeBasicAccount:
 
 # ------------------------------------------------------------------------------------------- one market, second by second
 def simulate_market(order_seconds, *, life_s: int = 900, limits: Limits = BASIC, ladder_pages: int = 1, arm_lead_s: float = 2.0,
-                    candles_at_s=(900 + 60, 900 + 600)) -> dict:
+                    candles_at_s=(900 + 60, 900 + 600), arm=None) -> dict:
     """The pilot's requests over one market on the account's buckets (shared by both keys), from the arm to the
     end: the arm `arm_lead_s` before the open, the engine made at the open, an order at each second of
     `order_seconds` (the first with its proof), the listing polls, and the candle requests after the close. Returns
     the lowest level each bucket reached and every request a bucket would have refused (each one a 429: the pilot
-    halts). Requests of one second are made one after another within it."""
+    halts). Requests of one second are made one after another within it. The arm is the sender's (`SENDER_ARM`, with
+    Stage B's proof checked again) unless `arm` names another."""
     buckets = {"read": Bucket(limits.read_per_s, limits.read_bucket, -arm_lead_s), "write": Bucket(limits.write_per_s, limits.write_bucket, -arm_lead_s),
                "balance": Bucket(limits.balance_per_s, limits.balance_bucket, -arm_lead_s)}
     low = {k: b.level for k, b in buckets.items()}
@@ -160,7 +171,7 @@ def simulate_market(order_seconds, *, life_s: int = 900, limits: Limits = BASIC,
             t += 0.001
         return t
 
-    events = [(-arm_lead_s, "arm", ARM), (0.0, "engine", ENGINE_START)]
+    events = [(-arm_lead_s, "arm", SENDER_ARM if arm is None else arm), (0.0, "engine", ENGINE_START)]
     events += [(float(s), "listing", [("data", "GET", "/markets")]) for s in range(0, life_s, LISTING_EVERY_S)]
     events += [(float(s), "ladder listing", [("data", "GET", "/markets")] * ladder_pages) for s in range(0, life_s, LADDER_LISTING_EVERY_S)]
     first = True

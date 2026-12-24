@@ -33,7 +33,7 @@ import os
 from .. import keyscope, stage_b_record
 from .. import ledger as L
 from ..engine import NotYet, PermitError
-from . import prodcheck, prodread
+from . import prodcheck, prodread, stage_b_recovery
 
 SUBACCOUNT = 0                         # the primary subaccount, the one the execution key is locked to: the pilot's only one
 MOMENTS = ("preview", "arm", "first_order")
@@ -99,8 +99,13 @@ def records(state_dir: str, api, *, until_ms: int | None = None, **kw) -> dict:
         except prodread.StageARequired as e:
             raise BindingRefused(f"stage A: {e}") from e
         user_id = led.get_meta("exchange_user_id")
+        # Stage B's proof invalidated in this record (by a check of it at any time, `stage_b_recovery.recheck`): the
+        # pilot that relied on it stops before its next order, from this file alone. A reinstatement is the owner's.
+        inv = stage_b_recovery.current_invalidation(led)
     finally:
         led.close()
+    if inv is not None:
+        raise BindingRefused(f"Stage B's proof in this record is invalidated ({inv.get('id')}): " + "; ".join(inv.get("reasons") or [])[:300])
     data_fp, exec_fp = keyscope.fingerprint(api.data.key_id), keyscope.fingerprint(api.execution.key_id)
     if data.get("key_fingerprint") != data_fp:
         raise BindingRefused("the data key's Stage A on record checked another key: run `kt prod read-check --key data` again")

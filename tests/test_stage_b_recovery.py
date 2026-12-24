@@ -667,11 +667,11 @@ def test_an_order_whose_fee_total_differs_from_its_fragmented_fills_halts(tmp_pa
     assert led.intent(i["intent_id"])["charged"] == i["reserved"] and led.fills() == [] and rec.proof(led) is None
 
 
-def test_an_extra_fill_after_the_record_settled_is_not_read_again_and_only_the_settlement_shows_it(tmp_path):
-    """AS THE CODE STANDS (an assumption, reported): an immediate-or-cancel order's terminal record is final, so a
-    settled intent is never read again. A fill that appeared for it afterwards (which the exchange's own order record
-    would have to contradict) is not seen by recovery and leaves the stored proof as it was; the settlement comparison
-    then reports `settlement_reconciled` false. It halts nothing: that is a proposal for review, not done here."""
+def test_an_extra_fill_after_the_record_settled_is_not_read_again_by_recovery_and_the_follow_up_s_recheck_invalidates(tmp_path):
+    """Recovery settles uncertain intents only: a settled intent is never read again by it, so a fill that appeared for
+    it afterwards leaves the record as it was. Until P1 (Prompt 17) that was the whole story and `stage_b_passed` stayed
+    true (reproduced on 7633eb1). Now the follow-up checks the proof again (`stage_b_recovery.recheck`; its own tests
+    are in test_stage_b_proof.py): the contradiction invalidates the proof and halts the record."""
     ex, led, _, _, r = attempt(tmp_path)
     i = only(led)
     assert i["status"] == L.FILLED and r["stage_b_proof"]["proven"] and prodcheck.stage_b_passed(led)
@@ -680,7 +680,8 @@ def test_an_extra_fill_after_the_record_settled_is_not_read_again_and_only_the_s
     ex.pos[PC]["yes"] += 1
     x = recover(ex, led)["intents"][0]
     assert x["note"] == "already settled in the record" and len(led.fills()) == 1 and rec.proof(led)["position"] == "1"
+    assert prodcheck.stage_b_passed(led)                               # the record alone cannot see the exchange
     ex.settle(PC, "yes")
     out = prodcheck.follow_up(DataKey(ex), led, oid)
     assert out["settlement_reconciled"] is False and ex.create_calls == 1
-    assert prodcheck.stage_b_passed(led)                               # unchanged: the gap the proposal would close
+    assert out["proof_recheck"]["verdict"] == "invalid" and not prodcheck.stage_b_passed(led) and led.halted()

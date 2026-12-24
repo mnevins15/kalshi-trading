@@ -78,6 +78,10 @@ def test_the_pilots_requests_from_its_preview_to_its_end_are_the_listed_ones(tmp
     assert out["orders_sent"] == 2
     assert as_routes(run) == rb.ARM + rb.ENGINE_START + first + later + rb.AT_THE_END[1:]   # the market had not ended: no settlement read
     assert (len(rb.ARM), len(rb.BEFORE_EVERY_ORDER), len(rb.FIRST_ORDER_PROOF), len(rb.AFTER_EVERY_ORDER)) == (9, 6, 2, 2)
+    # The sender's (the production path): Stage B's proof checked again first, at its preview and at its arm, never at
+    # a decision (tests/test_stage_b_proof.py, request by request)
+    assert (len(rb.STAGE_B_RECHECK), len(rb.SENDER_PREVIEW), len(rb.SENDER_ARM), rb.STAGE_B_RECHECK_AT_MOST) == (6, 18, 15, 11)
+    assert all(k == "data" and m == "GET" for k, m, _r in rb.STAGE_B_RECHECK)
     # The two listings asked once each at the start (every 15 s and 60 s after): the market data, signed by the data key.
     assert [c for c in w.calls[mark:] if c[1] == "markets_text"] == [("data", "markets_text")] * 2
 

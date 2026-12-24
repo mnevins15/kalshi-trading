@@ -267,8 +267,11 @@ def follow_up_exchange_only(api, order_id: str) -> dict:
 def stage_b_passed(ledger: L.Ledger) -> bool:
     """Stage B's proof is on record: an exchange-confirmed fill or partial fill of the one production order,
     reconciled, its position matching its fills (`stage_b_recovery.PROOF`, kept through settlement), with nothing
-    unresolved and no halt; and the ledger is the record: not marked superseded, not missing an order its witness
-    saw, and in the isolated sender's folder (where `.kt-exec-state` is) only once the migration claimed it."""
+    unresolved and no halt; no invalidation standing (`stage_b_recovery.current_invalidation`: a later contradiction
+    found by a recheck, which clearing the halt does not undo); and the ledger is the record: not marked superseded,
+    not missing an order its witness saw, and in the isolated sender's folder (where `.kt-exec-state` is) only once
+    the migration claimed it. This reads the record only: it cannot see a fill the exchange shows later. The pilot's
+    preview and arm read the exchange as well (`recheck_before_pilot`)."""
     try:
         if not stage_b_record.is_record(ledger.path)[0] or stage_b_record.lost(ledger):
             return False
@@ -277,13 +280,53 @@ def stage_b_passed(ledger: L.Ledger) -> bool:
     proof = stage_b_recovery.proof(ledger) or {}
     row = next((r for r in ledger.intents() if r["intent_id"] == proof.get("intent_id")), None)
     return bool(proof.get("proven") and row is not None and row["status"] in (L.FILLED, L.PARTIAL) and row["env"] == "prod"
-                and row["order_id"] == proof.get("order_id")) and not ledger.unresolved() and not ledger.halted()
+                and row["order_id"] == proof.get("order_id")) and not ledger.unresolved() and not ledger.halted() \
+        and stage_b_recovery.current_invalidation(ledger) is None
+
+
+def recheck_before_pilot(api, state_dir: str, *, moment: str, clock=None) -> dict:
+    """Before the BTC pilot relies on Stage B's proof, at its preview and again at its arm (never in a decision's
+    path): the record's own pass, then the proof checked against the exchange's records now (`stage_b_recovery.
+    recheck`), with the DATA key, at most RECHECK_PAGES pages a list, no retry. Anything but `valid` refuses, and an
+    invalidation it finds is kept in the record (and halts it). A preview made earlier cannot stand in for this: the
+    arm reads again. Raises CheckRefused."""
+    path = os.path.join(state_dir, stage_b_record.NAME)
+    if not os.path.exists(path) or not L.is_ledger(path):
+        raise CheckRefused(f"there is no Stage B record in {state_dir}")
+    try:
+        led = L.Ledger(path, writer=True, clock=clock)
+    except L.SingleWriterError:
+        raise CheckRefused("another kt command holds Stage B's record (its writer lock): try again once it has ended") from None
+    try:
+        if not stage_b_passed(led):
+            raise CheckRefused("Stage B has not passed on this record (or its proof is invalidated, or the record is halted)")
+        data = getattr(api, "data", api)                         # the two keys' client: its data key alone reads
+        try:
+            r = stage_b_recovery.recheck(data, led, by=f"pilot {moment}")
+        except stage_b_recovery.Refused as e:
+            raise CheckRefused(f"its proof could not be checked: {e}") from e
+    finally:
+        led.close()
+    if r["verdict"] != "valid":
+        why = (r.get("material") or r.get("incomplete") or r.get("why") or [r["verdict"]])[0]
+        raise CheckRefused(f"its proof checked again at the {moment} is {r['verdict']}: {why}"[:600])
+    return r
 
 
 def follow_up(api, ledger: L.Ledger, order_id: str) -> dict:
-    """Read-only on the exchange: refresh settlement for a previously submitted check order."""
+    """Read-only on the exchange: refresh settlement for a previously submitted check order; and, when the record
+    holds Stage B's proof and this is the data key, check the proof again (`stage_b_recovery.recheck`): a fill or a
+    settlement that contradicts the record invalidates it here."""
     rows = ledger.intents("order_id=?", (order_id,))
     if not rows:
         raise CheckRefused("order id not found in the check ledger")
     reconcile.sync_settlements(ledger, api, [rows[0]["ticker"]])
-    return outcome(ledger, rows[0]["run_id"])
+    out = outcome(ledger, rows[0]["run_id"])
+    if stage_b_recovery.proof(ledger) and getattr(api, "key_role", None) == keyscope.DATA:
+        try:
+            r = stage_b_recovery.recheck(api, ledger, by="follow-up")
+            out["proof_recheck"] = {k: r.get(k) for k in ("verdict", "material", "incomplete", "why", "note")}
+        except stage_b_recovery.Refused as e:
+            out["proof_recheck"] = dict(verdict="refused", why=[str(e)])
+        out["stage_b_passed"] = stage_b_passed(ledger)
+    return out

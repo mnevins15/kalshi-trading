@@ -711,18 +711,18 @@ class KalshiClient:
             raise ExchangeError("read /historical/cutoff: not an object")
         return {k: d.get(k) for k in ("orders_updated_ts", "trades_created_ts")}
 
-    def order_records(self, ticker: str, *, historical: bool = False) -> list[dict]:
+    def order_records(self, ticker: str, *, historical: bool = False, pages: int = 100) -> list[dict]:
         """Every order of `ticker` in this subaccount, raw: the live list, or the archive's (orders canceled or executed
-        before the cutoff are only there)."""
+        before the cutoff are only there). More than `pages` pages is an error, never a partial list."""
         return self._every("/historical/orders" if historical else "/portfolio/orders",
-                           {"ticker": ticker, "subaccount": self.subaccount}, "orders")
+                           {"ticker": ticker, "subaccount": self.subaccount}, "orders", pages=pages)
 
-    def fill_records(self, *, ticker: str, order_id: str | None = None, historical: bool = False) -> list[dict]:
+    def fill_records(self, *, ticker: str, order_id: str | None = None, historical: bool = False, pages: int = 100) -> list[dict]:
         """Fills of `ticker` in this subaccount, raw. The live list filters by order; the archive's cannot."""
         q = {"ticker": ticker, "subaccount": self.subaccount}
         if not historical:
             q["order_id"] = order_id
-        return self._every("/historical/fills" if historical else "/portfolio/fills", q, "fills")
+        return self._every("/historical/fills" if historical else "/portfolio/fills", q, "fills", pages=pages)
 
     def get_market(self, ticker: str) -> MarketInfo:
         fivepm.refuse_tickers([ticker])                  # the 5 pm policy: a protected event's market is never read
@@ -872,11 +872,11 @@ class TwoKeyClient:
     def historical_cutoff(self) -> dict:
         return self.data.historical_cutoff()
 
-    def order_records(self, ticker: str, *, historical: bool = False) -> list[dict]:
-        return self.data.order_records(ticker, historical=historical)
+    def order_records(self, ticker: str, *, historical: bool = False, pages: int = 100) -> list[dict]:
+        return self.data.order_records(ticker, historical=historical, pages=pages)
 
-    def fill_records(self, *, ticker: str, order_id: str | None = None, historical: bool = False) -> list[dict]:
-        return self.data.fill_records(ticker=ticker, order_id=order_id, historical=historical)
+    def fill_records(self, *, ticker: str, order_id: str | None = None, historical: bool = False, pages: int = 100) -> list[dict]:
+        return self.data.fill_records(ticker=ticker, order_id=order_id, historical=historical, pages=pages)
 
     def find_order_by_client_id(self, ticker: str, client_order_id: str) -> OrderState | None:
         return self.data.find_order_by_client_id(ticker, client_order_id)

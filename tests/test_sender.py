@@ -35,6 +35,8 @@ def gates(monkeypatch):
     fakes. The look-backs are the frozen ones: the published coverage below meets them, or the test says otherwise."""
     monkeypatch.setattr(shadow, "parity_blocker", lambda artifacts_dir, pin: None)
     monkeypatch.setattr(prodcheck, "stage_b_passed", lambda led: True)
+    # Stage B's proof checked against the exchange (its own tests: test_stage_b_proof.py, which runs it in the sender)
+    monkeypatch.setattr(prodcheck, "recheck_before_pilot", lambda api, state_dir, *, moment, clock=None: {"verdict": "valid", "stand_in": moment})
 
 
 class World(tpl.PilotWorld):

@@ -131,6 +131,17 @@ def evidence(state_dir: str, published_dir: str, now_ms: int) -> dict:
                              history_blockers=hist.get("blockers")))
 
 
+def stage_b_checked(api, state_dir: str, moment: str, clock) -> dict:
+    """Stage B's proof checked against the exchange's records now, with the data key (`prodcheck.recheck_before_pilot`),
+    before the pilot relies on it: at the preview and again at the arm, never in a decision's path. The record's own
+    pass cannot see a later fill; this can, and anything but `valid` refuses."""
+    from . import prodcheck
+    try:
+        return prodcheck.recheck_before_pilot(api, state_dir, moment=moment, clock=clock)
+    except prodcheck.CheckRefused as e:
+        raise pilot.PilotBlocked(f"stage B: {e}") from e
+
+
 def evaluator_blockers(ev: dict, close_ms: int, *, holding: str | None = None) -> list[str]:
     """Why the published evaluator cannot take this market: none running, its strategy process faulted, another
     market held, or its coverage (`lookback.evaluator_blockers`) not reaching the market's first second."""
@@ -315,6 +326,7 @@ def preview(*, state_dir: str, feed_state_dir: str, published_dir: str, artifact
         api.share_balance_limit(BalanceSpacing(os.path.join(state_dir, BALANCE_STAMP)))
         local = pilot_live._two_keys(state_dir, api, kw)
         pilot_live._refuse([f"account: {why}" for why in pilot_live.account_blockers(api, state_dir, read_balance=False)])
+        stage_b_checked(api, state_dir, "preview", clock)
         m = api.get_market(ticker)
         if m.close_ts is None:
             raise pilot.PilotBlocked("the market's close is not shown")
@@ -463,6 +475,7 @@ def run(*, state_dir: str, feed_state_dir: str, published_dir: str, artifacts_di
 
         # ---- ARMED HERE, once
         try:
+            stage_b_checked(api, state_dir, "arm", clock)        # its own read: the preview's is never relied on here
             pilot_live._refuse_late_arm(stored, led.now())
             ro.close()
             ev, ro = evidence_and_control(state_dir, published_dir, clock(), kw)   # fresh, at the arm

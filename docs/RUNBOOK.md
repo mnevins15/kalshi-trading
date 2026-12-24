@@ -454,11 +454,16 @@ re-run execute; use the follow-up below.
 ```
 kt --config $CFG prodcheck recover                         # read-only, data key: an UNKNOWN or unreconciled order, then settlement
 kt --config $CFG prodcheck status --order-id <ORDER_ID>    # read-only; reports settlement when it happens
+kt --config $CFG prodcheck recheck                         # read-only, data key: the stored proof against the exchange's records now
+kt --config $CFG prodcheck review-proof                    # read-only: after an invalidation, what a reinstatement would write
 kt --config $CFG reconcile --db state/prodcheck.db         # ledger-only report
 kt --config $CFG disarm
 ```
 
-If the local ledger is gone (ephemeral machine), `prodcheck status` reads the exchange only.
+If the local ledger is gone (ephemeral machine), `prodcheck status` reads the exchange only. A contradiction found by
+`recheck` (or by the pilot's own check at its preview and arm) invalidates Stage B's proof and halts its record;
+clearing the halt does not restore it (docs/EXECUTION_KEY.md section 10). After the migration each of these runs as
+`sudo kt-exec-run prodcheck ...`.
 Connectivity-check results live in their own ledger and are excluded from strategy metrics.
 
 ## 8. Schema verification before a write
