@@ -65,7 +65,7 @@ import glob, hashlib, sqlite3
 for p in sorted(glob.glob("/var/lib/kt/state/*.db")):
     c = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
     h = hashlib.sha256()
-    for (t,) in c.execute("SELECT name FROM sqlite_master WHERE type = \"table\" AND name != \"journal\" ORDER BY name"):
+    for (t,) in c.execute("SELECT name FROM sqlite_master WHERE type = \"table\" AND name NOT IN (\"journal\", \"sqlite_sequence\") ORDER BY name"):
         for row in c.execute(f"SELECT * FROM \"{t}\" ORDER BY 1"):
             h.update(repr((t, row)).encode())
     c.close()
@@ -126,9 +126,9 @@ for name, v in st["ledgers"].items():
     assert not (v["pilot_armed"] and not v["pilot_stopped"]), name
 print("STOP set; ledgers:", ", ".join(sorted(st["ledgers"])), "- nothing armed, nothing unresolved")' "$W/status.json"
 }
-verdicts() {        # each check's verdict and the start of its name (commit ids and numbers blanked)
+verdicts() {        # each check's verdict and the start of its name (commit ids, dates in brackets and numbers blanked)
     grep -E '^(PASS|WARN|FAIL|SKIP) ' "$1" | grep -v -i -E 'clock|reboot|heartbeat' \
-        | sed -E 's/[0-9a-f]{40}/C/g; s/[0-9]+/N/g; s/^(....)  (.{0,48}).*/\1 \2/' | sort
+        | sed -E 's/[0-9a-f]{40}/C/g; s/ \([^)]*\)//g; s/[0-9]+/N/g; s/^(....)  (.{0,48}).*/\1 \2/' | sort
 }
 as_kt_py() { sudo -u kt -H "$REPO/.venv/bin/python" -I -c "$1" "${@:2}"; }   # the INSTALLED engine's own code
 
@@ -153,6 +153,9 @@ check "the installed commit's bootstrap.sh (exit $rc)" is "$rc" 0
 check "HEAD is $INSTALLED" is "$(head_)" "$INSTALLED"
 check "kt.service active after the install" is "$(active kt.service)" active
 check "the STOP switch is set by the first install" test -e "$STATE/STOP"
+# For kt-server-check's lines below: what this runner gives the checkout (its umask, the code's modes, any ACL).
+echo "  (runner: umask $(umask); engine.py $(stat -c '%a %U:%G' "$REPO/src/kalshi_trading/engine.py"); src $(stat -c '%a %U:%G' "$REPO/src"))"
+command -v getfacl >/dev/null && getfacl -p /opt "$REPO" "$REPO/src/kalshi_trading/engine.py" 2>/dev/null | grep -v '^#' | grep -v '^$' | sed 's/^/           | acl /'
 
 echo "== 2. the owner's state: stand-in credential files (no key), a Stage B ledger with a marker, nothing armed"
 printf '# stand-in written by tests/systemd/update_path.sh: no credential\n' > /etc/kt/env
