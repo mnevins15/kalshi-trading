@@ -183,5 +183,6 @@ def test_the_scripts_parse_and_are_executable():
         path = os.path.join(DEPLOY, rel)
         assert os.access(path, os.X_OK), rel
         assert subprocess.run(["bash", "-n", path], capture_output=True).returncode == 0, rel
-    for rel in ("tests/systemd/sender_isolation.sh", "tests/systemd/key_isolation.sh", "tests/systemd/stage_b_operator.sh"):
+    for rel in ("tests/systemd/sender_isolation.sh", "tests/systemd/key_isolation.sh", "tests/systemd/stage_b_operator.sh",
+                "tests/systemd/update_path.sh"):
         assert subprocess.run(["bash", "-n", os.path.join(REPO, rel)], capture_output=True).returncode == 0, rel

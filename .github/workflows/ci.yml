@@ -146,3 +146,18 @@ jobs:
         run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" bash tests/systemd/key_isolation.sh
       - name: Migration, both keys' Stage A and Stage B through kt-exec-run (${{ matrix.scenario }})
         run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" KT_CI_PYTHON="$(command -v python3)" bash tests/systemd/stage_b_operator.sh ${{ matrix.scenario }}
+
+  update-path:
+    # The disarmed code-only update as the server runs it, on this disposable machine: the last reported installation
+    # (4b567bd) set up by its own bootstrap.sh from a local copy of this repository, then moved to the 15R candidate
+    # (5de978a) by the kt-update that commit installed, the migration plan (read-only), the emergency stop, the
+    # rollback, and a partial failure. tests/systemd/update_path.sh says what is real and what is a stand-in.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install 4b567bd, update to 5de978a with its own kt-update, plan, emergency stop, roll back
+        run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" GITHUB_WORKSPACE="$GITHUB_WORKSPACE" bash tests/systemd/update_path.sh
