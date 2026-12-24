@@ -357,3 +357,41 @@ def test_non_quadratic_fee_model_is_refused_before_submission(rig):
     rig.ex.markets[T] = MarketInfo(m.ticker, m.status, m.category, m.series, m.title, m.ticks, m.close_ts, None, "flat", "1")
     o = rig.buy()
     assert o.reason.startswith("fee_schedule_missing") and rig.ex.create_calls == 0
+
+
+# ---- E2: a hook that runs before the reservation (Stage B's write-ahead witness) ---------------------------
+def test_before_reserve_runs_before_the_reservation_exists_and_its_failure_still_records_the_attempt_unsent(rig):
+    """The hook sees an intent the ledger does not hold yet. If it fails, the reservation is still made, so the attempt
+    stays on record, and it is then proven unsent: nothing charged, nothing sent, the ledger halted."""
+    seen = []
+
+    def hook(intent):
+        seen.append((intent["intent_id"], rig.ledger.intent(intent["intent_id"]), rig.ledger.charged("total")))
+    rig.engine.before_reserve = hook
+    o = rig.buy(limit="0.40")
+    assert o.status == L.FILLED and rig.ex.create_calls == 1
+    assert seen == [(o.intent_id, None, D("0"))]                       # called before the reservation, never after
+
+    def full(intent):
+        raise OSError(28, "No space left on device")
+    rig.engine.before_reserve = full
+    o2 = rig.buy(limit="0.40")
+    row = rig.ledger.intent(o2.intent_id)
+    assert o2.status == L.UNSENT and row["status"] == L.UNSENT and D(row["charged"]) == 0
+    assert row["detail"].startswith("not sent: witness: OSError") and rig.ledger.halted().startswith("witness: OSError")
+    assert rig.ex.create_calls == 1                                    # the second order was never sent
+    assert rig.buy(limit="0.40").status == "BLOCKED" and rig.ex.create_calls == 1   # halted: nothing more
+
+
+def test_a_cap_refusal_after_the_hook_reserves_nothing_and_sends_nothing(tmp_path):
+    """The witness line is written first; the cap then refuses: no intent, nothing sent. For Stage B its line, naming
+    an intent the ledger lacks, refuses every later preview (`stage_b_record.lost`: fail closed)."""
+    rig = Rig(tmp_path, cap="0.40")
+    try:
+        lines = []
+        rig.engine.before_reserve = lambda intent: lines.append(intent["intent_id"])
+        o = rig.buy(limit="0.40")                                        # 0.40 + 0.03 fee ceiling > 0.40
+        assert o.status == "BLOCKED" and len(lines) == 1 and rig.ex.create_calls == 0
+        assert rig.ledger.intents() == [] and rig.ledger.charged("total") == 0
+    finally:
+        rig.ledger.close()

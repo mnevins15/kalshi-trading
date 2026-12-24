@@ -127,7 +127,8 @@ def _local_record(ledger: L.Ledger) -> None:
         raise CheckRefused(str(e)) from e
     if gone:
         raise CheckRefused(f"the witness saw order(s) {', '.join(gone)} reserved that this ledger does not hold: it was "
-                           "replaced by an earlier copy. Nothing is previewed or sent; owner review (docs/EXECUTION_KEY.md section 10)")
+                           "replaced by an earlier copy, or that attempt stopped between its witness line and its reservation (nothing "
+                           "was sent then). Nothing is previewed or sent; owner review (docs/EXECUTION_KEY.md section 10)")
 
 
 def preview(api, ledger: L.Ledger, fees: FeeBook, *, ticker, side, count, limit, account, ttl_ms=300_000) -> dict:
@@ -195,7 +196,7 @@ def execute(api, ledger: L.Ledger, fees: FeeBook, *, run_id: str, approval: str,
         engine = Engine(ledger=ledger, api=api, mode="prodcheck", account=account, fees=fees,
                         scopes={SCOPE: HARD_CEILING}, permit=permit, stop_file=stop_file, run_id=run_id,
                         model_pin="none (connectivity check; no strategy)", stop_files=stop_files,
-                        on_reserved=lambda it: stage_b_record.witness(folder, run_id=run_id, intent_id=it["intent_id"],
+                        before_reserve=lambda it: stage_b_record.witness(folder, run_id=run_id, intent_id=it["intent_id"],
                                                                       client_order_id=it["client_order_id"], ts=ledger.now()))
         out = engine.submit(Signal(stored["ticker"], stored["side"], dec(stored["count"]),
                                    dec(stored["economic_limit"]), ledger.now()))

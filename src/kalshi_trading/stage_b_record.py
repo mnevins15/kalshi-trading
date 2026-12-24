@@ -19,11 +19,12 @@ of markers) still obeys, claims the new ledger and points the pointer at it. The
 as records; the new ledger needs its own, made after its claim. A rollback is the same in reverse. It is refused while
 the sender's ledgers hold any history, because returning to the old path would let it spend again.
 
-The WITNESS (`stage-b.witness`, next to the ledger) is a line written and synced for every Stage B order the moment its
-reservation is stored and before anything is sent. A ledger that no longer holds an order its witness names was
-replaced by an earlier copy, and nothing more is written to it. Between the two writes (the reservation stored, its
-witness line not yet) a crash leaves no witness, and a restore of the ledger alone across that moment is not seen
-(nothing was sent then; tests/test_restore_evidence.py shows it).
+The WITNESS (`stage-b.witness`, next to the ledger) is a line written and synced for every Stage B order BEFORE its
+reservation is stored, and so before anything is sent. A ledger that does not hold an order its witness names was
+replaced by an earlier copy, or the attempt stopped between its witness line and its reservation (nothing was sent
+then); either way nothing more is previewed or written there. A witness that cannot be written leaves the attempt
+reserved, proven unsent, and the ledger halted. What remains unseen: that failure AND a restore of the ledger alone
+from before it (nothing was sent then either; tests/test_restore_evidence.py).
 
 What no local record can do: survive a restore of the whole machine (the pointer, the markers and the witness all go
 back with it), or stop an old binary that ignores them (that binary obeys only the halt and the key's file modes).
@@ -115,7 +116,7 @@ def witness_entries(folder: str) -> list[dict]:
 
 
 def witness(folder: str, *, run_id: str, intent_id: str, client_order_id: str, ts: int) -> None:
-    """One line for the order whose reservation was just stored, synced with its folder before anything is sent."""
+    """One line for the order about to be reserved, synced with its folder before its reservation and any send."""
     for v in (run_id, intent_id, client_order_id):
         if not v or any(c.isspace() for c in str(v)):
             raise ValueError("a witness field holds no space")
@@ -134,7 +135,7 @@ def witness(folder: str, *, run_id: str, intent_id: str, client_order_id: str, t
 
 
 def lost(led: L.Ledger) -> list[str]:
-    """The orders the witness saw reserved that this ledger does not hold: it was replaced by an earlier copy."""
+    """The orders the witness saw that this ledger does not hold: an earlier copy, or an attempt stopped before its reservation."""
     have = {r["intent_id"] for r in led.intents()}
     return [w["intent_id"] for w in witness_entries(os.path.dirname(os.path.abspath(led.path))) if w["intent_id"] not in have]
 
@@ -304,8 +305,8 @@ def _history(s: dict, where: str, *, own_halt_ok: bool) -> list[str]:
     if s["armed"]:
         out.append(f"{where}: {s['armed']} armed authorization(s). Recovery: `kt disarm` (it revokes them)")
     if s["lost"]:
-        out.append(f"{where}: the witness names order(s) the ledger does not hold ({', '.join(s['lost'])}): it was "
-                   "replaced by an earlier copy. Recovery: owner review with the exchange's records (section 10)")
+        out.append(f"{where}: the witness names order(s) the ledger does not hold ({', '.join(s['lost'])}): an "
+                   "earlier copy, or an attempt stopped before its reservation. Recovery: owner review with the exchange's records (section 10)")
     return out
 
 

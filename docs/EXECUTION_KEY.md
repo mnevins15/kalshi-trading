@@ -650,7 +650,7 @@ as its own user and read-only, and changes nothing if any of these is true. The 
 | an unresolved order, or a reservation | either | `kt prodcheck recover`. Nothing moves while it is open. |
 | a halt (other than the migration's own) | either | Find out why (`kt status`). A migration never clears a halt. |
 | an armed authorization | either | `kt disarm`. |
-| an order the witness saw that the ledger lacks | either | The ledger was replaced by an earlier copy: owner review with Kalshi's own records. |
+| an order the witness saw that the ledger lacks | either | The ledger was replaced by an earlier copy, or the attempt stopped before its reservation: owner review with Kalshi's own records. |
 | a file that cannot be read as a ledger | either | Look at it. Unknown is never taken as empty. |
 | a sender's ledger already the record under another id, or with history | sender's | Conflicting records: owner review. |
 
@@ -666,10 +666,12 @@ rollback does the same steps in reverse. The old ledger is the record again, sti
 (`kt clear-halt`), and both Stage A checks must be run again. Stage B and the BTC pilot keep separate budgets and
 separate ledgers throughout.
 
-**The witness.** `stage-b.witness`, next to the record, gets one line for each Stage B order, written and synced the
-moment its reservation is stored and before anything is sent. If it cannot be written, the order is proven unsent
-(UNSENT, nothing charged, halted). A record that no longer holds an order its witness names was replaced by an earlier
-copy: nothing is previewed or sent, and Stage B does not count as passed.
+**The witness.** `stage-b.witness`, next to the record, gets one line for each Stage B order. Since E2 (a separate
+change for your review) the line is written and synced BEFORE its reservation is stored, and so before anything is sent.
+If it cannot be written, the attempt is still reserved, then proven unsent (UNSENT, nothing charged, halted). A record
+that does not hold an order its witness names was replaced by an earlier copy, or the attempt stopped between its line
+and its reservation (nothing was sent then). Either way nothing is previewed or sent, and Stage B does not count as
+passed. A crash in that short interval therefore spends the attempt even though no intent was stored: owner review.
 
 **Recovering an uncertain order: `kt prodcheck recover`.** Read-only on the exchange and signed by the data key only;
 it works with STOP set and `prodcheck.enabled = false` (it needs `production.read_enabled`). Before the migration it is
@@ -749,10 +751,11 @@ otherwise, writing nothing. Not there: the real exchange, a settlement (the in-p
 * An attempt that never reached the exchange, lost in a whole-machine restore, cannot be seen anywhere. Its money was
   never at risk, but your rule that an attempt is spent once an intent exists cannot be enforced across such a restore.
 * The ledger restored alone. An order that failed before any send (the connection never opened) spends the attempt,
-  and its witness line refuses the restored ledger. But a crash after the reservation is stored and before its witness
-  line is written (nothing sent) leaves no trace once the ledger is restored alone: a fresh preview is then allowed
-  (`tests/test_restore_evidence.py`). The fix, the witness line written before the reservation, is a separate change
-  for your review.
+  and its witness line refuses the restored ledger. Since E2 (a separate change for your review) the witness line is
+  written and synced BEFORE the reservation: a crash at any point after it, restored or not, refuses every later
+  preview (`tests/test_restore_evidence.py`). What remains: a witness that could not be written at all (a full disk:
+  the attempt is then reserved, proven unsent, and halted) AND a restore of the ledger alone from before it. Nothing
+  was sent in that case either; your off-machine record is what shows it.
 * The BTC pilot's ledger (`pilot.db`) has no witness. Used once, it refuses every later preview ("budgets never
   reset"). Restored alone or deleted, it looks unused: what then still stands is the market's own flat-position check at
   the exchange (data key), a fresh preview and phrase, and every BTC gate; a preview for a different market would offer

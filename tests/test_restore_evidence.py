@@ -9,10 +9,11 @@ ledger restored alone from before an attempt cannot take back is the WITNESS (`s
 the ledger, synced before anything is sent:
 - an order that failed before any network send (the transport could not open its connection: NotSent) is UNSENT and
   charged nothing, and its witness line refuses the earlier copy, on either layout;
-- THE BOUNDARY, as this commit stands: the witness line is written after the reservation's commit. A process that dies
-  between the two leaves the intent in the ledger only. Unrestored, that ledger refuses a second preview, and recovery
-  shows the order was never sent (its SENT mark, and the one write after it, come only after the witness). Restored
-  alone from before the attempt, NOTHING local shows that attempt: the gap this file documents. Nothing was sent then.
+- THE BOUNDARY, since E2: the witness line is written and synced BEFORE the reservation's commit. A process that dies
+  between the two leaves the witness line alone, and every later preview is refused, restored or not; one that dies
+  just after the commit leaves both, and the earlier copy is refused the same way. Nothing was sent in either case.
+  What remains unseen: a witness that could not be written at all (the attempt is then reserved, proven unsent, and
+  halted) AND a restore of the ledger alone from before it.
 - a restore of the ledger AND its witness is invisible to every local record
   (test_stage_b_record.py::test_a_whole_folder_restore_is_not_seen_by_any_local_record): independent evidence only
   (the off-host record, docs/EXECUTION_KEY.md section 10).
@@ -100,6 +101,7 @@ def test_an_order_that_failed_before_any_send_spends_the_attempt_and_its_witness
 
 @pytest.mark.parametrize("layout", ["unmigrated", "migrated"])
 def test_a_crash_just_after_the_witness_line_leaves_the_attempt_spent_even_if_the_ledger_is_restored_alone(srv, monkeypatch, layout):
+    """E2: the line is written before the reservation, so the process dies with no intent stored: refused already."""
     user, db, folder = _layout(srv, layout)
     before = srv.tmp / "before-the-attempt.db"
     _snapshot(db, before)
@@ -116,14 +118,19 @@ def test_a_crash_just_after_the_witness_line_leaves_the_attempt_spent_even_if_th
     monkeypatch.setattr(sbr, "witness", real)
     assert asked == [] and srv.ex.create_calls == 0               # killed before the transport was asked
     assert len(sbr.witness_entries(str(folder))) == 1
+    led = srv.ledger(db, readonly=True)
+    assert led.intents() == [] and led.charged("prodcheck") == 0   # E2: killed before its reservation
+    led.close()
+    rc, err = srv.preview(user, PC2)
+    assert rc == 2 and "the witness saw order(s)" in err and "stopped between its witness line and its reservation" in err
     _restore(before, db)
     rc, err = srv.preview(user, PC2)
     assert rc == 2 and "the witness saw order(s)" in err
 
 
 @pytest.mark.parametrize("layout", ["unmigrated", "migrated"])
-def test_the_boundary_a_crash_after_the_reservation_commit_and_before_its_witness_line(srv, monkeypatch, layout):
-    """The gap, shown as the code stands: the reservation is stored first, its witness line second."""
+def test_the_boundary_a_crash_just_after_the_reservation_commit_is_refused_restored_or_not(srv, monkeypatch, layout):
+    """E2 closes the gap this test showed before it: the witness line is synced before the reservation's commit."""
     user, db, folder = _layout(srv, layout)
     before = srv.tmp / "before-the-attempt.db"
     _snapshot(db, before)
@@ -140,10 +147,11 @@ def test_the_boundary_a_crash_after_the_reservation_commit_and_before_its_witnes
     monkeypatch.setattr(L.Ledger, "reserve", real)
     gc.collect()
     assert asked == [] and srv.ex.create_calls == 0
-    assert sbr.witness_entries(str(folder)) == []                 # the line was never written
     led = srv.ledger(db, readonly=True)
-    assert [r["status"] for r in led.intents()] == [L.RESERVED]
+    [row] = led.intents()
+    assert row["status"] == L.RESERVED
     led.close()
+    assert [w["intent_id"] for w in sbr.witness_entries(str(folder))] == [row["intent_id"]]   # written before the commit
     # unrestored: the attempt is spent, and recovery (data key, read-only) shows it never reached the exchange
     rc, err = srv.preview(user, PC2)
     assert rc == 2 and "already contains an order" in err
@@ -152,10 +160,10 @@ def test_the_boundary_a_crash_after_the_reservation_commit_and_before_its_witnes
     led = srv.ledger(db, readonly=True)
     assert [(r["status"], D(r["charged"])) for r in led.intents()] == [(L.UNSENT, 0)]
     led.close()
-    # restored alone, from before the attempt: nothing local shows it. THE GAP (nothing was sent).
+    # restored alone, from before the attempt: its witness line refuses the earlier copy (before E2: allowed, the gap)
     _restore(before, db)
-    rc, p = srv.preview(user, PC2)
-    assert rc == 0 and p["approval_phrase"], p
+    rc, err = srv.preview(user, PC2)
+    assert rc == 2 and "the witness saw order(s)" in err and row["intent_id"] in err
     assert srv.ex.create_calls == 0 and asked == []
 
 

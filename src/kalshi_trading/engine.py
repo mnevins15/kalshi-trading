@@ -109,7 +109,7 @@ class Engine:
     def __init__(self, *, ledger: L.Ledger, api, mode: str, account: str, fees: FeeBook, scopes: dict,
                  permit: WritePermit, stop_file: str, run_id: str, model_pin: str,
                  reconcile_attempts: int = 3, sleep=None, expected_user_id: str | None = None, pre_send=None, handoff=None,
-                 stop_files=(), on_reserved=None):
+                 stop_files=(), on_reserved=None, before_reserve=None):
         if not ledger.is_writer:
             raise L.SingleWriterError("engine requires the single-writer ledger handle")
         if mode not in MODE_ENVS or api.env not in MODE_ENVS[mode]:
@@ -136,9 +136,12 @@ class Engine:
         # Every STOP switch this engine obeys: `stop_file` and `stop_files` (the isolated sender's own and the feed
         # owner's, for Stage B after the migration). Fail closed: one that cannot be examined counts as set.
         self.stop_files = tuple(dict.fromkeys(p for p in (stop_file, *stop_files) if p))
-        # Called with the intent once its reservation is stored and before it is marked sent (Stage B's witness,
-        # `stage_b_record.witness`). If it raises, the order is proven unsent: UNSENT, nothing charged, halted.
+        # `before_reserve`: called with the intent BEFORE its reservation is stored (Stage B's write-ahead witness,
+        # `stage_b_record.witness`). If it raises, the attempt is still reserved, so the ledger holds what the witness
+        # could not, and it is then proven unsent: UNSENT, nothing charged, halted. `on_reserved`: called once the
+        # reservation is stored and before the order is marked sent; if it raises, the same.
         self.on_reserved = on_reserved
+        self.before_reserve = before_reserve
         self._guard(self._init_ledger)
 
     def _init_ledger(self):
@@ -243,10 +246,23 @@ class Engine:
             count=count, economic_limit=wire.economic_limit, book_side=wire.book_side, wire_price=wire.wire,
             max_cost=max_cost, expected_fee=expected_fee, fee_ceiling=fee_ceiling, reserved=max_cost + fee_ceiling,
             decision_ts=sig.decision_ts)
+        ahead = None
+        if self.before_reserve is not None:
+            try:
+                self.before_reserve(intent)          # written and synced first: a crash after it leaves a trace beside the ledger
+            except Exception as e:  # noqa: BLE001 - recorded once the reservation holds the attempt, below
+                ahead = e
         try:
             self.ledger.reserve(intent, list(self.scopes))
         except L.CapExceeded as e:
             return self._block(sig, "cap", str(e))
+        if ahead is not None:                        # nothing was sent: the attempt is on record, proven unsent, and the ledger halts
+            why = f"witness: {type(ahead).__name__}: {ahead}"[:400]
+            self.ledger.mark_unsent(intent_id, detail=f"not sent: {why}"[:400],
+                                    block=dict(run_id=self.run_id, ticker=sig.ticker, side=sig.side, decision_ts=sig.decision_ts,
+                                               reason="witness", detail=why),
+                                    halt=why)
+            return Outcome(L.UNSENT, intent_id, why)
 
         if self.on_reserved is not None:
             try:

@@ -496,7 +496,7 @@ def test_a_witness_that_cannot_be_written_stops_the_order_before_anything_is_sen
     led = srv.ledger(srv.new_db, readonly=True)
     rows = led.intents()
     assert srv.ex.create_calls == 0 and [r["status"] for r in rows] == [L.UNSENT] and led.charged(prodcheck.SCOPE) == 0
-    assert led.halted().startswith("on_reserved: OSError")
+    assert led.halted().startswith("witness: OSError") and rows[0]["detail"].startswith("not sent: witness: OSError")
     led.close()
 
 
