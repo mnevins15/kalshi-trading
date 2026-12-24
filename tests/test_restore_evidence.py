@@ -13,7 +13,7 @@ the ledger, synced before anything is sent:
   between the two leaves the witness line alone, and every later preview is refused, restored or not; one that dies
   just after the commit leaves both, and the earlier copy is refused the same way. Nothing was sent in either case.
   What remains unseen: a witness that could not be written at all (the attempt is then reserved, proven unsent, and
-  halted) AND a restore of the ledger alone from before it.
+  halted, and the next preview is refused) AND a restore of the ledger alone from before it (both shown below).
 - a restore of the ledger AND its witness is invisible to every local record
   (test_stage_b_record.py::test_a_whole_folder_restore_is_not_seen_by_any_local_record): independent evidence only
   (the off-host record, docs/EXECUTION_KEY.md section 10).
@@ -169,6 +169,39 @@ def test_the_boundary_a_crash_just_after_the_reservation_commit_is_refused_resto
     rc, err = srv.preview(user, PC2)
     assert rc == 2 and "the witness saw order(s)" in err and row["intent_id"] in err
     assert srv.ex.create_calls == 0 and asked == []
+
+
+@pytest.mark.parametrize("layout", ["unmigrated", "migrated"])
+def test_a_witness_that_could_not_be_written_spends_the_attempt_and_the_next_preview_is_refused(srv, monkeypatch, layout):
+    """E2, the other failure: the witness line could not be written at all (a full disk). The attempt is reserved,
+    proven unsent and halted; the next preview is refused by the ledger itself. THE LIMITATION, kept explicit: that
+    ledger restored alone from before the attempt shows nothing, and no witness line exists to refuse it. Nothing was
+    sent; only the owner's off-machine record (docs/EXECUTION_KEY.md section 10) shows that an attempt existed."""
+    user, db, folder = _layout(srv, layout)
+    before = srv.tmp / "before-the-attempt.db"
+    _snapshot(db, before)
+    srv.unstop()
+    asked = _no_network(srv)                                      # any send would be counted here
+    real = sbr.witness
+
+    def full(*a, **k):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(sbr, "witness", full)
+    srv.stage_b(user)
+    monkeypatch.setattr(sbr, "witness", real)
+    gc.collect()
+    led = srv.ledger(db, readonly=True)
+    [row] = led.intents()
+    assert asked == [] and srv.ex.create_calls == 0               # never handed to the transport
+    assert row["status"] == L.UNSENT and D(row["charged"]) == 0 and led.halted().startswith("witness: OSError")
+    led.close()
+    assert sbr.witness_entries(str(folder)) == []                 # nothing beside the ledger
+    rc, err = srv.preview(user, PC2)                              # what the next preview sees
+    assert rc == 2 and "already contains an order" in err
+    _restore(before, db)                                          # THE LIMITATION: the ledger alone, from before the attempt
+    rc, p = srv.preview(user, PC2)
+    assert rc == 0 and p["approval_phrase"]                       # a fresh preview, as if no attempt had existed
+    assert srv.ex.create_calls == 0
 
 
 # --------------------------------------------------------------------------------------------- the BTC pilot
