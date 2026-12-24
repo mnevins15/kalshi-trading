@@ -809,6 +809,86 @@ halts (their text):
 or `kt prodcheck status --order-id`, read-only), keep both STOP switches set and Stage B switched off, preview nothing,
 and treat any attempt that may have existed as spent: owner review, and no second attempt is authorized.
 
+### Reviewing the terms without an approval: `prodcheck review` (round 20)
+
+A preview stores an approval that execute accepts for five minutes, and nothing ties it to the Stage B switch: switched
+off and on again within those minutes, the approval is still usable (`tests/test_prodcheck_review.py`, and the
+`stage-b-review (preview)` CI job on a real systemd). The review shows the same terms and stores nothing:
+
+    sudo kt-exec-run prodcheck review --ticker <market> --side yes|no --count <n> --limit <price>
+
+**When it runs, and only then** (`cli._review_blockers`, read from the files before the first request and again after
+the last): Stage B switched OFF (`[prodcheck] enabled = false`); production reads on; as kt-exec, through
+`kt-exec-run`, on a migrated server (its `sender_state_dir`); both STOP switches set, each examined (a switch that
+cannot be examined is not verifiably set); Stage B's record is the migrated sender's ledger (the root-owned pointer and
+its marker agree), readable, not halted or superseded; no attempt on it (no order, reservation, witness line, fill,
+settlement or Stage B proof, nothing unresolved); no approval armed and no run armed in any ledger of the sender's
+folder; and no Stage B write under way: it holds the record's writer lock SHARED for the whole review (it never makes
+that lock file), so a preview, an execute, a recovery or a Stage A refuses while it runs. Anything else refuses, and
+`kt-exec-run` refuses an option before the command, `--config` anywhere, and a `--key` given twice, abbreviated or
+other than `data` or `execution`, before anything runs.
+
+**What it checks: exactly the preview's own code** (`prodcheck._checks`, which the preview calls too), in its order:
+
+| Check | Review | Preview |
+| --- | --- | --- |
+| The environment is production; no intent on the record; the record is the record | yes | yes |
+| The execution key's Stage A: passed, this account and subaccount, the two-key binding, within 24 hours, after the record was claimed | yes | yes |
+| The data key's Stage A: passed, this data key, within 24 hours, after the record was claimed | **yes (added)** | no |
+| The key list, read with the data key: the execution key exactly `read` and `write::trade`, integer lock 0; the data key read-only, account-wide | yes | yes |
+| The execution key's own balance read (its one request), within the machine's one-a-second balance limit | yes | yes |
+| The binding equals the one the execution key's Stage A recorded | yes | yes |
+| The market: not crypto, not a protected 5 pm event, unrelated, open, its ticks; no position and no resting order (this subaccount and account-wide) | yes | yes |
+| The wire terms (YES perspective, never worse than the limit); the fee rule (verified row, the exchange's fee type and multiplier, membership); the expected fee and, apart from it, the reservation; the $5 ceiling | yes | yes |
+| The guard above, again, after every read | yes | no (the preview has its own refusals) |
+| An approval, a phrase, a run id, a hash | **no** | stored |
+| Execute's own checks (the approval and its expiry, the binding and terms read again, both STOP switches, the reservation, the last look) | no | no (execute runs them) |
+
+**Who signs what.** The same eight requests as the preview, every one a GET, refused by the client before it is signed
+otherwise (`kalshi_client.ReviewClient`, which has no order, permit or write-gate method at all): the data key's key
+list, market, event, series, position and two order lists (this subaccount, then account-wide), then the execution
+key's balance read. An order is impossible in a review: the client cannot make one, the record is opened read-only,
+nothing is stored for execute to accept, and the review runs only while Stage B is off and both switches are set.
+
+**What it shows.** The exact terms (the order, the wire price, the count), the maximum purchase cost, the expected fee,
+the fee reservation (labelled as the conservative bound a real order would reserve, not a cost) and the maximum
+all-in amount against the $5.00 ceiling, under REVIEW ONLY. Key ids, key fingerprints, the account string and the
+exchange's user id are redacted. A review locks no price (a preview and an execute read the market again) and does not
+qualify Stage B or use the attempt.
+
+**What it leaves on the machine** (none of it a Stage B record, an approval or a reservation):
+
+* SQLite's side files. A read-only reader of a WAL database whose `-wal` and `-shm` files are absent creates them: an
+  empty `-wal` and a 32 KiB `-shm`, beside each ledger the review reads in `/var/lib/kt-exec/state`, owned by kt-exec,
+  mode 0600 (the wrapper's umask). They hold no record; the next writer uses them, and its clean close, as the last
+  connection, removes them. The database files' bytes do not change.
+* The balance stamp, `/var/lib/kt-exec/state/balance.stamp`: the boot id and a monotonic clock reading, written under
+  an exclusive lock so that no process of this machine asks the balance twice in one second. No account data.
+* The journal. systemd's lines for the review's unit (started, finished), with the fixed description `kt-exec-run: one
+  engine command as kt-exec`; before this change the description was the command line, which repeated execute's
+  approval phrase in the journal. sudo itself still logs every command line it runs, execute's phrase included: that
+  is not changed here (it would change how execute takes the phrase).
+* Interrupted (a dropped session, `systemctl stop`, Ctrl-C), there is nothing to undo: it wrote nothing, its lock goes
+  with its process, and systemd removes the unit's credential copy when the unit ends.
+
+**Updating to it, and back.** `kt-exec-migrate apply` installed `/usr/local/sbin/kt-exec-run`, and an update never
+runs the migration again. From this change on, on a migrated server (the record pointer names the sender's ledger), the
+bootstrap that every update runs puts the wrapper of the code it installs in its place, so updating from b3e31b9 with
+its own `kt-update` installs this one; nothing else of the migration changes. A rollback to b3e31b9 leaves this
+wrapper in place (b3e31b9's bootstrap does not install it): it works with b3e31b9's code (the `review-update` CI job),
+and one command puts b3e31b9's back, from the code the rollback checked out:
+
+    sudo install -m 0755 -o root -g root /opt/kalshi-trading/deploy/bin/kt-exec-run /usr/local/sbin/kt-exec-run
+
+`kt-pilot-start` and the sender's unit are still the migration's alone: unchanged since it, so nothing is missed now;
+a later change to either needs the same step in the bootstrap. `kt-exec-migrate check` does not compare the wrapper.
+
+**Revoking an approval, and seeing that none is left.** `sudo kt-exec-run disarm` revokes every unused approval in the
+sender's ledgers (it needs no writer lock). `sudo kt-exec-run status` then lists no `armed_authorizations` in any
+ledger, and a review that passes has itself found none armed at that moment (it refuses otherwise). Tying approvals
+to the switch (revoked when the switch is seen off, or bound to a counter the switch bumps) would change approval
+semantics and is left for your decision.
+
 ## 11. Your decisions
 
 * Which route: `register` (preferred, documented fields) or the website, only if its form offers exactly read, trade

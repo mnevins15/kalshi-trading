@@ -429,6 +429,11 @@ with the same data key, opens a write. Anything that cannot be proven refuses; n
 The preview prints the market, payout side, wire price, maximum purchase cost, expected fee, fee
 bound, possible loss, a run id and an approval phrase. It expires in 5 minutes. No order is sent.
 
+To see the same terms WITHOUT storing an approval, on a migrated server with Stage B switched off and both STOP
+switches set: `sudo kt-exec-run prodcheck review --ticker <T> --side <yes|no> --count <N> --limit <0.xx>`. It runs
+the preview's own checks, prints REVIEW ONLY, stores nothing and refuses whenever Stage B is on, a switch is not set,
+an approval is armed or an attempt exists (docs/EXECUTION_KEY.md section 10).
+
 ## 6. REAL MONEY: one-shot manual confirmation
 
 ```
