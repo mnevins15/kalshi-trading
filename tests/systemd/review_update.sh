@@ -82,6 +82,7 @@ MAP="$MAP /usr/local/lib/kt-admin/kt_exec_key.py=deploy/admin/kt_exec_key.py"
 for n in kt.service kt-strategy.socket kt-strategy@.service kt-shadow.service; do MAP="$MAP /etc/systemd/system/$n=deploy/systemd/$n"; done
 MAP="$MAP /var/lib/kt-deploy/.ssh/known_hosts=deploy/etc/github_known_hosts /var/lib/kt-deploy/.ssh/config=deploy/etc/ssh_config"
 MAP="$MAP /etc/systemd/journald.conf.d/kt.conf=deploy/systemd/journald-kt.conf"
+GENERATED="/etc/chrony/sources.d/kt-aws.sources /etc/ssh/sshd_config.d/01-kt-hardening.conf /etc/apt/apt.conf.d/52kt-unattended-upgrades"   # as update_path.sh
 SENDER_FILES="/usr/local/sbin/kt-exec-run=deploy/bin/kt-exec-run /usr/local/sbin/kt-pilot-start=deploy/bin/kt-pilot-start /etc/systemd/system/kt-exec-sender@.service=deploy/systemd/kt-exec-sender@.service"
 all_from() {        # all_from COMMIT PAIRS...: each installed file is that commit's own source
     local c=$1 pair rc=0; shift
@@ -104,6 +105,9 @@ snap() {
         ls -A "$OLD" | grep -v -e '-wal$' -e '-shm$' -e '\.lock$' | sed 's/^/kt state: /'
         ls -A "$NEW" | grep -v -e '-wal$' -e '-shm$' -e '\.lock$' -e '^balance\.stamp$' | sed 's/^/sender state: /'
         ls /etc/systemd/system | grep -e '^kt' | sed 's/^/unit: /'
+        for g in $GENERATED; do              # what the bootstrap writes from its own text (absent stays absent)
+            if [ -e "$g" ]; then stat -c '%a %U:%G %n' "$g"; sha256sum "$g"; else echo "absent $g"; fi
+        done
     } 2>&1
 }
 changed_paths() { diff "$1" "$2" | grep '^[<>]' | awk '{print $NF}' | sort -u | tr '\n' ' ' | sed 's/ $//'; }
@@ -204,6 +208,8 @@ sudo -u kt-deploy -H git -C "$REPO" -c advice.detachedHead=false checkout --quie
 bash "$REPO/deploy/bootstrap.sh" > "$W/install.out" 2>&1; rc=$?
 check "b3e31b9's bootstrap.sh (exit $rc)" is "$rc" 0
 [ "$rc" = 0 ] || { show "$W/install.out" 60; echo "FAILED: the installation itself"; exit 1; }
+grep -i -e 'ssh server' -e 'hardening' "$W/install.out" | sed 's/^/           | /'
+echo "  the SSH hardening file after the install: $([ -e /etc/ssh/sshd_config.d/01-kt-hardening.conf ] && echo present || echo absent)"
 check "HEAD is $BASE" is "$(head_)" "$BASE"
 check "every installed file is b3e31b9's own" all_from "$BASE" $MAP
 check "the STOP switch is set by the first install" test -e "$OLD/STOP"
@@ -270,6 +276,16 @@ check "sudo kt-update $CANDIDATE (exit $rc)" is "$rc" 0
 [ "$rc" = 0 ] || show "$W/update.out" 60
 check "  it named the target" grep -q "^next: $CANDIDATE" "$W/update.out"
 grep '^written:' "$W/update.out" | sed 's/^/           | /'
+grep -i -e 'ssh server' -e 'hardening' "$W/update.out" | sed 's/^/           | /'
+written=$(sed -n 's/^written:  *//p' "$W/update.out")
+if grep -q 'the SSH server rejected the hardening file; it was removed' "$W/update.out"; then
+    echo "  (this machine's SSH server refuses the hardening file, so every run of the bootstrap writes it and removes it"
+    echo "   again, the install's too: it is absent before and after, and the snapshot below compares it)"
+    check "  the bootstrap's own list of what it wrote: the wrapper, and that file it removed again" \
+        is "$written" "/etc/ssh/sshd_config.d/01-kt-hardening.conf /usr/local/sbin/kt-exec-run"
+else
+    check "  the bootstrap's own list of what it wrote: the sender's wrapper alone" is "$written" "/usr/local/sbin/kt-exec-run"
+fi
 check "HEAD is the requested target" is "$(head_)" "$CANDIDATE"
 check "  and the checkout has no change of its own" sudo -u kt-deploy -H git -C "$REPO" diff --quiet HEAD
 snap > "$W/candidate.snap"; records > "$W/candidate.records"
@@ -308,6 +324,7 @@ echo "== 5. the code-only rollback to $BASE, with the installed updater"
 /usr/local/sbin/kt-update "$BASE" > "$W/rollback.out" 2>&1; rc=$?
 check "sudo kt-update $BASE (exit $rc)" is "$rc" 0
 [ "$rc" = 0 ] || show "$W/rollback.out" 60
+grep '^written:' "$W/rollback.out" | sed 's/^/           | /'
 check "HEAD is b3e31b9 again" is "$(head_)" "$BASE"
 check "every file b3e31b9's bootstrap installs is b3e31b9's own again" all_from "$BASE" $MAP
 echo "  what differs from the migrated machine now: $(changed_paths "$W/migrated.snap" <(snap))"
