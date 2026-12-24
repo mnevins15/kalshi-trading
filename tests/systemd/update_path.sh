@@ -38,6 +38,8 @@ for p in /etc/kt /var/lib/kt "$REPO" "$ORIGIN"; do
 done
 ! id -u kt >/dev/null 2>&1 || { echo "update_path.sh: the user kt exists: refusing" >&2; exit 2; }
 WS=${GITHUB_WORKSPACE:?}
+SELF=$(readlink -f "$0")
+cd /          # as kt-update does: the deploy user may not enter the folder this was started from
 mkdir -p "$W"
 fail=0
 ok()      { echo "  ok       $*"; }
@@ -54,18 +56,45 @@ active()  { systemctl is-active "$1" 2>/dev/null; }
 same()    { cmp -s "$1" "$2"; }
 at()      { sudo -u kt-deploy -H git -C "$REPO" show "$1:$2"; }        # a file as it is in commit $1
 sameas()  { local c=$1 f=$2 src=$3; cmp -s <(at "$c" "$src") "$f"; }
-# The ledgers' content, read as kt: a root reader could leave a root-owned -shm behind for the service to trip on.
-digest()  {
+# The ledgers, read as kt (a root reader could leave a root-owned -shm behind for the service to trip on). RECORDS: every
+# table but the journal. The journal is compared apart: each start of the service and each `kt disarm` adds one
+# "disarm" line to every ledger (nothing revoked when nothing is armed), and nothing else may appear in it.
+records() {
     sudo -u kt -H /usr/bin/python3 -I -c '
 import glob, hashlib, sqlite3
 for p in sorted(glob.glob("/var/lib/kt/state/*.db")):
     c = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
     h = hashlib.sha256()
-    for (t,) in c.execute("SELECT name FROM sqlite_master WHERE type = \"table\" ORDER BY name"):
+    for (t,) in c.execute("SELECT name FROM sqlite_master WHERE type = \"table\" AND name != \"journal\" ORDER BY name"):
         for row in c.execute(f"SELECT * FROM \"{t}\" ORDER BY 1"):
             h.update(repr((t, row)).encode())
     c.close()
     print(p.rsplit("/", 1)[1], h.hexdigest()[:16])'
+}
+jmark() {           # each ledger's last journal line now
+    sudo -u kt -H /usr/bin/python3 -I -c '
+import glob, sqlite3
+for p in sorted(glob.glob("/var/lib/kt/state/*.db")):
+    c = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+    print(p.rsplit("/", 1)[1], c.execute("SELECT COALESCE(MAX(id), 0) FROM journal").fetchone()[0])
+    c.close()'
+}
+jnew() {            # jnew MARKS: the journal lines added since MARKS, "ledger kind body"
+    sudo -u kt -H /usr/bin/python3 -I -c '
+import glob, sqlite3, sys
+marks = dict(line.split() for line in open(sys.argv[1]) if line.strip())
+for p in sorted(glob.glob("/var/lib/kt/state/*.db")):
+    name = p.rsplit("/", 1)[1]
+    c = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+    for kind, body in c.execute("SELECT kind, body FROM journal WHERE id > ? ORDER BY id", (int(marks.get(name, 0)),)):
+        print(name, kind, body)
+    c.close()' "$1"
+}
+records_and_disarms() { is "$(records)" "$(cat "$W/installed.records")" && only_disarms "$W/installed.jmark"; }
+only_disarms() {    # only_disarms MARKS: the journals gained nothing but "disarm" lines that revoked nothing
+    jnew "$1" > "$W/jnew.txt" || return 1
+    sed 's/^/           | /' "$W/jnew.txt" | sort | uniq -c | sed 's/^ */           /'
+    ! grep -v -E '^[^ ]+ disarm \{"revoked": 0\}$' "$W/jnew.txt" | grep -q .
 }
 # What a code-only update may change only in $CHANGING: owners and modes, file contents, users, the folder's files.
 snap() {
@@ -97,11 +126,15 @@ for name, v in st["ledgers"].items():
     assert not (v["pilot_armed"] and not v["pilot_stopped"]), name
 print("STOP set; ledgers:", ", ".join(sorted(st["ledgers"])), "- nothing armed, nothing unresolved")' "$W/status.json"
 }
+verdicts() {        # each check's verdict and the start of its name (commit ids and numbers blanked)
+    grep -E '^(PASS|WARN|FAIL|SKIP) ' "$1" | grep -v -i -E 'clock|reboot|heartbeat' \
+        | sed -E 's/[0-9a-f]{40}/C/g; s/[0-9]+/N/g; s/^(....)  (.{0,48}).*/\1 \2/' | sort
+}
 as_kt_py() { sudo -u kt -H "$REPO/.venv/bin/python" -I -c "$1" "${@:2}"; }   # the INSTALLED engine's own code
 
 echo "== 0. a local stand-in for GitHub: a bare copy of this repository, read as kt-deploy over file://"
 useradd --system --user-group --home-dir /var/lib/kt-deploy --no-create-home --shell /usr/sbin/nologin kt-deploy
-install -d -o kt-deploy -g kt-deploy -m 700 /var/lib/kt-deploy
+install -d -o kt-deploy -g kt-deploy -m 700 /var/lib/kt-deploy /var/lib/kt-deploy/.ssh     # SERVER_SETUP.md step 3
 git -c safe.directory='*' clone --quiet --bare "$WS" "$ORIGIN"
 git -c safe.directory='*' -C "$ORIGIN" update-ref "refs/heads/$BRANCH" "$(git -c safe.directory='*' -C "$WS" rev-parse HEAD)"
 chown -R kt-deploy:kt-deploy "$ORIGIN"
@@ -124,7 +157,8 @@ check "the STOP switch is set by the first install" test -e "$STATE/STOP"
 echo "== 2. the owner's state: stand-in credential files (no key), a Stage B ledger with a marker, nothing armed"
 printf '# stand-in written by tests/systemd/update_path.sh: no credential\n' > /etc/kt/env
 printf 'stand-in: not a key\n' > /etc/kt/kalshi.key
-chown root:kt /etc/kt/env /etc/kt/kalshi.key && chmod 0640 /etc/kt/env /etc/kt/kalshi.key
+chown root:kt /etc/kt/env && chmod 0640 /etc/kt/env                # as sudo kt-set-key leaves them
+chown kt:kt /etc/kt/kalshi.key && chmod 0600 /etc/kt/kalshi.key
 printf '# stand-in: no credential\n' > /etc/kt/exec/env
 printf 'stand-in: not a key\n' > /etc/kt/exec/kalshi-exec.key
 chown root:kt /etc/kt/exec/env && chmod 0640 /etc/kt/exec/env
@@ -159,38 +193,40 @@ check "after the refusals: the engine service was never stopped (same invocation
 check "kt status: STOP set, nothing armed" status_ok
 
 echo "== 4. the update to the 15R candidate with the installed updater"
-snap > "$W/installed.snap"; digest > "$W/installed.digest"; inv1=$(inv)
+snap > "$W/installed.snap"; records > "$W/installed.records"; jmark > "$W/installed.jmark"; inv1=$(inv)
 /usr/local/sbin/kt-server-check > "$W/check-before.out" 2>&1; echo "  kt-server-check before: exit $?"
-grep -E '^(PASS|WARN|FAIL) ' "$W/check-before.out" | sed 's/^/           | /'
+grep -E '^(PASS|WARN|FAIL|SKIP) ' "$W/check-before.out" | sed 's/^/           | /'
 /usr/local/sbin/kt-update "$CANDIDATE" > "$W/update.out" 2>&1; rc=$?
 check "sudo kt-update $CANDIDATE (exit $rc)" is "$rc" 0
 [ "$rc" = 0 ] || show "$W/update.out" 60
 check "  it named both commits" grep -q "^next: $CANDIDATE" "$W/update.out"
 check "HEAD is the candidate" is "$(head_)" "$CANDIDATE"
-snap > "$W/candidate.snap"; digest > "$W/candidate.digest"
+snap > "$W/candidate.snap"; records > "$W/candidate.records"
 check "only these four files changed: $CHANGING" is "$(changed_paths "$W/installed.snap" "$W/candidate.snap")" "$CHANGING"
 for pair in /usr/local/bin/kt:deploy/bin/kt /usr/local/sbin/kt-update:deploy/bin/kt-update \
             /usr/local/sbin/kt-emergency-stop:deploy/bin/kt-emergency-stop /usr/local/lib/kt-admin/kt_exec_key.py:deploy/admin/kt_exec_key.py; do
     check "  ${pair%%:*} is the candidate's ${pair#*:}" sameas "$CANDIDATE" "${pair%%:*}" "${pair#*:}"
 done
-check "every ledger's content unchanged" is "$(cat "$W/candidate.digest")" "$(cat "$W/installed.digest")"
+check "every ledger's records unchanged" is "$(cat "$W/candidate.records")" "$(cat "$W/installed.records")"
+check "  the journals gained only the restart's \"disarm\" lines (nothing revoked)" only_disarms "$W/installed.jmark"
 check "kt.service active again, restarted (a new invocation)" test "$(active kt.service)" = active -a "$(inv)" != "$inv1"
 check "kt-shadow.service not running" not_active kt-shadow.service
 check "kt status (the candidate's): STOP set, nothing armed" status_ok
 cat "$W/status.json" > "$W/status-candidate.json"
 /usr/local/sbin/kt-server-check > "$W/check-after.out" 2>&1; echo "  kt-server-check after: exit $?"
-grep -E '^(PASS|WARN|FAIL) ' "$W/check-after.out" | sed 's/^/           | /'
-check "  the same PASS/WARN/FAIL verdicts as before" is "$(grep -E '^(PASS|WARN|FAIL) ' "$W/check-after.out" | cut -d' ' -f1 | sort | uniq -c | tr -s ' ')" \
-    "$(grep -E '^(PASS|WARN|FAIL) ' "$W/check-before.out" | cut -d' ' -f1 | sort | uniq -c | tr -s ' ')"
+grep -E '^(PASS|WARN|FAIL|SKIP) ' "$W/check-after.out" | sed 's/^/           | /'
+check "  the same verdicts as before (the clock, reboot and heartbeat lines aside: they move with time)" \
+    is "$(verdicts "$W/check-after.out")" "$(verdicts "$W/check-before.out")"
 
 echo "== 5. the migration plan, read-only"
-snap > "$W/plan-before.snap"; digest > "$W/plan-before.digest"
+snap > "$W/plan-before.snap"; records > "$W/plan-before.records"; jmark > "$W/plan.jmark"
 bash "$REPO/deploy/admin/kt-exec-migrate" plan > "$W/plan.out" 2>&1; rc=$?
 show "$W/plan.out" 16
 check "kt-exec-migrate plan (exit $rc)" is "$rc" 0
 check "  the record could move: a new destination, nothing in the way" grep -q "nothing keeps it from moving" "$W/plan.out"
 check "  it changed nothing (owners, modes, files, users, units)" is "$(changed_paths "$W/plan-before.snap" <(snap))" ""
-check "  every ledger's content unchanged" is "$(digest)" "$(cat "$W/plan-before.digest")"
+check "  every ledger's records unchanged" is "$(records)" "$(cat "$W/plan-before.records")"
+check "  and not one journal line written" is "$(jnew "$W/plan.jmark")" ""
 check "  no user kt-exec was made" not_user kt-exec
 
 echo "== 6. the candidate's emergency stop on this unmigrated layout"
@@ -212,7 +248,7 @@ check "sudo kt-update $INSTALLED (exit $rc)" is "$rc" 0
 [ "$rc" = 0 ] || show "$W/rollback.out" 60
 check "HEAD is the installed commit again" is "$(head_)" "$INSTALLED"
 check "owners, modes, files, users and units exactly as installed" is "$(changed_paths "$W/installed.snap" <(snap))" ""
-check "every ledger's content unchanged" is "$(digest)" "$(cat "$W/installed.digest")"
+check "every ledger's records unchanged; the journals gained only \"disarm\" lines" records_and_disarms
 check "kt.service active, restarted" test "$(active kt.service)" = active -a "$(inv)" != "$inv2"
 check "kt status (the installed engine): STOP set, nothing armed" status_ok
 
@@ -227,7 +263,7 @@ if chattr +i /usr/local/sbin/kt-emergency-stop; then
     check "  kt-emergency-stop is still the installed one" sameas "$INSTALLED" /usr/local/sbin/kt-emergency-stop deploy/bin/kt-emergency-stop
     check "  the engine service is stopped (kt-update stopped it; the bootstrap never restarted it)" not_active kt.service
     check "  STOP set" test -e "$STATE/STOP"
-    check "  every ledger's content unchanged" is "$(digest)" "$(cat "$W/installed.digest")"
+    check "  every ledger's records unchanged; the journals gained only \"disarm\" lines" records_and_disarms
     check "  kt status still answers (the candidate's code): STOP set, nothing armed" status_ok
     bash "$REPO/deploy/bootstrap.sh" > "$W/rerun.out" 2>&1; rc=$?
     check "the bootstrap run again by hand (exit $rc)" is "$rc" 0
@@ -241,9 +277,9 @@ echo "== 9. the rollback again: the machine as it was installed"
 /usr/local/sbin/kt-update "$INSTALLED" > "$W/rollback2.out" 2>&1; rc=$?
 check "sudo kt-update $INSTALLED (exit $rc)" is "$rc" 0
 check "exactly as installed" is "$(changed_paths "$W/installed.snap" <(snap))" ""
-check "every ledger's content unchanged" is "$(digest)" "$(cat "$W/installed.digest")"
+check "every ledger's records unchanged; the journals gained only \"disarm\" lines" records_and_disarms
 check "STOP set; nothing armed" status_ok
-not_override=$(grep -v '^\s*#' "$0" | grep -c -e '--even-if-''armed' || true)
+not_override=$(grep -v '^\s*#' "$SELF" | grep -c -e '--even-if-''armed' || true)
 check "this script never used the armed override" is "$not_override" 0
 
 if [ "$fail" = 0 ]; then
