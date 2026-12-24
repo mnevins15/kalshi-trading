@@ -9,9 +9,11 @@ what the build as shipped leaves in force. The options adapter is the disabled o
 fake rig of tests/test_deribit.py. The gate is read through its own functions (`pilot_live.shadow_evidence`,
 `excluded_since_the_eight`, `intervening_since_the_eight`, `_refuse_late_arm`, `lookback`) on made-up shadow records
 (tests/test_pilot_live.py). The walkthrough's table: docs/WARMUP_EXCEPTION.md, "4 January 2027, on invented data"."""
+import functools
 import itertools
 import os
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 from test_deribit import MIN, Rig, Venue, trade
@@ -20,7 +22,8 @@ from test_warmup import F, World, adopted, at, demo, flat, online  # noqa: F401 
 
 from kalshi_trading import fivepm, guards
 from kalshi_trading import ledger as L
-from kalshi_trading.modes import backfill, pilot, pilot_live, warmup
+from kalshi_trading.engine import Health
+from kalshi_trading.modes import backfill, pilot, pilot_live, series, warmup
 from kalshi_trading.strategy_a import deribit, lookback, sources, store
 
 Q = 900
@@ -29,6 +32,8 @@ FIRST_S = at(2027, 1, 4, 15, 15)      # the first market the feed owner, started
 REC = deribit.lookback(FIRST_S)["first_ms"]          # the options record's start: 3 January 15:15:00.001
 UNTIL = at(2027, 1, 4, 19) * 1000
 hm = lambda s: datetime.fromtimestamp(s, timezone.utc).strftime("%m-%d %H:%M")  # noqa: E731
+NEW_YORK = ZoneInfo("America/New_York")
+ny = lambda s: datetime.fromtimestamp(s, NEW_YORK).strftime("%m-%d %H:%M")  # noqa: E731
 name = lambda e: f"BTC-{e}-90000-C"  # noqa: E731
 LISTED = {name("05JAN27"): at(2027, 1, 1, 8) * 1000, name("29JAN27"): at(2026, 10, 30, 8) * 1000}   # both trade in the record
 
@@ -131,22 +136,70 @@ def test_a_delayed_block_changes_nothing_unless_its_stamp_is_inside_the_window_a
 
 
 # ------------------------------------------------------------------------------------------ the gate's own timeline
-def reports(first_open_s: int, last_open_s: int, *, unclean=(), strict=False) -> list:
+class FeedOwner:
+    """The feed owner's sources as `lookback.InputCoverage` reads them: the hub's `last`, `latch` and `gaps`, and the
+    hourly ladder feed's `heard_ns` and `breaks`. Every source is heard at every tick from `start_ms`; `breaks` are
+    (source, ms) ends of a connection, `gaps` the ms of breaks in Kalshi's numbering. Invented."""
+
+    def __init__(self, start_ms: int, breaks=(), gaps=()):
+        self.start_ms, self.breaks, self.due = start_ms, list(breaks), sorted(gaps)
+        self.last, self.gaps, self.latch, self.heard_ns = {}, [], self, None
+
+    def latest(self, source: str, before_ms: int):
+        hits = [ms for src, ms in self.breaks if src == source and ms < before_ms]
+        return max(hits) if hits else None
+
+    def at(self, now_ms: int) -> None:
+        if now_ms >= self.start_ms:
+            for name in ("kalshi_index", "coinbase", "kraken", "bitstamp"):
+                self.last[name] = now_ms
+            self.heard_ns = now_ms * 1_000_000
+        while self.due and self.due[0] <= now_ms:
+            self.gaps.append({"recv_ms": self.due.pop(0)})
+
+
+class _Ladder:
+    def __init__(self, owner):
+        self.owner, self.breaks = owner, 0
+
+    @property
+    def heard_ns(self):
+        return self.owner.heard_ns
+
+
+LAST_DECISION = 897                   # the rule's last second of a market (its paper order arrives at 898)
+
+
+@functools.lru_cache(maxsize=None)
+def judged(start_ms: int, first_open_s: int, last_open_s: int, breaks=(), gaps=()) -> dict:
+    """Each market's `inputs` as the shadow run records them, through the run's own parts: a `series.Watch` per market
+    and one `lookback.InputCoverage` for the run (the frozen look-backs, `lookback.REQUIRED`), ticked every second from
+    the feed owner's start. Every second of a market from its open through 897 is eligible (the frozen rule decides
+    while the index's hour is incomplete, on its own fallback) and the feed healthy: only the look-backs differ."""
+    owner = FeedOwner(start_ms, breaks, gaps)
+    cov = lookback.InputCoverage(owner, ladder=_Ladder(owner))
+    watches = {}
+    for t in range(start_ms // 1000, last_open_s + Q):
+        now = start_ms if t == start_ms // 1000 else t * 1000 + 999
+        owner.at(now)
+        short = cov.short(now)
+        q = t - t % Q
+        if q < first_open_s or fivepm.market_excluded(q + Q):          # an excluded market is never a paper market
+            continue
+        w = watches.setdefault(q, series.Watch({"ticker": f"KXBTC15M-{q}", "open_ts": q * 1000, "close_ts": (q + Q) * 1000}))
+        w.on_second({"eligible": t - q <= LAST_DECISION, "seen_from_open": True}, Health(True), None, short, t)
+    return {q: w.report() for q, w in watches.items()}
+
+
+def reports(first_open_s: int, last_open_s: int, *, unclean=(), start_ms: int = F * 1000, breaks=(), gaps=()) -> list:
     """The paper markets of the day as the shadow run would report them: one each quarter-hour from `first_open_s`,
     none for a market the 5 pm policy excludes (never run), a fault for those opening in `unclean` (seconds on an
-    unhealthy input). `strict`: a market whose own look-backs the feed owner had not all received by its open (the index's
-    hour and its boundary sample, the ladder's preceding minute, 30 s of flow) carries a note, so that it does not count
-    (a stricter reading than the gate's own: see `test_the_gate_as_coded_counts_a_paper_market_before_its_own_look_backs`)."""
+    unhealthy input), and each market's look-backs as the run judged them from the feed owner's start (`judged`)."""
     out = []
-    for i, q in enumerate(range(first_open_s, last_open_s + 1, Q)):
-        if fivepm.market_excluded(q + Q):
-            continue
-        over = {}
+    for i, (q, inputs) in enumerate(sorted(judged(start_ms, first_open_s, last_open_s, tuple(breaks), tuple(gaps)).items())):
         if q in unclean:
-            over["inputs"] = {**clean(0, q + Q)["inputs"], "seconds_the_feed_was_unhealthy": 300}
-        if strict and lookback.handover_blockers(q, q + Q - 1, F):
-            over["note"] = "STRICTER READING (a test's label): its look-backs were not all received by its open"
-        out.append(clean(i, q + Q, **over))
+            inputs = {**inputs, "seconds_the_feed_was_unhealthy": 300}
+        out.append(clean(i, q + Q, inputs=dict(inputs)))
     return out
 
 
@@ -176,48 +229,95 @@ def unclean_markets(bad_grids_ms) -> set:
     return {g // 1000 // Q * Q for g in bad_grids_ms}
 
 
-def test_the_gate_as_coded_counts_a_paper_market_before_its_own_look_backs_and_a_stricter_reading_starts_an_hour_later():
-    """The frozen rule gives a value while the index's hour is incomplete (its own fallback to the spot candles' means,
-    `e018/struct.level_features`), so the market opening 15:15 has eligible seconds, seen from its open. The gate's
-    clean-market test (`pilot_live._market_faults`) asks for its result, its open, healthy seconds, an eligible second,
-    the whole ladder and its comparison; not that its own look-backs were received. FLAGGED for the owner's review: a
-    paper market from 15:15 can count among the eight, although its first hour reads the fallback where an uninterrupted
-    reference reads the index. The pilot's own market is covered either way (`evaluator_blockers`)."""
-    assert lookback.first_coverable("kalshi", F) == F + 3606                           # 16:00:26: its hour and 5.001 s boundary sample begin after F
-    first_strict = min(q for q in range(FIRST_S, FIRST_S + 8 * Q, Q) if not lookback.handover_blockers(q, q + Q - 1, F))
-    assert hm(first_strict) == "01-04 16:15"
-    assert lookback.handover_blockers(FIRST_S, FIRST_S + Q - 1, F)[0].startswith("input coverage: the index")
-    assert pilot_live._market_faults(clean(0, FIRST_S + Q)) == []                          # what the gate reads of a paper market
-    assert pilot_live._market_faults(reports(FIRST_S, FIRST_S, strict=True)[0])            # the stricter reading's label is a fault
+def test_a_paper_market_counts_toward_the_eight_only_with_every_look_back_from_its_first_eligible_decision_through_its_last():
+    """Adopted (owner, Prompt 17): the stricter qualification. The frozen rule still decides the markets opening from
+    15:15 (its own fallback to the spot candles' means while the index's hour is incomplete), so their paper records,
+    orders and frozen ledgers are what they were; they stay diagnostic. A market counts toward the eight only if every
+    decision second from its first eligible one through its last had every look-back received unbroken: the index's
+    hour and its 5.001 s boundary sample, the ladder's preceding minute, 30 s of each venue's flow. With the feed owner
+    from 15:00:20 UTC (10:00:20 New York) the index is covered from 16:00:26: the market opening 16:00 lacks it for its
+    first 26 seconds, and the first market counted opens 16:15 UTC (11:15 New York)."""
+    assert lookback.first_coverable("kalshi", F) == F + 3606 and ny(F) == "01-04 10:00"
+    inputs = judged(F * 1000, FIRST_S, at(2027, 1, 4, 17), (), ())
+    first = inputs[FIRST_S]
+    assert first["eligible_seconds"] == LAST_DECISION + 1                     # decided, as before: a diagnostic record
+    lb = first["look_backs"]
+    assert (lb["decision_seconds"], lb["with_every_look_back_received"], lb["first_short"]["second"]) == (898, 0, FIRST_S)
+    assert lb["first_short"]["why"].startswith("kalshi: received unbroken from")
+    sixteen = inputs[at(2027, 1, 4, 16)]["look_backs"]
+    assert (sixteen["with_every_look_back_received"], sixteen["first_short"]["second"]) == (898 - 26, at(2027, 1, 4, 16))
+    assert inputs[at(2027, 1, 4, 16, 15)]["look_backs"]["with_every_look_back_received"] == 898
+    faults = {hm(q)[6:]: pilot_live._market_faults(clean(0, q + Q, inputs=dict(i))) for q, i in inputs.items()}
+    assert [k for k, v in faults.items() if not v] == ["16:15", "16:30", "16:45", "17:00"]
+    assert "26 of its 898 decision second(s) from its first eligible decision" in faults["16:00"][0]
+    # no evidence, no count: a record whose look-backs were never judged does not count, and one whole one does
+    bare = {k: v for k, v in inputs[at(2027, 1, 4, 16, 15)].items() if k != "look_backs"}
+    assert pilot_live._market_faults(clean(0, at(2027, 1, 4, 16, 30), inputs=bare))[0].startswith("its look-backs were not judged")
 
 
-SCENARIOS = {    # each: the options rig's day; then the earliest pilot opening as the gate is coded, and on the stricter reading
+EARLY = ["15:15", "15:30", "15:45", "16:00"]
+TIMELINE = {    # the feed owner's start, its breaks; the paper markets before the pilot that do not count; the pilot, UTC and New York
+    "a positive case, every look-back covered from the feed owner's start at 15:00:20":
+        (F * 1000, (), (), EARLY, ("01-04 18:30", "01-04 13:30")),
+    "the boundary sample received in time: the feed owner from 15:14:54.999":
+        (at(2027, 1, 4, 15, 14, 54) * 1000 + 999, (), (), EARLY, ("01-04 18:30", "01-04 13:30")),
+    "one millisecond late: the feed owner from 15:14:55.000":
+        (at(2027, 1, 4, 15, 14, 55) * 1000, (), (), EARLY + ["16:15"], ("01-04 18:45", "01-04 13:45")),
+    "a gap: Kalshi's numbering broken at 17:05:00":
+        (F * 1000, (), (at(2027, 1, 4, 17, 5) * 1000,), EARLY + ["17:00", "17:15", "17:30", "17:45", "18:00"], ("01-04 20:30", "01-04 15:30")),
+    "a gap: Kraken's connection ends at 17:05:00":
+        (F * 1000, (("kraken", at(2027, 1, 4, 17, 5) * 1000),), (), EARLY + ["17:00"], ("01-04 19:30", "01-04 14:30")),
+    "the 5 pm exclusion: the feed owner from 19:00:20":
+        (at(2027, 1, 4, 19, 0, 20) * 1000, (), (), ["19:15", "19:30", "19:45", "20:00"], ("01-05 00:15", "01-04 19:15")),
+}
+
+
+@pytest.mark.parametrize("case", list(TIMELINE))
+def test_the_first_pilot_on_4_january_under_the_stricter_qualification(tmp_path, case):
+    """Invented, every other input healthy and every market otherwise clean. In New York (EST, UTC-5) 4 January is a
+    close date of the 5 pm block: the markets closing 21:15, 21:30, 21:45 and 22:00 UTC (16:15 to 17:00 New York) are
+    never paper markets, the run of eight starts again with the market opening 22:00 UTC, and its pilot opens 00:15
+    UTC on 5 January (19:15 New York on 4 January). A 1 ms miss of the index's boundary sample moves the first market
+    counted, and with it the pilot, by a quarter-hour. A break in Kalshi's numbering costs the hour of index it reads; a
+    venue's end costs 30 s of its flow, and still the whole market it falls in."""
+    start_ms, breaks, gaps, not_counted, (utc, new_york) = TIMELINE[case]
+    first_s = start_ms // 1000 - start_ms // 1000 % Q + Q                 # the first market the feed owner sees from its open
+    last = at(2027, 1, 5, 1)
+    rows = reports(first_s, last, start_ms=start_ms, breaks=breaks, gaps=gaps)
+    p = earliest_pilot(tmp_path, rows, first_s=first_s, last_s=last)
+    assert (hm(p), ny(p)) == (utc, new_york)
+    before = [m for m in rows if m["open_ts"] // 1000 < p]
+    assert [hm(m["open_ts"] // 1000)[6:] for m in before if pilot_live._market_faults(m)] == not_counted
+    assert all("decision second(s) from its first eligible decision" in pilot_live._market_faults(m)[0] for m in before if pilot_live._market_faults(m))
+    assert not fivepm.market_excluded(p + Q) and not any(fivepm.market_excluded(m["close_ts"] // 1000) for m in rows)
+
+
+SCENARIOS = {    # each: the options rig's day; then the earliest pilot opening under the stricter qualification
     "(ii) a usable permitted trade on 31 December": (
-        dict(listed={**LISTED, name("15JAN27"): at(2026, 12, 18, 8) * 1000}, extra=[trade(at(2026, 12, 31, 10, 14, 5) * 1000, 9002, exp="15JAN27")]),
-        "17:30", "18:30"),
-    "(iii) a delayed block stamped in the record": (dict(listed=LISTED, late=(block(at(2027, 1, 4, 13)), at(2027, 1, 4, 16, 20) * 1000)), "17:30", "18:30"),
-    "(iii) a delayed block stamped before the record": (dict(listed=LISTED, late=(block(at(2027, 1, 3, 15)), at(2027, 1, 4, 16, 20) * 1000)), "17:30", "18:30"),
-    "(iii) a delayed block stamped inside the window": (dict(listed=LISTED, late=(block(at(2026, 12, 29, 23)), at(2027, 1, 4, 16, 20) * 1000)), "18:45", "18:45"),
-    "(i) a cut read-back, its expiry trading at 16:52:30": (dict(listed=IN_DOUBT, extra=[trade(at(2027, 1, 4, 16, 52, 30) * 1000, 9001, exp="08JAN27")]), "19:15", "19:15"),
-    "(i) its expiry trading at 18:29:00": (dict(listed=IN_DOUBT, extra=[trade(at(2027, 1, 4, 18, 29) * 1000, 9001, exp="08JAN27")]), "20:45", "20:45"),
-    "(i) its expiry trading at 18:29:01": (dict(listed=IN_DOUBT, extra=[trade(at(2027, 1, 4, 18, 29, 1) * 1000, 9001, exp="08JAN27")]), "00:15 +1", "00:15 +1"),
+        dict(listed={**LISTED, name("15JAN27"): at(2026, 12, 18, 8) * 1000}, extra=[trade(at(2026, 12, 31, 10, 14, 5) * 1000, 9002, exp="15JAN27")]), "18:30"),
+    "(iii) a delayed block stamped in the record": (dict(listed=LISTED, late=(block(at(2027, 1, 4, 13)), at(2027, 1, 4, 16, 20) * 1000)), "18:30"),
+    "(iii) a delayed block stamped before the record": (dict(listed=LISTED, late=(block(at(2027, 1, 3, 15)), at(2027, 1, 4, 16, 20) * 1000)), "18:30"),
+    "(iii) a delayed block stamped inside the window": (dict(listed=LISTED, late=(block(at(2026, 12, 29, 23)), at(2027, 1, 4, 16, 20) * 1000)), "18:45"),
+    "(i) a cut read-back, its expiry trading at 16:52:30": (dict(listed=IN_DOUBT, extra=[trade(at(2027, 1, 4, 16, 52, 30) * 1000, 9001, exp="08JAN27")]), "19:15"),
+    "(i) its expiry trading at 18:29:00": (dict(listed=IN_DOUBT, extra=[trade(at(2027, 1, 4, 18, 29) * 1000, 9001, exp="08JAN27")]), "20:45"),
+    "(i) its expiry trading at 18:29:01": (dict(listed=IN_DOUBT, extra=[trade(at(2027, 1, 4, 18, 29, 1) * 1000, 9001, exp="08JAN27")]), "00:15 +1"),
 }
 
 
 @pytest.mark.parametrize("scenario", list(SCENARIOS))
 def test_the_earliest_pilot_opening_on_4_january_in_each_scenario(tmp_path, scenario):
     """Invented: every other input healthy all day, every paper market otherwise clean, results and candle comparisons
-    on time (60 and 130 s). The options input's unhealthy grid times are the rig's own, run to 01:00 on 5 January; a
-    paper market is unclean when one of its grid times is. The 5 pm policy removes the markets closing 21:15 to 22:00:
-    after them the run of eight starts again with the market opening 22:00, and its pilot opens at 00:15 on 5 January."""
-    kw, as_coded, strict = SCENARIOS[scenario]
+    on time (60 and 130 s), the feed owner from 15:00:20. The options input's unhealthy grid times are the rig's own,
+    run to 01:00 on 5 January; a paper market is unclean when one of its grid times is. The 5 pm policy removes the
+    markets closing 21:15 to 22:00: after them the run of eight starts again with the market opening 22:00, and its
+    pilot opens at 00:15 on 5 January."""
+    kw, expected = SCENARIOS[scenario]
     last = at(2027, 1, 5, 1)
     _r, _v, bad = options_day(kw["listed"], extra=kw.get("extra", ()), late=kw.get("late"), until=last * 1000)
-    for reading, expected in (("as coded", as_coded), ("strict", strict)):
-        rows = reports(FIRST_S, last, unclean=unclean_markets(bad), strict=reading == "strict")
-        p = earliest_pilot(tmp_path / reading.replace(" ", "-"), rows, first_s=FIRST_S, last_s=last)
-        got = hm(p)[6:] if hm(p).startswith("01-04") else hm(p)[6:] + " +1"
-        assert got == expected, (scenario, reading)
+    rows = reports(FIRST_S, last, unclean=unclean_markets(bad))
+    p = earliest_pilot(tmp_path, rows, first_s=FIRST_S, last_s=last)
+    got = hm(p)[6:] if hm(p).startswith("01-04") else hm(p)[6:] + " +1"
+    assert got == expected, scenario
 
 
 def test_the_5_pm_gap_ends_4_january_s_last_chance_at_20_45_and_the_next_opening_is_00_15():
@@ -260,8 +360,9 @@ def test_the_build_as_shipped_closes_4_january_by_the_calendar_and_4_march_00_15
     with pytest.raises(warmup.WarmupBlocked, match="not needed"):
         warmup.interval(at(2027, 3, 4))
     first = at(2027, 3, 3, 22)                                                    # the first market after the 3 March gap
-    p = earliest_pilot(tmp_path, reports(first, at(2027, 3, 4, 1)), first_s=first, last_s=at(2027, 3, 4, 1))
-    assert hm(p) == "03-04 00:15"
+    rows = reports(first, at(2027, 3, 4, 1), start_ms=at(2027, 3, 3, 20) * 1000)   # the feed owner running from 20:00 (invented)
+    p = earliest_pilot(tmp_path, rows, first_s=first, last_s=at(2027, 3, 4, 1))
+    assert (hm(p), ny(p)) == ("03-04 00:15", "03-03 19:15")
 
 
 def test_under_the_exception_adopted_here_only_the_spot_history_is_whole_at_15_00_20_and_nothing_else_follows(tmp_path, adopted, online):

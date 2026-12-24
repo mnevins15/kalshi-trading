@@ -379,8 +379,17 @@ def test_a_whole_hour_of_the_ladder_is_read_recorded_and_compared(tmp_path):
         mp.setattr(pilot_live, "LADDER_DIFFERENCES_ACCEPTED", 1)
         assert len(pilot_live.ladder_evidence(str(state), out["markets"])[0]) == 1
     faults = {m["ticker"]: pilot_live._market_faults(m) for m in out["markets"]}
-    assert faults == {MARKETS[0]: [], MARKETS[1]: ["the hourly ladder was not read whole in 60 second(s)"],
-                      MARKETS[2]: ["the hourly ladder was not read whole in 110 second(s)"], MARKETS[3]: [], MARKETS[4]: []}
+    LOOK_BACK = "decision second(s) from its first eligible decision"
+    assert {t: [f for f in fs if LOOK_BACK not in f] for t, fs in faults.items()} == {
+        MARKETS[0]: [], MARKETS[1]: ["the hourly ladder was not read whole in 60 second(s)"],
+        MARKETS[2]: ["the hourly ladder was not read whole in 110 second(s)"], MARKETS[3]: [], MARKETS[4]: []}
+    # the stricter qualification (Prompt 17): the rehearsal's process starts 27 s before the first market, so the index's
+    # hour is not received unbroken for any second of the first four markets; and it plays no venue's trades, so the
+    # fifth lacks Coinbase's 30 s of flow. None of its markets counts toward the eight; their paper records are as before
+    assert all(any(LOOK_BACK in f for f in faults[t]) for t in MARKETS)
+    lbs = [m["inputs"]["look_backs"] for m in out["markets"]]
+    assert [lb["with_every_look_back_received"] for lb in lbs] == [0] * 5 and [lb["decision_seconds"] for lb in lbs] == [900] * 5
+    assert [lb["first_short"]["why"].split(":")[0] for lb in lbs] == ["kalshi"] * 4 + ["coinbase"]
 
     # ---- and what the strategy environment would be given to re-price it
     ex = ladder.export(store)

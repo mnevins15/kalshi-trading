@@ -46,9 +46,20 @@ def clean(i: int, close_s: int, **over) -> dict:
     m = {"run_id": "shadow-x", "ticker": f"KXBTC15M-T{i:02d}", "phase": "paper", "open_ts": (close_s - 900) * 1000, "close_ts": close_s * 1000,
          "result_known": True, "result": "yes", "first_listed_after_its_open": False, "note": None, "paper_stopped": None,
          "frozen_ledger": "3 orders through the frozen one-second code", "orders_decided_by_the_rule": 3, "safeguard_blocks": 0,
-         "inputs": {"seconds": 900, "eligible_seconds": 700, "seconds_the_feed_was_unhealthy": 0, "seen_from_open": True}}
+         "inputs": {"seconds": 900, "eligible_seconds": 700, "seconds_the_feed_was_unhealthy": 0, "seen_from_open": True,
+                    "look_backs": covered(close_s - 900)}}
     m.update(over)
     return m
+
+
+def covered(open_s: int, first: int = 0, last: int = 897, short: dict | None = None) -> dict:
+    """A market's look-back record (`series.Watch.look_back_record`) with every decision second from its first eligible
+    one (`open_s + first`) through its last received whole, or with `short` = {second: why} not."""
+    short = short or {}
+    first_short = min(short) if short else None
+    return {"seconds_judged": 900, "first_eligible_s": open_s + first, "last_eligible_s": open_s + last, "decision_seconds": last - first + 1,
+            "with_every_look_back_received": last - first + 1 - len(short),
+            "first_short": None if first_short is None else {"second": first_short, "why": short[first_short]}}
 
 
 def no_ladder_record(state: str) -> str:

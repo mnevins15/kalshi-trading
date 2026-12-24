@@ -285,7 +285,12 @@ def test_books_read_at_each_minutes_end_reach_the_handoffs_own_decisions_and_led
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(pilot_live, "LADDER_DIFFERENCES_ACCEPTED", 3)
         assert pilot_live.ladder_evidence(str(state), out["markets"])[0] == []
-    assert pilot_live._market_faults(a) == ["the hourly ladder was not read whole in 60 second(s)"] and pilot_live._market_faults(b) == []
+    LOOK_BACK = "decision second(s) from its first eligible decision"
+    fa, fb = pilot_live._market_faults(a), pilot_live._market_faults(b)
+    assert [f for f in fa if LOOK_BACK not in f] == ["the hourly ladder was not read whole in 60 second(s)"] and [f for f in fb if LOOK_BACK not in f] == []
+    # the stricter qualification (Prompt 17): the rehearsal starts 139 s before the first market; neither of its two markets
+    # had the index's hour received unbroken, so neither counts toward the eight (their records are diagnostic)
+    assert any(LOOK_BACK in f for f in fa) and any(LOOK_BACK in f for f in fb)
 
     # ---- and re-priced by the frozen code in the strategy environment: the rows handed against the candles published
     store.close()

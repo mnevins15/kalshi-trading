@@ -39,7 +39,7 @@ from .. import fivepm, guards, measure
 from ..engine import Health
 from ..fees import FeeScheduleMissing
 from ..money import TickTable
-from ..strategy_a import deribit, ladder, live, pump, roll, sources, store
+from ..strategy_a import deribit, ladder, live, lookback, pump, roll, sources, store
 from . import pilot_run, shadow
 
 NS, MS = 1_000_000_000, 1_000_000
@@ -144,11 +144,23 @@ class Watch:
         self.seen_from_open = None
         self.reconnections = 0
         self.hole = False
+        self.look_backs: dict = {}                               # second -> None (every look-back received unbroken) or why not
+        self.first_eligible_s = self.last_eligible_s = None
 
-    def on_second(self, row: dict | None, health, ladder_read: dict | None = None) -> None:
-        """`ladder_read` is `ladder.Coverage`'s verdict on the minute this second's row read, where there is one."""
+    def on_second(self, row: dict | None, health, ladder_read: dict | None = None, look_backs: list | None = None,
+                  second_s: int | None = None) -> None:
+        """`ladder_read` is `ladder.Coverage`'s verdict on the minute this second's row read, where there is one.
+        `look_backs` is the run's `lookback.InputCoverage.short` for this second (empty when every look-back the rule
+        reads was received unbroken up to it), where the run judges them; it changes nothing the rule or the paper
+        pilot does, and is read only by the pilot's gate (`pilot_live._market_faults`)."""
         c = self.c
         c["seconds"] += 1
+        if look_backs is not None and second_s is not None:
+            self.look_backs[second_s] = (str(look_backs[0])[:300] if look_backs else None)
+        if row is not None and row.get("eligible") and second_s is not None:
+            if self.first_eligible_s is None:
+                self.first_eligible_s = second_s
+            self.last_eligible_s = second_s
         if not health.ok:
             c["seconds_the_feed_was_unhealthy"] += 1
             if len(self.unhealthy) < 20 or health.reason in self.unhealthy:
@@ -184,9 +196,26 @@ class Watch:
         self.reconnections = max(self.reconnections, int(row.get("kalshi_reconnections") or 0))
         self.hole = self.hole or bool(row.get("kalshi_hole_in_market"))
 
+    def look_back_record(self) -> dict | None:
+        """The market's look-backs from its first eligible decision through its last: how many of those decision
+        seconds had every look-back the rule reads received unbroken (`lookback.py`), and the first that did not. A
+        second inside that span with no judgment (none was made, or the run missed it) counts as not received. None
+        when the run judged none: no evidence, and the pilot's gate counts the market only with evidence."""
+        if not self.look_backs:
+            return None
+        first, last = self.first_eligible_s, self.last_eligible_s
+        out = {"seconds_judged": len(self.look_backs), "first_eligible_s": first, "last_eligible_s": last}
+        if first is None:
+            return {**out, "decision_seconds": 0, "with_every_look_back_received": 0, "first_short": None}
+        short = [(t, self.look_backs.get(t, "no judgment of its look-backs was made")) for t in range(first, last + 1)
+                 if self.look_backs.get(t, "no judgment of its look-backs was made") is not None]
+        return {**out, "decision_seconds": last - first + 1, "with_every_look_back_received": last - first + 1 - len(short),
+                "first_short": None if not short else {"second": short[0][0], "why": short[0][1]}}
+
     def report(self) -> dict:
         return dict(self.c, seen_from_open=self.seen_from_open, strike_taken_from=self.strike_sources, why_no_value=self.value_blockers,
-                    why_the_ladder_read_was_not_whole=self.ladder_not_whole, why_unhealthy=self.unhealthy, kalshi_reconnections_in_market=self.reconnections, kalshi_hole_in_market=self.hole)
+                    why_the_ladder_read_was_not_whole=self.ladder_not_whole, why_unhealthy=self.unhealthy, kalshi_reconnections_in_market=self.reconnections,
+                    kalshi_hole_in_market=self.hole, look_backs=self.look_back_record())
 
 
 # ----------------------------------------------------------------------------------- the run the pump drives
@@ -241,6 +270,11 @@ class SeriesRun:
         self.ladder = None                                       # `ladder.Coverage`, attached with the hourly ladder (`assemble`)
         self.five_pm: fivepm.Policy | None = None                # the 5 pm policy, attached with the sources (`assemble`): counts only
         self.ladder_reads: dict = {}                             # market -> its verdict on the minute this second's row read
+        # The look-backs every decision of a market reads (`lookback.InputCoverage`, from this run's start), attached with
+        # the sources (`assemble`). Judged beside the rule, never added to the hub's health: the paper decisions and the
+        # frozen ledger are what they were. A market counts toward the pilot's eight only if every decision second from
+        # its first eligible one through its last had them all (`pilot_live._market_faults`); earlier ones stay diagnostic.
+        self.look_backs = None
         # The pilot's evaluator (`modes/evaluator.py`), when the feed owner is configured with one: handed this second's
         # drained events first, and ticked before anything here. The markets handed over to it: their paper path is closed.
         self.evaluator = None
@@ -291,13 +325,14 @@ class SeriesRun:
         self._begin_listed(s)
         self.counts["seconds"] += 1
         self.counts["seconds_the_feed_was_unhealthy"] += not health.ok
+        short = None if self.look_backs is None else self.look_backs.short(now_ms)
         in_life = 0
         for e in list(self.live.values()):
             m = e["market"]
             if e.get("closing") or not m["open_ts"] <= second < m["close_ts"]:
                 continue
             in_life += 1
-            e["watch"].on_second(rows.get(m["ticker"]), health, self.ladder_reads.get(m["ticker"]))
+            e["watch"].on_second(rows.get(m["ticker"]), health, self.ladder_reads.get(m["ticker"]), short, s)
             if e["run"] is not None:
                 e["run"].tick(now_ms)                            # the rule's last second is 897 and its paper order arrives at 898
         self.counts["seconds_without_a_market"] += not in_life
@@ -592,7 +627,7 @@ def assemble(run: SeriesRun, clock, *, openers: dict, fetchers: dict, ladder_ser
              earliest_minute_s: int | None = None, listing_ms: int = 15_000, ladder_listing_ms: int = 60_000, candles_ms: int = 2_000,
              status_path: str | None = None, lag_ms: int = 300, listing_silence_ms: int | None = None,
              ladder_store: ladder.QuoteStore | None = None, ladder_candles_ms: int = 20_000, policy: fivepm.Policy | None = None,
-             options: dict | None = None) -> Assembly:
+             options: dict | None = None, look_backs: dict | None = None) -> Assembly:
     """Attach the sources of a series run to a pump. `openers` maps a WebSocket source's name to its opener: for the
     three venues the opener itself, for "kalshi" and "kalshi_hourly" a function that is given the list of tickers the
     connection must name when it opens and returns the opener; None in a test that plays the source's thread
@@ -736,6 +771,9 @@ def assemble(run: SeriesRun, clock, *, openers: dict, fetchers: dict, ladder_ser
                 p.add_poller("kalshi_hourly_candles", fetchers["kalshi_hourly_candles"], ladder_candles_ms, handler=a.backcheck.on_answer)
                 p.screen("kalshi_hourly_candles", policy.candles)
                 p.before_tick.append(a.backcheck.plan)
+    # the look-backs of every decision, judged from this run's start: the frozen ones (`lookback.REQUIRED`), or a test's
+    # own for a synthetic series (`look_backs`), as the evaluator takes them
+    run.look_backs = lookback.InputCoverage(hub, ladder=a.ladder_feed, required=look_backs)
     run.after.append(a.write_status)
     return a
 

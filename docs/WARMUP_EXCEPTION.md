@@ -327,7 +327,7 @@ any restore (`SERVER_SETUP.md` §6).
 ## 4 January 2027, on invented data (Prompt 16; `tests/test_january.py`)
 
 What the pilot's gate would allow on 4 January 2027: under the build as shipped, and under this exception adopted in
-a test only (`ADOPTED` stays False in the build). Every candle, option trade, listing, paper market and time is made
+a test only (`ADOPTED` stays False in the build). Rechecked in Prompt 17 under the stricter qualification (below). Every candle, option trade, listing, paper market and time is made
 up; nothing is fetched or measured. The feed owner starts at F = 15:00:20 UTC. Every other input is taken as healthy
 all day, paper markets as otherwise clean, results 60 s and candle comparisons 130 s after a close. The options
 input runs on the disabled adapter's fake rig, its record starting 24 hours before the first decision (3 January
@@ -345,32 +345,37 @@ the pilot's own coverage are read through the gate's own functions.
 **With the exception.** The spot history is whole at F. That is all the exception decides: every other gate is
 unchanged.
 
-| options input on 4 January (invented) | options ready from | earliest pilot opening: gate as coded | ... stricter reading |
-|---|---|---|---|
-| (ii) an older expiry with a usable trade on 31 December (read back 78 windows, 104 requests) | 15:15, the first grid served | **17:30** | 18:30 |
-| (iii) a delayed block stamped after, or before, the record's start | unchanged (counted, never a fault) | 17:30 | 18:30 |
-| (iii) a delayed block stamped inside the window (29 December), published 16:20 | its batch refused; the 16:20 grid lost | 18:45 | 18:45 |
-| (i) an expiry made 4 December, no usable trade since 30 December (read-back cut at 30 December 00:00, 112 windows, under 200 requests), first trading at 16:52:30 | 16:55 | 19:15 | 19:15 |
-| (i) the same, first trading at 18:29:00 | 18:30 | 20:45, the last on 4 January | 20:45 |
-| (i) the same, first trading at 18:29:01 or later | 18:35 | 00:15 on 5 January | 00:15 on 5 January |
-| (i) the same, never trading | blocked while it can be one of the two expiries the rule reads (here through 8 January 07:00) | none | none |
+| options input on 4 January (invented) | options ready from | earliest pilot opening, UTC (New York) |
+|---|---|---|
+| (ii) an older expiry with a usable trade on 31 December (read back 78 windows, 104 requests) | 15:15, the first grid served | **18:30** (13:30) |
+| (iii) a delayed block stamped after, or before, the record's start | unchanged (counted, never a fault) | 18:30 (13:30) |
+| (iii) a delayed block stamped inside the window (29 December), published 16:20 | its batch refused; the 16:20 grid lost | 18:45 (13:45) |
+| (i) an expiry made 4 December, no usable trade since 30 December (read-back cut at 30 December 00:00, 112 windows, under 200 requests), first trading at 16:52:30 | 16:55 | 19:15 (14:15) |
+| (i) the same, first trading at 18:29:00 | 18:30 | 20:45 (15:45), the last on 4 January |
+| (i) the same, first trading at 18:29:01 or later | 18:35 | 00:15 on 5 January (19:15 on 4 January) |
+| (i) the same, never trading | blocked while it can be one of the two expiries the rule reads (here through 8 January 07:00) | none |
 
-**FLAGGED for review: the gate as coded and the stricter reading.** The gate counts a paper market as clean when:
-* it is seen from its open;
-* its seconds are healthy;
-* it has an eligible second;
-* its ladder was read whole and compared.
+**The stricter qualification, adopted (Prompt 17; `series.Watch.look_back_record`, `pilot_live._market_faults`).** A
+paper market counts toward the eight only if every decision second from its first eligible one through its last had
+every look-back the rule reads received unbroken: the index's hour with its 5.001 s boundary sample, the ladder's
+preceding minute, 30 s of each venue's flow. The shadow run judges this beside the rule with the same
+`lookback.InputCoverage` the evaluator uses, from its own start; it is never added to the hub's health, so the paper
+decisions, orders and frozen ledgers are what they were. A market without that judgment, or with one second short,
+does not count; earlier markets stay diagnostic. Prompt 16's "as coded" column (17:30 for (ii)) is gone: the gate
+now gives what was the stricter reading.
 
-The gate does not ask that the market's own look-backs were received. The frozen rule gives a value while the
-index's hour is incomplete (`e018/struct.level_features` falls back to the spot candles' means), so the market
-opening 15:15 counts. Its first hour reads that fallback where an uninterrupted reference would read the index.
+The timeline through the shadow run's own parts (`tests/test_january.py`, `test_the_first_pilot_on_4_january_under_the_stricter_qualification`),
+every other input healthy. In January New York is UTC−5; 4 January is a New York close date of the 5 pm block, so the
+markets closing 21:15 to 22:00 UTC (16:15 to 17:00 New York) are never paper markets.
 
-The stricter reading counts a paper market only once the feed owner has received all of that market's own
-look-backs: the index's hour with its 5.001 s boundary sample, the ladder's preceding minute, and 30 s of flow. The
-first such market opens 16:15, so the earliest pilot is an hour later.
-
-The pilot's own market is covered either way. Nothing is changed here; it is your decision whether the gate should
-ask for the stricter reading.
+| case (invented) | paper markets before the pilot that do not count | first pilot, UTC (New York) |
+|---|---|---|
+| positive: the feed owner from 15:00:20 (10:00:20); the index covered from 16:00:26 | 15:15 to 16:00 (the 16:00 market short for its first 26 s) | **18:30** (13:30) |
+| the boundary sample in time: from 15:14:54.999 | 15:15 to 16:00 | 18:30 (13:30) |
+| one millisecond late: from 15:14:55.000 | 15:15 to 16:15 (the 16:15 market's first decision 1 ms short) | 18:45 (13:45) |
+| a gap: Kalshi's numbering broken at 17:05:00 (12:05) | 15:15 to 16:00, and 17:00 to 18:00 (the index's hour until 18:05:06) | 20:30 (15:30) |
+| a gap: Kraken's connection ends at 17:05:00 | 15:15 to 16:00, and 17:00 (30 s of flow) | 19:30 (14:30) |
+| the 5 pm exclusion: the feed owner from 19:00:20 (14:00:20) | 19:15 to 20:00; then 20:15 to 20:45 count but the excluded hour breaks the run | 00:15 on 5 January (19:15 on 4 January) |
 
 **Calendar constraints** (dates, whatever the data):
 * The release: no acknowledgment before 30 December 00:00.

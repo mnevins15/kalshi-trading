@@ -21,8 +21,10 @@ are therefore built in one process from one set of received inputs.
 What the gates read. These are defaults chosen here; the owner may change them (docs/RUNBOOK.md):
   inputs ready, healthy shadow   the paper-phase shadow run's own record: its last HEALTHY_MARKETS reported markets,
                                  the latest closed within HEALTHY_WITHIN_S, each with a result, seen from its open,
-                                 every second on a healthy feed, eligible seconds, a frozen ledger, no fault, and the
-                                 hourly ladder read whole in every second that was judged
+                                 every second on a healthy feed, eligible seconds, a frozen ledger, no fault, the
+                                 hourly ladder read whole in every second that was judged, and every look-back the rule
+                                 reads received unbroken from its first eligible decision through its last (the shadow
+                                 run's own `lookback.InputCoverage`; no judgment, no count; owner, Prompt 17)
   the hourly ladder compared     the same markets' ladder reads against the candles the exchange published afterwards
                                  (`<state>/shadow/ladder.db`): the comparison must EXIST for each of them, and no
                                  strike handed to the rule may lack a published candle or a published quote (the
@@ -177,6 +179,16 @@ def _market_faults(m: dict) -> list[str]:
         out.append(f"its paper pilot stopped: {m['paper_stopped']}")
     if str(m.get("frozen_ledger", "unavailable")).startswith("unavailable"):
         out.append("no frozen ledger")
+    lb = inputs.get("look_backs")                  # the stricter qualification (owner, Prompt 17): no evidence, no count
+    if not isinstance(lb, dict):
+        out.append("its look-backs were not judged: a market counts toward the eight only with every look-back the rule reads "
+                   "received unbroken from its first eligible decision through its last")
+    elif lb.get("decision_seconds") and lb.get("with_every_look_back_received") != lb.get("decision_seconds"):
+        first = lb.get("first_short") or {}
+        out.append(f"{lb['decision_seconds'] - (lb.get('with_every_look_back_received') or 0)} of its {lb['decision_seconds']} decision "
+                   f"second(s) from its first eligible decision ({lb.get('first_eligible_s')}) through its last ({lb.get('last_eligible_s')}) "
+                   f"lacked a look-back received unbroken, the first at {first.get('second')} ({first.get('why')}): its paper record "
+                   "is diagnostic only")
     return out
 
 
