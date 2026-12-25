@@ -414,3 +414,59 @@ markets closing 21:15 to 22:00 UTC (16:15 to 17:00 New York) are never paper mar
 * KXBTC15M's fees;
 * the BRTI channel's entitlement and field semantics;
 * the round trip to the exchange.
+
+## 30 December 2026, on invented data (Prompt 22; `tests/test_december.py`)
+
+When observation, a qualified shadow and a pilot opening could first happen after the official read. Nothing here is
+a measurement or a forecast: every trade, listing, paper market and time is made up, nothing is fetched, and the
+release acknowledgment is a made-up record in a test. The exception is adopted only in a test (`ADOPTED` stays
+False). New York is UTC−5. Results are taken 60 s and candle comparisons 130 s after a close, as in January.
+
+**The calendar the code enforces.**
+* The read: 30 December 00:40 UTC (29 December 19:40 New York), as scheduled. An acknowledgment is refused before
+  30 December 00:00 UTC (`guards.EARLIEST_ACK_MS`), and a date alone opens nothing. A made-up one at 00:50 is the
+  earliest case below.
+* Observation can start once the acknowledgment is on record and the owner has armed an observe-phase shadow run:
+  00:50:20 at the earliest. Its index look-back is whole 1 h 5.001 s later (01:50:26).
+* The options record's first whole 24-hour window: **31 December 00:00:00 UTC (30 December 19:00 New York)**. The
+  window (g − 24 h, g − 60 s] must lie wholly after 30 December 00:00 (`deribit.first_grid`); no request touches
+  7–29 December, and an expiry whose only trades lie inside the window has no permitted read-back
+  (`deribit.read_back_span` gives none at the record's start). Such an expiry stays in doubt until it trades again:
+  with one first trading at 00:52:30, its grids 00:00 to 00:50 are refused and its first good grid is 00:55. This is a
+  calendar lower bound; live availability from Ohio is unknown.
+* The 5 pm exclusion on 30 and 31 December: the markets closing 21:15, 21:30, 21:45 and 22:00 UTC are never run.
+* The spot history under the owner's policy: the seven-day window is first whole on **6 January 2027 00:01 UTC
+  (5 January 19:01 New York)**; the 63 days on 4 March 2027, the first pilot then at 00:15 UTC on 4 March (19:15 on
+  3 March New York). Unchanged from the March 4 estimate.
+
+**The first pilot opening if every other gate were met** (the exception adopted, the options input attached and
+healthy, every paper market otherwise clean). Two readings:
+
+| release (invented) | the paper phase straight from the release | with the observe phase first (the gate as built now) |
+|---|---|---|
+| acknowledged 00:50 on 30 December | **31 December 02:15** (30 December 21:15) | paper gate met 31 December 02:02:10; pilot **05:30** (00:30) |
+| the same, an expiry in doubt until 00:52:30 | 31 December 03:15 (22:15) | not computed |
+| delayed to 31 December 14:00 | 31 December 17:30 (12:30) | gate 17:17:10; pilot **20:45** (15:45), the last before the 5 pm gap |
+| delayed to 31 December 19:00 | 1 January 00:15 (31 December 19:15) | gate 1 January 00:02:10; pilot **03:30** (22:30) |
+
+The second column is the early answer's reading. The third is what the build now enforces:
+* The paper phase is armed only once the observe phase's own record shows its inputs whole for eight consecutive
+  markets (`pilot_live.observed_inputs`).
+* The paper run is a new process, and its look-backs start again from its own start. The index's hour costs a
+  further hour and a quarter.
+* It also assumes what this build cannot do: that the observe phase shows the options input. In this build the
+  options input is never shown, so the paper phase cannot be armed at all.
+
+Both columns are lower bounds by the calendar alone.
+
+**What blocks each stage in this build, whatever the date.**
+* Observation: the owner's acknowledgment after the read, production reads switched on, and an observe-phase
+  authorization. The options input is not observed.
+* A qualified shadow (paper phase): the options input (adapter disabled; no evidence path) and, under the policy,
+  the seven-day window (6 January). Also the eight observed markets, the release and the paper-trading approval.
+* The pilot: all of the above, plus:
+  * the 63 days, or the exception adopted by the owner;
+  * a real-money approval of the model;
+  * KXBTC15M fee evidence;
+  * the Stage B proof;
+  * the pilot's own arm.
