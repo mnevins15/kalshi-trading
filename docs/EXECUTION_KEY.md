@@ -882,14 +882,53 @@ and one command puts b3e31b9's back, from the code the rollback checked out:
 
     sudo install -m 0755 -o root -g root /opt/kalshi-trading/deploy/bin/kt-exec-run /usr/local/sbin/kt-exec-run
 
-`kt-pilot-start` and the sender's unit are still the migration's alone: unchanged since it, so nothing is missed now;
-a later change to either needs the same step in the bootstrap. `kt-exec-migrate check` does not compare the wrapper.
+From Prompt 21 on, the bootstrap also puts `kt-pilot-start` and the sender's unit (then `systemctl daemon-reload`) on a
+migrated server, so a later change to either reaches it by an update; both are unchanged since the migration, so an
+update now rewrites neither. `kt-exec-migrate check` does not compare these files; `kt-server-check` does (below).
 
 **Revoking an approval, and seeing that none is left.** `sudo kt-exec-run disarm` revokes every unused approval in the
 sender's ledgers (it needs no writer lock). `sudo kt-exec-run status` then lists no `armed_authorizations` in any
 ledger, and a review that passes has itself found none armed at that moment (it refuses otherwise). Tying approvals
 to the switch (revoked when the switch is seen off, or bound to a counter the switch bumps) would change approval
 semantics and is left for your decision.
+
+### The server check on each layout (Prompt 21)
+
+Up to 8665c1d, `kt-server-check` expected one layout only, the one the bootstrap sets up before the migration:
+`/var/lib/kt/state` 0700, `/etc/kt/exec` root:kt, the execution key kt:kt and its settings root:kt. It was written
+before `kt-exec-migrate` existed and was never changed with it, so on a correctly migrated server it failed those four
+lines (December 25). The bootstrap ran it as `kt-server-check || true` and ended 0 whatever it said, and `kt-update`
+ends by handing over to the bootstrap of the code it checked out, so the update returned 0 too.
+
+Now root's own copy of `deploy/admin/kt_layout.py` (`/usr/local/lib/kt-admin/kt_layout.py`, 0644 root:root, run by
+the system's Python with nothing of the engine's environment) first decides which layout the server has, from
+evidence that must agree, then checks owners, modes and access against that layout's table and no other:
+
+| layout | the record pointer `/etc/kt/stage-b-record` | and also |
+|---|---|---|
+| `original` | absent | no user kt-exec, no `/var/lib/kt-exec`, none of the sender's three files, no migration marker in the engine user's Stage B ledger |
+| `migrated` | names `/var/lib/kt-exec/state/prodcheck.db` | the user kt-exec, the sender folder's marker, the three files, each the checkout's own (a stale copy FAILs: the update puts the checkout's in place; never run the migration again for it); the sender's ledger marked authoritative under the pointer's id; the engine user's ledger marked superseded toward it under the same id, both markers recording the same digest, halted by the migration's own halt, holding the orders it held when superseded |
+| `rolled-back` | names `/var/lib/kt/state/prodcheck.db` | the rollback's markers; the files it removed absent; a WARN while the migration's halt is still on the engine user's ledger (clearing it is yours) |
+
+The tables are the ones `kt-exec-migrate apply` and `rollback`, the bootstrap and `kt_exec_key.owners()` set; a test
+compares them. Each layout's access boundaries are tried as each user (for example: after the migration the engine's
+user kt cannot open the execution key's folder, and the sender's user reads the key's settings but not the key file;
+before it, kt reads its key). An access test that did not run is never a pass.
+
+Evidence that disagrees is `mixed`; evidence that cannot be read is `unknown`; a pointer naming any other file is
+conflicting. Each FAILs, and no permission set is accepted until the evidence agrees: neither layout's modes are ever
+accepted on their own. The check reads only: it repairs nothing, clears no halt, never runs the migration and never
+moves the pointer. A `mixed` or `unknown` result is for your review, with the files as found. Do not change modes to
+make the check pass: the layout comes from the record, and the modes follow it.
+
+`sudo kt-server-check --layout` runs this part alone, with the ledgers' status as each owner sees it (after the
+migration also as kt-exec, whose ledgers kt cannot read). Every run ends with
+`kt-server-check: RESULT=pass|fail FAILED=<n> LAYOUT=<layout>`; `FAILED` counts the FAIL lines, one each.
+
+Found while writing this, not changed: after a rollback the user kt-exec still exists, so `kt-exec-key` gives a key
+installed then the migrated owners (root:root), which the rolled-back engine cannot read. The check now FAILs on
+that key (the rolled-back layout wants kt:kt). Deciding what `kt-exec-key` should do on a rolled-back server is left
+for your review.
 
 ## 11. Your decisions
 

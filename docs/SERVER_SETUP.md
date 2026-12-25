@@ -163,7 +163,10 @@ The script ends with a list of checks. On a new server, expect:
 * `WARN shadow run (read-only) is not running`: correct, nothing has started one;
 * `PASS the deploy key is READ-ONLY`. If this line says the key **can write**, delete the deploy key on GitHub
   and add it again with "Allow write access" unticked;
-* every other line `PASS`, among them `STOP switch is set`, and at the very end `ALL CHECKS PASSED`.
+* every other line `PASS`, among them `STOP switch is set`, then `ALL CHECKS PASSED`, then the check's own
+  result line `kt-server-check: RESULT=pass FAILED=0 LAYOUT=original` and, last of all, the set-up's
+  `kt-bootstrap: RESULT=healthy EXIT=0 FAILED_CHECKS=0 LAYOUT=original` (commits from Prompt 21 on; older ones
+  print neither). After the execution key's migration (`kt-exec-migrate`) the layout is `migrated`.
 
 If something else happens:
 
@@ -217,6 +220,23 @@ with an earlier id it moves it to this one. Either way the service comes back di
 ```sh
 sudo kt-update e04a5ee5a217a1e0220d492ef924a13e8bcd6dc8
 ```
+
+**How an update or a set-up ended** (commits from Prompt 21 on). The last line says it, for you and for a machine;
+the exit status is the same number:
+
+| last line | exit | what it means |
+|---|---|---|
+| `kt-bootstrap: RESULT=healthy EXIT=0 FAILED_CHECKS=0 LAYOUT=...` | 0 | set up, and the final `kt-server-check` passed |
+| `kt-bootstrap: RESULT=unhealthy EXIT=4 FAILED_CHECKS=<n> LAYOUT=...` | 4 | set up, but the final check FAILED (or did not finish: `unknown`). Read every FAIL line; do not go on |
+| `kt-bootstrap: RESULT=incomplete EXIT=5 STEP=<step>` | 5 | the set-up stopped part-way: the machine may be partly changed. Look (`sudo kt-server-check`), fix the cause, run the set-up again |
+| `kt-bootstrap: RESULT=refused EXIT=1` | 1 | the set-up changed nothing (it may still follow an update that had stopped the services) |
+| `kt-update: RESULT=refused EXIT=<1-3> (nothing was changed)` | 1-3 | the update refused before changing anything |
+| `kt-update: RESULT=incomplete EXIT=5` | 5 | the update stopped the services and then failed: look, then run the set-up again |
+
+Nothing is retried, rolled back or loosened because of a failure; the STOP switch and the disarmed state stay as
+they were. An updater installed by an older commit prints no `kt-update:` line of its own, and before Prompt 21
+the set-up ignored its own final check (it ended 0 even when the check said FAIL). So after any update, run the
+check yourself and read its last line: `sudo kt-server-check; echo "exit: $?"`.
 
 `kt` runs the engine's command line as the engine's user with the server's configuration. Commands that run
 the frozen strategy code are refused there and go through `sudo kt-offline` (step 9), which has no network.

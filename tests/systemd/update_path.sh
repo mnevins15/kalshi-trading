@@ -24,6 +24,7 @@
 # order history (written with the installed engine's own ledger code; no exchange made it).
 # NOT HERE: Lightsail, the real deploy key and credentials, Stage A, any exchange, the migration itself (plan only).
 set -uo pipefail
+export LC_ALL=C              # one collation for every sort and comparison below
 
 INSTALLED=4b567bd30ae58c6a923c7b85000ccc4d5c24a39f     # the last reported installation
 # The target: the commit CI is testing, or a pinned full hash. Never a branch: a moving target tests something else.
@@ -70,6 +71,9 @@ done
 MAP="$MAP /var/lib/kt-deploy/.ssh/known_hosts=deploy/etc/github_known_hosts /var/lib/kt-deploy/.ssh/config=deploy/etc/ssh_config"
 MAP="$MAP /etc/systemd/journald.conf.d/kt.conf=deploy/systemd/journald-kt.conf"
 GENERATED="/etc/chrony/sources.d/kt-aws.sources /etc/ssh/sshd_config.d/01-kt-hardening.conf /etc/apt/apt.conf.d/52kt-unattended-upgrades"
+# Root's copy of the layout check (Prompt 21): the target installs it, 4b567bd neither installs nor removes it.
+LAYOUT_PY=/usr/local/lib/kt-admin/kt_layout.py
+LAYOUT_PUT='put 0644 root:root "$SRC/deploy/admin/kt_layout.py" /usr/local/lib/kt-admin/kt_layout.py'
 cd /          # as kt-update does: the deploy user may not enter the folder this was started from
 mkdir -p "$W"
 fail=0
@@ -108,10 +112,34 @@ all_from() {        # all_from COMMIT: every installed file is that commit's own
     return "$rc"
 }
 installs() {        # the lines of a commit's bootstrap.sh that install files or name the users and units they loop over
-    # Left out: the sender's wrapper, which a bootstrap puts in place on a MIGRATED server only (Prompt 20); this job's
-    # server is never migrated, and no_migration checks that nothing of the sender is installed.
+    # Left out: the sender's files, which a bootstrap puts in place on a MIGRATED server only (Prompts 20 and 21); this
+    # job's server is never migrated, and no_migration checks that nothing of the sender is installed.
     at "$1" deploy/bootstrap.sh | grep -E '^[[:space:]]*(put |for name in )' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+#.*$//' \
-        | grep -Fvx 'put 0755 root:root "$SRC/deploy/bin/kt-exec-run" /usr/local/sbin/kt-exec-run'
+        | grep -Fvx -e 'put 0755 root:root "$SRC/deploy/bin/kt-exec-run" /usr/local/sbin/kt-exec-run' \
+                    -e 'put 0755 root:root "$SRC/deploy/bin/kt-pilot-start" /usr/local/sbin/kt-pilot-start' \
+                    -e 'put 0644 root:root "$SRC/deploy/systemd/kt-exec-sender@.service" /etc/systemd/system/kt-exec-sender@.service'
+}
+layout_ok() {       # kt-server-check --layout: exit 0, no FAIL line, the layout named
+    /usr/local/sbin/kt-server-check --layout > "$W/layout.out" 2>&1; local rc=$?
+    is "$rc $(grep -c '^FAIL  ' "$W/layout.out") $(tail -n 1 "$W/layout.out")" "0 0 kt-server-check: RESULT=pass FAILED=0 LAYOUT=$1" || { show "$W/layout.out" 40; return 1; }
+}
+layout_fails() {    # layout_fails LAYOUT TEXT: --layout exits 1 naming LAYOUT, and one FAIL line holds TEXT
+    /usr/local/sbin/kt-server-check --layout > "$W/neg.out" 2>&1; local rc=$?
+    grep '^FAIL  ' "$W/neg.out" | sed 's/^/           | /'
+    is "$rc $(tail -n 1 "$W/neg.out" | sed 's/FAILED=[0-9]*/FAILED=n/')" "1 kt-server-check: RESULT=fail FAILED=n LAYOUT=$1" \
+        && grep '^FAIL  ' "$W/neg.out" | grep -q -F -e "$2"
+}
+# ended_as_checked RC FILE LAYOUT: the set-up's exit status and last line agree with the FAIL lines of its own final check
+# (this runner cannot pass every line of the full check: GitHub does not know the stand-in deploy key, and so on)
+ended_as_checked() {
+    local n; n=$(grep -c '^FAIL  ' "$2")
+    grep -q "^kt-server-check: RESULT=$([ "$n" = 0 ] && echo pass || echo fail) FAILED=$n LAYOUT=$3$" "$2" \
+        || { echo "           (the final check's own result line is not RESULT=... FAILED=$n LAYOUT=$3)"; return 1; }
+    if [ "$n" = 0 ]; then
+        is "$1 $(tail -n 1 "$2")" "0 kt-bootstrap: RESULT=healthy EXIT=0 FAILED_CHECKS=0 LAYOUT=$3"
+    else
+        is "$1 $(tail -n 1 "$2")" "4 kt-bootstrap: RESULT=unhealthy EXIT=4 FAILED_CHECKS=$n LAYOUT=$3"
+    fi
 }
 history_ok() {      # the stand-in order history, read by the code installed now: one FILLED order, its fill, its settlement
     as_kt_py 'import sys
@@ -183,6 +211,7 @@ snap() {
         [ -e /etc/kt/stage-b-record ] && echo "record pointer: present" || echo "record pointer: none"
         [ -e /var/lib/kt-exec ] && echo "sender folder: present" || echo "sender folder: none"
         ls /etc/systemd/system | grep -e '^kt' | sed 's/^/unit: /'
+        if [ -e "$LAYOUT_PY" ]; then stat -c '%a %U:%G %n' "$LAYOUT_PY"; sha256sum "$LAYOUT_PY"; else echo "absent $LAYOUT_PY"; fi
     } 2>&1
 }
 changed_paths() { diff "$1" "$2" | grep '^[<>]' | awk '{print $NF}' | sort -u | tr '\n' ' ' | sed 's/ $//'; }
@@ -227,7 +256,9 @@ rc=$?
 check "the installed commit's bootstrap.sh (exit $rc)" is "$rc" 0
 [ "$rc" = 0 ] || { show "$W/install.out" 60; echo "FAILED: the installation itself"; exit 1; }
 check "HEAD is $INSTALLED" is "$(head_)" "$INSTALLED"
-check "the target's bootstrap.sh installs the same set of files (this script's map)" is "$(installs "$CANDIDATE")" "$(installs "$INSTALLED")"
+check "the target's bootstrap.sh installs the same set of files (this script's map) and root's copy of the layout check" \
+    is "$(installs "$CANDIDATE" | grep -Fvx -e "$LAYOUT_PUT")" "$(installs "$INSTALLED")"
+check "  the target installs that copy" sh -c "printf '%s\n' \"\$1\" | grep -Fxq -e \"\$2\"" _ "$(installs "$CANDIDATE")" "$LAYOUT_PUT"
 check "every installed file is $INSTALLED's own" all_from "$INSTALLED"
 check "kt.service active after the install" is "$(active kt.service)" active
 check "the STOP switch is set by the first install" test -e "$STATE/STOP"
@@ -295,15 +326,18 @@ snap > "$W/installed.snap"; records > "$W/installed.records"; jmark > "$W/instal
 /usr/local/sbin/kt-server-check > "$W/check-before.out" 2>&1; echo "  kt-server-check before: exit $?"
 grep -E '^(PASS|WARN|FAIL|SKIP) ' "$W/check-before.out" | sed 's/^/           | /'
 /usr/local/sbin/kt-update "$CANDIDATE" > "$W/update.out" 2>&1; rc=$?
-check "sudo kt-update $CANDIDATE (exit $rc)" is "$rc" 0
-[ "$rc" = 0 ] || show "$W/update.out" 60
+tail -n 6 "$W/update.out" | sed 's/^/           | /'
+check "sudo kt-update $CANDIDATE: exit $rc and its last line, as its own final check says" ended_as_checked "$rc" "$W/update.out" original
 check "  it named both commits" grep -q "^next: $CANDIDATE" "$W/update.out"
 check "HEAD is the requested target, $CANDIDATE" is "$(head_)" "$CANDIDATE"
 check "  and the checkout has no change of its own" sudo -u kt-deploy -H git -C "$REPO" diff --quiet HEAD
 snap > "$W/candidate.snap"; records > "$W/candidate.records"
 CHANGING=$(expected_changes)
-echo "  the installed files whose sources differ between the two commits: ${CHANGING:-none}"
-check "only those files changed (no unit, configuration, owner, mode or user)" is "$(changed_paths "$W/installed.snap" "$W/candidate.snap")" "$CHANGING"
+echo "  the installed files whose sources differ between the two commits: ${CHANGING:-none}; and the new $LAYOUT_PY"
+check "only those files changed, and the new one (no unit, configuration, owner, mode or user)" \
+    is "$(changed_paths "$W/installed.snap" "$W/candidate.snap")" "$(printf '%s\n' $CHANGING "$LAYOUT_PY" | sort -u | tr '\n' ' ' | sed 's/ $//')"
+check "  root's copy of the layout check is the target's own, 0644 root:root" \
+    test "$(stat -c '%a %U:%G' "$LAYOUT_PY")" = "644 root:root" -a -z "$(cmp "$LAYOUT_PY" <(at "$CANDIDATE" deploy/admin/kt_layout.py) 2>&1)"
 check "every installed file is the target's own (the changed ones and the rest)" all_from "$CANDIDATE"
 check "every ledger's records unchanged" is "$(cat "$W/candidate.records")" "$(cat "$W/installed.records")"
 check "  the order history, read by the target's code" history_ok
@@ -316,8 +350,33 @@ check "kt status (the candidate's): STOP set, nothing armed" status_ok
 cat "$W/status.json" > "$W/status-candidate.json"
 /usr/local/sbin/kt-server-check > "$W/check-after.out" 2>&1; echo "  kt-server-check after: exit $?"
 grep -E '^(PASS|WARN|FAIL|SKIP) ' "$W/check-after.out" | sed 's/^/           | /'
-check "  the same verdicts as before (the clock, reboot and heartbeat lines aside: they move with time)" \
-    is "$(verdicts "$W/check-after.out")" "$(verdicts "$W/check-before.out")"
+# The target's check replaces six lines of the installed one by its layout section (Prompt 21); every other verdict is
+# the same. GONE: exactly those six, each a PASS before. NEW: the layout section's own lines, none a FAIL or a WARN.
+verdicts "$W/check-before.out" > "$W/v-before"; verdicts "$W/check-after.out" > "$W/v-after"
+printf '%s\n' "PASS  /var/lib/kt/state is private to kt (700)" "PASS  /etc/kt/exec is root's, readable by kt (750)" \
+    "PASS  execution key file is the engine user's alone (600)" "PASS  /etc/kt/exec/env is root's, readable by kt (640)" \
+    "PASS  the strategy user cannot read the execution key" "PASS  the deploy user cannot read the execution key" > "$W/six"
+check "  the verdicts no longer printed: exactly the six lines the layout section replaces, all PASS before" \
+    is "$(comm -23 "$W/v-before" "$W/v-after")" "$(verdicts "$W/six")"
+check "  the verdicts new in the target's check: PASS or SKIP only (its layout section)" \
+    not grep -q -E '^(FAIL|WARN)' <(comm -13 "$W/v-before" "$W/v-after")
+check "  the same FAIL lines as before (this runner's own: see ended_as_checked)" is "$(grep '^FAIL ' "$W/v-after")" "$(grep '^FAIL ' "$W/v-before")"
+check "  and the update's own final check said the same" is "$(verdicts "$W/update.out" | grep '^FAIL ')" "$(grep '^FAIL ' "$W/v-after")"
+check "kt-server-check --layout: passes, original (never migrated)" layout_ok original
+echo "  one broken fixture per path of the original layout; each restored by hand, then the check passes again"
+neg() {             # neg WHAT LAYOUT TEXT BREAK RESTORE
+    eval "$4"
+    check "$1: FAILS" layout_fails "$2" "$3"
+    eval "$5"
+    check "  restored: passes again" layout_ok original
+}
+neg "/var/lib/kt/state 0710 (the migrated mode)" original "$STATE is 710 kt:kt; the original layout wants 700 kt:kt" "chmod 0710 $STATE" "chmod 0700 $STATE"
+neg "/etc/kt/exec group root" original "/etc/kt/exec is 750 root:root; the original layout wants 750 root:kt" "chgrp root /etc/kt/exec" "chgrp kt /etc/kt/exec"
+neg "the execution key root:root (the migrated owner)" original "/etc/kt/exec/kalshi-exec.key is 600 root:root; the original layout wants 600 kt:kt" \
+    "chown root:root /etc/kt/exec/kalshi-exec.key" "chown kt:kt /etc/kt/exec/kalshi-exec.key"
+neg "/etc/kt/exec/env group root" original "/etc/kt/exec/env is 640 root:root; the original layout wants 640 root:kt" \
+    "chgrp root /etc/kt/exec/env" "chgrp kt /etc/kt/exec/env"
+check "  after the broken fixtures: the machine as after the update" is "$(changed_paths "$W/candidate.snap" <(snap))" ""
 
 echo "== 5. the migration plan, read-only"
 snap > "$W/plan-before.snap"; records > "$W/plan-before.records"; jmark > "$W/plan.jmark"
@@ -348,7 +407,8 @@ inv2=$(inv)
 check "sudo kt-update $INSTALLED (exit $rc)" is "$rc" 0
 [ "$rc" = 0 ] || show "$W/rollback.out" 60
 check "HEAD is the installed commit again" is "$(head_)" "$INSTALLED"
-check "owners, modes, files, users and units exactly as installed" is "$(changed_paths "$W/installed.snap" <(snap))" ""
+check "owners, modes, files, users and units exactly as installed, but root's copy of the layout check: LEFT BEHIND (4b567bd never runs it)" \
+    is "$(changed_paths "$W/installed.snap" <(snap))" "$LAYOUT_PY"
 check "every installed file is $INSTALLED's own again" all_from "$INSTALLED"
 check "every ledger's records unchanged; the journals gained only \"disarm\" lines" records_and_disarms
 check "  the order history, read by the installed code again" history_ok
@@ -364,7 +424,10 @@ esac
 if chattr +i /usr/local/sbin/kt-emergency-stop; then
     /usr/local/sbin/kt-update "$CANDIDATE" > "$W/partial.out" 2>&1; rc=$?
     chattr -i /usr/local/sbin/kt-emergency-stop
-    check "the update failed (exit $rc), as injected" test "$rc" != 0
+    tail -n 7 "$W/partial.out" | sed 's/^/           | /'
+    check "the update failed as injected: incomplete, at the configuration step" \
+        is "$rc $(tail -n 1 "$W/partial.out")" "5 kt-bootstrap: RESULT=incomplete EXIT=5 STEP=configuration"
+    check "  unmistakable: it says it stopped part-way" grep -q '^THE SET-UP STOPPED PART-WAY (step configuration, exit ' "$W/partial.out"
     check "  HEAD is the candidate (checked out before the bootstrap ran)" is "$(head_)" "$CANDIDATE"
     check "  /usr/local/bin/kt is already the candidate's (written before the failure)" sameas "$CANDIDATE" /usr/local/bin/kt deploy/bin/kt
     check "  /usr/local/sbin/kt-update is still the installed one (never reached)" sameas "$INSTALLED" /usr/local/sbin/kt-update deploy/bin/kt-update
@@ -374,7 +437,7 @@ if chattr +i /usr/local/sbin/kt-emergency-stop; then
     check "  every ledger's records unchanged; the journals gained only \"disarm\" lines" records_and_disarms
     check "  kt status still answers (the candidate's code): STOP set, nothing armed" status_ok
     bash "$REPO/deploy/bootstrap.sh" > "$W/rerun.out" 2>&1; rc=$?
-    check "the bootstrap run again by hand (exit $rc)" is "$rc" 0
+    check "the bootstrap run again by hand: exit $rc, as its own final check says" ended_as_checked "$rc" "$W/rerun.out" original
     check "  now exactly the target's layout" is "$(changed_paths "$W/candidate.snap" <(snap))" ""
     check "  every installed file is the target's own" all_from "$CANDIDATE"
     check "  kt.service active" is "$(active kt.service)" active
@@ -388,7 +451,7 @@ fi
 echo "== 9. the rollback again: the machine as it was installed"
 /usr/local/sbin/kt-update "$INSTALLED" > "$W/rollback2.out" 2>&1; rc=$?
 check "sudo kt-update $INSTALLED (exit $rc)" is "$rc" 0
-check "exactly as installed" is "$(changed_paths "$W/installed.snap" <(snap))" ""
+check "exactly as installed, but root's copy of the layout check (left behind)" is "$(changed_paths "$W/installed.snap" <(snap))" "$LAYOUT_PY"
 check "every installed file is $INSTALLED's own" all_from "$INSTALLED"
 check "every ledger's records unchanged; the journals gained only \"disarm\" lines" records_and_disarms
 check "the order history" history_ok

@@ -211,3 +211,25 @@ jobs:
         run: python -m pip install --require-hashes -r requirements/live.lock
       - name: Install and migrate b3e31b9, update to this commit with b3e31b9's own kt-update, review, roll back
         run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" GITHUB_WORKSPACE="$GITHUB_WORKSPACE" GITHUB_SHA="$GITHUB_SHA" KT_CI_PYTHON="$(command -v python3)" bash tests/systemd/review_update.sh
+
+  check-update:
+    # The server check on the owner's MIGRATED layout, and the disarmed code-only update from an already migrated
+    # 8665c1d (the installed commit) to THE COMMIT UNDER TEST (GITHUB_SHA) by the kt-update 8665c1d installed, on this
+    # disposable machine: b3e31b9 installed and migrated by its own scripts, updated to 8665c1d by its own kt-update
+    # (the December 25 discrepancy reproduced: exit 0 with four failed checks), then the update under test, one broken
+    # fixture per path, a failed final check, refusals, an interruption, the recovery and the rollback.
+    # tests/systemd/check_update.sh says what is real and what is a stand-in. Nothing leaves this machine.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install the locked signing dependency (cryptography), for the fake exchange
+        run: python -m pip install --require-hashes -r requirements/live.lock
+      - name: Migrated b3e31b9, then 8665c1d, then this commit with 8665c1d's own kt-update; broken fixtures; recovery; rollback
+        run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" GITHUB_WORKSPACE="$GITHUB_WORKSPACE" GITHUB_SHA="$GITHUB_SHA" KT_CI_PYTHON="$(command -v python3)" bash tests/systemd/check_update.sh

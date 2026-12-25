@@ -20,6 +20,14 @@
 #
 # Test hook: with KT_BOOTSTRAP_DRYROOT=<an empty folder> every file is written under that folder and the commands that
 # would change the system are only listed in <folder>/.would-run (tests/test_deploy.py).
+#
+# How it ended: the last line, for you and for a machine (kt-update passes it on unchanged):
+#   kt-bootstrap: RESULT=healthy EXIT=0 FAILED_CHECKS=0 LAYOUT=<layout>   set up, and the final kt-server-check passed
+#   kt-bootstrap: RESULT=unhealthy EXIT=4 FAILED_CHECKS=<n> LAYOUT=<l>    set up, but the final check failed or did not finish
+#   kt-bootstrap: RESULT=incomplete EXIT=5 STEP=<step>                    stopped part-way: this machine may be PARTLY changed
+#   kt-bootstrap: RESULT=refused EXIT=1                                   stopped before the set-up changed anything
+#   kt-bootstrap: RESULT=dry-run EXIT=0                                   the test hook above
+# Nothing is ever retried, rolled back or loosened because of a failure: you decide what happens next.
 set -Eeuo pipefail
 
 REPO=/opt/kalshi-trading
@@ -39,8 +47,61 @@ SSH_HARDENING=yes
 RESTRICT_OUT=no
 
 say()  { printf '%s\n' "$*"; }
-step() { say; say "== $* =="; }
+step() { STEP=${FUNCNAME[1]:-main}; say; say "== $* =="; }
 die()  { say "bootstrap: $*" >&2; exit 1; }
+
+# How the run ended, said once at the very end (see the top of this file). PHASE: preflight (nothing changed yet),
+# changing (the set-up has begun changing this machine), checking (all set up; the final check is running), done.
+PHASE=preflight
+STEP=preflight
+SAID=no
+SIGNAL=""
+LOG=""
+banner() { say; say "=================================================================================================="; for l in "$@"; do say "$l"; done; say "=================================================================================================="; }
+result() {          # result <healthy|unhealthy|incomplete|refused|dry-run> <exit status> [key=value...]: the last line
+    local word=$1 rc=$2; shift 2
+    SAID=yes
+    say "kt-bootstrap: RESULT=$word EXIT=$rc${*:+ $*}"
+    exit "$rc"
+}
+ended() {           # the EXIT trap: a run that did not reach its own result line says how it ended
+    local rc=$1
+    trap - EXIT INT TERM HUP
+    [ -z "$LOG" ] || rm -f "$LOG"
+    [ "$SAID" = no ] || exit "$rc"
+    local why="exit $rc"
+    [ -z "$SIGNAL" ] || why="interrupted by $SIGNAL"
+    case "$PHASE" in
+        preflight)
+            if [ "${KT_UPDATE_STARTED:-}" = 1 ]; then
+                banner "THE UPDATE STOPPED PART-WAY ($why, before the set-up began): kt-update had already checked out the new code" \
+                       "and stopped the services. Nothing was retried or rolled back; the STOP switch is as it was." \
+                       "Look first: sudo kt-server-check. Then run the set-up again: sudo bash $REPO/deploy/bootstrap.sh"
+                result incomplete 5 "STEP=preflight"
+            fi
+            # An updater older than this commit starts the set-up without saying so (no KT_UPDATE_STARTED), after it
+            # has stopped the services and checked out the new code: this refusal changed nothing, that update did.
+            banner "THE SET-UP REFUSED TO START ($why): it changed nothing on this machine." \
+                   "If sudo kt-update started it, that command had already stopped the services and checked out the new" \
+                   "code (an updater older than this commit says nothing of its own). Look first: sudo kt-server-check"
+            result refused 1 ;;
+        checking)
+            banner "THE SET-UP FINISHED, BUT THE FINAL CHECK DID NOT ($why): nothing is known about this server's health." \
+                   "Do not continue to any later step. Run it yourself and read every FAIL line: sudo kt-server-check"
+            result unhealthy 4 "FAILED_CHECKS=unknown" "LAYOUT=unknown" ;;
+        *)
+            banner "THE SET-UP STOPPED PART-WAY (step $STEP, $why): this machine may be PARTLY changed." \
+                   "Nothing was retried or rolled back, and the STOP switch is as it was. The engine service may be stopped;" \
+                   "it always starts disarmed. Look first: sudo kt-server-check. When the cause is fixed, run the same" \
+                   "set-up again (it changes only what differs): sudo bash $REPO/deploy/bootstrap.sh" \
+                   "An update that stopped here is not finished either: the new code may be checked out without its set-up."
+            result incomplete 5 "STEP=$STEP" ;;
+    esac
+}
+trap 'ended $?' EXIT
+trap 'SIGNAL=SIGINT; exit 130' INT
+trap 'SIGNAL=SIGTERM; exit 143' TERM
+trap 'SIGNAL=SIGHUP; exit 129' HUP
 sys()  {            # a command that changes the system
     if [ -n "$ROOT" ]; then printf '%s\n' "$*" >> "$ROOT/.would-run"; else "$@"; fi
 }
@@ -285,14 +346,18 @@ configuration() {
     for name in kt-offline kt-emergency-stop kt-update kt-set-key kt-exec-key kt-server-check kt-scan-keys; do
         put 0755 root:root "$SRC/deploy/bin/$name" "/usr/local/sbin/$name"
     done
-    # root's key tool runs from root's own copy (never from the code folder, which another user owns)
+    # root's key tool and kt-server-check's layout check run from root's own copies (never from the code folder,
+    # which another user owns)
     put 0644 root:root "$SRC/deploy/admin/kt_exec_key.py" /usr/local/lib/kt-admin/kt_exec_key.py
-    # The sender's command wrapper: kt-exec-migrate apply installed it, and an update never runs the migration again,
-    # so on a migrated server (folders(): the record pointer names the sender's ledger) each update puts the wrapper
-    # of the code it installs in its place. Before the migration nothing is installed here. kt-pilot-start and the
-    # sender's unit are still the migration's alone (unchanged since it).
+    put 0644 root:root "$SRC/deploy/admin/kt_layout.py" /usr/local/lib/kt-admin/kt_layout.py
+    # The sender's files: kt-exec-migrate apply installed them, and an update never runs the migration again, so on a
+    # migrated server (folders(): the record pointer names the sender's ledger) each update puts the copies of the
+    # code it installs in their place, with the migration's own owners and modes (kt-server-check compares them with
+    # the checkout). Before the migration, and after its rollback, none of them is installed here.
     if [ "${migrated:-no}" = yes ]; then
         put 0755 root:root "$SRC/deploy/bin/kt-exec-run" /usr/local/sbin/kt-exec-run
+        put 0755 root:root "$SRC/deploy/bin/kt-pilot-start" /usr/local/sbin/kt-pilot-start
+        put 0644 root:root "$SRC/deploy/systemd/kt-exec-sender@.service" /etc/systemd/system/kt-exec-sender@.service
     fi
 }
 
@@ -315,7 +380,7 @@ summary() {
     step "done"
     if [ -n "$ROOT" ]; then
         say "dry root $ROOT: files written there; system commands listed in $ROOT/.would-run"
-        return
+        result dry-run 0
     fi
     say "code:     $(sudo -u kt-deploy -H git -C "$REPO" log -1 --format='%H  %cd' 2>/dev/null || echo unknown)"
     say "service:  $(systemctl is-active kt.service)  (disarmed; this build's service reads no feed and sends no order)"
@@ -323,11 +388,37 @@ summary() {
     if [ "${#CHANGED[@]}" -gt 0 ]; then say "written:  ${CHANGED[*]}"; else say "written:  nothing (already as it should be)"; fi
     [ "${FIRST_INSTALL:-no}" = yes ] && say "first install: the STOP switch was set. Production is off in /etc/kt/local.toml. No credentials are on this server."
     say
-    /usr/local/sbin/kt-server-check || true
+    # The final check decides how this run ended: its result is never ignored (it once was: `|| true`).
+    PHASE=checking
+    local rc line failed layout
+    LOG=$(mktemp)
+    set +e
+    /usr/local/sbin/kt-server-check 2>&1 | tee "$LOG"
+    rc=${PIPESTATUS[0]}
+    set -e
+    line=$(grep -E '^kt-server-check: RESULT=(pass|fail) FAILED=[0-9]+ LAYOUT=[a-z-]+$' "$LOG" | tail -1 || true)
+    rm -f "$LOG"
+    LOG=""
+    failed=$(printf '%s' "$line" | sed -n 's/.* FAILED=\([0-9]*\) .*/\1/p')
+    layout=$(printf '%s' "$line" | sed -n 's/.* LAYOUT=//p')
+    PHASE=done
+    if [ "$rc" = 0 ] && [ "$line" = "kt-server-check: RESULT=pass FAILED=0 LAYOUT=$layout" ]; then
+        result healthy 0 "FAILED_CHECKS=0" "LAYOUT=$layout"
+    fi
+    if [ "$rc" = 1 ] && [ -n "$failed" ] && [ "$failed" -gt 0 ] && [ "$line" = "kt-server-check: RESULT=fail FAILED=$failed LAYOUT=$layout" ]; then
+        banner "THE SET-UP FINISHED, BUT THIS SERVER IS NOT HEALTHY: $failed check(s) FAILED (the FAIL lines above)." \
+               "Nothing was retried, rolled back or loosened; the STOP switch and the disarmed state are as they were." \
+               "Do not continue to any later step. Read every FAIL line, then run the check again: sudo kt-server-check"
+        result unhealthy 4 "FAILED_CHECKS=$failed" "LAYOUT=$layout"
+    fi
+    banner "THE SET-UP FINISHED, BUT THE FINAL CHECK DID NOT RUN TO ITS END (exit $rc${line:+; it said: $line})." \
+           "Nothing is known about this server's health. Do not continue to any later step: sudo kt-server-check"
+    result unhealthy 4 "FAILED_CHECKS=unknown" "LAYOUT=unknown"
 }
 
 main() {
     preflight "$@"
+    PHASE=changing
     packages
     users
     folders
@@ -341,4 +432,5 @@ main() {
     summary
 }
 
-main "$@"; exit
+main "$@"
+exit 5      # never reached: summary() always ends the run with its result line

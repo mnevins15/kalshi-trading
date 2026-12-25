@@ -6,9 +6,40 @@
 #   sudo kt-update <ref> --even-if-armed    stopping the service ends an armed pilot for good; this insists
 #
 # The repository is read with the server's READ-ONLY deploy key. Nothing is ever pushed from here.
+#
+# How it ended: the last line, for you and for a machine. Once the set-up starts it is the set-up's own
+# (kt-bootstrap: RESULT=healthy | unhealthy | incomplete ..., deploy/bootstrap.sh); before that it is this command's:
+#   kt-update: RESULT=refused EXIT=<1|2|3>   nothing was changed (not root, usage, armed, running, local changes,
+#                                            or the commit could not be fetched or found)
+#   kt-update: RESULT=incomplete EXIT=5      the services were stopped, and the new code may be checked out without
+#                                            its set-up: look (sudo kt-server-check), then run the set-up again
+# Nothing is retried or rolled back here. An updater installed before this one printed no such line of its own: after
+# an update it started, run sudo kt-server-check yourself.
 set -Eeuo pipefail
 REPO=/opt/kalshi-trading
 KT="$REPO/.venv/bin/kt"
+STAGE=refusing      # refusing: nothing changed yet; changing: the services are being stopped and the code moved
+ended() {
+    local rc=$1
+    trap - EXIT INT TERM HUP
+    if [ "$STAGE" = refusing ]; then
+        case "$rc" in 1 | 2 | 3) ;; *) rc=3 ;; esac
+        echo "kt-update: RESULT=refused EXIT=$rc (nothing was changed)"
+        exit "$rc"
+    fi
+    echo
+    echo "=================================================================================================="
+    echo "THE UPDATE STOPPED PART-WAY (exit $rc): the services were stopped and the new code may be checked out"
+    echo "without its set-up. Nothing was retried or rolled back; the STOP switch is as it was. Look first:"
+    echo "sudo kt-server-check. Then run the set-up of the checked-out code: sudo bash $REPO/deploy/bootstrap.sh"
+    echo "=================================================================================================="
+    echo "kt-update: RESULT=incomplete EXIT=5"
+    exit 5
+}
+trap 'ended $?' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 if [ "$(id -u)" != 0 ]; then
     echo "kt-update: run it with sudo" >&2
     exit 1
@@ -72,8 +103,10 @@ echo "next: $(git_ log -1 --format='%H  %cd  %s' "$new")"
 if [ "$old" = "$new" ]; then
     echo "already there; re-running the set-up anyway (it changes only what differs)"
 fi
+STAGE=changing
 systemctl stop 'kt-exec-sender@*.service' 'kt-exec-run-*.service' 2>/dev/null || true   # the isolated sender: never under new code
 systemctl stop kt-shadow.service 2>/dev/null || true     # a shadow run does not go on across a change of code: start it again afterwards
 systemctl stop kt.service 2>/dev/null || true
 git_ checkout --quiet --detach "$new"
-exec bash "$REPO/deploy/bootstrap.sh"
+# The set-up of the code just checked out says how the whole update ended (its last line, and its exit status).
+exec env KT_UPDATE_STARTED=1 bash "$REPO/deploy/bootstrap.sh"

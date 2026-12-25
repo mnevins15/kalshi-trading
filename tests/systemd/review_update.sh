@@ -21,6 +21,7 @@
 # NOT HERE: Lightsail, the real deploy key and credentials, the real exchange, a preview with Stage B on, an order.
 # Never printed: an approval phrase, a run id, a key id, a key fingerprint or an account string.
 set -uo pipefail
+export LC_ALL=C              # one collation for every sort and comparison below
 
 BASE=b3e31b99a6e40ec4dc4da69d13602c085275182a        # the installed commit, already migrated (owner's report)
 CANDIDATE=${KT_UPDATE_TARGET:-${GITHUB_SHA:-}}       # the commit CI is testing, or a pinned full hash; never a branch
@@ -84,6 +85,31 @@ MAP="$MAP /var/lib/kt-deploy/.ssh/known_hosts=deploy/etc/github_known_hosts /var
 MAP="$MAP /etc/systemd/journald.conf.d/kt.conf=deploy/systemd/journald-kt.conf"
 GENERATED="/etc/chrony/sources.d/kt-aws.sources /etc/ssh/sshd_config.d/01-kt-hardening.conf /etc/apt/apt.conf.d/52kt-unattended-upgrades"   # as update_path.sh
 SENDER_FILES="/usr/local/sbin/kt-exec-run=deploy/bin/kt-exec-run /usr/local/sbin/kt-pilot-start=deploy/bin/kt-pilot-start /etc/systemd/system/kt-exec-sender@.service=deploy/systemd/kt-exec-sender@.service"
+LAYOUT_PY=/usr/local/lib/kt-admin/kt_layout.py      # root's copy of the layout check (Prompt 21): the candidate's alone
+expected_changes() {  # expected_changes FROM TO: the installed files whose sources differ, and the new file if TO has it
+    local pair out=""
+    for pair in $MAP $SENDER_FILES; do
+        sudo -u kt-deploy -H git -C "$REPO" diff --quiet "$1" "$2" -- "${pair#*=}" || out="$out ${pair%%=*}"
+    done
+    at "$2" deploy/admin/kt_layout.py >/dev/null 2>&1 && ! at "$1" deploy/admin/kt_layout.py >/dev/null 2>&1 && out="$out $LAYOUT_PY"
+    echo "$out" | tr ' ' '\n' | grep . | sort -u | tr '\n' ' ' | sed 's/ $//'
+}
+# ended_as_checked RC FILE LAYOUT: the set-up's exit status and last line agree with the FAIL lines of its own final
+# check (this runner cannot pass every line of the full check: GitHub does not know the stand-in deploy key, and so on)
+ended_as_checked() {
+    local n; n=$(grep -c '^FAIL  ' "$2")
+    grep -q "^kt-server-check: RESULT=$([ "$n" = 0 ] && echo pass || echo fail) FAILED=$n LAYOUT=$3$" "$2" \
+        || { echo "           (the final check's own result line is not RESULT=... FAILED=$n LAYOUT=$3)"; return 1; }
+    if [ "$n" = 0 ]; then
+        is "$1 $(tail -n 1 "$2")" "0 kt-bootstrap: RESULT=healthy EXIT=0 FAILED_CHECKS=0 LAYOUT=$3"
+    else
+        is "$1 $(tail -n 1 "$2")" "4 kt-bootstrap: RESULT=unhealthy EXIT=4 FAILED_CHECKS=$n LAYOUT=$3"
+    fi
+}
+layout_ok() {       # kt-server-check --layout: exit 0, no FAIL line, the layout named
+    /usr/local/sbin/kt-server-check --layout > "$W/layout.out" 2>&1; local rc=$?
+    is "$rc $(grep -c '^FAIL  ' "$W/layout.out") $(tail -n 1 "$W/layout.out")" "0 0 kt-server-check: RESULT=pass FAILED=0 LAYOUT=$1" || { show "$W/layout.out" 40; return 1; }
+}
 all_from() {        # all_from COMMIT PAIRS...: each installed file is that commit's own source
     local c=$1 pair rc=0; shift
     for pair in "$@"; do sameas "$c" "${pair%%=*}" "${pair#*=}" || { echo "           (${pair%%=*} is not ${c:0:7}'s ${pair#*=})"; rc=1; }; done
@@ -105,7 +131,7 @@ snap() {
         ls -A "$OLD" | grep -v -e '-wal$' -e '-shm$' -e '\.lock$' | sed 's/^/kt state: /'
         ls -A "$NEW" | grep -v -e '-wal$' -e '-shm$' -e '\.lock$' -e '^balance\.stamp$' | sed 's/^/sender state: /'
         ls /etc/systemd/system | grep -e '^kt' | sed 's/^/unit: /'
-        for g in $GENERATED; do              # what the bootstrap writes from its own text (absent stays absent)
+        for g in $GENERATED "$LAYOUT_PY"; do # what the bootstrap writes from its own text (absent stays absent)
             if [ -e "$g" ]; then stat -c '%a %U:%G %n' "$g"; sha256sum "$g"; else echo "absent $g"; fi
         done
     } 2>&1
@@ -272,26 +298,32 @@ check "  neither asked the exchange anything" is "$(n_req)" "$n0"
 echo "== 4. the update to the candidate, $CANDIDATE, with the installed updater (b3e31b9's kt-update)"
 snap > "$W/migrated.snap"; records > "$W/migrated.records"; journals > "$W/migrated.journals"
 /usr/local/sbin/kt-update "$CANDIDATE" > "$W/update.out" 2>&1; rc=$?
-check "sudo kt-update $CANDIDATE (exit $rc)" is "$rc" 0
-[ "$rc" = 0 ] || show "$W/update.out" 60
+tail -n 6 "$W/update.out" | sed 's/^/           | /'
+check "sudo kt-update $CANDIDATE: exit $rc and its last line, as its own final check says" ended_as_checked "$rc" "$W/update.out" migrated
 check "  it named the target" grep -q "^next: $CANDIDATE" "$W/update.out"
 grep '^written:' "$W/update.out" | sed 's/^/           | /'
 grep -i -e 'ssh server' -e 'hardening' "$W/update.out" | sed 's/^/           | /'
-written=$(sed -n 's/^written:  *//p' "$W/update.out")
+written=$(sed -n 's/^written:  *//p' "$W/update.out" | tr ' ' '\n' | grep . | sort | tr '\n' ' ' | sed 's/ $//')
+WANT=$(expected_changes "$BASE" "$CANDIDATE")
+echo "  the installed files whose sources differ between the two commits, and the new file: $WANT"
 if grep -q 'the SSH server rejected the hardening file; it was removed' "$W/update.out"; then
     echo "  (this machine's SSH server refuses the hardening file, so every run of the bootstrap writes it and removes it"
     echo "   again, the install's too: it is absent before and after, and the snapshot below compares it)"
-    check "  the bootstrap's own list of what it wrote: the wrapper, and that file it removed again" \
-        is "$written" "/etc/ssh/sshd_config.d/01-kt-hardening.conf /usr/local/sbin/kt-exec-run"
+    check "  the bootstrap's own list of what it wrote: those files, and that file it removed again" \
+        is "$written" "$(printf '%s\n' $WANT /etc/ssh/sshd_config.d/01-kt-hardening.conf | sort | tr '\n' ' ' | sed 's/ $//')"
 else
-    check "  the bootstrap's own list of what it wrote: the sender's wrapper alone" is "$written" "/usr/local/sbin/kt-exec-run"
+    check "  the bootstrap's own list of what it wrote: those files alone" is "$written" "$WANT"
 fi
+check "  the sender's wrapper is among them" sh -c "printf '%s\n' \$1 | grep -Fxq /usr/local/sbin/kt-exec-run" _ "$WANT"
 check "HEAD is the requested target" is "$(head_)" "$CANDIDATE"
 check "  and the checkout has no change of its own" sudo -u kt-deploy -H git -C "$REPO" diff --quiet HEAD
 snap > "$W/candidate.snap"; records > "$W/candidate.records"
 echo "  what changed on the machine: $(changed_paths "$W/migrated.snap" "$W/candidate.snap")"
-check "only the sender's wrapper changed (owners, modes and contents of everything else as migrated)" \
-    is "$(changed_paths "$W/migrated.snap" "$W/candidate.snap")" "/usr/local/sbin/kt-exec-run"
+check "only those files changed (owners, modes and contents of everything else as migrated)" \
+    is "$(changed_paths "$W/migrated.snap" "$W/candidate.snap")" "$WANT"
+check "  root's copy of the layout check is the candidate's own, 0644 root:root" \
+    test "$(stat -c '%a %U:%G' "$LAYOUT_PY")" = "644 root:root" -a -z "$(cmp "$LAYOUT_PY" <(at "$CANDIDATE" deploy/admin/kt_layout.py) 2>&1)"
+check "kt-server-check --layout: passes, migrated (the layout the owner's server has)" layout_ok migrated
 check "  the installed wrapper is the candidate's own, 0755 root:root" \
     test "$(stat -c '%a %U:%G' /usr/local/sbin/kt-exec-run)" = "755 root:root" -a -z "$(cmp /usr/local/sbin/kt-exec-run <(at "$CANDIDATE" deploy/bin/kt-exec-run) 2>&1)"
 check "  every other installed file is the candidate's own" all_from "$CANDIDATE" $MAP
@@ -330,7 +362,8 @@ check "every file b3e31b9's bootstrap installs is b3e31b9's own again" all_from 
 echo "  what differs from the migrated machine now: $(changed_paths "$W/migrated.snap" <(snap))"
 check "GAP: the wrapper the candidate installed stays (b3e31b9's bootstrap does not install it)" \
     test -z "$(cmp /usr/local/sbin/kt-exec-run <(at "$CANDIDATE" deploy/bin/kt-exec-run) 2>&1)"
-check "  everything else exactly as migrated" is "$(changed_paths "$W/migrated.snap" <(snap))" "/usr/local/sbin/kt-exec-run"
+check "  everything else exactly as migrated, but root's copy of the layout check (b3e31b9 never runs it): LEFT BEHIND too" \
+    is "$(changed_paths "$W/migrated.snap" <(snap))" "$LAYOUT_PY /usr/local/sbin/kt-exec-run"
 check "  every ledger's records unchanged; the journals gained only \"disarm\" lines" as_migrated_but_wrapper
 check "  both STOP switches set; Stage B off" stops_and_off
 # b3e31b9's code under the candidate's (stricter, compatible) wrapper: the owner's commands still work
@@ -345,8 +378,9 @@ echo "  the one command that puts b3e31b9's wrapper back (root, from the code no
 echo "           sudo install -m 0755 -o root -g root /opt/kalshi-trading/deploy/bin/kt-exec-run /usr/local/sbin/kt-exec-run"
 install -m 0755 -o root -g root /opt/kalshi-trading/deploy/bin/kt-exec-run /usr/local/sbin/kt-exec-run
 check "the wrapper is b3e31b9's again" sameas "$BASE" /usr/local/sbin/kt-exec-run deploy/bin/kt-exec-run
-check "the machine exactly as migrated (owners, modes, contents, users, units, the pointer, both folders)" \
-    is "$(changed_paths "$W/migrated.snap" <(snap))" ""
+check "the machine exactly as migrated (owners, modes, contents, users, units, the pointer, both folders), but for root's copy of the layout check" \
+    is "$(changed_paths "$W/migrated.snap" <(snap))" "$LAYOUT_PY"
+check "  which nothing of b3e31b9 runs or names" not grep -r -q -F kt_layout "$REPO/deploy"
 check "b3e31b9's kt-exec-migrate check" bash "$REPO/deploy/admin/kt-exec-migrate" check
 check "sudo kt-exec-run status" status_exec
 check "both STOP switches set; Stage B off; no approval" at_rest
@@ -357,8 +391,8 @@ check "this script ran the migration's apply once, before the update" is "$(grep
 
 if [ "$fail" = 0 ]; then
     echo "PASSED: b3e31b9 installed and migrated by its own scripts; updated to $CANDIDATE by b3e31b9's kt-update (only"
-    echo "        the sender's wrapper rewritten, the migration not run again, the review through it); rolled back to"
-    echo "        b3e31b9 (the candidate's wrapper stays: the gap) and the one install command put b3e31b9's back"
+    echo "        the files whose sources differ rewritten, the migration not run again, the review through it); rolled"
+    echo "        back to b3e31b9 (the candidate's wrapper stays: the gap) and the one install command put b3e31b9's back"
 else
     echo "FAILED (see the lines marked FAIL)"
 fi

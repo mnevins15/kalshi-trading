@@ -6,6 +6,7 @@ What these tests are: the bootstrap script run for real against an empty folder 
 writes every file and only LISTS the commands that would change a system. What they are not: a run on a server.
 """
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -152,11 +153,17 @@ def test_a_later_bootstrap_leaves_what_the_sender_migration_changed(tmp_path):
 def test_an_update_puts_its_own_sender_wrapper_in_place_on_a_migrated_server_only(tmp_path):
     """Prompt 20: kt-exec-migrate apply installs /usr/local/sbin/kt-exec-run, and an update never runs the migration
     again, so the bootstrap an update runs puts the wrapper of the code it installs in its place, on a migrated server
-    only. Before the migration (and after its rollback) nothing of the sender is installed by the bootstrap."""
+    only. Before the migration (and after its rollback) nothing of the sender is installed by the bootstrap.
+    Prompt 21: kt-pilot-start and the sender's unit too (kt-server-check compares all three with the checkout; they
+    are unchanged since the migration, so on the owner's server nothing is written for them), with a reload of
+    systemd when the unit was written."""
     root = tmp_path / "root"
     wrapper, mine = root / "usr/local/sbin/kt-exec-run", os.path.join(DEPLOY, "bin", "kt-exec-run")
+    sender_files = {root / "usr/local/sbin/kt-pilot-start": (os.path.join(DEPLOY, "bin", "kt-pilot-start"), "0o755"),
+                    root / "etc/systemd/system/kt-exec-sender@.service": (os.path.join(DEPLOY, "systemd", "kt-exec-sender@.service"), "0o644")}
     first = bootstrap(root)
     assert not wrapper.exists() and not any("kt-exec-run" in c for c in first)
+    assert not any(p.exists() for p in sender_files) and not any("kt-pilot-start" in c or "kt-exec-sender" in c for c in first)
     os.makedirs(root / "var/lib/kt-exec/state")
     (root / "var/lib/kt-exec/state/.kt-exec-state").write_text("the sender's folder\n")
     pointer = root / "etc/kt/stage-b-record"
@@ -167,7 +174,10 @@ def test_an_update_puts_its_own_sender_wrapper_in_place_on_a_migrated_server_onl
     again = bootstrap(root)
     assert open(wrapper, "rb").read() == open(mine, "rb").read() and oct(os.stat(wrapper).st_mode & 0o777) == "0o755"
     assert "chown root:root /usr/local/sbin/kt-exec-run" in again
-    assert not (root / "usr/local/sbin/kt-pilot-start").exists() and not (root / "etc/systemd/system/kt-exec-sender@.service").exists()
+    for path, (src, mode) in sender_files.items():
+        assert open(path, "rb").read() == open(src, "rb").read() and oct(os.stat(path).st_mode & 0o777) == mode, path
+        assert f"chown root:root /{path.relative_to(root)}" in again
+    assert "systemctl daemon-reload" in again                    # the sender's unit was written in this run
     before = os.stat(wrapper).st_mtime_ns
     same = bootstrap(root)                                       # the same code again: the file is left as it is
     assert os.stat(wrapper).st_mtime_ns == before and open(wrapper, "rb").read() == open(mine, "rb").read()
@@ -175,8 +185,11 @@ def test_an_update_puts_its_own_sender_wrapper_in_place_on_a_migrated_server_onl
     pointer.write_text(json.dumps(dict(authoritative=str(root / "var/lib/kt/state/prodcheck.db"), by="kt-exec-migrate rollback",
                                        id="r-1", ts=2), sort_keys=True) + "\n")
     os.remove(wrapper)                                           # what the migration's rollback removes
+    for path in sender_files:
+        os.remove(path)
     back = bootstrap(root)
     assert not wrapper.exists() and not any("kt-exec-run" in c for c in back)
+    assert not any(p.exists() for p in sender_files) and not any("kt-pilot-start" in c or "kt-exec-sender" in c for c in back)
 
 
 def test_what_bootstrap_would_run_on_a_server_arms_nothing_and_contacts_no_exchange(tmp_path):
@@ -814,6 +827,18 @@ def test_only_the_owners_own_commands_can_load_the_execution_key():
     tool = open(os.path.join(DEPLOY, "bin", "kt-exec-key")).read()
     assert "exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 /usr/bin/python3 -I -B /usr/local/lib/kt-admin/kt_exec_key.py" in tool
     check = open(os.path.join(DEPLOY, "bin", "kt-server-check")).read()
-    for needed in ("mode_is /etc/kt/exec 750 root:kt", "mode_is /etc/kt/exec/kalshi-exec.key 600 kt:kt", "cannot kt-strategy -r /etc/kt/exec/kalshi-exec.key",
-                   "cannot kt-deploy -r /etc/kt/exec/kalshi-exec.key", "systemctl show -p InaccessiblePaths kt.service"):
+    for needed in ("systemctl show -p InaccessiblePaths kt.service", 'mode_is "$LAYOUT_PY" 644 root:root',
+                   '/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 /usr/bin/python3 -I -B "$LAYOUT_PY"'):
         assert needed in check, needed
+    # The key's owners and modes depend on the layout since the migration (Prompt 21): root's own copy of
+    # deploy/admin/kt_layout.py checks them (tests/test_server_layout.py). Before the migration they are the rules
+    # this test asserted here before, and in every layout both other users are tried for the key.
+    spec = importlib.util.spec_from_file_location("kt_layout_for_deploy", os.path.join(DEPLOY, "admin", "kt_layout.py"))
+    kl = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(kl)
+    original = {row[0]: row[1:4] for row in kl.ORIGINAL}
+    assert original["/etc/kt/exec"] == ("750", "root", "kt") and original["/etc/kt/exec/kalshi-exec.key"] == ("600", "kt", "kt")
+    layout = open(os.path.join(DEPLOY, "admin", "kt_layout.py")).read()
+    assert 'for u in ("kt-strategy", "kt-deploy"):\n        cannot(u, "-r", KEY, f"the user {u} cannot read the execution key")' in layout
+    for name in ("mode_is /etc/kt/exec ", "mode_is /etc/kt/exec/kalshi-exec.key", "mode_is /var/lib/kt/state "):
+        assert name not in check, name                                       # never one layout's rule for every server

@@ -4,8 +4,13 @@
 #
 #   sudo kt-server-check            every check below
 #   sudo kt-server-check --tests    also run the engine's offline test suite here, with no network
+#   sudo kt-server-check --layout   only the layout (users, folders, keys, Stage B's record) and the ledgers' status
 #
-# Each line is PASS, FAIL, WARN (worth a look) or SKIP (not applicable yet). Exit status 1 if anything FAILED.
+# Each line is PASS, FAIL, WARN (worth a look) or SKIP (not applicable yet). Exit status 1 if anything FAILED, 2 if it
+# was not run as root or was given an unknown option. The last line is for a machine as well as for you:
+#   kt-server-check: RESULT=pass FAILED=0 LAYOUT=migrated        (RESULT=fail FAILED=<n> when anything failed)
+# LAYOUT is original (never migrated), migrated, rolled-back, or mixed / unknown (a FAIL above says why). Which owners
+# and modes are right depends on it: deploy/admin/kt_layout.py decides it from evidence that must agree.
 REPO=/opt/kalshi-trading
 KT="$REPO/.venv/bin/kt"
 PY="$REPO/.venv/bin/python"
@@ -29,6 +34,93 @@ cannot() {          # cannot <user> <-r|-w> <path>: true only if the path exists
 if [ "$(id -u)" != 0 ]; then
     echo "kt-server-check: run it with sudo" >&2
     exit 2
+fi
+case "$#:${1:-}" in
+    0: | 1:--tests | 1:--layout) ;;
+    *) echo "usage: sudo kt-server-check [--tests | --layout]" >&2; exit 2 ;;
+esac
+LAYOUT=unknown
+LAYOUT_PY=/usr/local/lib/kt-admin/kt_layout.py
+
+layout_section() {  # root's own copy of the layout check: its lines, its FAILs counted here, its layout kept
+    local out rc line n=0 said=""
+    echo "== layout: the execution key, the isolated sender and Stage B's record =="
+    out=$(/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 /usr/bin/python3 -I -B "$LAYOUT_PY" 2>&1); rc=$?
+    while IFS= read -r line; do
+        case "$line" in
+            "layout: "*) said=${line#layout: } ;;
+            "FAIL  "*) printf '%s\n' "$line"; n=$((n + 1)) ;;
+            "PASS  "* | "WARN  "* | "SKIP  "*) printf '%s\n' "$line" ;;
+            "") ;;
+            *) printf 'FAIL  the layout check printed a line it never prints: %s\n' "${line:0:160}"; n=$((n + 1)) ;;
+        esac
+    done <<< "$out"
+    fails=$((fails + n))
+    case "$rc:$said" in
+        0:original | 0:migrated | 0:rolled-back) [ "$n" = 0 ] || { fail "the layout check said it passed but printed FAIL lines"; said=unknown; } ;;
+        1:?*) [ "$n" -gt 0 ] || fail "the layout check failed (exit 1) without saying why" ;;
+        *) fail "the layout check did not run to its end (exit $rc${said:+, layout $said}): nothing is known about the layout ($LAYOUT_PY)"; said=unknown ;;
+    esac
+    LAYOUT=${said:-unknown}
+}
+
+ledger_status() {   # ledger_status <user>: `kt status` as that user, read for what must never be left behind
+    local who=$1 status out rc n
+    status=$(cd / && sudo -u "$who" -H "$KT" --config "$CONF" status 2>/dev/null)
+    if [ -z "$status" ]; then
+        if [ "$who" = kt ]; then fail "kt status did not run"; else fail "kt status did not run as $who"; fi
+        return
+    fi
+    out=$(printf '%s' "$status" | sudo -u "$who" -H "$PY" -I -c '
+import json, sys
+who = sys.argv[1] if len(sys.argv) > 1 else "kt"
+pre = "" if who == "kt" else "the isolated sender (kt-exec): "
+st = json.load(sys.stdin)
+armed = sum(len(v["armed_authorizations"]) + bool(v["pilot_armed"] and not v["pilot_stopped"]) for v in st["ledgers"].values())
+unresolved = sum(v["unresolved"] for v in st["ledgers"].values())
+halted = sorted(k for k, v in st["ledgers"].items() if v["halted"])
+bad = sorted(st["unreadable"])
+rows = [("PASS" if not bad else "FAIL", f"{pre}files in the state folder that could not be read: {bad or None}"),
+        ("PASS" if armed == 0 else "WARN", f"{pre}armed authorizations or pilots: {armed}"),
+        ("PASS" if unresolved == 0 else "FAIL", f"{pre}unresolved orders: {unresolved}"),
+        ("PASS" if not halted else "WARN", f"{pre}halted ledgers: {halted or None}"),
+        ("PASS" if st["stop_switch"] else "WARN", pre + "STOP switch is " + ("set: no order can be sent" if st["stop_switch"] else "NOT set"))]
+if "stage_b_order_enabled_in_config" in st:          # the engine user status; the sender status holds only its folder
+    rows += [("PASS" if not st["stage_b_order_enabled_in_config"] else "WARN", "Stage B (real order) enabled in the configuration: " + str(st["stage_b_order_enabled_in_config"])),
+             ("PASS", "Stage A (read-only) enabled in the configuration: " + str(st["stage_a_read_enabled_in_config"])),
+             ("PASS", "release acknowledged: " + str(st["release_acknowledged"])),
+             ("PASS", "model approval scope on this server: " + (", ".join(st["model_approval_scope"]) or "none (no model imported here)"))]
+for tag, text in rows:
+    print(f"{tag}  {text}")
+sys.exit(1 if any(t == "FAIL" for t, _ in rows) else 0)' "$who" 2>&1); rc=$?
+    printf '%s\n' "$out"
+    n=$(printf '%s\n' "$out" | grep -c '^FAIL  ')              # FAILED= counts FAIL lines, one each
+    fails=$((fails + n))
+    if [ "$rc" != 0 ] && [ "$n" = 0 ]; then fail "the status of $who's ledgers could not be read (exit $rc)"; fi
+}
+
+statuses() {        # the engine user's ledgers; after the migration the sender's too (kt cannot read them)
+    ledger_status kt
+    if [ "$LAYOUT" = migrated ]; then ledger_status kt-exec; fi
+}
+
+finish() {
+    echo
+    if [ "$fails" -eq 0 ]; then
+        echo "ALL CHECKS PASSED (WARN and SKIP lines are for you to read)"
+        echo "kt-server-check: RESULT=pass FAILED=0 LAYOUT=$LAYOUT"
+        exit 0
+    fi
+    echo "$fails CHECK(S) FAILED"
+    echo "kt-server-check: RESULT=fail FAILED=$fails LAYOUT=$LAYOUT"
+    exit 1
+}
+
+if [ "${1:-}" = --layout ]; then
+    layout_section
+    echo "== the ledgers =="
+    statuses
+    finish
 fi
 
 clock_check() {
@@ -68,7 +160,6 @@ for u in kt kt-deploy kt-strategy; do
         fail "user $u is missing"
     fi
 done
-check "/var/lib/kt/state is private to kt (700)" mode_is /var/lib/kt/state 700 kt:kt
 check "/var/lib/kt/state carries its marker (.kt-state)" test -e /var/lib/kt/state/.kt-state
 check "/var/lib/kt/artifacts is readable by the strategy user only besides kt (2750)" mode_is /var/lib/kt/artifacts 2750 kt:kt-strategy
 check "/etc/kt is root's, readable by kt (750)" mode_is /etc/kt 750 root:kt
@@ -88,24 +179,17 @@ if [ -e /etc/kt/kalshi.key ]; then
 else
     skip "no API key installed yet (sudo kt-set-key, when you run Stage A)"
 fi
-check "/etc/kt/exec is root's, readable by kt (750)" mode_is /etc/kt/exec 750 root:kt
 check "the engine service cannot see the execution key's folder" sh -c 'systemctl show -p InaccessiblePaths kt.service | grep -q "/etc/kt/exec"'
 check "the shadow unit cannot see the execution key's folder" sh -c 'systemctl show -p InaccessiblePaths kt-shadow.service | grep -q "/etc/kt/exec"'
 check "root's key tool is root's own copy" mode_is /usr/local/lib/kt-admin/kt_exec_key.py 644 root:root
-if [ -e /etc/kt/exec/kalshi-exec.key ]; then
-    check "execution key file is the engine user's alone (600)" mode_is /etc/kt/exec/kalshi-exec.key 600 kt:kt
-    check "/etc/kt/exec/env is root's, readable by kt (640)" mode_is /etc/kt/exec/env 640 root:kt
-    check "the strategy user cannot read the execution key" cannot kt-strategy -r /etc/kt/exec/kalshi-exec.key
-    check "the deploy user cannot read the execution key" cannot kt-deploy -r /etc/kt/exec/kalshi-exec.key
-else
-    skip "no execution key installed (sudo kt-exec-key, only before Stage B)"
-fi
+check "root's layout check is root's own copy" mode_is "$LAYOUT_PY" 644 root:root
 keys=$(/usr/local/sbin/kt-scan-keys "$REPO" 2>&1); rc=$?
 case "$rc" in
     0) pass "no private key inside the code folder" ;;
     1) fail "a private key is inside the code folder: $(printf '%s' "$keys" | head -3 | tr '\n' ' ')" ;;
     *) fail "the code folder could not be scanned for private keys (${keys:0:120})" ;;
 esac
+layout_section
 
 echo "== code =="
 commit=$(sudo -u kt-deploy -H git -C "$REPO" rev-parse HEAD 2>/dev/null)
@@ -156,30 +240,7 @@ fi
 check "journal is kept across reboots" test -d /var/log/journal
 beat=$(journalctl -u kt.service -o cat -n 40 --no-pager 2>/dev/null | grep '"heartbeat"' | tail -1)
 [ -n "$beat" ] && pass "last heartbeat: ${beat:0:200}" || warn "no heartbeat in the journal yet (the first comes within 30 s of a start)"
-status=$(sudo -u kt -H "$KT" --config "$CONF" status 2>/dev/null)
-if [ -n "$status" ]; then
-    printf '%s' "$status" | sudo -u kt -H "$PY" -I -c '
-import json, sys
-st = json.load(sys.stdin)
-armed = sum(len(v["armed_authorizations"]) + bool(v["pilot_armed"] and not v["pilot_stopped"]) for v in st["ledgers"].values())
-unresolved = sum(v["unresolved"] for v in st["ledgers"].values())
-halted = sorted(k for k, v in st["ledgers"].items() if v["halted"])
-bad = sorted(st["unreadable"])
-rows = [("PASS" if not bad else "FAIL", f"files in the state folder that could not be read: {bad or None}"),
-        ("PASS" if armed == 0 else "WARN", f"armed authorizations or pilots: {armed}"),
-        ("PASS" if unresolved == 0 else "FAIL", f"unresolved orders: {unresolved}"),
-        ("PASS" if not halted else "WARN", f"halted ledgers: {halted or None}"),
-        ("PASS" if st["stop_switch"] else "WARN", "STOP switch is " + ("set: no order can be sent" if st["stop_switch"] else "NOT set")),
-        ("PASS" if not st["stage_b_order_enabled_in_config"] else "WARN", "Stage B (real order) enabled in the configuration: " + str(st["stage_b_order_enabled_in_config"])),
-        ("PASS", "Stage A (read-only) enabled in the configuration: " + str(st["stage_a_read_enabled_in_config"])),
-        ("PASS", "release acknowledged: " + str(st["release_acknowledged"])),
-        ("PASS", "model approval scope on this server: " + (", ".join(st["model_approval_scope"]) or "none (no model imported here)"))]
-for tag, text in rows:
-    print(f"{tag}  {text}")
-sys.exit(1 if any(t == "FAIL" for t, _ in rows) else 0)' || fails=$((fails + 1))
-else
-    fail "kt status did not run"
-fi
+statuses
 
 echo "== strategy sandbox =="
 if [ -e /var/lib/kt/artifacts/APPROVED_MODEL.json ]; then
@@ -213,7 +274,4 @@ if [ "${1:-}" = "--tests" ]; then
         "$PY" -m pytest -q -p no:cacheprovider; then pass "offline test suite"; else fail "offline test suite"; fi
 fi
 
-echo
-if [ "$fails" -eq 0 ]; then echo "ALL CHECKS PASSED (WARN and SKIP lines are for you to read)"; exit 0; fi
-echo "$fails CHECK(S) FAILED"
-exit 1
+finish
