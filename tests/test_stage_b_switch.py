@@ -16,7 +16,7 @@ from decimal import Decimal as D
 
 import pytest
 
-from conftest import Clock, stage_b_on
+from conftest import Clock, FakeTerminal, stage_b_on
 from kalshi_trading import cli, kalshi_client as kc, ledger as L, stage_b_record, stage_b_switch as sw
 from kalshi_trading.engine import PermitError
 from kalshi_trading.exchange import MockExchange
@@ -468,6 +468,7 @@ def server(tmp_path, monkeypatch):
         seen.append(k.get("role"))
         raise PermitError("no key in this test")
     monkeypatch.setattr(kc, "connect", connect)
+    monkeypatch.setattr(cli, "_terminal", FakeTerminal())             # the owner's terminal (a preview shows its phrase there)
     return cfg, state, seen
 
 

@@ -112,7 +112,11 @@ class Host(tsr.Server):
 
     def preview_now(self, limit="0.05"):
         rc, out, err = self.run("kt-exec", "prodcheck", "preview", "--ticker", self.T, "--side", "yes", "--count", "1", "--limit", limit)
-        return rc, (shown(out) if rc == 0 else out + err)
+        if rc != 0:
+            return rc, out + err
+        p = shown(out)
+        assert "approval_phrase" not in p and "preview_hash" not in p and "APPROVE" not in out + err
+        return rc, dict(p, approval_phrase=self.term.phrase(), preview_hash=self.stored_hash(p["run_id"]))
 
     def stops(self, on: bool):
         for d in (self.old_dir, self.new_dir):
@@ -130,7 +134,7 @@ class Host(tsr.Server):
         self.stops(False)
         rc, p = self.preview_now(limit)
         assert rc == 0, p
-        rc, out, err = self.run("kt-exec", "prodcheck", "execute", "--run-id", p["run_id"], "--approve", p["approval_phrase"])
+        rc, out, err = self.execute("kt-exec", p["approval_phrase"])
         self.stops(True)
         self.off()
         self.switch(False)
@@ -254,13 +258,13 @@ def test_a_previews_approval_is_void_after_a_switch_cycle_and_disarm_still_revok
     assert host.cfg.read_bytes() == before                            # identical final settings
     host.stops(False)
     n = len(host.k.log)
-    rc, out, err = host.run("kt-exec", "prodcheck", "execute", "--run-id", p["run_id"], "--approve", p["approval_phrase"])
+    rc, out, err = host.execute("kt-exec", p["approval_phrase"])
     assert rc == 2 and "changed after Stage B was switched on" in out + err, out + err
     assert len(host.k.log) == n and host.armed() == (1, 1)            # nothing read or sent; the row is armed but void
     host.stops(True)
     host.on()                                                         # on again: a new generation, every older approval revoked
     host.stops(False)
-    rc, out, err = host.run("kt-exec", "prodcheck", "execute", "--run-id", p["run_id"], "--approve", p["approval_phrase"])
+    rc, out, err = host.execute("kt-exec", p["approval_phrase"])
     assert rc == 2 and len(host.k.log) == n and host.armed() == (0, 1), out + err
     host.stops(True)
     host.off()
@@ -282,8 +286,10 @@ def test_a_previews_approval_is_void_after_a_switch_cycle_and_disarm_still_revok
 def test_preview_and_execute_are_gated_as_before_while_the_review_runs(host):
     rc, out, _ = host.run("kt-exec", "prodcheck", "preview", "--ticker", host.T, "--side", "yes", "--count", "1", "--limit", "0.05")
     assert rc == 2 and out.strip() == "REFUSED: the Stage B production order test is disabled (prodcheck.enabled is false in config)."
-    rc, out, _ = host.run("kt-exec", "prodcheck", "execute", "--run-id", "pc-0000000000000000", "--approve", "x y z")
-    assert rc == 2 and "prodcheck.enabled is false" in out
+    rc, out, err = host.execute("kt-exec", "x y z")
+    assert rc == 2 and "prodcheck.enabled is false" in out and host.term.asked == [], out + err
+    rc, out, err = host.run("kt-exec", "prodcheck", "execute", "--run-id", "pc-0000000000000000", "--approve", "x y z")
+    assert rc == 2 and "takes no arguments" in out and "x y z" not in out + err and "pc-0000000000000000" not in out + err
     assert host.review()[0] == 0
 
 
@@ -454,7 +460,7 @@ def test_an_execute_stopped_before_its_reservation_spends_no_attempt_so_the_revi
     host.on()
     rc, p = host.preview_now()
     assert rc == 0
-    rc, out, err = host.run("kt-exec", "prodcheck", "execute", "--run-id", p["run_id"], "--approve", p["approval_phrase"])
+    rc, out, err = host.execute("kt-exec", p["approval_phrase"])
     assert '"reason": "stop_switch"' in out and '"submitted": false' in out, out + err   # both STOPs set: nothing reserved
     host.switch(False)
     assert host.armed() == (0, 1)                                     # the approval is used up; no attempt was made
@@ -597,9 +603,9 @@ def test_nothing_in_a_review_can_be_executed_even_after_stage_b_is_switched_on(h
     host.switch(True)
     host.on()                                                         # switched on in the record as well
     host.stops(False)
-    for run_id, phrase in (("pc-0000000000000000", "APPROVE pc-0000000000000000 0000000000000000"), ("", "")):
-        rc, out, err = host.run("kt-exec", "prodcheck", "execute", "--run-id", run_id, "--approve", phrase)
-        assert rc == 2, out + err
+    for phrase in ("APPROVE pc-0000000000000000 0000000000000000", ""):
+        rc, out, err = host.execute("kt-exec", phrase)
+        assert rc == 2 and "no Stage B approval is armed" in out + err and host.term.asked == [], out + err
     assert not [x for x in host.k.log if x[1] != "GET"] and host.armed() == (0, 0)
     gc.collect()
     led = L.Ledger(str(host.new_db), readonly=True)

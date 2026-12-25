@@ -338,11 +338,13 @@ wrapper with sudo, with the same words after it in place of `kt`.
    ```
 
 4. Remove the STOP switch deliberately, then, within five minutes of the preview and only if you agree with
-   it, send the one order. **This is the only command in this document that moves money.**
+   it, send the one order. **This is the only command in this document that moves money.** It takes no argument:
+   it shows the approval's terms and asks for the phrase the preview showed, which is not shown as you type. Type
+   it and press Enter, or press Ctrl-C to stop without using anything.
 
    ```sh
    kt resume --confirm REMOVE-STOP
-   kt prodcheck execute --run-id PUT-THE-RUN-ID-HERE --approve "PUT THE PHRASE FROM THE PREVIEW HERE"
+   kt prodcheck execute
    ```
 
 5. Save the order id. Compare fill, fee and position with the Kalshi app. Then put everything back:

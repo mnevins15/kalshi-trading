@@ -23,6 +23,7 @@ not show, a refused own read: each refuses before anything is sent, and nothing 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import uuid
@@ -269,7 +270,8 @@ def execute(api, ledger: L.Ledger, fees: FeeBook, *, run_id: str, approval: str,
     if row is None:
         raise CheckRefused("unknown run id")
     stored = json.loads(row["preview"])
-    if approval.strip() != phrase(run_id, row["preview_hash"]) or _hash(stored) != row["preview_hash"]:
+    if (not hmac.compare_digest((approval or "").strip().encode(), phrase(run_id, row["preview_hash"]).encode())
+            or _hash(stored) != row["preview_hash"]):
         raise CheckRefused("approval does not match this exact preview")
     gen = stored.get("switch_generation")
     if type(gen) is not int:

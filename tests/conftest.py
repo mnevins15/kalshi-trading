@@ -62,6 +62,56 @@ def stage_b_on(led, folder) -> str:
     return str(cfg)
 
 
+class FakeTerminal:
+    """A scripted stand-in for the owner's terminal, put in place of `cli._terminal` by the in-process CLI tests: what
+    a command shows on it is kept (`shown`), what the owner types is given in advance (`typed`; nothing left: the
+    input ended), and what typed text goes through is checked as the real one checks it (`owner_terminal._checked`).
+    The real terminal runs on real terminals in tests/test_owner_terminal.py and, through `sudo kt-exec-run`, under
+    systemd in tests/systemd/."""
+
+    APPROVAL = r"APPROVE pc-[0-9a-f]{16} [0-9a-f]{16}"
+    REINSTATEMENT = r"REINSTATE [0-9a-f]{12} [0-9a-f]{16}"
+
+    def __init__(self, refuse: str | None = None):
+        self.shown: list[str] = []
+        self.typed: list[str] = []
+        self.asked: list[str] = []
+        self.opened: list[str] = []
+        self.refuse = refuse                       # set: no terminal (a command run from a script)
+
+    def __call__(self, what):                      # as cli._terminal(what)
+        from kalshi_trading import owner_terminal
+        if self.refuse:
+            raise owner_terminal.TerminalRefused(f"{what} needs your terminal: {self.refuse}")
+        self.opened.append(what)
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return None
+
+    def close(self):
+        return None
+
+    def show(self, text):
+        self.shown.append(text)
+
+    def ask_hidden(self, prompt, **_kw):
+        from kalshi_trading import owner_terminal
+        self.asked.append(prompt)
+        if not self.typed:
+            raise owner_terminal.TerminalRefused("nothing was typed (the input ended): nothing was used")
+        return owner_terminal._checked(self.typed.pop(0).encode() + b"\n")
+
+    def phrase(self, kind: str = "APPROVAL") -> str | None:
+        """The last phrase of that kind shown on the terminal."""
+        import re
+        found = re.findall(getattr(self, kind), "".join(self.shown))
+        return found[-1] if found else None
+
+
 class Clock:
     def __init__(self, t=1_900_000_000_000):
         self.t = t

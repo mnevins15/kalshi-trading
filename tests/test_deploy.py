@@ -717,6 +717,20 @@ def test_every_engine_command_in_the_setup_guide_exists_with_those_options(capsy
         assert needed in said, needed
 
 
+def test_no_document_gives_stage_b_a_phrase_as_an_argument():
+    """Prompt 21: `prodcheck execute` and `reinstate-proof` take no argument; each asks for its phrase on the owner's
+    terminal, echo off. No command the guide gives passes one (parsed, as the engine would), and no document the owner
+    copies from shows `--approve` or `--run-id` after either."""
+    for words in guide_commands():
+        if words[0] == "sudo":
+            words = words[1:]
+        if words[0] in ("kt", "kt-offline") and len(words) > 1:
+            assert not cli._phrase_arguments(cli.parser().parse_args(words[1:])), words
+    for doc in ("SERVER_SETUP.md", "PRODUCTION_SETUP.md", "RUNBOOK.md", "EXECUTION_KEY.md", "../README.md"):
+        text = open(os.path.join(REPO, "docs", doc)).read()
+        assert not re.search(r"prodcheck\s+(execute|reinstate-proof)\b[^\n`]*--(approve|run-id)", text), doc
+
+
 def test_every_server_command_and_unit_the_setup_guide_names_is_installed_by_the_bootstrap(tmp_path):
     bootstrap(tmp_path / "root")
     installed = set(os.listdir(tmp_path / "root/usr/local/sbin")) | set(os.listdir(tmp_path / "root/usr/local/bin"))

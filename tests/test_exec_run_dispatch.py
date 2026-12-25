@@ -61,6 +61,16 @@ REFUSED = {
     "a --key with no value": (["prod", "read-check", "--ticker", "T", "--key"], "data or execution"),
     "the sender's own run": (["pilot", "run", "--run-id", "x"], "kt-pilot-start"),
 }
+MARKER = "APPROVE pc-5e1ec7ed0a11c0de 0ff1ce0fdeadbeef"      # made up: a phrase as it was given before Prompt 21
+REFUSED.update({
+    "execute with the phrase and run id (the earlier form)": (["prodcheck", "execute", "--run-id", "pc-5e1ec7ed0a11c0de",
+                                                               "--approve", MARKER], "takes no arguments"),
+    "execute with the phrase alone": (["prodcheck", "execute", "--approve", MARKER], "takes no arguments"),
+    "execute with --approve=": (["prodcheck", "execute", f"--approve={MARKER}"], "takes no arguments"),
+    "execute with the phrase as bare words": (["prodcheck", "execute", *MARKER.split()], "takes no arguments"),
+    "execute with an empty argument": (["prodcheck", "execute", ""], "takes no arguments"),
+    "reinstate-proof with its phrase": (["prodcheck", "reinstate-proof", "--approve", MARKER], "takes no arguments"),
+})
 
 
 @pytest.mark.parametrize("case", sorted(REFUSED))
@@ -68,6 +78,8 @@ def test_what_is_ambiguous_is_refused_before_anything_runs(run, case):
     argv, why = REFUSED[case]
     rc, err, called = run(*argv)
     assert rc == 2 and why in err and called is None, err
+    for word in MARKER.split()[1:]:                                    # what was given is never repeated
+        assert word not in err
 
 
 PERMITTED = {
@@ -78,12 +90,12 @@ PERMITTED = {
     ("prod", "read-check", "--key=execution", "--ticker", "T"): True,
     ("prodcheck", "review", "--ticker", "T", "--side", "yes", "--count", "1", "--limit", "0.05"): True,
     ("prodcheck", "preview", "--ticker", "T", "--side", "yes", "--count", "1", "--limit", "0.05"): True,
-    ("prodcheck", "execute", "--run-id", "r", "--approve", "p"): True,
+    ("prodcheck", "execute"): True,
     ("pilot", "preview", "--ticker", "T"): True,
     ("status",): False, ("exposure",): False, ("disarm",): False, ("stop",): False, ("pilot", "report"): False,
     ("prodcheck", "on"): False, ("prodcheck", "off"): False,             # Stage B's recorded switch: files only, no key
     ("prodcheck", "status"): False, ("prodcheck", "recover"): False, ("prodcheck", "recheck"): False,
-    ("prodcheck", "review-proof"): False, ("prodcheck", "reinstate-proof", "--approve", "p"): False,
+    ("prodcheck", "review-proof"): False, ("prodcheck", "reinstate-proof"): False,
     ("resume", "--confirm", "REMOVE-STOP"): False, ("clear-halt", "--db", "d", "--by", "b"): False,
     # a value that holds the words, which the earlier substring rule read as the execution key
     ("clear-halt", "--db", "d", "--by", "note: --key execution "): False,

@@ -5,6 +5,7 @@ from decimal import Decimal as D
 
 import pytest
 
+from conftest import FakeTerminal
 from kalshi_trading import cli, guards, measure
 from kalshi_trading.modes import replay
 
@@ -170,7 +171,7 @@ def test_cli_offline_commands(tmp_path, capsys):
     assert cli.main(base + ["status"]) == 0
 
 
-def test_cli_prodcheck_enabled_in_config_still_needs_production_credentials(tmp_path, capsys):
+def test_cli_prodcheck_enabled_in_config_still_needs_production_credentials(tmp_path, capsys, monkeypatch):
     """Stage B sends with the EXECUTION key only (read and write::trade, `sudo kt-exec-key`): with it absent, nothing
     is sent whatever the configuration says, and the refusal names what is missing."""
     cfg = tmp_path / "c.toml"
@@ -179,7 +180,9 @@ def test_cli_prodcheck_enabled_in_config_still_needs_production_credentials(tmp_
     (tmp_path / "state" / "STOP").touch()
     assert cli.main(["--config", str(cfg), "prodcheck", "on"]) == 0           # recorded on, with its STOP switch set
     capsys.readouterr()
-    assert cli.main(["--config", str(cfg), "prodcheck", "execute", "--run-id", "x", "--approve", "y"]) == 2
+    monkeypatch.setattr(cli, "_ask_approval", lambda led, term: ("pc-" + "0" * 16, "APPROVE pc-" + "0" * 16 + " " + "0" * 16))
+    monkeypatch.setattr(cli, "_terminal", FakeTerminal())                  # an approval typed: then the key is needed
+    assert cli.main(["--config", str(cfg), "prodcheck", "execute"]) == 2
     err = capsys.readouterr().err
     assert "no execution key is installed (KALSHI_PROD_EXEC_KEY_ID and KALSHI_PROD_EXEC_PRIVATE_KEY_FILE" in err
 

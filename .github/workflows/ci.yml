@@ -145,7 +145,15 @@ jobs:
       - name: The machine as key_isolation.sh leaves it (users, folders, unit files)
         run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" bash tests/systemd/key_isolation.sh
       - name: Migration, both keys' Stage A and Stage B through kt-exec-run (${{ matrix.scenario }})
-        run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" KT_CI_PYTHON="$(command -v python3)" bash tests/systemd/stage_b_operator.sh ${{ matrix.scenario }}
+        run: |
+          set -o pipefail
+          sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" KT_CI_PYTHON="$(command -v python3)" bash tests/systemd/stage_b_operator.sh ${{ matrix.scenario }} 2>&1 | tee "$RUNNER_TEMP/operator.log"
+      - name: No approval phrase or made-up marker of that scenario in this job's output (a count; none is printed)
+        if: always()
+        run: |
+          n=$(sudo python3 -I tests/systemd/leak_scan.py files /run/kt-ci-work/needles-all "$RUNNER_TEMP/operator.log" | tail -n 1)
+          echo "files holding one: $n (of 1: the step's own output)"
+          test "$n" = 0
 
   update-path:
     # The disarmed code-only update as the server runs it, on this disposable machine: the last reported installation
@@ -190,7 +198,15 @@ jobs:
       - name: The machine as key_isolation.sh leaves it (users, folders, unit files)
         run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" bash tests/systemd/key_isolation.sh
       - name: The review through kt-exec-run (${{ matrix.leg }})
-        run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" KT_CI_PYTHON="$(command -v python3)" bash tests/systemd/stage_b_review.sh ${{ matrix.leg }}
+        run: |
+          set -o pipefail
+          sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" KT_CI_PYTHON="$(command -v python3)" bash tests/systemd/stage_b_review.sh ${{ matrix.leg }} 2>&1 | tee "$RUNNER_TEMP/review.log"
+      - name: No approval phrase or made-up marker of that leg in this job's output (a count; none is printed)
+        if: always() && matrix.leg != 'base'
+        run: |
+          n=$(sudo python3 -I tests/systemd/leak_scan.py files /run/kt-ci-work/needles-all "$RUNNER_TEMP/review.log" | tail -n 1)
+          echo "files holding one: $n (of 1: the step's own output)"
+          test "$n" = 0
 
   review-update:
     # The disarmed code-only update from an ALREADY MIGRATED b3e31b9 to THE COMMIT UNDER TEST (GITHUB_SHA) by the

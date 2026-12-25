@@ -21,7 +21,7 @@ DATA_ONLY = [["status"], ["reconcile", "--db", "x.db"], ["fees", "--ticker", "KX
              ["disarm"], ["recover"], ["shadow", "status"], ["warmup", "status"], ["backfill", "status"], ["exposure"]]
 EXECUTION = [["prod", "read-check", "--ticker", "KXFED-X", "--key", "execution"], ["prodcheck", "preview", "--ticker", "KXFED-X", "--side", "yes", "--count", "1", "--limit", "0.10"],
              ["prodcheck", "review", "--ticker", "KXFED-X", "--side", "yes", "--count", "1", "--limit", "0.10"],
-             ["prodcheck", "execute", "--run-id", "r", "--approve", "a"], ["pilot", "preview", "--ticker", "KXBTC15M-X"], ["pilot", "run", "--run-id", "r", "--approval-file", "a"],
+             ["prodcheck", "execute"], ["pilot", "preview", "--ticker", "KXBTC15M-X"], ["pilot", "run", "--run-id", "r", "--approval-file", "a"],
              ["rebind", "--db", "x.db", "--env", "prod", "--by", "me", "--key", "execution"],
              ["resolve-unknown", "--db", "x.db", "--intent", "i", "--evidence", "e", "--by", "me", "--key", "execution"]]
 
@@ -110,8 +110,12 @@ def test_the_whole_command_line_refuses_a_bad_file_before_anything_runs(tmp_path
     bad = tmp_path / "env"
     bad.write_text("KALSHI_PROD_EXEC_KEY_ID=$(id)\n")
     monkeypatch.setenv(cli.EXEC_SETTINGS_FILE, str(bad))
-    assert cli.main(["--config", str(cfg), "prodcheck", "execute", "--run-id", "r", "--approve", "a"]) == 2
+    assert cli.main(["--config", str(cfg), "prodcheck", "execute"]) == 2
     assert "not one of the execution key's two settings" in capsys.readouterr().err
+    # a phrase given as an argument (as before Prompt 21) is refused before the file is read, and nothing is loaded
+    assert cli.main(["--config", str(cfg), "prodcheck", "execute", "--run-id", "r", "--approve", "a"]) == 2
+    out, err = capsys.readouterr()
+    assert "takes no arguments" in out and "not one of the execution key's two settings" not in err
     monkeypatch.setenv(cli.EXEC_SETTINGS_FILE, str(bad))                   # a data-only command: the same file is never read
     monkeypatch.setenv(NAMES[0], "leaked")
     assert cli.main(["--config", str(cfg), "exposure"]) == 0
@@ -131,7 +135,7 @@ def test_the_wrapper_names_the_file_and_never_reads_it(tmp_path):
     fake.chmod(0o755)
     run = (run.replace("/etc/kt/exec/env", str(tmp_path / "exec" / "env")).replace("/etc/kt/env", str(tmp_path / "env"))
               .replace("/var/lib/kt", str(tmp_path)).replace("/opt/kalshi-trading/.venv/bin/kt", str(fake)))
-    for words in (["status"], ["prodcheck", "execute", "--run-id", "r", "--approve", "a"]):
+    for words in (["status"], ["prodcheck", "execute"]):
         out = subprocess.run(["/bin/sh", "-c", run, "kt", *words], env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=20).stdout
         got = dict(line.split("=", 1) for line in out.splitlines() if "=" in line and not line.startswith("ARGS"))
         assert got["KALSHI_PROD_KEY_ID"] == "data-id" and got[cli.EXEC_SETTINGS_FILE] == str(tmp_path / "exec" / "env")

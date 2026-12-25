@@ -432,7 +432,8 @@ preview and the last look before the order each repeat both steps, and only a St
 with the same data key, opens a write. Anything that cannot be proven refuses; nothing broader is tried.
 
 The preview prints the market, payout side, wire price, maximum purchase cost, expected fee, fee
-bound, possible loss, a run id and an approval phrase. It expires in 5 minutes. No order is sent.
+bound, possible loss and a run id, then shows its approval phrase on your terminal only: it refuses, storing
+nothing, when its output is piped or redirected or it has no terminal. It expires in 5 minutes. No order is sent.
 
 To see the same terms WITHOUT storing an approval, on a migrated server with Stage B switched off and both STOP
 switches set: `sudo kt-exec-run prodcheck review --ticker <T> --side <yes|no> --count <N> --limit <0.xx>`. It runs
@@ -442,10 +443,13 @@ an approval is armed or an attempt exists (docs/EXECUTION_KEY.md section 10).
 ## 6. REAL MONEY: one-shot manual confirmation
 
 ```
-kt --config $CFG prodcheck execute --run-id <RUN_ID> --approve "APPROVE <RUN_ID> <HASH16>"
+kt --config $CFG prodcheck execute            # no argument: it asks for the phrase, echo off
 ```
 
-Sends at most one immediate-or-cancel order with exactly the previewed terms, then disarms.
+It shows the armed approval's terms, then asks for the phrase the preview showed: type it (it is not shown) and
+press Enter. Ctrl-C, Ctrl-D or a dropped session at the prompt uses nothing and restores the terminal. A phrase given
+as an argument is refused before anything is read (and it is then in your shell's history and sudo's log: `disarm`
+voids it). Then it sends at most one immediate-or-cancel order with exactly the previewed terms, and disarms.
 It re-checks the market first and refuses if anything changed, the approval expired, the
 account differs, or the phrase was already used. No repricing, no retry, no second order:
 Stage B's record accepts one attempt ever, and no second attempt is authorized. Do not move,

@@ -101,8 +101,14 @@ show() { sed 's/^/           | /' "$1" | head -n "${2:-40}"; }
 review() {   # review OUT [LIMIT]: the review, through kt-exec-run
     sudo kt-exec-run prodcheck review --ticker "$T" --side yes --count 1 --limit "${2:-0.05}" > "$1" 2>&1
 }
-preview() {  # preview OUT: Stage B's preview, through kt-exec-run (its output holds an approval phrase: never shown)
-    sudo kt-exec-run prodcheck preview --ticker "$T" --side yes --count 1 --limit 0.05 > "$1" 2>&1
+. "$REPO/tests/systemd/owner_tty.sh"     # the owner's terminal: on_tty, phrase_of, typed_execute, the leak scans
+preview() {  # preview CAPTURE: Stage B's preview. The candidate's shows its phrase on its terminal only (kept in the
+             # capture, never shown here); BASE's has no terminal of its own and prints it in its output
+    if [ "$LEG" = base ]; then
+        sudo kt-exec-run prodcheck preview --ticker "$T" --side yes --count 1 --limit 0.05 > "$1" 2>&1
+    else
+        on_tty "$1" -- sudo kt-exec-run prodcheck preview --ticker "$T" --side yes --count 1 --limit 0.05
+    fi
 }
 recorded() {  # recorded on|off: Stage B's switch in the record, by the candidate's own command (both STOPs set)
     sudo kt-exec-run prodcheck "$1" > "$W/switch-$1.out" 2>&1 || { show "$W/switch-$1.out"; return 1; }
@@ -225,7 +231,7 @@ echo "== 4. the preview with Stage B switched off: the refusal the owner saw"
 n0=$(n_req); u0=$(started)
 preview "$W/p-off.out"; rc=$?
 check "preview refused (exit $rc)" is "$rc" 2
-check "  with exactly the owner's text" is "$(tail -n 1 "$W/p-off.out")" "$DISABLED"
+check "  with exactly the owner's text" is "$(tail -n 1 "$W/p-off.out" | tr -d "\r")" "$DISABLED"
 check "  nothing was asked of the exchange" is "$(n_req)" "$n0"
 check "  the record, the folder and the configuration unchanged; no approval, no order" nothing_stored
 
@@ -391,15 +397,22 @@ led.set_meta("stage_a:execution", json.dumps(rec)); led.close()' "$RECORD")
 
     echo "== 11. the journal and the outputs: nothing that identifies a key or the account"
     CANARY="CI-CANARY-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
-    sudo kt-exec-run prodcheck execute --run-id pc-0000000000000000 --approve "APPROVE-STANDIN $CANARY" > "$W/e-canary.out" 2>&1
-    check "an execute with Stage B switched off: refused" is "$(tail -n 1 "$W/e-canary.out")" "$DISABLED"
+    needles_init
+    echo "APPROVE-STANDIN $CANARY" >> "$NEEDLES"   # given as an argument below: sudo logs it, so it is not in TYPED
+    u0=$(started)
+    sudo kt-exec-run prodcheck execute --run-id pc-0000000000000000 --approve "APPROVE-STANDIN $CANARY" > "$W/e-canary.out" 2>&1; rc=$?
+    check "an execute given a (made-up) phrase as arguments: refused by kt-exec-run (exit $rc), no unit started" \
+        test "$rc" = 2 -a "$(started)" = "$u0"
+    check "  it says why, and does not repeat what was given" \
+        test "$(grep -c "takes no arguments" "$W/e-canary.out")" -ge 1 -a "$(grep -c "$CANARY" "$W/e-canary.out")" = 0
     sleep 1
     j_sys=$(journalctl _PID=1 -o cat | grep -c "$CANARY"); j_sudo=$(journalctl _COMM=sudo -o cat | grep -c "$CANARY")
     echo "  journal lines holding the made-up phrase: systemd $j_sys, sudo $j_sudo"
     check "  (systemd's own lines for these units are in this journal: the fixed description appears)" \
         test "$(journalctl _PID=1 -o cat | grep -c 'kt-exec-run: one engine command as kt-exec')" -ge 1
-    check "  systemd's unit lines no longer repeat the command line (a fixed description)" is "$j_sys" 0
-    [ "$j_sudo" -ge 1 ] && echo "  NOTE     sudo itself still logs each command line it runs (execute's phrase with it): a remaining gap"
+    check "  systemd's unit lines do not repeat a command line (a fixed description)" is "$j_sys" 0
+    check "  sudo logs each command line it runs, arguments and all (as configured; not changed here): this one too" test "$j_sudo" -ge 1
+    echo "           (the reason execute takes no phrase as an argument any more: it is asked for on the terminal)"
     secrets=$("$PY" -I -c 'import hashlib
 for k in ("ci-data-key", "ci-exec-key"):
     f = hashlib.sha256(k.encode()).hexdigest()[:12]
@@ -419,8 +432,11 @@ print("user-A")')
     n0=$(n_req); review "$W/r-on.out"; rc=$?
     check "a review with Stage B on: refused (exit $rc)" refused_with "$rc" "Stage B is switched on" "$W/r-on.out"
     check "  before any request" is "$(n_req)" "$n0"
-    sudo kt-exec-run prodcheck execute --run-id pc-0123456789abcdef --approve "APPROVE pc-0123456789abcdef 0123456789abcdef" > "$W/e-made-up.out" 2>&1; rc=$?
-    check "an execute with a made-up run id and phrase (both STOP switches set): refused (exit $rc)" refused_with "$rc" "unknown run id" "$W/e-made-up.out"
+    made_up "$W/made-up" "APPROVE pc-XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX"; needle "$W/made-up"
+    on_tty "$W/e-made-up.out" --type-from "$W/made-up" -- sudo kt-exec-run prodcheck execute; rc=$?
+    check "an execute on a terminal, a made-up phrase ready to type (both STOP switches set): refused (exit $rc)" \
+        refused_with "$rc" "no Stage B approval is armed" "$W/e-made-up.out"
+    check "  before its prompt: nothing was asked for, nothing typed" test "$(grep -c "Approval phrase:" "$W/e-made-up.out")" = 0
     check "  no order, no intent, no witness line" test "$(venue 's["posts"]')" = 0 -a "$(ledger 'len(led.intents())')" = 0 -a ! -e "$NEW/stage-b.witness"
     check "Stage B recorded off (sudo kt-exec-run prodcheck off)" recorded off
     check "Stage B switched off again" switch off
@@ -434,13 +450,16 @@ echo "== 5. the preview, Stage B switched on (disposable): the approval it store
 check "Stage B switched on" switch on
 check "  and recorded on (sudo kt-exec-run prodcheck on, both STOP switches set)" recorded on
 n0=$(n_req)
+needles_init
 preview "$W/p1.out"; rc=$?
-check "the preview (exit $rc)" is "$rc" 0
+check "the preview, on a terminal (exit $rc)" is "$rc" 0
 check "its terms: the same as the review's (the constant both legs check)" is "$(terms "$W/p1.out")" "$EXPECTED"
 check "what it signed: the same eight reads, in the same order" is "$(since "$n0")" "$SEQUENCE"
 check "an approval stored on the record (one), no intent, no order" test "$(armed)" = 1 -a "$(ledger 'len(led.intents())')" = 0 -a "$(venue 's["posts"]')" = 0
-RUN=$(jf "$W/p1.out" 'd["run_id"]')           # kept in this shell, never printed
-echo "  (its output holds a run id and an approval phrase: neither is shown here)"
+check "  its JSON holds neither the phrase nor the preview's hash" is "$(jf "$W/p1.out" '("approval_phrase" in d, "preview_hash" in d)')" "(False, False)"
+check "  its terminal showed the phrase once (kept in the capture, never shown here)" phrase_of "$W/p1.out" "$W/phrase-p1"
+needle "$W/phrase-p1"
+echo "  (its terminal shows a run id and an approval phrase: neither is shown here)"
 
 echo "== 6. the switch off and on again by direct edits, to the same bytes, no command between: the approval is void"
 cp /etc/kt/local.toml "$W/cfg-at-preview"
@@ -455,14 +474,14 @@ restop() { kt stop > /dev/null; sudo kt-exec-run stop > /dev/null; }
 unstop                                        # this disposable machine only: nothing but the switch can stop it now
 check "  both STOP switches removed (disposable)" test ! -e "$OLD/STOP" -a ! -e "$NEW/STOP"
 n0=$(n_req)
-sudo kt-exec-run prodcheck execute --run-id "$RUN" --approve "$(jf "$W/p1.out" 'd["approval_phrase"]')" > "$W/e-void.out" 2>&1; rc=$?
+on_tty "$W/e-void.out" --type-from "$W/phrase-p1" -- sudo kt-exec-run prodcheck execute; rc=$?
 restop
-check "its execute, both STOP switches removed: refused (exit $rc), the file changed since Stage B was recorded on" \
+check "its execute on a terminal, the phrase ready to type, both STOP switches removed: refused (exit $rc), the file changed since Stage B was recorded on" \
     refused_with "$rc" "changed after Stage B was switched on" "$W/e-void.out"
+check "  before its prompt: nothing was asked for" test "$(grep -c "Approval phrase:" "$W/e-void.out")" = 0
 check "  before any request: nothing signed, no order, no intent, no witness line" \
     test "$(n_req)" = "$n0" -a "$(venue 's["posts"]')" = 0 -a "$(ledger 'len(led.intents())')" = 0 -a ! -e "$NEW/stage-b.witness"
-check "  the approval: not used (in the record, void, until disarm or prodcheck on/off revokes it)" \
-    is "$(ledger "any(r['run_id'] == '$RUN' for r in led.armed())")" True
+check "  the approval: not used (in the record, void, until disarm or prodcheck on/off revokes it)" is "$(armed)" 1
 sudo kt-exec-run disarm > "$W/disarm.out" 2>&1
 check "sudo kt-exec-run disarm" is "$?" 0
 check "  zero approvals armed on the record" is "$(armed)" 0
@@ -475,11 +494,15 @@ check "  and the switch: off, not holding" jtrue "$W/st.out" 'd["stage_b_switch"
 check "recorded on again (both STOP switches set): a new generation" recorded on
 unstop
 n0=$(n_req)
-sudo kt-exec-run prodcheck execute --run-id "$RUN" --approve "$(jf "$W/p1.out" 'd["approval_phrase"]')" > "$W/e-old.out" 2>&1; rc=$?
+on_tty "$W/e-old.out" --type-from "$W/phrase-p1" -- sudo kt-exec-run prodcheck execute; rc=$?
 restop
 check "  both STOP switches set again" both_stops
-check "the old approval under the new generation, STOP switches removed: refused (exit $rc)" refused_with "$rc" "Stage B was switched off (and on) since" "$W/e-old.out"
-check "  before any request, nothing sent" test "$(n_req)" = "$n0" -a "$(venue 's["posts"]')" = 0 -a "$(ledger 'len(led.intents())')" = 0
+check "the old phrase under the new generation, STOP switches removed: refused (exit $rc), nothing armed to type it for" \
+    refused_with "$rc" "no Stage B approval is armed" "$W/e-old.out"
+check "  before its prompt and any request, nothing sent" \
+    test "$(grep -c "Approval phrase:" "$W/e-old.out")" = 0 -a "$(n_req)" = "$n0" -a "$(venue 's["posts"]')" = 0 -a "$(ledger 'len(led.intents())')" = 0
+sleep 1
+check "this boot's journal, every field of every entry: no phrase this leg showed or typed" is "$("$PY" -I "$SCAN" journal "$TYPED")" 0
 check "recorded off (sudo kt-exec-run prodcheck off)" recorded off
 
 echo "== 7. Stage B off again: a review now passes, with the preview's terms"

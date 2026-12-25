@@ -349,6 +349,14 @@ class Ledger:
             self.journal("disarm", {"revoked": cur.rowcount})
             return cur.rowcount
 
+    def revoke_authorization(self, run_id: str, why: str) -> int:
+        """One approval revoked if it is still open (not used, not revoked): 1, or 0 if it was not."""
+        with self.tx() as db:
+            n = db.execute("UPDATE authorizations SET revoked_ts=? WHERE run_id=? AND consumed_ts IS NULL AND revoked_ts IS NULL",
+                           (self.now(), run_id)).rowcount
+            self.journal("authorization_revoked", {"run_id": run_id, "why": why, "revoked": n})
+            return n
+
     def stage_b_switch(self, change) -> tuple[dict | None, int]:
         """One transition of Stage B's recorded switch (`stage_b_switch.py`), in ONE transaction: every approval still
         open revoked, the switch recorded with the next generation, and both journaled. `change(current or None)`

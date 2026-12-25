@@ -7,6 +7,7 @@ from decimal import Decimal as D
 
 import pytest
 
+from conftest import FakeTerminal
 from kalshi_trading import cli, keyscope, kalshi_client as kc, ledger as L
 from kalshi_trading.engine import PermitError
 from kalshi_trading.exchange import ExchangeError, MockExchange, RateLimited
@@ -568,6 +569,7 @@ def test_commands_read_with_the_data_key_and_load_the_execution_key_only_for_sta
         seen.append((env, role) if execution_signs else (env, role, "its private half not loaded"))
         raise PermitError(f"stopped here ({role})")
     monkeypatch.setattr(kc, "connect", fake_connect)
+    monkeypatch.setattr(cli, "_terminal", FakeTerminal())             # the owner's terminal: a preview goes on to its key
     base = ["--config", str(cfg)]
     bound = L.Ledger(str(tmp_path / "bound.db"), writer=True)
     bound.set_meta("binding", "prod|prod-key-aaaaaaaaaaaa-sub0")
@@ -578,7 +580,7 @@ def test_commands_read_with_the_data_key_and_load_the_execution_key_only_for_sta
     for argv in (["prod", "read-check", "--ticker", PC],
                  ["prod", "read-check", "--ticker", PC, "--key", "execution"],
                  ["prodcheck", "preview", "--ticker", PC, "--side", "yes", "--count", "1", "--limit", "0.1"],
-                 ["prodcheck", "execute", "--run-id", "pc-x", "--approve", "APPROVE pc-x 0"],
+                 ["prodcheck", "execute"],                                # no approval armed: refused before any key
                  ["prodcheck", "status", "--order-id", "x"],
                  ["rebind", "--db", str(tmp_path / "bound.db"), "--env", "prod", "--by", "owner", "--confirm", "REBIND", "--key", "execution"],
                  ["resolve-unknown", "--db", str(tmp_path / "bound.db"), "--intent", "i", "--evidence", "e", "--by", "owner"],
@@ -586,7 +588,7 @@ def test_commands_read_with_the_data_key_and_load_the_execution_key_only_for_sta
         assert cli.main(base + argv) == 2
     # Read-only commands on a ledger bound to the execution key's account name it, and read with the data key: the
     # execution key's private half is not loaded for them (the pilot's follow-up, Stage B's too).
-    assert seen == [("prod", "data"), ("prod", "execution"), ("prod", "execution"), ("prod", "execution"), ("prod", "data"),
+    assert seen == [("prod", "data"), ("prod", "execution"), ("prod", "execution"), ("prod", "data"),
                     ("prod", "execution", "its private half not loaded"), ("prod", "data"), ("prod", "execution", "its private half not loaded")]
     with pytest.raises(SystemExit):
         cli.main(base + ["prod", "read-check", "--ticker", PC, "--key", "admin"])

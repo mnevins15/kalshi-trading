@@ -314,11 +314,40 @@ def test_the_proof_commands_run_with_stop_set_and_stage_b_off_on_the_data_key_on
     assert proof["stored"] and proof["invalidated"]["reasons"] and "cannot see a later fill" in proof["note"]
     rc, out, _ = srv.run("kt", "prodcheck", "review-proof")
     assert rc == 1 and "cannot be reinstated" in out                     # 2 filled by its fills, 1 by the order's own count
-    rc, out, _ = srv.run("kt", "prodcheck", "reinstate-proof", "--approve", "REINSTATE x y")
-    assert rc == 2 and "REFUSED" in out
+    asked = len(srv.term.asked)                                                                     # Stage B's own prompt so far
+    rc, out, err = srv.run("kt", "prodcheck", "reinstate-proof", "--approve", "REINSTATE x y")    # given as an argument
+    assert rc == 2 and "takes no arguments" in out and "REINSTATE x" not in out + err and len(srv.term.asked) == asked
+    srv.term.typed.append("REINSTATE x y")                                                         # typed, not a phrase
+    rc, out, err = srv.run("kt", "prodcheck", "reinstate-proof")
+    assert rc == 2 and "not a reinstatement phrase" in out and "REINSTATE x" not in out + err
     assert set(srv.roles) == {"data"} and srv.ex.create_calls == 1 and (srv.old_dir / "STOP").exists()
-    for argv in (["prodcheck", "recheck"], ["prodcheck", "review-proof"], ["prodcheck", "reinstate-proof", "--approve", "x"]):
+    for argv in (["prodcheck", "recheck"], ["prodcheck", "review-proof"], ["prodcheck", "reinstate-proof"]):
         assert not cli.needs_execution_settings(cli.parser().parse_args(["--config", "x", *argv]))
+
+
+def test_the_reinstatement_phrase_is_shown_on_the_terminal_alone_and_typed_back_hidden(srv):
+    """Prompt 21, item 3, for the proof review: `review-proof` keeps its phrase out of its JSON and shows it on the
+    owner's terminal; without one it says so and shows it nowhere. `reinstate-proof` takes no argument, asks for the
+    phrase (echo off on a real terminal), and writes only what a fresh read shows. Data key only; nothing is sent."""
+    srv.ex.set_book(PC, yes_asks=[(D("0.10"), D("0.5"))])               # a partial fill of 0.5
+    oid = _stage_b_on_record(srv)
+    late_fill(srv.ex, oid, "0.1", fee="0.0007", order_counts=True)      # the exchange shows 0.1 more, consistently
+    assert srv.run("kt", "prodcheck", "recheck")[0] == 1
+    shown, asked = len(srv.term.shown), len(srv.term.asked)            # what Stage B's own preview and execute did
+    srv.term.refuse = "this command runs from a script"
+    rc, out, err = srv.run("kt", "prodcheck", "review-proof")
+    assert rc == 0 and "shown on an interactive terminal only" in out and len(srv.term.shown) == shown
+    assert "REINSTATE " not in out + err and "approval_phrase" not in _doc(out)
+    srv.term.refuse = None
+    rc, out, err = srv.run("kt", "prodcheck", "review-proof")
+    phrase = srv.term.phrase("REINSTATEMENT")
+    assert rc == 0 and phrase and phrase not in out + err and phrase.split()[2] not in out + err
+    assert "prodcheck reinstate-proof" in out and "approval_phrase" not in _doc(out)
+    srv.term.typed.append(phrase)
+    rc, out, err = srv.run("kt", "prodcheck", "reinstate-proof")
+    assert rc == 0 and "REINSTATED." in out and phrase not in out + err, out + err
+    assert srv.term.asked[asked:] == ["Reinstatement phrase: "] and srv.term.typed == []
+    assert set(srv.roles) == {"data"} and srv.ex.create_calls == 1 and (srv.old_dir / "STOP").exists()
 
 
 def test_the_proof_commands_refuse_without_production_reads_a_record_or_the_writer_lock(srv):

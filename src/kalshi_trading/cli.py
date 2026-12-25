@@ -17,7 +17,7 @@ import os
 import re
 import sys
 
-from . import guards, importer, reconcile, stage_b_record, stage_b_switch
+from . import guards, importer, owner_terminal, reconcile, stage_b_record, stage_b_switch
 from .engine import PermitError
 from .fees import FeeBook
 from .ledger import Ledger, LedgerError, SingleWriterError, is_ledger
@@ -967,19 +967,31 @@ def _prodcheck_proof(a, cfg) -> int:
         return 2
     try:
         try:
+            typed = None
+            if a.pc_cmd == "reinstate-proof":          # its phrase typed on the owner's terminal, echo off, before any read
+                with _terminal("prodcheck reinstate-proof") as term:
+                    term.show("This writes the records `prodcheck review-proof` showed into Stage B's record (nothing is sent "
+                              "and the halt stays). Type the reinstatement phrase it showed, then Enter. It is not shown as "
+                              "you type; Ctrl-C stops and writes nothing.\n")
+                    typed = term.ask_hidden("Reinstatement phrase: ")
+                if REINSTATEMENT.fullmatch(typed) is None:
+                    print("REFUSED: what was typed is not a reinstatement phrase (REINSTATE, then the invalidation and its "
+                          "code, as `prodcheck review-proof` showed them): nothing was read or written")
+                    return 2
             api = _connect(cfg, "prod", role="data")
             if a.pc_cmd == "recheck":
                 r = stage_b_recovery.recheck(api, led, by="owner: kt prodcheck recheck")
             elif a.pc_cmd == "review-proof":
                 r = stage_b_recovery.review(api, led)
             else:
-                r = stage_b_recovery.reinstate(api, led, a.approve, by="owner: kt prodcheck reinstate-proof")
+                r = stage_b_recovery.reinstate(api, led, typed, by="owner: kt prodcheck reinstate-proof")
+            typed = None
         except stage_b_recovery.Refused as e:
             print(f"REFUSED: {e}")
             return 2
         r["stage_b_passed"] = prodcheck.stage_b_passed(led)
         r["halted"] = led.halted()
-        _p(r)
+        _p({k: v for k, v in r.items() if k != "approval_phrase"})       # a phrase: on the owner's terminal only
         if a.pc_cmd == "recheck":
             print({"valid": "\nVALID: every record the exchange shows agrees with Stage B's record.",
                    "incomplete": "\nINCOMPLETE: something could not be read, or reads as an earlier state. Nothing was concluded and "
@@ -991,9 +1003,15 @@ def _prodcheck_proof(a, cfg) -> int:
         if a.pc_cmd == "review-proof":
             if r.get("approval_phrase"):
                 print("\nThis was READ-ONLY. If you have reviewed the records above and want exactly this written into Stage B's "
-                      "record (nothing is sent), run:\n"
-                      f"  kt --config <cfg> prodcheck reinstate-proof --approve \"{r['approval_phrase']}\"\n"
-                      "The halt stays after it, for you to clear.")
+                      "record (nothing is sent), run `prodcheck reinstate-proof` (after the migration: sudo kt-exec-run "
+                      "prodcheck reinstate-proof) and type the reinstatement phrase at its prompt. The halt stays after it, "
+                      "for you to clear.", flush=True)
+                try:
+                    with _terminal("prodcheck review-proof's phrase") as term:
+                        term.show(f"\nREINSTATEMENT PHRASE, shown on this terminal only:\n\n    {r['approval_phrase']}\n\n")
+                except (owner_terminal.TerminalRefused, OSError):
+                    print("Its phrase is shown on an interactive terminal only, and this command has none: run it again by "
+                          "hand in an interactive session to see it.")
                 return 0
             print("\nIt cannot be reinstated: " + "; ".join(r["cannot_reinstate"]) + ". Stage B stays failed and the pilot blocked.")
             return 1
@@ -1265,8 +1283,92 @@ def _switch_refusal(cfg) -> str | None:
     return None
 
 
+# ---- Stage B's phrases: shown on the owner's terminal only, typed back with echo off (owner_terminal; Prompt 21) -------
+APPROVAL = re.compile(r"APPROVE (pc-[0-9a-f]{16}) ([0-9a-f]{16})")     # prodcheck.phrase: the preview's run id and code
+REINSTATEMENT = re.compile(r"REINSTATE ([0-9a-f]{12}) ([0-9a-f]{16})")  # stage_b_recovery.review: the invalidation and code
+NO_ARGUMENTS = {
+    "execute": "If it was an approval phrase, it may now be in your shell's history and sudo's log: void it with `disarm` "
+               "(after the migration: sudo kt-exec-run disarm) and run a new preview.",
+    "reinstate-proof": "If it was the reinstatement phrase, it may now be in your shell's history and sudo's log; it "
+                       "reinstates only what a fresh read shows, exactly as the review did.",
+}
+
+
+def _terminal(what: str):
+    """The owner's own terminal for this command (`owner_terminal.Terminal.open`: interactive only). The tests put a
+    scripted one in its place; tests/test_owner_terminal.py and tests/systemd/ run the real one on real terminals."""
+    return owner_terminal.Terminal.open(what)
+
+
+def _phrase_arguments(a) -> bool:
+    """Anything given to `prodcheck execute` or `reinstate-proof`, as a phrase was given before Prompt 21 (--approve,
+    --run-id or a bare word): refused, and never repeated in what is printed."""
+    return (getattr(a, "legacy_approve", None) is not None or getattr(a, "legacy_run_id", None) is not None
+            or bool(getattr(a, "legacy_words", None)))
+
+
+def _hhmmss(ms: int) -> str:
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%H:%M:%S UTC")
+
+
+def _armed_terms(led) -> list[str]:
+    """What each armed Stage B approval of this record would send, from its stored preview: its terms and time, never
+    its run id or code."""
+    from .modes import prodcheck
+    rows = led.db.execute("SELECT preview, expires_ts FROM authorizations WHERE kind=? AND consumed_ts IS NULL AND "
+                          "revoked_ts IS NULL AND expires_ts > ? ORDER BY created_ts", (prodcheck.KIND, led.now())).fetchall()
+    out = []
+    for r in rows:
+        t = json.loads(r["preview"])
+        out.append(f"{t.get('order')}, {t.get('count')} contract(s) of {t.get('ticker')}, at most {t.get('max_total_cost')} "
+                   f"all-in, until {_hhmmss(r['expires_ts'])}")
+    return out
+
+
+def _ask_approval(led, term) -> tuple[str, str]:
+    """`prodcheck execute`: the armed approvals' terms shown, then their phrase asked for with echo off. Returns (the
+    run id the phrase names, the phrase); the phrase itself is checked by `prodcheck.execute`."""
+    from .modes import prodcheck
+    armed = _armed_terms(led)
+    if not armed:
+        raise prodcheck.CheckRefused("no Stage B approval is armed in its record (none was made, or each was used, revoked or "
+                                     "has expired): nothing was asked for or used; a new preview makes one")
+    term.show("Stage B approvals armed in its record (each good for its one order, once, until its time):\n"
+              + "".join(f"  {t}\n" for t in armed)
+              + "THIS SENDS REAL MONEY. Type the approval phrase its preview showed, then Enter. It is not shown as you "
+                "type; Ctrl-C stops and uses nothing.\n")
+    typed = term.ask_hidden("Approval phrase: ")
+    m = APPROVAL.fullmatch(typed)
+    if m is None:
+        raise prodcheck.CheckRefused("what was typed is not a Stage B approval phrase (APPROVE, then its run id and its code, as "
+                                     "its preview showed them): nothing was used")
+    return m.group(1), typed
+
+
+def _show_approval(term, p: dict) -> None:
+    term.show("\nAPPROVAL PHRASE, shown on this terminal only (it is not in this command's other output): good for "
+              f"this one order, once, until {_hhmmss(p['expires_ts'])}\n\n    {p['approval_phrase']}\n\n"
+              "THE NEXT STEP MOVES REAL MONEY. To send exactly this order, run `prodcheck execute` (after the migration: "
+              "sudo kt-exec-run prodcheck execute) and type this phrase at its prompt; it is not shown as you type. To "
+              "void it now: `prodcheck off`, or `disarm`.\n")
+
+
+def _refuse_phrase_arguments(a) -> bool:
+    """`prodcheck execute` or `reinstate-proof` given anything at all: refused before the configuration, a ledger or a
+    key is read (`main`), and what was given is never repeated (it may be a phrase)."""
+    if not (getattr(a, "cmd", None) == "prodcheck" and getattr(a, "pc_cmd", None) in NO_ARGUMENTS and _phrase_arguments(a)):
+        return False
+    print(f"REFUSED: `prodcheck {a.pc_cmd}` takes no arguments: it asks for its phrase on your terminal, with echo off, "
+          "so that a phrase is never on a command line (your shell's history, the process list, sudo's log). Nothing "
+          f"was read, used or sent, and what was given is not repeated here. {NO_ARGUMENTS[a.pc_cmd]}")
+    return True
+
+
 def cmd_prodcheck(a, cfg):
     from .modes import prodcheck
+    if _refuse_phrase_arguments(a):                    # (main refuses it first; here for a caller that skips main)
+        return 2
     if a.pc_cmd in ("on", "off"):
         return _prodcheck_switch(a, cfg)
     if a.pc_cmd == "review":
@@ -1284,11 +1386,12 @@ def cmd_prodcheck(a, cfg):
     if not cfg["prodcheck"].get("enabled"):
         print("REFUSED: the Stage B production order test is disabled (prodcheck.enabled is false in config).")
         return 2
-    led = None
+    led = term = None
     if a.pc_cmd in ("preview", "execute"):
         # Files only, before any key is loaded: the record's own refusals first (not the record, halted, superseded, an
         # order its witness saw missing; for a preview, the one attempt already made), then Stage B's recorded switch
-        # for the very file this command read.
+        # for the very file this command read; then the owner's own terminal, where a phrase is shown or typed, and
+        # for execute the phrase, typed with echo off.
         led = _db(cfg, stage_b_record.NAME, writer=True)
         try:
             if a.pc_cmd == "preview":
@@ -1296,21 +1399,41 @@ def cmd_prodcheck(a, cfg):
             prodcheck._local_record(led)
             if (why := _switch_refusal(cfg)):
                 raise prodcheck.CheckRefused(why)
+            term = _terminal(f"prodcheck {a.pc_cmd}")
+            if a.pc_cmd == "execute":
+                run_id, typed = _ask_approval(led, term)
         except BaseException:
+            if term is not None:
+                term.close()
             led.close()
             raise
     # status only reads, on the data key; the preview and the one order need the execution key
-    api = _connect(cfg, "prod", role="data" if a.pc_cmd == "status" else "execution")
-    fees = _fees(cfg)
+    try:
+        api = _connect(cfg, "prod", role="data" if a.pc_cmd == "status" else "execution")
+        fees = _fees(cfg)
+    except BaseException:
+        if term is not None:
+            term.close()
+        if led is not None:
+            led.close()
+        raise
     if a.pc_cmd == "preview":
-        p = prodcheck.preview(api, led, fees, ticker=a.ticker, side=a.side, count=a.count, limit=a.limit,
-                              account=api.account)
-        _p(p)
-        print("\nThis was READ-ONLY. To send this exact order with REAL MONEY, run:\n"
-              f"  kt --config <cfg> prodcheck execute --run-id {p['run_id']} --approve \"{p['approval_phrase']}\"")
+        with term:
+            p = prodcheck.preview(api, led, fees, ticker=a.ticker, side=a.side, count=a.count, limit=a.limit,
+                                  account=api.account)
+            _p({k: v for k, v in p.items() if k not in ("approval_phrase", "preview_hash")})   # its phrase: the terminal only
+            print("\nThis was READ-ONLY: nothing was sent.", flush=True)
+            try:
+                _show_approval(term, p)
+            except OSError:
+                led.revoke_authorization(p["run_id"], "its phrase could not be shown on the owner's terminal")
+                raise prodcheck.CheckRefused("its approval phrase could not be shown on your terminal, so the approval was "
+                                             "revoked at once: nothing can be sent with it; run a new preview") from None
     elif a.pc_cmd == "execute":
-        r = prodcheck.execute(api, led, fees, run_id=a.run_id, approval=a.approve, account=api.account,
-                              stop_file=_stop_file(cfg), stop_files=_stop_files(cfg))
+        with term:
+            r = prodcheck.execute(api, led, fees, run_id=run_id, approval=typed, account=api.account,
+                                  stop_file=_stop_file(cfg), stop_files=_stop_files(cfg))
+        del typed
         _p(r)
         if r.get("order_id"):
             print("\nRECEIPT: keep this order id. If this machine is lost, settlement can still be read with\n"
@@ -1818,9 +1941,9 @@ def parser() -> argparse.ArgumentParser:
                             "STOP switch set; sends nothing; revokes every earlier approval)")
     d.add_parser("off", help="record Stage B switched OFF and revoke every open approval for good (no writer lock needed; "
                              "works while a preview or an execute runs)")
-    o = d.add_parser("execute", help="REAL MONEY: send the previewed order once, on the execution key")
-    o.add_argument("--run-id", required=True)
-    o.add_argument("--approve", required=True)
+    o = d.add_parser("execute", help="REAL MONEY: send the previewed order once, on the execution key. No arguments: it asks "
+                                     "for the preview's approval phrase on your terminal, with echo off")
+    _no_phrase_arguments(o)
     o = d.add_parser("status", help="READ-ONLY follow-up by order id")
     o.add_argument("--order-id", required=True)
     d.add_parser("recover", help="READ-ONLY on the exchange (data key): settle an uncertain Stage B order from the exchange's "
@@ -1828,8 +1951,9 @@ def parser() -> argparse.ArgumentParser:
     d.add_parser("recheck", help="READ-ONLY on the exchange (data key): check Stage B's proof against the exchange's records now; "
                                  "a contradiction invalidates it and halts the record; works with STOP set and Stage B off")
     d.add_parser("review-proof", help="READ-ONLY: what reinstating an invalidated Stage B proof would write, and its phrase")
-    o = d.add_parser("reinstate-proof", help="write the reviewed records into Stage B's record (nothing is sent; the halt stays)")
-    o.add_argument("--approve", required=True)
+    o = d.add_parser("reinstate-proof", help="write the reviewed records into Stage B's record (nothing is sent; the halt stays). "
+                                             "No arguments: it asks for the review's phrase on your terminal, with echo off")
+    _no_phrase_arguments(o)
     s.set_defaults(fn=cmd_prodcheck)
     s = sub.add_parser("shadow", help="BTC shadow: READ-ONLY observation and paper trading; its authorization cannot send orders")
     d = s.add_subparsers(dest="sh_cmd", required=True)
@@ -1942,14 +2066,22 @@ EXEC_SETTING = {"KALSHI_PROD_EXEC_KEY_ID": re.compile(r"[A-Za-z0-9-]{1,64}"),
                 "KALSHI_PROD_EXEC_PRIVATE_KEY_FILE": re.compile(r"/[A-Za-z0-9._/-]{1,255}")}
 
 
+def _no_phrase_arguments(o) -> None:
+    """How a phrase was given before Prompt 21 (--approve "<phrase>", --run-id <id>, or any bare word): still parsed,
+    so that `cmd_prodcheck` refuses it without argparse printing it back, and hidden from the help."""
+    o.add_argument("--approve", dest="legacy_approve", nargs="*", help=argparse.SUPPRESS)
+    o.add_argument("--run-id", dest="legacy_run_id", nargs="*", help=argparse.SUPPRESS)
+    o.add_argument("legacy_words", nargs="*", help=argparse.SUPPRESS)
+
+
 def needs_execution_settings(a) -> bool:
     """The commands that use the execution key, and only they, are given its two settings (its id and the path of its
     file, never the key): Stage A of that key, Stage B's preview, review and execute, the pilot's preview and run, and
     the two owner commands that name a ledger bound to its account (they load no key material: `execution_signs=False`)."""
     if a.cmd == "prod":
         return getattr(a, "key", "data") == "execution"
-    if a.cmd == "prodcheck":
-        return a.pc_cmd in ("preview", "review", "execute")
+    if a.cmd == "prodcheck":                                     # (a phrase given as an argument is refused: nothing loaded)
+        return a.pc_cmd in ("preview", "review", "execute") and not _phrase_arguments(a)
     if a.cmd == "pilot":
         return a.pl_cmd in ("preview", "run")
     if a.cmd in ("rebind", "resolve-unknown"):
@@ -1993,7 +2125,14 @@ def execution_settings(a, environ=os.environ) -> list[str]:
 
 
 def main(argv=None):
-    a = parser().parse_args(argv)
+    p = parser()
+    a, extra = p.parse_known_args(argv)
+    if extra and getattr(a, "cmd", None) == "prodcheck" and getattr(a, "pc_cmd", None) in NO_ARGUMENTS:
+        a.legacy_words = [*(getattr(a, "legacy_words", None) or ()), *extra]     # refused below, never repeated
+    elif extra:
+        p.error("unrecognized arguments: " + " ".join(extra))               # as parse_args says it, for every other command
+    if _refuse_phrase_arguments(a):
+        return 2
     try:
         execution_settings(a)
         if a.cmd == "stage-b-record":                 # kt-exec-migrate's, as a ledger's owner: no configuration, no folder made

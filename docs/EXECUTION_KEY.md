@@ -739,7 +739,7 @@ normal settlement stay valid; an open, reconciled position needs no settlement f
 Reinstating is yours alone. `kt prodcheck review-proof` (read-only) shows what a fresh read finds, what would be written
 and why it cannot be. It can be only when the order's own records agree with each other (its fills add up to its
 filled count, fees and cost, each within its terms and limit, the total within its reservation, no fill the record holds
-changed) and the settlement or the position matches them. `kt prodcheck reinstate-proof --approve "<the phrase>"` then
+changed) and the settlement or the position matches them. `kt prodcheck reinstate-proof` (no argument: it asks for the phrase review-proof showed on your terminal, echo off) then
 writes exactly that in one transaction, if a new read still shows the same records; the halt stays for you to clear.
 Activity from outside the record (an order made on the website in that market), a fill beyond the order's size or
 reservation, and a changed fill are never reinstated: Stage B stays failed, the pilot blocked, and no second attempt is
@@ -868,8 +868,9 @@ qualify Stage B or use the attempt.
   and Stage A, unchanged, do not take it.
 * The journal. systemd's lines for the review's unit (started, finished), with the fixed description `kt-exec-run: one
   engine command as kt-exec`; before this change the description was the command line, which repeated execute's
-  approval phrase in the journal. sudo itself still logs every command line it runs, execute's phrase included: that
-  is not changed here (it would change how execute takes the phrase).
+  approval phrase in the journal. sudo itself still logs every command line it runs; since Prompt 21 no phrase is
+  ever on one (execute and reinstate-proof ask for it on the terminal: "Approval phrases: shown and typed on your
+  terminal" below).
 * Interrupted (a dropped session, `systemctl stop`, Ctrl-C), there is nothing to undo: it wrote nothing, its lock goes
   with its process, and systemd removes the unit's credential copy when the unit ends.
 
@@ -1021,6 +1022,74 @@ every approval made before the restart is void. `prodcheck on`, which also revok
 In CI, under a real systemd: `stage-b-review (preview)` voids the approval after a direct-edit cycle. Its execute,
 with both STOP switches removed on that disposable machine, is refused before any request. In `stage-b-operator`, the
 emergency stop records the switch off, a preview then refuses, and `on` again brings back no earlier approval.
+
+### Approval phrases: shown and typed on your terminal (Prompt 21)
+
+**Before.** On 8665c1d execute took the phrase as an argument (`--approve`, with `--run-id`). That put
+it in your shell's history, in sudo's log (the journal and `/var/log/auth.log`) and, while the command ran, in every
+process listing (any user can read another process's arguments). The preview printed it in its JSON, which a pipe or
+a redirection could send to a file.
+
+**Now.**
+
+* **Preview** needs your terminal: its input and output on a terminal, `/dev/tty` open and the command in the
+  terminal's foreground. Otherwise it refuses before the execution key is loaded and before any request, so no approval
+  is made. Its JSON no longer holds the phrase or the preview's hash. After "This was READ-ONLY: nothing was sent." it
+  writes the phrase to `/dev/tty` alone. If that write fails, the approval is revoked at once.
+* **Execute** takes no argument. `kt-exec-run` refuses one before starting anything, and the engine refuses one too
+  (for `kt` before the migration). What was given is never repeated. Then, before the execution key is loaded:
+  1. the record's and the switch's checks, from files;
+  2. your terminal, checked as for the preview;
+  3. the armed approval's terms (never its run id or code);
+  4. `Approval phrase: ` with echo off. Typeahead is discarded when the prompt starts and when it ends. At most 200
+     printable characters are accepted; anything else is refused without being repeated. The phrase is compared in
+     constant time.
+
+  Ctrl-C, Ctrl-D, a dropped session (SIGHUP), SIGTERM or SIGQUIT at the prompt uses nothing, restores the terminal
+  and exits 2. Ctrl-Z is ignored while the prompt is up.
+* **reinstate-proof** works the same way. **review-proof** shows its reinstatement phrase on the terminal only.
+* **No fallback.** Run piped, redirected, from cron, by `ssh host command` without `-t`, or as a background job, these
+  commands refuse before anything is used.
+* **The phrase is a confirmation, not a secret from root.** Anyone who can read Stage B's record (kt-exec or root) can
+  derive it from the stored preview hash. It proves that a person at a terminal saw these exact terms within five
+  minutes.
+
+**What can still record it, outside the engine** (none of this is changed or turned off here):
+
+* **What the screen shows: the preview's phrase.** Your terminal app's scrollback and any log it keeps; a browser
+  console that records sessions; `script`; tmux or screen logging; sudo's `log_output`; screenshots and screen
+  sharing.
+* **What you type, even with echo off.** sudo's `log_input`; the Linux audit TTY log (`pam_tty_audit` with
+  `log_passwd`); a keystroke logger on the device; an iPad keyboard extension with full access, or the keyboard's
+  learned words; the clipboard, if you paste the phrase (Universal Clipboard copies it to your other Apple devices).
+  Ubuntu enables neither of the first two by default; this code does not check for them.
+
+**Tests.**
+
+* `tests/test_owner_terminal.py`, on real pseudo-terminals:
+  * echo off; spaces and Enter;
+  * Ctrl-C, Ctrl-D, no Enter, an empty line, a tab, an escape, non-ASCII and an overlong line: each refused, with the
+    terminal's settings restored;
+  * SIGTERM and a hang-up;
+  * typeahead discarded;
+  * refusal when piped, with no controlling terminal, in the background, or under pytest.
+* The CLI tests type the phrase through a scripted terminal. A legacy argument is refused before any key is loaded.
+* In CI, `stage-b-operator` section 5a, under a real systemd and sudo's default configuration, through the installed
+  wrapper (`tests/systemd/tty_drive.py` plays the person at the terminal):
+  * a preview redirected to a file: refused, nothing stored;
+  * the phrase given as an argument: refused by the wrapper, no unit started;
+  * Ctrl-C, Ctrl-D and a hang-up at the prompt: nothing used, no unit left running;
+  * an overlong line and a wrong code: refused;
+  * the phrase typed in an interactive shell. The shell's history holds the command alone.
+
+  Then, scanned for every phrase shown or typed: no journal entry, no file under `/var/log`, the ledgers, `/etc/kt`,
+  `/tmp`, `/var/tmp`, `/root` or `/home`, no process's arguments or environment (read every 20 ms to the end of the
+  scenario), and not the job's own output. The controls: a made-up phrase given as an argument is found by the same
+  journal scan (sudo logged it) and by the process watch.
+
+**Not changed (BTC pilot and data modes, kept as they are).** The pilot's, shadow's, backfill's and warm-up's
+approvals are still given as arguments. `kt-pilot-start` reads its phrase with echo on. `pilot preview` prints its
+phrase in its output.
 
 ## 11. Your decisions
 

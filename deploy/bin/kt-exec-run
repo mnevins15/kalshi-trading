@@ -11,14 +11,16 @@
 #                                                     B's switch recorded on for the configuration as it is now)
 #   sudo kt-exec-run prodcheck off                   (Stage B's switch recorded off: every open approval revoked, for
 #                                                     good; files only, no key)
-#   sudo kt-exec-run prodcheck preview ...           (Stage B, the unrelated one-order check: its preview, then
-#   sudo kt-exec-run prodcheck execute ...            separately its execute, exactly as before, as kt-exec)
+#   sudo kt-exec-run prodcheck preview ...           (Stage B's one order, unrelated market: the preview shows its
+#   sudo kt-exec-run prodcheck execute                phrase on your terminal; execute takes no argument, asks it hidden)
 #   sudo kt-exec-run pilot preview --ticker <market> (the BTC pilot; then, separately: sudo kt-pilot-start <run id>)
 #   sudo kt-exec-run status | exposure | disarm | stop | pilot report | prodcheck status | prodcheck recover | prodcheck recheck | prodcheck review-proof | prodcheck reinstate-proof
 #
 # The command comes first and the configuration is always /etc/kt/local.toml: an option before the command, a
 # --config anywhere, a --key given twice, abbreviated or with any value but data or execution is refused here,
-# before anything runs.
+# before anything runs. So is anything after `prodcheck execute` or `prodcheck reinstate-proof`: each asks for its
+# phrase on the terminal, with echo off (a phrase on a command line is in the shell's history and sudo's log), and
+# what was given is not repeated. Those two and the preview need a terminal: run by hand, they get one (--pty).
 # The command runs in a transient systemd unit with the sender's user, groups and sandbox, and gets the keys as
 # credentials of that unit alone (LoadCredential=): the data key always, the execution key only for the commands that
 # use it (below; the engine checks again, cli.needs_execution_settings). Nothing secret is on a command line: the
@@ -41,6 +43,12 @@ refuse() {
 }
 case "$1" in
     -*) refuse "the command comes first (sudo kt-exec-run <command> ...): no option is taken before it, and the configuration is always /etc/kt/local.toml" ;;
+esac
+case "${1:-} ${2:-}" in
+    "prodcheck execute" | "prodcheck reinstate-proof")
+        if [ "$#" != 2 ]; then
+            refuse "\`$1 $2\` takes no arguments: it asks for its phrase on your terminal, with echo off (what was given is not repeated here; if it was a phrase it may now be in your shell's history and sudo's log: \`sudo kt-exec-run disarm\` voids an approval)"
+        fi ;;
 esac
 key= keys=0 prev=
 for arg in "$@"; do

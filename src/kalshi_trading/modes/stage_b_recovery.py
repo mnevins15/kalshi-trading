@@ -52,6 +52,7 @@ reinstatement. The halt stays for the owner to clear. Nothing here writes to the
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import uuid
 from dataclasses import dataclass
@@ -788,7 +789,7 @@ def reinstate(api, ledger: L.Ledger, approval: str, *, by: str = "owner", pages:
     out, c, row, pr = _review(api, ledger, pages)
     if out["cannot_reinstate"]:
         raise Refused("it cannot be reinstated now: " + "; ".join(out["cannot_reinstate"]))
-    if (approval or "").strip() != out["approval_phrase"]:
+    if not hmac.compare_digest((approval or "").strip().encode(), str(out["approval_phrase"]).encode()):
         raise Refused("this phrase is not the one the review shows now: the exchange's records, what would be written or the "
                       "invalidation changed since it was shown, or it was mistyped. Nothing was written: review again")
     inv, plan, now = out["invalidation"], out["plan"], ledger.now()

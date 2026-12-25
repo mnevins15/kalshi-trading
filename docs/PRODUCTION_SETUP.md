@@ -7,7 +7,7 @@ scenarios and failure-injection tests are unchanged and still run in CI.
 | Stage | Command | Touches money | Gate to start it |
 |---|---|---|---|
 | A. Read-only connectivity | `kt prod read-check --ticker T` | no; the client holds no write permit | `[production] read_enabled = true`, production key configured on the server |
-| B. One real order, unrelated market, $5 ceiling incl. worst-case fees | `kt prodcheck on`, `kt prodcheck preview`, then `kt prodcheck execute` | **yes, `execute` only** | `[prodcheck] enabled = true` and then `kt prodcheck on` with STOP set (any later edit of the file voids every approval), Stage A passed within 24 h for the same key and subaccount, verified fee rule for that market's series, membership confirmed, flat in that market, exact approval phrase |
+| B. One real order, unrelated market, $5 ceiling incl. worst-case fees | `kt prodcheck on`, `kt prodcheck preview`, then `kt prodcheck execute` | **yes, `execute` only** | `[prodcheck] enabled = true` and then `kt prodcheck on` with STOP set (any later edit of the file voids every approval), Stage A passed within 24 h for the same key and subaccount, verified fee rule for that market's series, membership confirmed, flat in that market, the exact approval phrase typed at execute's prompt (echo off) |
 | C. BTC micro-pilot | built and rehearsed on the mock exchange (`kt pilot rehearse`); `kt pilot preview` / `kt pilot run` exist, are disabled in configuration (`pilot.enabled`), have never met a host, and their gates cannot be met today (docs/RUNBOOK.md section 9) | yes | release acknowledgment, imported model **approved for real money** (the approval on file covers development, replay and paper trading only), parity, shadow health, **a reconciled Stage B fill on record**, separate owner arm |
 
 Nothing has been run against a Kalshi host. Stage A will be the first contact; Stage B will be the
@@ -58,7 +58,7 @@ Crypto-looking tickers are refused before any request is made. The result is sto
 ```
 kt --config config/local.toml prodcheck on                                                                # files only, STOP set
 kt --config config/local.toml prodcheck preview --ticker <T> --side <yes|no> --count <N> --limit <0.xx>   # read-only
-kt --config config/local.toml prodcheck execute --run-id <RUN_ID> --approve "<PHRASE FROM PREVIEW>"       # REAL MONEY
+kt --config config/local.toml prodcheck execute                                                           # REAL MONEY: asks for the phrase
 kt --config config/local.toml prodcheck status --order-id <ORDER_ID>                                      # read-only
 ```
 
@@ -145,7 +145,8 @@ The exact commands, ready to paste into the server's browser terminal from an iP
    `/etc/kt/local.toml` after `prodcheck on`: an edit switches Stage B off and voids the approval.
 10. Remove the STOP switch (`kt resume --confirm REMOVE-STOP`), then, **which moves money**, if you agree
     with the preview and within 5 minutes:
-    `kt prodcheck execute --run-id <RUN_ID> --approve "<PHRASE FROM PREVIEW>"`
+    `kt prodcheck execute` (it takes no argument: it shows the armed approval's terms and asks for the phrase the
+    preview showed on your terminal, which is not shown as you type; Ctrl-C uses nothing)
 11. Save the order id. Compare fill, fee and position with the Kalshi app.
 12. `kt stop`, `kt prodcheck off`, switch the order stage off again in the file, and delete the execution key at Kalshi and on the server
     (`sudo kt-exec-key revoke`). The read-only key was never removed.

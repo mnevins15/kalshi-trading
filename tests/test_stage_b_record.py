@@ -20,7 +20,7 @@ from decimal import Decimal as D
 
 import pytest
 
-from conftest import Clock
+from conftest import Clock, FakeTerminal
 from kalshi_trading import cli, guards, kalshi_client as kc, ledger as L, stage_b_record as sbr
 from kalshi_trading.exchange import MockExchange
 from kalshi_trading.modes import prodcheck
@@ -51,6 +51,8 @@ class Server:
                 ex.set_book(t, yes_asks=[(D("0.10"), D("5"))])
         self.ex = ex
         monkeypatch.setattr(kc, "connect", lambda env, repo_root=None, subaccount=0, role="data", **kw: self.ex)
+        self.term = FakeTerminal()                             # the owner's terminal: phrases shown there, typed there
+        monkeypatch.setattr(cli, "_terminal", self.term)
         self.cfg = tmp_path / "local.toml"
         self.cfg.write_text(
             f'state_dir = "{self.old_dir}"\nartifacts_dir = "{tmp_path}/art"\nrecord_pointer = "{self.pointer}"\n'
@@ -98,14 +100,39 @@ class Server:
         if "[prodcheck]\nenabled = true\n" in self.cfg.read_text():
             self.switch_on(user)
         rc, out, err = self.run(user, "prodcheck", "preview", "--ticker", ticker, "--side", "yes", "--count", "1", "--limit", "0.15")
-        return rc, (json.loads(out[out.index("{"):out.rindex("}") + 1]) if rc == 0 else err)
+        if rc != 0:
+            return rc, err
+        p = json.loads(out[out.index("{"):out.rindex("}") + 1])
+        assert "approval_phrase" not in p and "preview_hash" not in p and "APPROVE" not in out + err
+        return rc, dict(p, approval_phrase=self.term.phrase(), preview_hash=self.stored_hash(p["run_id"]))
+
+    def stored_hash(self, run_id):
+        """A preview's hash, as its record stores it (no longer in the preview's output: it holds the phrase's code)."""
+        for db in (self.new_db, self.old_db):
+            if db.exists():
+                led = L.Ledger(str(db), readonly=True)
+                try:
+                    r = led.db.execute("SELECT preview_hash FROM authorizations WHERE run_id=?", (run_id,)).fetchone()
+                finally:
+                    led.close()
+                if r is not None:
+                    return r["preview_hash"]
+        return None
+
+    def execute(self, user, phrase):
+        """`prodcheck execute`, the owner typing `phrase` at its prompt (echo off on a real terminal)."""
+        self.term.typed.append(phrase)
+        try:
+            return self.run(user, "prodcheck", "execute")
+        finally:
+            self.term.typed.clear()                                     # what was not asked for is not typed later
 
     def stage_b(self, user, ticker=PC):
         """Preview, then execute it: (exit code, the result or the refusal)."""
         rc, p = self.preview(user, ticker)
         if rc != 0:
             return rc, p
-        rc, out, err = self.run(user, "prodcheck", "execute", "--run-id", p["run_id"], "--approve", p["approval_phrase"])
+        rc, out, err = self.execute(user, p["approval_phrase"])
         return rc, (out if rc == 0 else err)
 
     def unstop(self):
@@ -651,13 +678,16 @@ def test_either_stop_switch_refuses_stage_b_before_any_reservation_and_a_fresh_p
     (srv.old_dir if which == "feed" else srv.new_dir).joinpath("STOP").touch()
     rc, p = srv.preview("kt-exec")
     assert rc == 0
-    rc, out, err = srv.run("kt-exec", "prodcheck", "execute", "--run-id", p["run_id"], "--approve", p["approval_phrase"])
+    rc, out, err = srv.execute("kt-exec", p["approval_phrase"])
     led = srv.ledger(srv.new_db, readonly=True)
     assert srv.ex.create_calls == 0 and led.intents() == [] and led.charged(prodcheck.SCOPE) == 0
     assert [b["reason"] for b in led.blocked()] == ["stop_switch"]
     led.close()
-    rc, out, err = srv.run("kt-exec", "prodcheck", "execute", "--run-id", p["run_id"], "--approve", p["approval_phrase"])
-    assert rc == 2 and "already used" in err
+    asked = len(srv.term.asked)
+    rc, out, err = srv.execute("kt-exec", p["approval_phrase"])
+    # Used: nothing is armed, so execute refuses before it asks for anything (since Prompt 21; "already used" before)
+    assert rc == 2 and "no Stage B approval is armed" in err and len(srv.term.asked) == asked
+    srv.term.typed.clear()
     srv.unstop()
     assert srv.stage_b("kt-exec")[0] == 0 and srv.ex.create_calls == 1
 
