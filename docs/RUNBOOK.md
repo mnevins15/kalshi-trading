@@ -185,9 +185,18 @@ is refused by the client's write gate. Exchange integration is tested on product
 
 ```
 kt --config $CFG ack-release --by "<owner>" --statement "I confirm the official December 30 2026 read of the frozen test has occurred and the protected window is closed"
-kt --config $CFG shadow check                    # the paper phase: every blocker
+kt --config $CFG shadow check                    # the paper phase: every blocker, each input as the shadow runs' records show it
 kt --config $CFG shadow check --phase observe    # the observe phase: every blocker
 ```
+
+The paper phase's input gate reads files only (`pilot_live.observed_inputs`): every input but the options and the
+warm-up is ready only when the last eight markets the shadow runs reported (the observe run's, or after a restart
+the paper run's own) are consecutive quarter-hours, the latest closed within the hour, each seen from its open,
+priced, healthy every second, its ladder read whole, its look-backs received unbroken and its ladder comparison
+clean; the warm-up is ready once the frozen clock's seven-day window is whole; the options input is never ready in
+this build (the Deribit adapter is disabled, and the observe phase does not open it), so the paper phase cannot
+be armed. `preview`, `arm` and the run's own start and resume read the same gate. The eight are PROVISIONAL, the
+same number as the pilot's gate. The paper run is a new process: its look-backs start again from its own start.
 
 `ack-release` is refused before 2026-12-30 and with any other wording. A calendar date enables
 nothing. December 8-28 data never enters this repo, before or after release: no listing dated

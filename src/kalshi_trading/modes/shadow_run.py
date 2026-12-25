@@ -18,6 +18,7 @@ import json
 import os
 import signal
 import threading
+import time
 
 from .. import fivepm, guards
 from .. import ledger as L
@@ -71,10 +72,14 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
             raise shadow.ShadowBlocked("the configuration asks for the pilot's evaluator, and this run's authorization did not show one: "
                                        "preview again")
         restart = led.get_meta("shadow_started") is not None
+        observed = None
+        if permit.phase == "paper":                              # what the observe phase's own record shows, files only
+            from . import pilot_live
+            observed = pilot_live.observed_inputs(state_dir, (fakes["clock"]() // 1000) if fakes.get("clock") is not None else int(time.time()))
         if restart:
-            permit = shadow.resume(control, led, artifacts_dir)  # ends the run for good unless its authorization allows resuming
+            permit = shadow.resume(control, led, artifacts_dir, observed)   # ends the run for good unless its authorization allows resuming
         else:
-            shadow.require_ready(control, artifacts_dir, phase=permit.phase)
+            shadow.require_ready(control, artifacts_dir, observed, phase=permit.phase)
         api = connect_api()
         if (api.env, getattr(api, "account", None)) != (permit.env, permit.account):
             raise shadow.ShadowBlocked("the authorization is bound to another key, subaccount or environment: after a credential change "

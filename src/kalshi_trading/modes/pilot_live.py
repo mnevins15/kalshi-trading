@@ -277,6 +277,121 @@ def shadow_evidence(state_dir: str, now_s: int) -> dict:
                 last_close_ts=last[-1]["close_ts"], hourly_ladder_against_published_candles=ladder_rep)
 
 
+OPTIONS_NOT_OBSERVED = ("no observed record of the options input: the Deribit adapter is disabled in this build (deribit.ENABLED is "
+                        "False) and the observe phase never opens it; the change that enables it must also add the evidence that "
+                        "shows it ready. Nothing stands in for it, and the realized-variance value is never put in its place")
+OPTIONS_ENABLED_NOT_OBSERVED = ("no observed record of the options input: the adapter is enabled, and the observe phase does not open it; "
+                                "the evidence that shows it ready is still to be added. Nothing stands in for it")
+
+
+def _observed_faults(m: dict) -> list[str]:
+    """Why an OBSERVE-phase market's record does not show its inputs whole: the parts of `_market_faults` that are about
+    the inputs (no decision, paper order or frozen ledger exists in this phase)."""
+    inputs, out = m.get("inputs") or {}, []
+    if not m.get("result_known"):
+        out.append("no result was seen")
+    if m.get("first_listed_after_its_open") or inputs.get("seen_from_open") is not True:
+        out.append("not seen from its open")
+    if inputs.get("seconds_the_feed_was_unhealthy", 1):
+        out.append(f"{inputs.get('seconds_the_feed_was_unhealthy', 'an unknown number of')} second(s) on an unhealthy feed")
+    if not inputs.get("seconds_with_a_row"):
+        out.append("no second was priced")
+    judged, whole = inputs.get("seconds_the_ladder_read_was_judged") or 0, inputs.get("seconds_the_ladder_read_was_whole") or 0
+    if not judged or whole < judged:
+        out.append(f"the hourly ladder was not read whole in {judged - whole} of {judged} second(s) judged")
+    if m.get("note"):
+        out.append(str(m["note"]))
+    lb = inputs.get("look_backs")
+    if not isinstance(lb, dict) or lb.get("seconds_judged", 0) == 0:
+        out.append("its look-backs were not judged")
+    elif lb.get("decision_seconds") and lb.get("with_every_look_back_received") != lb.get("decision_seconds"):
+        out.append(f"{lb['decision_seconds'] - (lb.get('with_every_look_back_received') or 0)} second(s) lacked a look-back received unbroken")
+    return out
+
+
+def _reported_markets(state_dir: str) -> list[dict]:
+    """Every market any shadow run reported (`<state>/shadow/*.markets.jsonl`), either phase, one report per ticker (the
+    latest), oldest close first. Files only. Two runs never overlap (one process holds the lock), and a market a
+    restart cut through is not seen from its open, so runs cannot be pieced into a clean run they were not."""
+    folder = os.path.join(state_dir, "shadow")
+    rows: dict = {}
+    for f in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+        if f.endswith(".markets.jsonl"):
+            for m in series.read_markets(os.path.join(folder, f)):
+                if m.get("phase") in ("observe", "paper") and isinstance(m.get("close_ts"), int):
+                    if m.get("ticker") not in rows or m["close_ts"] >= rows[m["ticker"]]["close_ts"]:
+                        rows[m.get("ticker")] = m
+    return sorted(rows.values(), key=lambda m: m["close_ts"])
+
+
+def observed_inputs(state_dir: str, now_s: int) -> dict:
+    """The `feed_status` that arming, starting or resuming the PAPER phase of shadow reads (`shadow.readiness`): what
+    the shadow runs' own records show of each input, from files only, and what the spot record holds now. Asks nothing
+    of any host.
+
+    * Every input but the options and the warm-up: ready only when the last `HEALTHY_MARKETS` markets reported (by any
+      shadow run, either phase: the observe phase before the first paper run, the paper run's own after a restart) are
+      consecutive quarter-hours, the latest closed within `HEALTHY_WITHIN_S`, each seen from its open, priced, on a
+      feed healthy every second, its hourly ladder read whole and its look-backs received unbroken, and the ladder's
+      comparison with the exchange's published candles clean (`ladder_evidence`, none accepted). One verdict for all
+      of them: the run's health is one check of every source. PROVISIONAL: the same eight as the pilot's gate.
+    * The options input: never ready in this build (`OPTIONS_NOT_OBSERVED`).
+    * The warm-up: ready when the frozen clock's seven-day window is whole now (it has no value before), with the
+      warm-up exception's minutes counted only while it is in force and its start has come. The pilot's own gate asks
+      for the full 63 days separately (`backfill.history_evidence`).
+
+    The paper phase records decisions and paper orders only; it can never send an order, and this opens nothing for
+    the pilot, whose gates read the paper phase's own record."""
+    from ..strategy_a import deribit
+    out: dict = {}
+    try:
+        rows = _reported_markets(state_dir)
+    except Exception as e:  # noqa: BLE001 - a record that cannot be read shows nothing
+        rows, why = [], [f"the shadow runs' records could not be read ({type(e).__name__})"]
+    else:
+        last, why = rows[-HEALTHY_MARKETS:], []
+        if len(last) < HEALTHY_MARKETS:
+            why.append(f"{len(last)} market(s) reported by shadow runs; {HEALTHY_MARKETS} consecutive whole ones are asked for")
+        elif any(b["close_ts"] - a["close_ts"] != QUARTER_MS for a, b in zip(last, last[1:])):
+            why.append(f"the last {HEALTHY_MARKETS} reported markets are not consecutive quarter-hours (a market excluded or not reported breaks them)")
+        if last and now_s - last[-1]["close_ts"] // 1000 > HEALTHY_WITHIN_S:
+            why.append(f"the last reported market closed {now_s - last[-1]['close_ts'] // 1000} s ago (more than {HEALTHY_WITHIN_S})")
+        for m in last:
+            bad = _observed_faults(m)
+            if bad:
+                why.append(f"{m.get('ticker')}: " + "; ".join(bad))
+        if last and not why:
+            why += ladder_evidence(state_dir, last)[0]
+    seen = (True, f"shown whole by the last {HEALTHY_MARKETS} markets the shadow runs reported") if not why \
+        else (False, "not shown by the shadow runs' records: " + "; ".join(why[:4]) + (f"; and {len(why) - 4} more" if len(why) > 4 else ""))
+    for name in shadow.INPUTS:
+        if name not in ("options", "warmup"):
+            out[name] = seen
+    out["options"] = (False, OPTIONS_NOT_OBSERVED if not deribit.ENABLED else OPTIONS_ENABLED_NOT_OBSERVED)
+    out["warmup"] = _seven_days(state_dir, now_s)
+    return out
+
+
+def _seven_days(state_dir: str, now_s: int) -> tuple:
+    from ..strategy_a import store
+    from . import warmup
+    path = os.path.join(state_dir, "spot-minutes.db")
+    if not os.path.exists(path):
+        return (False, "no spot record yet: the observe phase fills it from the venue's history and stream after the release")
+    st, lifted = store.MinuteStore(path, readonly=True), warmup.for_process(state_dir, now_s)
+    try:
+        c = st.coverage(now_s, lifted=lifted)
+    finally:
+        st.close()
+        if lifted is not None:
+            lifted.close()
+    if not c["seven_day_window_whole"]:
+        return (False, f"the frozen clock's seven-day window is not whole ({c['minutes_in_the_last_seven_days']} of {c['of']} minutes, and the one "
+                       "before them): it has no value yet. Under the owner's date policy it is first whole on 2027-01-06 at 00:01 UTC")
+    return (True, f"the frozen clock's seven-day window is whole; its seasonal profile rests on {c['whole_days_on_hand']} whole day(s) "
+                  f"(the frozen clock reads {c['whole_days_the_clock_reads']}; the pilot's own gate asks for all of them)")
+
+
 def excluded_since_the_eight(shadow_ev: dict, pilot_close_ms: int | None) -> list[str]:
     """Why the pilot's own market may not follow the eight markets the gate read: a quarter-hour the 5 pm policy
     excludes lies between the last of them and it. The gate reads the last eight REPORTED markets, and before the

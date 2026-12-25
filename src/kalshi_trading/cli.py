@@ -1509,14 +1509,20 @@ def cmd_shadow(a, cfg):
         print(f"shadow run ended: {st['ended']}   (read-only: no order was sent, and none could be)")
         return 0
     control = _db(cfg, "control.db")
+    def observed(phase):                                         # the paper phase reads what the observe phase's own record shows
+        if phase != "paper":
+            return None
+        from .modes import pilot_live
+        return pilot_live.observed_inputs(cfg["state_dir"], int(time.time()))
     if a.sh_cmd == "check":
-        r = shadow.readiness(control, cfg["artifacts_dir"], phase=a.phase)
+        r = shadow.readiness(control, cfg["artifacts_dir"], observed(a.phase), phase=a.phase)
         _p(r)
         print(f"SHADOW ({a.phase} phase): " + ("ready" if r["ready"] else "BLOCKED, model unarmed") + "   (shadow can never send an order)")
         return 0 if r["ready"] else 1
-    # Every gate is checked BEFORE anything connects: while the window is sealed nothing here touches a network. No
-    # check of the real inputs exists in this build, so the paper phase reports every input's blocker and refuses;
-    # the observe phase does not need ready inputs (finding out whether they are is what it is for).
+    # Every gate is checked BEFORE anything connects: while the window is sealed nothing here touches a network. The
+    # paper phase reads each input's readiness from the observe phase's own record and the spot record, files only
+    # (`pilot_live.observed_inputs`): the options input is never ready in this build, so the paper phase refuses; the
+    # observe phase does not need ready inputs (finding out whether they are is what it is for).
     phase, path = getattr(a, "phase", "paper"), os.path.join(cfg["state_dir"], "shadow.db")
     if a.sh_cmd == "arm" and os.path.exists(path):               # the phase is the stored preview's; an unknown id is refused by `arm` itself
         ro = Ledger(path, readonly=True)
@@ -1524,7 +1530,8 @@ def cmd_shadow(a, cfg):
         ro.close()
         if row is not None:
             phase = json.loads(row["preview"]).get("phase", "paper")
-    shadow.require_ready(control, cfg["artifacts_dir"], phase=phase)
+    fs = observed(phase)
+    shadow.require_ready(control, cfg["artifacts_dir"], fs, phase=phase)
     if not cfg["production"].get("read_enabled"):
         print("REFUSED: production read access is disabled (production.read_enabled is false in config).")
         return 2
@@ -1534,7 +1541,7 @@ def cmd_shadow(a, cfg):
         if a.history_from and phase != "observe":
             raise shadow.ShadowBlocked("--history-from belongs to the observe phase")
         p = shadow.preview(control, led, cfg["artifacts_dir"], env=api.env, account=api.account, end_ts=_utc_ms(a.until),
-                           resume_after_restart=a.resume_after_restart, phase=phase,
+                           resume_after_restart=a.resume_after_restart, phase=phase, feed_status=fs,
                            history_from_s=_utc_ms(a.history_from) // 1000 if a.history_from else None, evaluator=_evaluator(cfg) is not None)
         _p(p)
         what = "OBSERVATION ONLY (no decision, no paper order, no profit and loss)" if phase == "observe" else "OBSERVATION AND PAPER TRADING ONLY"
@@ -1542,7 +1549,8 @@ def cmd_shadow(a, cfg):
               f"  kt --config <cfg> shadow arm --run-id {p['run_id']} --approve \"{p['approval_phrase']}\"\n"
               "and then start the run itself with:  kt --config <cfg> shadow run")
     else:
-        permit = shadow.arm(control, led, cfg["artifacts_dir"], run_id=a.run_id, approval=a.approve, env=api.env, account=api.account)
+        permit = shadow.arm(control, led, cfg["artifacts_dir"], run_id=a.run_id, approval=a.approve, env=api.env, account=api.account,
+                            feed_status=fs)
         _p(dict(armed=permit.run_id, phase=permit.phase, until_ts=permit.end_ts, can_send_orders=False))
     return 0
 
