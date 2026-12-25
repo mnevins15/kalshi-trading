@@ -8,6 +8,7 @@ they do on a real systemd, as real users, is tests/systemd/check_update.sh (CI).
 import os
 import pathlib
 import re
+import signal
 import subprocess
 
 import pytest
@@ -166,8 +167,16 @@ STEPS = "\n".join(f'{name}() {{ step "{name}"; }}' for name in
                    "configuration", "services"))
 
 
+def _default_signals():
+    """The set-up as a terminal starts it: SIGHUP, SIGINT and SIGTERM at their defaults. A runner started under
+    `nohup` (or with a signal ignored) hands that on, and bash cannot trap a signal it was started with ignored: such
+    a set-up is not stopped by that signal at all."""
+    for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, signal.SIG_DFL)
+
+
 def run_setup(path, *args, env=None):
-    return subprocess.run(["bash", str(path), *args], capture_output=True, text=True,
+    return subprocess.run(["bash", str(path), *args], capture_output=True, text=True, preexec_fn=_default_signals,
                           env={"PATH": f"{path.parent / 'bin'}:/usr/bin:/bin", **(env or {})}, timeout=60)
 
 

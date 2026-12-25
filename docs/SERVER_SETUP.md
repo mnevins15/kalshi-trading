@@ -236,7 +236,12 @@ the exit status is the same number:
 Nothing is retried, rolled back or loosened because of a failure; the STOP switch and the disarmed state stay as
 they were. An updater installed by an older commit prints no `kt-update:` line of its own, and before Prompt 21
 the set-up ignored its own final check (it ended 0 even when the check said FAIL). So after any update, run the
-check yourself and read its last line: `sudo kt-server-check; echo "exit: $?"`.
+check yourself and read its last line and its exit status (0 only when every check passed):
+
+```sh
+sudo kt-server-check
+echo "exit: $?"
+```
 
 `kt` runs the engine's command line as the engine's user with the server's configuration. Commands that run
 the frozen strategy code are refused there and go through `sudo kt-offline` (step 9), which has no network.
