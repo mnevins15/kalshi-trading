@@ -220,6 +220,7 @@ check "a preview on a terminal (exit $rc): one approval stored" test "$rc" = 0 -
 check "  its JSON holds neither the phrase nor the preview's hash" is "$(jf "$W/pt.out" '("approval_phrase" in d, "preview_hash" in d)')" "(False, False)"
 check "  the terminal showed its phrase exactly once (kept in the capture, not printed here)" phrase_of "$W/pt.out" "$W/phrase-pt"
 needle "$W/phrase-pt"
+n1=$(venue 'len(s["requests"])')              # after the preview's own reads: nothing below may sign another one
 u0=$(started_units)
 "$PY" -I -c 'import os, subprocess, sys
 p = open(sys.argv[1]).read().strip()
@@ -234,8 +235,9 @@ sleep 1
 echo "  journal entries holding that argument: $(cat "$W/j-legacy") (sudo logs every command line it runs, as configured: the reason no phrase is given as one any more)"
 for how in ctrl-c ctrl-d hang-up; do
     on_tty "$W/e-$how.out" --$how -- sudo kt-exec-run prodcheck execute; rc=$?
-    check "$how at execute's hidden prompt: nothing used (exit $rc): the approval still armed, no intent, nothing signed" \
-        test "$rc" != 0 -a "$(ledger 'len(led.armed())')" = "$(( a0 + 1 ))" -a "$(ledger 'len(led.intents())')" = 0 -a "$(venue 'len(s["requests"])')" = "$n0"
+    check "$how at execute's hidden prompt: refused (exit $rc)" test "$rc" != 0
+    check "  nothing used: the approval still armed, no intent, nothing signed (armed, intents, requests)" \
+        is "$(ledger 'len(led.armed())') $(ledger 'len(led.intents())') $(venue 'len(s["requests"])')" "$(( a0 + 1 )) 0 $n1"
     check "  ... and no kt-exec-run unit is left running" no_units
 done
 grep -q "interrupted (Ctrl-C) at the prompt: nothing was used" "$W/e-ctrl-c.out" || bad "  Ctrl-C: the refusal does not say so"
@@ -243,8 +245,10 @@ grep -q "nothing was typed (the input ended)" "$W/e-ctrl-d.out" || bad "  Ctrl-D
 made_up "$W/long" "$(printf 'X%.0s' $(seq 1 300))"
 needle "$W/long"
 on_tty "$W/e-long.out" --type-from "$W/long" -- sudo kt-exec-run prodcheck execute; rc=$?
-check "a 300-character line at the prompt: refused whole (exit $rc), nothing used" \
-    test "$rc" = 2 -a "$(ledger 'len(led.armed())')" = "$(( a0 + 1 ))" -a "$(grep -c "longer than any approval phrase" "$W/e-long.out")" -ge 1
+check "a 300-character line at the prompt: refused whole (exit $rc)" \
+    test "$rc" = 2 -a "$(grep -c "longer than any approval phrase" "$W/e-long.out")" -ge 1
+check "  nothing used or signed (armed, intents, requests)" \
+    is "$(ledger 'len(led.armed())') $(ledger 'len(led.intents())') $(venue 'len(s["requests"])')" "$(( a0 + 1 )) 0 $n1"
 "$PY" -I -c 'import os, secrets, sys
 run = open(sys.argv[1], "rb").read().split()[1].decode()
 fd = os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -252,8 +256,9 @@ os.write(fd, f"APPROVE {run} {secrets.token_hex(8)}\n".encode())
 os.close(fd)' "$W/phrase-pt" "$W/wrong"
 needle "$W/wrong"
 on_tty "$W/e-wrong.out" --type-from "$W/wrong" -- sudo kt-exec-run prodcheck execute; rc=$?
-check "the right run id with a made-up code at the prompt: refused (exit $rc), nothing used or signed" \
-    test "$rc" = 2 -a "$(ledger 'len(led.armed())')" = "$(( a0 + 1 ))" -a "$(venue 'len(s["requests"])')" = "$n0"
+check "the right run id with a made-up code at the prompt: refused (exit $rc)" test "$rc" = 2
+check "  nothing used or signed (armed, intents, requests)" \
+    is "$(ledger 'len(led.armed())') $(ledger 'len(led.intents())') $(venue 'len(s["requests"])')" "$(( a0 + 1 )) 0 $n1"
 check "  its reason: not this preview's phrase" grep -q "approval does not match this exact preview" "$W/e-wrong.out"
 # The owner's way: an interactive shell, the command typed at its prompt, the phrase at execute's prompt.
 cat > "$W/steps.json" <<STEPS
