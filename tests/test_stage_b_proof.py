@@ -418,7 +418,7 @@ def test_a_valid_proof_is_checked_once_at_the_preview_and_once_at_the_arm_and_ne
     peer.todo.put(lambda pr: {"v": link.VERSION, "type": "done", "session": pr.hello["session"], "result": None})
     box = ts.finish(w, t, box, peer)
     assert "error" not in box, box.get("error")
-    assert box["out"]["orders_sent"] == 2 and w.ex.create_calls == 2
+    assert box["out"]["orders_sent"] == 2 and w.ex.create_calls == 2, json.dumps(dict(out=box["out"], blocked=ts.blocks(w)), default=str)[:6000]
     assert moments == ["preview", "arm"]                                # two decisions, two orders: no check of Stage B at either
     assert len(ex_b.record_reads) == reads and ex_b.create_calls == 1
     # its requests: the data key's six reads (`request_budget.STAGE_B_RECHECK`), at most two pages a list

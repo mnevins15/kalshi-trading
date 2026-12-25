@@ -216,7 +216,7 @@ def test_one_valid_instruction_is_sent_once_by_the_sender_itself_and_the_market_
     box = finish(w, t, box, peer)
     assert "error" not in box, box.get("error")
     out = box["out"]
-    assert w.ex.create_calls == 1 and out["orders_sent"] == 1                   # one instruction, one order, sent by the sender
+    assert w.ex.create_calls == 1 and out["orders_sent"] == 1, json.dumps(dict(out=out, blocked=blocks(w)), default=str)[:6000]
     o = peer.outcomes()[0]
     assert o["status"] == L.FILLED and D(o["filled"]) == 1 and o["intent_id"]
     assert o["timing"]["received_after_ms"] >= 0 and o["timing"]["margin_at_receipt_ms"] > 0
