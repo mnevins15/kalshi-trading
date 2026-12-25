@@ -4,18 +4,32 @@
 #   sudo kt-pilot-start <run id>
 #
 # Installed only by the owner's migration (sudo kt-exec-migrate apply). It takes the run id alone as an argument:
-# the preview's approval phrase is asked here, typed by the owner, and never reaches a command line, an environment,
-# a log or the shell's history. It is written to /run/kt-exec/arm/<run id> (kt-exec's alone, in memory: /run), which
-# the sender reads once and removes, and the sender's unit (kt-exec-sender@<run id>.service) is started. The sender
-# then checks everything itself: this script decides nothing and holds no key.
+# the preview's approval phrase is asked here, on the owner's terminal, with echo off (as Stage B's is: Prompt 21),
+# and never reaches a command line, an environment, a log, the screen or the shell's history. It is written to
+# /run/kt-exec/arm/<run id> (kt-exec's alone, in memory: /run), which the sender reads once and removes, and the
+# sender's unit (kt-exec-sender@<run id>.service) is started. The sender then checks everything itself: this script
+# decides nothing and holds no key.
 #
-# It refuses before anything is written if: the run id is not one; the sender's unit, user or folders are missing; a
-# sender is already running; a STOP switch is set (either the feed owner's or the sender's).
+# It refuses before anything is written if: it is given anything but the run id (a phrase given as an argument is
+# never repeated); its input or output is not a terminal (piped, redirected, a script); the run id is not one; the
+# sender's unit, user or folders are missing; a sender is already running; a STOP switch is set (either the feed
+# owner's or the sender's). The terminal is put back as it was however the prompt ends (Enter, Ctrl-C, a hang-up).
 set -eu
 umask 077
+if [ "$#" != 1 ]; then
+    echo "kt-pilot-start: it takes the run id alone (sudo kt-pilot-start <run id>) and asks for the phrase on your terminal, with" \
+         "echo off; nothing was armed (what was given is not repeated; if it was a phrase it may now be in your shell's history" \
+         "and sudo's log: \`sudo kt-exec-run disarm\` voids the preview)" >&2
+    exit 2
+fi
 if [ "$(id -u)" != 0 ]; then
     echo "kt-pilot-start: run it with sudo" >&2
     exit 1
+fi
+if [ ! -t 0 ] || [ ! -t 1 ]; then
+    echo "kt-pilot-start: it needs your terminal: run it by hand in an interactive session (its input and output on the terminal:" \
+         "not piped, redirected or run from a script); nothing was armed" >&2
+    exit 2
 fi
 run=${1:-}
 case "$run" in
@@ -45,8 +59,17 @@ if ! systemctl is-active --quiet kt-shadow.service; then
 fi
 
 echo "THIS ARMS REAL MONEY on the one market of preview $run (at most \$5 including fees)."
-printf 'Type the approval phrase of that preview exactly (ARM %s ...): ' "$run"
-IFS= read -r phrase
+echo "Type the arm phrase its preview showed, then Enter. It is not shown as you type; Ctrl-C stops and arms nothing."
+saved=$(stty -g)
+restore() { stty "$saved" 2>/dev/null || true; }
+trap 'restore; echo; echo "kt-pilot-start: interrupted; nothing was armed" >&2; exit 130' INT TERM HUP QUIT
+trap restore EXIT
+phrase=
+printf 'Arm phrase: '
+IFS= read -rs phrase || { restore; echo; echo "kt-pilot-start: no phrase was typed; nothing was armed" >&2; exit 2; }
+restore
+echo
+trap - INT TERM HUP QUIT
 case "$phrase" in
     "ARM $run "????????????????) ;;
     *) echo "kt-pilot-start: that is not the phrase of this preview; nothing was armed" >&2; exit 2 ;;

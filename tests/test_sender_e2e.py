@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import select
 import signal
 import subprocess
 import sys
@@ -48,6 +50,7 @@ from kalshi_trading.strategy_a import client, lookback
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DRIVER = os.path.join(ROOT, "tests", "e2e_feed_owner.py")
+CTTY = "import fcntl, os, sys, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); os.execv(sys.executable, [sys.executable] + sys.argv[1:])"
 DATA, EXEC = "e2e-data-key", "e2e-exec-key"
 DIGEST = tpl.DIGEST
 PIN = f"strategy-a-v1 outer={DIGEST[:16]} config=made-up model=made-up"
@@ -250,11 +253,48 @@ verified = true
         return subprocess.run([sys.executable, "-B", "-m", "kalshi_trading.cli", "--config", self.cfg, *args], env=self.env(keys=True),
                               capture_output=True, text=True, timeout=timeout, cwd=str(self.tmp))
 
+    def kt_tty(self, *args, timeout=90) -> subprocess.CompletedProcess:
+        """`kt` on a terminal of its own (a new pseudo-terminal, made its controlling terminal), as the owner runs `pilot
+        preview`: it shows its phrase there only. All the terminal showed is both `stdout` and `stderr` of the result.
+        Started by subprocess (fork and exec in C: no Python runs in a forked copy of this threaded process); the first
+        program takes the terminal (TIOCSCTTY, as tests/test_owner_terminal.py does) and execs `kt`."""
+        argv = [sys.executable, "-B", "-c", CTTY, "-B", "-m", "kalshi_trading.cli", "--config", self.cfg, *args]
+        master, slave = os.openpty()
+        try:
+            p = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=slave, env=self.env(keys=True), cwd=str(self.tmp),
+                                 start_new_session=True, close_fds=True)
+        finally:
+            os.close(slave)
+        shown, deadline = bytearray(), time.monotonic() + timeout
+        try:
+            while time.monotonic() < deadline:
+                r, _, _ = select.select([master], [], [], 0.2)
+                if not r:
+                    continue
+                try:
+                    b = os.read(master, 65536)
+                except OSError:                                                   # EIO: every copy of the terminal's other end is closed
+                    b = b""
+                if not b:
+                    break
+                shown.extend(b)
+            else:
+                p.kill()
+            code = p.wait(timeout=30)
+        finally:
+            os.close(master)
+        text = shown.decode("utf-8", "replace").replace("\r\n", "\n")
+        return subprocess.CompletedProcess(argv, code, text, text)
+
     def preview(self, ticker=BTC) -> dict:
-        r = self.kt("pilot", "preview", "--ticker", ticker)
-        assert r.returncode == 0, r.stderr + r.stdout
+        """The preview on its terminal: its JSON, which holds no phrase, and the phrase it shows there only."""
+        r = self.kt_tty("pilot", "preview", "--ticker", ticker)
+        assert r.returncode == 0, r.stdout
         doc, _ = json.JSONDecoder().raw_decode(r.stdout[r.stdout.index("{"):])
-        return doc
+        assert "approval_phrase" not in doc and "preview_hash" not in doc
+        shown = re.findall(r"^    (ARM pilot-[0-9a-f]{16} [0-9a-f]{16})$", r.stdout, re.M)
+        assert len(shown) == 1 and shown[0].split()[1] == doc["run_id"], r.stdout
+        return dict(doc, approval_phrase=shown[0])
 
     def approval(self, phrase: str, name="approval") -> str:
         """What `sudo kt-pilot-start <run>` writes for the sender: the phrase, in a file of the sender's user alone."""

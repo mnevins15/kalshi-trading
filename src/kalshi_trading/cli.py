@@ -1750,11 +1750,28 @@ def _pilot_live(a, cfg) -> int:
                   artifacts_dir=cfg["artifacts_dir"], connect_api=lambda: _connect(cfg, "prod", role="execution", pooled=True, clock=client_clock),
                   fees=_fees(cfg), enabled=enabled, socket_path=where["socket_path"], clock=clock)
     if a.pl_cmd == "preview":
+        # Its phrase is shown on the owner's own terminal only, never in this command's output, as Stage B's is (Prompt
+        # 21): the gates first (their refusals need no terminal), then the terminal; a preview whose phrase cannot be
+        # shown there is revoked at once, so no approval exists that nobody saw.
         p = sender.preview(ticker=a.ticker, **common)
-        _p(p)
-        print("\nThis is a preview; nothing was sent. THE NEXT STEP MOVES MONEY: it arms the rule on this one market, with at most "
-              f"${pilot.PER_MARKET_CAP} of gross purchases including fees. To run it, within five minutes and before the market opens, as root:\n"
-              f"  sudo kt-pilot-start {p['run_id']}\n(it asks for this exact phrase: {p['approval_phrase']})")
+        try:
+            term = _terminal("`pilot preview`")
+        except BaseException:
+            sender.revoke_preview(where["state_dir"], p["run_id"], "its phrase could not be shown on the owner's terminal")
+            raise
+        with term:
+            _p({k: v for k, v in p.items() if k not in ("approval_phrase", "preview_hash")})
+            print("\nThis is a preview; nothing was sent.", flush=True)
+            try:
+                term.show("\nARM PHRASE, shown on this terminal only (it is not in this command's other output): good once, for this run "
+                          f"alone, within five minutes and before the market opens\n\n    {p['approval_phrase']}\n\n"
+                          "THE NEXT STEP MOVES MONEY: it arms the rule on this one market, with at most "
+                          f"${pilot.PER_MARKET_CAP} of gross purchases including fees. To run it, as root:\n"
+                          f"  sudo kt-pilot-start {p['run_id']}\nwhich asks for this phrase with echo off. To void it now: sudo kt-exec-run disarm\n")
+            except OSError:
+                sender.revoke_preview(where["state_dir"], p["run_id"], "its phrase could not be shown on the owner's terminal")
+                raise pilot.PilotBlocked("its arm phrase could not be shown on your terminal, so the preview was revoked at once: "
+                                         "nothing can be armed with it; run a new preview") from None
         return 0
     try:
         out = sender.run(run_id=a.run_id, approval_file=a.approval_file, notify=_sd_notify, peer_uid=where["peer_uid"],

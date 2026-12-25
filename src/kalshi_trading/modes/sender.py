@@ -303,6 +303,16 @@ def order_violation(msg: dict, *, session: str, run_id: str, ticker: str, open_m
 
 
 # ----------------------------------------------------------------------------------- the preview (READ-ONLY)
+def revoke_preview(state_dir: str, run_id: str, why: str) -> int:
+    """The preview's approval revoked at once (its phrase could not be shown on the owner's terminal): 1, or 0 if it
+    was already used, revoked or expired. Files only."""
+    led = L.Ledger(os.path.join(state_dir, "pilot.db"))
+    try:
+        return led.revoke_authorization(run_id, why)
+    finally:
+        led.close()
+
+
 def preview(*, state_dir: str, feed_state_dir: str, published_dir: str, artifacts_dir: str, connect_api, fees, ticker: str,
             enabled: bool, socket_path: str, clock=None) -> dict:
     """`kt pilot preview`, made by the sender's user: every gate first, without a network (the published evidence

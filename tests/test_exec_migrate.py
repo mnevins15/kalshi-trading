@@ -150,11 +150,12 @@ def test_the_sender_unit_alone_gets_the_execution_key_and_is_never_enabled_or_re
 def test_kt_pilot_start_asks_for_the_phrase_and_never_takes_it_as_an_argument():
     text = open(os.path.join(DEPLOY, "bin", "kt-pilot-start")).read()
     code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
-    assert "IFS= read -r phrase" in code and '"$2"' not in code and "${2" not in code       # one argument: the run id
+    assert "IFS= read -rs phrase" in code and '"$2"' not in code and "${2" not in code      # one argument: the run id; echo off
+    assert 'if [ "$#" != 1 ]' in code and "[ ! -t 0 ] || [ ! -t 1 ]" in code                 # nothing else; a terminal only
     assert "chown kt-exec:kt-exec" in code and "chmod 0600" in code and "umask 077" in code
-    for refusal in ("STOP switch is set", "already running", "the shadow run is not running", "not a run id"):
+    for refusal in ("STOP switch is set", "already running", "the shadow run is not running", "not a run id", "takes the run id alone", "needs your terminal"):
         assert refusal in code, refusal
-    assert code.index("STOP") < code.index("read -r phrase") < code.index("systemctl start")
+    assert code.index("STOP") < code.index("read -rs phrase") < code.index("systemctl start")
     assert "systemctl enable" not in code and "--no-block" not in code
 
 

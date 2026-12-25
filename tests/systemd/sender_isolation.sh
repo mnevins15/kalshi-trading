@@ -4,7 +4,7 @@
 # GitHub machine (it refuses to run otherwise). Every file named a key here is a STAND-IN (no key at all).
 #
 #  1. deploy/admin/kt-exec-migrate plan, apply and check, as the owner would run them (STOP set).
-#  2. sudo kt-pilot-start <run id>, the phrase typed on its standard input, starts the REAL sender unit
+#  2. sudo kt-pilot-start <run id>, the phrase typed on its terminal (tests/systemd/tty_drive.py), starts the REAL sender unit
 #     (kt-exec-sender@.service, unchanged) with a drop-in that replaces only what runs: a probe that uses the engine's
 #     own code (sender.read_approval, cli.execution_settings, Credentials, handoff.stop_set, link.Listener).
 #  3. A process of user kt in kt.service connects to the sender's socket: refused (not the shadow run's unit). The
@@ -151,7 +151,21 @@ echo "== 3. kt-pilot-start, then a refused peer and the accepted one"
 rm -f /var/lib/kt/state/STOP /var/lib/kt-exec/state/STOP      # this machine's switches: kt-pilot-start refuses while either is set
 check systemctl start kt-shadow.service
 install -m 0755 "$REPO/deploy/bin/kt-pilot-start" /usr/local/sbin/kt-pilot-start
-if printf 'ARM %s 0123456789abcdef\n' "$RUN" | /usr/local/sbin/kt-pilot-start "$RUN"; then echo "  kt-pilot-start started $UNIT"; else echo "  FAIL kt-pilot-start"; fail=1; fi
+( umask 077; printf 'ARM %s 0123456789abcdef\n' "$RUN" > /root/kt-ci-pilot-phrase )
+if printf 'ARM %s 0123456789abcdef\n' "$RUN" | /usr/local/sbin/kt-pilot-start "$RUN" >/dev/null 2>&1; then
+    echo "  FAIL kt-pilot-start armed from a piped phrase"; fail=1
+else
+    echo "  refused  a phrase piped to kt-pilot-start (its input is not a terminal)"
+fi
+must_fail "kt-pilot-start given the phrase as an argument" /usr/local/sbin/kt-pilot-start "$RUN" "ARM $RUN 0123456789abcdef"
+if systemctl is-active --quiet "$UNIT"; then echo "  FAIL a refused kt-pilot-start started $UNIT"; fail=1; fi
+if "$PY" -I "$REPO/tests/systemd/tty_drive.py" --capture /root/kt-ci-pilot-start.cap --prompt "Arm phrase: " --type-from /root/kt-ci-pilot-phrase \
+        -- /usr/local/sbin/kt-pilot-start "$RUN"; then
+    echo "  kt-pilot-start started $UNIT (the phrase typed on its terminal)"
+else
+    echo "  FAIL kt-pilot-start"; fail=1
+fi
+if grep -q 0123456789abcdef /root/kt-ci-pilot-start.cap; then echo "  FAIL what was typed was shown on the terminal"; fail=1; else echo "  what was typed was not shown on the terminal"; fi
 if systemctl start kt.service; then echo "  the kt.service peer was refused, as expected"; else echo "  FAIL the kt.service peer"; fail=1; fi
 : > /run/kt-ci/go
 

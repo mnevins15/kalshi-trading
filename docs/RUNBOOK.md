@@ -520,22 +520,29 @@ shadow run, and so no record of healthy shadow operation); the spot history (63 
 before them, which cannot exist before 4 March 2027); no real-money approval of the model; no verified
 KXBTC15M fee rule; no Stage B. Nothing in this build can meet those for you.
 
-### The live run (`modes/pilot_live.py`): never run against a host
+### The live run (`modes/pilot_live.py`, `modes/sender.py`): never run against a host
+
+Since the isolated sender (`docs/EXECUTION_KEY.md` §9, installed only by the migration) the shadow run keeps the
+feeds and its pilot evaluator decides; the sender, a separate unit of user kt-exec, checks each instruction and sends
+it. The older in-process `kt pilot run --approve` path is retired: it refuses unless a test hands it stand-in feeds.
 
 ```
 kt --config $CFG safety-check                 # offline: the failure-injection tests for the code on disk, recorded for the gate
 kt --config $CFG pilot gates                  # every unmet precondition (files only)
-kt --config $CFG prod read-check --ticker <an unrelated, non-crypto market> --key data        # read-only: Stage A of the data key
-kt --config $CFG prod read-check --ticker <an unrelated, non-crypto market> --key execution   # read-only: Stage A of the execution key
-kt --config $CFG pilot preview --ticker <one listed, NOT YET OPEN KXBTC15M market>     # read-only; both keys
-kt --config $CFG pilot run --run-id <id> --approve "ARM <id> <hash>"                   # MOVES MONEY: arms and runs, once
-kt --config $CFG pilot report                 # files only
+sudo kt-exec-run prod read-check --ticker <an unrelated, non-crypto market> --key data        # read-only: Stage A of the data key
+sudo kt-exec-run prod read-check --ticker <an unrelated, non-crypto market> --key execution   # read-only: Stage A of the execution key
+sudo kt-exec-run pilot preview --ticker <one listed, NOT YET OPEN KXBTC15M market>     # read-only; both keys; its phrase on your terminal only
+sudo kt-pilot-start <run id>                  # MOVES MONEY: asks for that phrase with echo off, starts the sender, once
+sudo kt-exec-run pilot report                 # files only
 ```
 
-* **One process at a time holds the feeds.** `kt pilot run` takes the shadow run's lock, so stop the shadow run
-  first (`sudo systemctl stop kt-shadow`); a shadow run armed without `--resume-after-restart` is over when it is
-  stopped. The pilot process reads the same sources itself, keeps the same spot record and has a strategy process
-  of its own; the three ledgers of its market come from one set of received inputs.
+* **One process holds the feeds: the shadow run.** It is not stopped for the pilot: its evaluator observes from
+  before the market's open, and only `kt-shadow.service` can reach the sender's socket. The three ledgers of the
+  market come from one set of received inputs.
+* **The phrase (Prompt 22).** `pilot preview` passes its gates, then needs your terminal: its output holds no phrase,
+  which is shown on the terminal alone; if it cannot be shown, the preview is revoked at once. `kt-pilot-start` takes
+  the run id alone, refuses a phrase given any other way (an argument, a pipe, a script) and reads it with echo off.
+  A phrase that reached a command line or a file: `sudo kt-exec-run disarm` voids it; run a new preview.
 * **The market must be listed and not yet open.** The rule acts only on a market it saw from its open. Preview and
   run within five minutes, before the open. Whether Kalshi lists a market ahead of its open, and by how much, is
   what the observe run measures (`first_listed_s` in `kt shadow report --markets`); if it does not, this flow
@@ -556,7 +563,8 @@ kt --config $CFG pilot report                 # files only
   own read). A second decided while an order is in flight is late, the rule's 300 ms safeguard blocks its signal,
   and the block is recorded. That is an execution effect of this pilot; the report shows it against the frozen and
   paper ledgers.
-* Run it where a dropped connection does not end it by accident: `tmux new -s pilot` first, then the command.
+* The sender is a systemd unit: a dropped SSH session does not end it once started (`sudo kt-emergency-stop` or a
+  STOP switch does). A session dropped at the phrase prompt arms nothing; the preview's five minutes still run out.
 * **Two keys** (`docs/EXECUTION_KEY.md` §9). `pilot preview` and `pilot run` load both. The data key reads
   everything: the market data, the account, the key list, the reconciliation and the settlement. The execution key
   signs its own balance read at the preview, at the arm and before the market's first order, and the orders, and

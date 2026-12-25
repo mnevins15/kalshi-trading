@@ -563,7 +563,10 @@ stand-in feeds, and a sender preview cannot arm it.
   B), its STOP, its balance stamp, its reports. The feed owner publishes its evidence and a copy of its control ledger
   (the release, the approvals) in `/var/lib/kt/state/published`; the sender uses the copy only if its digest is the
   one the evidence names, and records the pilot's exposure in its own ledger (`sudo kt-exec-run exposure`).
-* **Its lifetime.** `sudo kt-pilot-start <run id>` asks for the preview's phrase, writes it for kt-exec alone in
+* **Its lifetime.** `sudo kt-pilot-start <run id>` asks for the preview's phrase on the owner's terminal with echo off
+  (Prompt 22: it takes the run id alone, refuses anything else given and any input or output that is not a terminal,
+  and puts the terminal back however the prompt ends; `pilot preview` shows the phrase on the terminal only and
+  revokes its approval at once if it cannot), writes it for kt-exec alone in
   `/run/kt-exec/arm/<run>` and starts the unit. The sender reads the file once and removes it, refuses a used ledger,
   and ends at the market's close, a cap, a fault, STOP, `kt disarm` or a stale link. The unit is never enabled and
   never restarted. A restored or copied ledger arms nothing: an arm needs a fresh preview, its phrase typed again,
@@ -1094,9 +1097,18 @@ a redirection could send to a file.
   scenario), and not the job's own output. The controls: a made-up phrase given as an argument is found by the same
   journal scan (sudo logged it) and by the process watch.
 
-**Not changed (BTC pilot and data modes, kept as they are).** The pilot's, shadow's, backfill's and warm-up's
-approvals are still given as arguments. `kt-pilot-start` reads its phrase with echo on. `pilot preview` prints its
-phrase in its output.
+**The BTC pilot's phrase, since Prompt 22 (`tests/test_pilot_phrase.py`, `tests/test_sender_e2e.py`,
+`tests/systemd/sender_isolation.sh`).** It is handled as Stage B's: `pilot preview` passes its gates first (their
+refusals need no terminal), then needs the owner's terminal, prints its JSON without the phrase or the preview's hash,
+and shows the phrase on the terminal only; a preview whose phrase cannot be shown there is revoked at once (one
+`authorization_revoked` line in the sender's pilot ledger), so no approval exists that nobody saw. `kt-pilot-start`
+takes the run id alone (anything else: refused, not repeated), needs a terminal (a piped phrase: refused under a real
+systemd in CI), reads with echo off (`read -rs`) and restores the terminal on Enter, Ctrl-C, Ctrl-D, a hang-up,
+SIGTERM or SIGQUIT. In CI the phrase is typed on a pseudo-terminal and the terminal's capture must not hold it.
+
+**Not changed (data modes, no money: kept as they are).** The shadow's, backfill's and warm-up's approvals are still
+given as `--approve` arguments. None of them can make an order: a shadow authorization never reaches the sender
+(`tests/test_shadow_auth.py`), and the backfill and warm-up approve data use only.
 
 ## 11. Your decisions
 
