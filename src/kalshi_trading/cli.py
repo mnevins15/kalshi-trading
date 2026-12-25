@@ -55,6 +55,8 @@ def _read_cfg(path) -> dict:
         try:
             data, ident = stage_b_switch.read(path)
         except stage_b_switch.SwitchError as e:
+            if isinstance(e.__cause__, OSError):        # it cannot be opened: its own error, as before (a missing file
+                raise e.__cause__ from None             # is a FileNotFoundError to every caller that names it)
             raise ValueError(f"configuration: {e}") from e
         parsed = stage_b_switch.parse(data)
         if CONFIG_FILE in parsed:
