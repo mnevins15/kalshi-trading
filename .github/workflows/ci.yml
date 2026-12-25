@@ -231,7 +231,7 @@ jobs:
           python-version: "3.13"
       - name: Install the locked signing dependency (cryptography), for the fake exchange
         run: python -m pip install --require-hashes -r requirements/live.lock
-      - name: The server-check and set-up result tests as root, with 8665c1d in this clone (the minimal job skips them)
+      - name: The server-check, set-up result and base-reproduction tests as root, with 8665c1d in this clone (the minimal job skips them)
         # In a venv of their own, before the machine is changed; git as root reads this checkout through an
         # environment-only safe.directory (no system setting). Fails on any skip, failure or missing test.
         run: |
@@ -240,7 +240,7 @@ jobs:
           "$RUNNER_TEMP/root-tests/bin/python" -m pip install -q --no-build-isolation --no-deps -e .
           sudo env KT_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory \
             GIT_CONFIG_VALUE_0="$GITHUB_WORKSPACE" "$RUNNER_TEMP/root-tests/bin/python" -m pytest -p no:cacheprovider -rs \
-            --junitxml="$RUNNER_TEMP/layout.xml" tests/test_server_layout.py tests/test_setup_result.py
-          python3 -c "import sys, xml.etree.ElementTree as E; r = E.parse(sys.argv[1]).getroot(); s = r if r.tag == 'testsuite' else r[0]; c = {k: int(s.get(k)) for k in ('tests', 'failures', 'errors', 'skipped')}; print('layout.xml:', c); sys.exit(0 if c['tests'] >= 108 and not (c['failures'] or c['errors'] or c['skipped']) else 1)" "$RUNNER_TEMP/layout.xml"
+            --junitxml="$RUNNER_TEMP/layout.xml" tests/test_server_layout.py tests/test_setup_result.py tests/test_switch_base.py
+          python3 -c "import sys, xml.etree.ElementTree as E; r = E.parse(sys.argv[1]).getroot(); s = r if r.tag == 'testsuite' else r[0]; c = {k: int(s.get(k)) for k in ('tests', 'failures', 'errors', 'skipped')}; print('layout.xml:', c); sys.exit(0 if c['tests'] >= 109 and not (c['failures'] or c['errors'] or c['skipped']) else 1)" "$RUNNER_TEMP/layout.xml"
       - name: Migrated b3e31b9, then 8665c1d, then this commit with 8665c1d's own kt-update; broken fixtures; recovery; rollback
         run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" GITHUB_WORKSPACE="$GITHUB_WORKSPACE" GITHUB_SHA="$GITHUB_SHA" KT_CI_PYTHON="$(command -v python3)" bash tests/systemd/check_update.sh

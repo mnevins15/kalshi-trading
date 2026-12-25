@@ -34,6 +34,7 @@ from decimal import Decimal as D
 import pytest
 import test_pilot_live as tpl
 import test_series as ts
+from conftest import stage_b_on
 from local_venue import HOST, LocalServer, tls_material
 from strict_kalshi import PREFIX, StrictKalshi
 
@@ -183,6 +184,7 @@ class Rig:
             for client_, role in ((api.data, "data"), (api, "execution")):
                 r = prodread.read_check(client_, led, fees, account=client_.account, ticker=self.venue.ticker, sleep=lambda s: None)
                 assert r["passed"], (role, [c for c in r["checks"] if not c["ok"]])
+            stage_b_on(led, self.tmp)                     # `kt prodcheck on`: Stage B's switch recorded on for this record
             p = prodcheck.preview(api, led, fees, ticker=self.venue.ticker, side="yes", count="1", limit="0.15", account=api.account)
             r = prodcheck.execute(api, led, fees, run_id=p["run_id"], approval=p["approval_phrase"], account=api.account,
                                   stop_file=os.path.join(self.sender_state, "STOP"))

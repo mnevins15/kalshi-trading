@@ -28,10 +28,10 @@ import os
 import uuid
 from decimal import Decimal
 
-from .. import guards, keyscope, reconcile, stage_b_record
+from .. import guards, keyscope, reconcile, stage_b_record, stage_b_switch
 from . import prodread, stage_b_recovery
 from .. import ledger as L
-from ..engine import Engine, Signal, WritePermit
+from ..engine import Engine, PreSendRefused, Signal, WritePermit
 from ..fees import FeeBook
 from ..money import ZERO, dec, to_wire
 
@@ -131,15 +131,20 @@ def _local_record(ledger: L.Ledger) -> None:
                            "was sent then). Nothing is previewed or sent; owner review (docs/EXECUTION_KEY.md section 10)")
 
 
+def _one_attempt(ledger: L.Ledger) -> None:
+    """Stage B's one attempt: a record that holds an order refuses every further preview, whatever its switch says."""
+    if ledger.intents():
+        raise CheckRefused("this check ledger already contains an order: that was Stage B's one attempt, and no second "
+                           "attempt is authorized (the owner reviews it: `kt prodcheck recover`, then `kt prodcheck status`)")
+
+
 def _checks(api, ledger: L.Ledger, fees: FeeBook, *, ticker, side, count, limit, account, before_requests=None):
     """Every check of a preview before it stores anything, in the preview's order: (the execution key's Stage A, the
     binding as the exchange reports it now, the terms). `review` runs this same function. `before_requests`: the
     review's own local check, run after the preview's local checks and before the first request."""
     if api.env not in ("prod", "mock"):
         raise CheckRefused("the production check does not run against the demo environment")
-    if ledger.intents():
-        raise CheckRefused("this check ledger already contains an order: that was Stage B's one attempt, and no second "
-                           "attempt is authorized (the owner reviews it: `kt prodcheck recover`, then `kt prodcheck status`)")
+    _one_attempt(ledger)
     _local_record(ledger)
     _client(api)
     try:                                                # local first: no request at all without the execution Stage A
@@ -155,15 +160,28 @@ def _checks(api, ledger: L.Ledger, fees: FeeBook, *, ticker, side, count, limit,
     return stage_a, key, _terms(api, fees, ticker, side, count, limit)
 
 
+def _switched_on(ledger: L.Ledger, generation=None, db=None, *, then: str = "") -> dict:
+    """Stage B switched on in its record now (`stage_b_switch.require`), or `CheckRefused`."""
+    try:
+        return stage_b_switch.require(ledger, generation=generation, db=db)
+    except stage_b_switch.SwitchError as e:
+        raise CheckRefused(f"{e}{then}") from e
+
+
 def preview(api, ledger: L.Ledger, fees: FeeBook, *, ticker, side, count, limit, account, ttl_ms=300_000) -> dict:
-    """Read-only. Stores a single-use authorization bound to these exact terms, account and expiry."""
-    _stage_a, key, p = _checks(api, ledger, fees, ticker=ticker, side=side, count=count, limit=limit, account=account)
+    """Read-only. Stores a single-use authorization bound to these exact terms, account and expiry, and to the
+    generation of Stage B's recorded switch it was made in (`stage_b_switch`): switched off in any way, it is void.
+    The switch is checked before the first request and again inside the transaction that stores the approval."""
+    on = {}
+    _stage_a, key, p = _checks(api, ledger, fees, ticker=ticker, side=side, count=count, limit=limit, account=account,
+                               before_requests=lambda: on.update(_switched_on(ledger)))
     run_id = "pc-" + uuid.uuid4().hex[:16]
     p.update(run_id=run_id, env=api.env, account=account, expires_ts=ledger.now() + ttl_ms,
-             subaccount=getattr(api, "subaccount", 0), **{k: key[k] for k in BINDING})
+             subaccount=getattr(api, "subaccount", 0), switch_generation=on["generation"], **{k: key[k] for k in BINDING})
     h = _hash(p)
     ledger.create_authorization(run_id=run_id, kind=KIND, preview_hash=h, account=account, env=api.env,
-                                expires_ts=p["expires_ts"], preview=p)
+                                expires_ts=p["expires_ts"], preview=p,
+                                check=lambda db: _switched_on(ledger, on["generation"], db, then=": nothing was stored"))
     return dict(p, preview_hash=h, approval_phrase=phrase(run_id, h))
 
 
@@ -253,6 +271,11 @@ def execute(api, ledger: L.Ledger, fees: FeeBook, *, run_id: str, approval: str,
     stored = json.loads(row["preview"])
     if approval.strip() != phrase(run_id, row["preview_hash"]) or _hash(stored) != row["preview_hash"]:
         raise CheckRefused("approval does not match this exact preview")
+    gen = stored.get("switch_generation")
+    if type(gen) is not int:
+        raise CheckRefused("this approval was stored by an earlier version, which bound it to nothing of Stage B's switch: "
+                           "it is void and is never used; switch Stage B on (`prodcheck on`) and run a new preview")
+    _switched_on(ledger, gen)                           # local, before any request
     try:
         stage_a = prodread.require_stage_a(ledger, env=api.env, account=account, role=keyscope.EXECUTION)
     except prodread.StageARequired as e:
@@ -267,9 +290,27 @@ def execute(api, ledger: L.Ledger, fees: FeeBook, *, run_id: str, approval: str,
         raise CheckRefused("market terms changed since the preview; run a new preview")
     try:
         ledger.consume_authorization(run_id=run_id, kind=KIND, preview_hash=row["preview_hash"], account=account,
-                                     env=api.env)
+                                     env=api.env, check=lambda db: _switched_on(ledger, gen, db, then=": nothing was used"))
     except L.AuthorizationError as e:
         raise CheckRefused(str(e)) from e
+    stops = tuple(dict.fromkeys(p for p in (stop_file, *stop_files) if p))
+
+    def before_reserve_check(_sig):
+        # After the approval is used and before the order is reserved: switched off since, the order is blocked,
+        # nothing is reserved and no attempt is spent (a new preview is needed, after `prodcheck on`).
+        try:
+            stage_b_switch.require(ledger, generation=gen)
+        except stage_b_switch.SwitchError as e:
+            raise PreSendRefused(str(e), kind="stage_b_switch") from e
+
+    def last_look(_sig, _intent_id):
+        # At the transport, after the reservation, the durable SENT marker and the signature, once the connection is
+        # open and before one byte of the order is written: a STOP switch set or Stage B switched off since refuses,
+        # and the order is proven unsent (`exchange.NotSent`). This attempt is then used, unsent; nothing is resent.
+        for p in stops:
+            if guards.stop_set(p):
+                raise stage_b_switch.SwitchError(f"the STOP switch {p} was set before the order was written")
+        stage_b_switch.require(ledger, generation=gen)
     permit = WritePermit(api.env, account, "prodcheck", frozenset([stored["ticker"]]), max_orders=1,
                          authorization_run_id=run_id)
     if hasattr(api, "bind_permit"):
@@ -281,7 +322,8 @@ def execute(api, ledger: L.Ledger, fees: FeeBook, *, run_id: str, approval: str,
                         scopes={SCOPE: HARD_CEILING}, permit=permit, stop_file=stop_file, run_id=run_id,
                         model_pin="none (connectivity check; no strategy)", stop_files=stop_files,
                         before_reserve=lambda it: stage_b_record.witness(folder, run_id=run_id, intent_id=it["intent_id"],
-                                                                      client_order_id=it["client_order_id"], ts=ledger.now()))
+                                                                      client_order_id=it["client_order_id"], ts=ledger.now()),
+                        pre_send=before_reserve_check, handoff=last_look)
         out = engine.submit(Signal(stored["ticker"], stored["side"], dec(stored["count"]),
                                    dec(stored["economic_limit"]), ledger.now()))
     finally:

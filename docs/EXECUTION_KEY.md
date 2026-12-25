@@ -811,9 +811,9 @@ and treat any attempt that may have existed as spent: owner review, and no secon
 
 ### Reviewing the terms without an approval: `prodcheck review` (round 20)
 
-A preview stores an approval that execute accepts for five minutes, and nothing ties it to the Stage B switch: switched
-off and on again within those minutes, the approval is still usable (`tests/test_prodcheck_review.py`, and the
-`stage-b-review (preview)` CI job on a real systemd). The review shows the same terms and stores nothing:
+A preview stores an approval that execute accepts for five minutes. Up to 8665c1d nothing tied it to the Stage B
+switch: switched off and on again within those minutes, it was still usable. From Prompt 21 on it is void after any
+such cycle (below: "Stage B's switch, recorded"). The review shows the same terms and stores nothing:
 
     sudo kt-exec-run prodcheck review --ticker <market> --side yes|no --count <n> --limit <price>
 
@@ -887,10 +887,10 @@ migrated server, so a later change to either reaches it by an update; both are u
 update now rewrites neither. `kt-exec-migrate check` does not compare these files; `kt-server-check` does (below).
 
 **Revoking an approval, and seeing that none is left.** `sudo kt-exec-run disarm` revokes every unused approval in the
-sender's ledgers (it needs no writer lock). `sudo kt-exec-run status` then lists no `armed_authorizations` in any
-ledger, and a review that passes has itself found none armed at that moment (it refuses otherwise). Tying approvals
-to the switch (revoked when the switch is seen off, or bound to a counter the switch bumps) would change approval
-semantics and is left for your decision.
+sender's ledgers (it needs no writer lock), and from Prompt 21 on also records Stage B's switch off; `sudo kt-exec-run
+prodcheck off` does both for Stage B's record. `sudo kt-exec-run status` then lists no `armed_authorizations` in any
+ledger and shows `stage_b_switch` with `"state": "off"` and `"holds_now": false`. A review that passes has itself found
+none armed at that moment (it refuses otherwise).
 
 ### The server check on each layout (Prompt 21)
 
@@ -929,6 +929,98 @@ Found while writing this, not changed: after a rollback the user kt-exec still e
 installed then the migrated owners (root:root), which the rolled-back engine cannot read. The check now FAILs on
 that key (the rolled-back layout wants kt:kt). Deciding what `kt-exec-key` should do on a rolled-back server is left
 for your review.
+
+### Stage B's switch, recorded: an approval does not outlive switching off (Prompt 21)
+
+**The finding, reproduced on 8665c1d.** A preview's approval is a row in Stage B's record, usable once within five
+minutes. Execute checked only that the configuration file it read said `enabled = true`. Switched off and on again by
+two edits of `/etc/kt/local.toml`, back to the very same bytes, with no command run between, the approval executed:
+one order reached the stand-in exchange (`tests/test_switch_base.py` runs 8665c1d's own code and test rig from a copy
+of that commit; CI runs it with the full history). Checking the final file again, or its digest, cannot see such a
+cycle: the final settings are identical.
+
+**What now ties an approval to the switch.** The switch is also a state recorded in Stage B's record
+(`stage_b_switch.py`), which only these commands change:
+
+* `sudo kt-exec-run prodcheck on`. It refuses unless the file says `enabled = true`, every STOP switch is set, it
+  holds the record's writer lock, and the record holds no attempt and is not halted or superseded. It waits until the
+  file has been unchanged for 20 ms, then records in one transaction: every open approval revoked, a new generation
+  number, the state on, the file's path and identity (device, inode, size, modification and change times to the
+  nanosecond, SHA-256 of its bytes) and this boot's id. Files only: no key is loaded and no request is made.
+* `sudo kt-exec-run prodcheck off`. In one transaction: every open approval revoked, a new generation, the state off.
+  It needs no writer lock, so it works while a preview or an execute runs. `disarm` and `kt-emergency-stop`, which
+  runs disarm as kt-exec, also record it off.
+
+A preview stores the generation in its approval and refuses unless the switch holds. It holds only when all of these
+are true: it is recorded on, during this boot, in the same record as it was then (a migration or a rollback since
+rewrites the record's marker, and a copy has another path), for the very file this command read, with the identity
+it was recorded with, and that file says `enabled = true`. Any write, touch, replacement or restore of that file changes its
+change time, even back to the same bytes, and Linux has no call that sets a change time. Execute refuses an approval
+made by an earlier version (it has no generation) and does not use it. It also refuses an approval made in another
+generation. It checks that the switch holds at five points:
+
+1. before the execution key is loaded;
+2. before its first request;
+3. in the transaction that uses the approval;
+4. after that use and before the reservation: the order is blocked, nothing is reserved, no attempt is spent and the
+   record is not halted;
+5. at the transport handoff, after the witness line, the reservation and signing, immediately before the first byte
+   is written, with every STOP switch checked again there. A refusal at this point is proven unsent: UNSENT, the
+   attempt used, nothing sent, the record not halted.
+
+**When a send becomes irreversible.** When that handoff check has returned and the transport begins to write. Before
+that, every refusal leaves the order provably unsent. After it, switching off changes nothing for that order. It is
+reconciled read-only (`prodcheck recover`) and never sent again. Its witness line, intent and reservation stay as
+evidence. Tested: off just after the handoff, the order was sent once and FILLED, the witness kept; on a lost
+acknowledgement it stays UNKNOWN.
+
+**The workflow** (the same with `kt` before the migration):
+
+1. Both STOP switches set. Make every edit `/etc/kt/local.toml` needs (fee row, membership, `enabled = true`).
+2. `sudo kt-exec-run prodcheck on`. Edit nothing in the file after this; an edit switches Stage B off again.
+3. Preview. Then, separately, the existing steps to execute within five minutes.
+4. To switch off: `sudo kt-exec-run prodcheck off`, then `enabled = false` in the file. Either one alone voids every
+   approval; `off` also revokes them in the record.
+
+**Direct edits, and the trust boundary.** Only root can write the file (root:kt 0640). A direct edit, including
+switching off and on again to identical bytes, voids every approval made before it, before any request is made.
+Stage B then stays off until `prodcheck on`. The approval's row stays armed in the record until `on`, `off`, `disarm`
+or its five minutes end it, because nothing ran to revoke it. `status` shows `stage_b_switch` with `holds_now: false`
+and the reason. A failed `off` prints `OFF FAILED`, records nothing and exits 1; setting `enabled = false` in the file
+still voids every approval. An interrupted or failed `on` records nothing. Two concurrent `on` commands: the writer
+lock refuses one.
+
+What it trusts and cannot detect:
+
+* root setting the clock back so that a rewrite gets the very change time recorded, to the nanosecond, with the same
+  bytes, size and inode;
+* writes beneath the file system, such as a raw device or a disk snapshot restored under the running system, which
+  set no change time;
+* root editing Stage B's record or replacing the code;
+* a code rollback to 8665c1d or earlier, whose execute ignores the switch. Run `sudo kt-exec-run disarm` before a
+  code rollback: it revokes every approval, and the older code honours that.
+
+An approval made while the switch holds, with nothing changed since, is usable within its five minutes. That is the
+approval working as intended.
+
+**A restart.** The switch records the boot id, so after a restart it does not hold: preview and execute refuse, and
+every approval made before the restart is void. `prodcheck on`, which also revokes them, is needed again.
+
+**Tests.** `tests/test_stage_b_switch.py` covers:
+
+* six kinds of direct edit (an off/on cycle to the same bytes, the same bytes rewritten, a touch, the times put back
+  by hand, a copy in its place, an unrelated setting);
+* a restart, a legacy approval and a used approval;
+* `off` during a preview's reads, during an execute's reads, after the approval is used, after the reservation and
+  after the handoff;
+* a lost acknowledgement;
+* a failed `off` and an interrupted `on`;
+* `on`'s refusals;
+* the command line's order: the switch is checked before any key is loaded.
+
+In CI, under a real systemd: `stage-b-review (preview)` voids the approval after a direct-edit cycle. Its execute,
+with both STOP switches removed on that disposable machine, is refused before any request. In `stage-b-operator`, the
+emergency stop records the switch off, a preview then refuses, and `on` again brings back no earlier approval.
 
 ## 11. Your decisions
 

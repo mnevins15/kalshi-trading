@@ -293,8 +293,12 @@ class Ledger:
         return self.db.execute("SELECT * FROM settlements ORDER BY ticker").fetchall()
 
     # ---- single-use authorizations --------------------------------------------
-    def create_authorization(self, *, run_id, kind, preview_hash, account, env, expires_ts, preview: dict):
+    def create_authorization(self, *, run_id, kind, preview_hash, account, env, expires_ts, preview: dict, check=None):
+        """`check(db)`, if given, runs first inside the same transaction: if it raises, nothing is stored (Stage B's
+        switch, `stage_b_switch.require`, checked where no transition can land between it and the write)."""
         with self.tx() as db:
+            if check is not None:
+                check(db)
             db.execute(
                 "INSERT INTO authorizations(run_id,kind,preview_hash,account,env,expires_ts,created_ts,preview) "
                 "VALUES(?,?,?,?,?,?,?,?)",
@@ -320,12 +324,15 @@ class Ledger:
         something elsewhere before it consumes. Never in place of consuming, which checks again."""
         self._usable_authorization(self.db, run_id=run_id, kind=kind, preview_hash=preview_hash, account=account, env=env)
 
-    def consume_authorization(self, *, run_id, kind, preview_hash, account, env, then=None) -> dict:
-        """Atomic single use. Any mismatch, expiry, revocation or reuse raises. `then(db)`, if given, runs inside the
-        same transaction once the authorization is marked used: what it writes is stored with the use or not at all,
-        and if it raises, nothing is used."""
+    def consume_authorization(self, *, run_id, kind, preview_hash, account, env, then=None, check=None) -> dict:
+        """Atomic single use. Any mismatch, expiry, revocation or reuse raises. `check(db)`, if given, runs inside the
+        same transaction before the authorization is marked used: if it raises, nothing is used. `then(db)`, if given,
+        runs inside the same transaction once the authorization is marked used: what it writes is stored with the use
+        or not at all, and if it raises, nothing is used."""
         with self.tx() as db:
             r = self._usable_authorization(db, run_id=run_id, kind=kind, preview_hash=preview_hash, account=account, env=env)
+            if check is not None:
+                check(db)
             cur = db.execute("UPDATE authorizations SET consumed_ts=? WHERE run_id=? AND consumed_ts IS NULL",
                              (self.now(), run_id))
             if cur.rowcount != 1:
@@ -341,6 +348,27 @@ class Ledger:
                              (self.now(),))
             self.journal("disarm", {"revoked": cur.rowcount})
             return cur.rowcount
+
+    def stage_b_switch(self, change) -> tuple[dict | None, int]:
+        """One transition of Stage B's recorded switch (`stage_b_switch.py`), in ONE transaction: every approval still
+        open revoked, the switch recorded with the next generation, and both journaled. `change(current or None)`
+        returns the new value (without generation and time), or None to change nothing. Returns (the switch now, the
+        number of approvals revoked)."""
+        key = "stage_b_switch"
+        with self.tx() as db:
+            r = db.execute("SELECT v FROM meta WHERE k=?", (key,)).fetchone()
+            current = json.loads(r["v"]) if r else None
+            new = change(current)
+            if new is None:
+                return current, 0
+            new = dict(new, generation=int((current or {}).get("generation") or 0) + 1, ts=self.now())
+            n = db.execute("UPDATE authorizations SET revoked_ts=? WHERE consumed_ts IS NULL AND revoked_ts IS NULL",
+                           (self.now(),)).rowcount
+            db.execute("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                       (key, json.dumps(new, sort_keys=True)))
+            self.journal("stage_b_switch", {"state": new["state"], "generation": new["generation"], "revoked": n,
+                                            "by": new.get("by")})
+            return new, n
 
     def armed(self) -> list:
         return self.db.execute(

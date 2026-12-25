@@ -297,7 +297,8 @@ activity it has no record of, but do not rely on that alone.
 On a server migrated to the isolated sender (docs/EXECUTION_KEY.md section 9), Stage B's commands run through the
 sender's wrapper, `kt-exec-run`, which the migration installs (not the set-up in this guide). There, with Stage B still
 switched off and both STOP switches set, the terms can be seen without storing any approval: the review command in
-docs/EXECUTION_KEY.md section 10 (REVIEW ONLY).
+docs/EXECUTION_KEY.md section 10 (REVIEW ONLY). After the migration each Stage B command below runs through that
+wrapper with sudo, with the same words after it in place of `kt`.
 
 1. Read that market's series on `kalshi.com/fee-schedule`. Edit the four values below in Notes first, then
    paste the block. Nothing is assumed for any series.
@@ -326,10 +327,13 @@ docs/EXECUTION_KEY.md section 10 (REVIEW ONLY).
    sudo kt-exec-key register
    kt prod read-check --key execution --ticker PUT-THE-TICKER-HERE
    ```
-3. Preview, read-only. It shows the terms, the wire price, the maximum cost, the fee bound and the possible
-   loss, all under $5:
+3. Record Stage B's switch on, with the STOP switch still set, then preview, read-only. Switching on sends
+   nothing. Any later edit of `/etc/kt/local.toml` switches Stage B off again and voids every approval (docs/
+   EXECUTION_KEY.md, "Stage B's switch, recorded"). The preview shows the terms, the wire price, the maximum cost,
+   the fee bound and the possible loss, all under $5:
 
    ```sh
+   kt prodcheck on
    kt prodcheck preview --ticker PUT-THE-TICKER-HERE --side yes --count 1 --limit 0.50
    ```
 
@@ -345,6 +349,7 @@ docs/EXECUTION_KEY.md section 10 (REVIEW ONLY).
 
    ```sh
    kt stop
+   kt prodcheck off
    sudo sed -i '/^\[prodcheck\]/,/^enabled/ s/^enabled = true /enabled = false/' /etc/kt/local.toml
    ```
 

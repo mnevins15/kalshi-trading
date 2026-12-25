@@ -19,7 +19,7 @@ from kalshi_trading.exchange import OrderRequest
 from kalshi_trading.fees import FeeBook, FeeSchedule
 from kalshi_trading.modes import prodcheck, prodread
 
-from conftest import Clock
+from conftest import Clock, stage_b_on
 from strict_kalshi import ABSENT, StrictKalshi
 
 DATA, EXEC = "data-key-0001", "exec-key-0001"
@@ -66,6 +66,7 @@ class World:
         self.sign_exec = self.k.add_key(EXEC, user=exec_user, name=EXEC_NAME, scopes=exec_scopes, lock=exec_lock)
         self.api = self.client()
         self.led = L.Ledger(str(tmp_path / "prodcheck.db"), writer=True, clock=self.clock)
+        stage_b_on(self.led, tmp_path)
         self.fees = FeeBook([FeeSchedule("KXHIGHNY", D("0.07"), "made up for this test", "n/a", verified=True)],
                             membership_confirmed=True)
         self.stop = str(tmp_path / "STOP")

@@ -9,7 +9,7 @@ from decimal import Decimal as D
 
 import pytest
 
-from conftest import Clock, T
+from conftest import Clock, T, stage_b_on
 from kalshi_trading import guards
 from kalshi_trading import ledger as L
 from kalshi_trading.engine import Health
@@ -184,6 +184,7 @@ def _pc(tmp_path, clock=None, fees=True, stage_a=True):
     book = FeeBook([FeeSchedule("KXHIGHNY", D("0.07"), "t", "n/a")] if fees else [])
     if stage_a:
         assert _stage_a(ex, led, book)["passed"]
+    stage_b_on(led, tmp_path)
     return ex, led, book, clock
 
 

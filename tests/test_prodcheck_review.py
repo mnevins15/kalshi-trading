@@ -45,6 +45,8 @@ def shown(out: str) -> dict:
 class During:
     """The stand-in's transport, with one thing done just before the first request whose path holds `part`."""
 
+    takes_handoff = True                     # it hands the order's last look on to the stand-in, which holds it
+
     def __init__(self, k, part, action):
         self.k, self.part, self.action, self.done = k, part, action, False
 
@@ -95,6 +97,16 @@ class Host(tsr.Server):
         assert new.count("[prodcheck]\nenabled = ") == 1
         self.cfg.write_text(new)
 
+    def on(self):
+        """`sudo kt-exec-run prodcheck on`, as the owner runs it after the configuration edit (both STOPs set)."""
+        rc, out, err = self.run("kt-exec", "prodcheck", "on")
+        assert rc == 0, out + err
+
+    def off(self):
+        """`sudo kt-exec-run prodcheck off`: every open approval revoked, for good."""
+        rc, out, err = self.run("kt-exec", "prodcheck", "off")
+        assert rc == 0, out + err
+
     def review(self, ticker=None, side="yes", count="1", limit="0.05", user="kt-exec"):
         return self.run(user, "prodcheck", "review", "--ticker", ticker or self.T, "--side", side, "--count", count, "--limit", limit)
 
@@ -110,14 +122,17 @@ class Host(tsr.Server):
                 (d / "STOP").unlink()
 
     def attempt(self, limit="0.15"):
-        """A real Stage B on this disposable server (the stand-in fills it at its asks): switched on, STOPs removed,
-        preview and execute; then everything set back as the owner keeps it (off, both STOPs set)."""
+        """A real Stage B on this disposable server (the stand-in fills it at its asks): switched on (the edit, then
+        `prodcheck on` with both STOPs set), STOPs removed, preview and execute; then everything set back as the owner
+        keeps it (both STOPs set, `prodcheck off`, the edit back)."""
         self.switch(True)
+        self.on()
         self.stops(False)
         rc, p = self.preview_now(limit)
         assert rc == 0, p
         rc, out, err = self.run("kt-exec", "prodcheck", "execute", "--run-id", p["run_id"], "--approve", p["approval_phrase"])
         self.stops(True)
+        self.off()
         self.switch(False)
         return rc, out + err
 
@@ -207,6 +222,7 @@ def test_a_reviews_terms_are_the_previews_terms_and_a_preview_still_stores_its_a
     rc, out, _ = host.review()
     reviewed = shown(out)["terms"]
     host.switch(True)                                                 # this disposable server only
+    host.on()
     rc, p = host.preview_now()
     assert rc == 0, p
     assert {k: p[k] for k in reviewed} == reviewed                    # the same terms, field by field
@@ -221,29 +237,45 @@ def test_a_reviews_terms_are_the_previews_terms_and_a_preview_still_stores_its_a
     assert rc == 0, out + err
 
 
-def test_a_previews_approval_survives_a_switch_cycle_and_disarm_is_what_revokes_it(host):
-    """The approval-toggle finding (Prompt 19), unchanged here: an approval records neither the switch nor the
-    configuration, so off and on again leaves it usable until it expires; `disarm` revokes it, and `status` and a
-    review both show zero."""
+def test_a_previews_approval_is_void_after_a_switch_cycle_and_disarm_still_revokes_it(host):
+    """The approval-toggle finding (Prompt 19), closed in Prompt 21 (it was `..._survives_a_switch_cycle_...`, which
+    asserted the approval stayed usable): `enabled = false` and back to the very same bytes by direct edits, with no
+    command in between, voids the approval. The edits make the file another instance (its change time moved), so the
+    record's switch no longer holds; `prodcheck on` again starts a new generation, which no earlier approval carries.
+    Each execute refuses before any request, with both STOPs removed. `disarm` still revokes it; status and a review
+    show zero."""
     host.switch(True)
+    host.on()
     rc, p = host.preview_now()
     assert rc == 0
+    before = host.cfg.read_bytes()
     host.switch(False)
     host.switch(True)
-    gc.collect()
-    led = L.Ledger(str(host.new_db), readonly=True)
-    led.authorization_usable(run_id=p["run_id"], kind="prodcheck", preview_hash=p["preview_hash"], account=p["account"], env="prod")
-    led.close()
-    assert host.run("kt-exec", "disarm")[0] == 0
+    assert host.cfg.read_bytes() == before                            # identical final settings
+    host.stops(False)
+    n = len(host.k.log)
+    rc, out, err = host.run("kt-exec", "prodcheck", "execute", "--run-id", p["run_id"], "--approve", p["approval_phrase"])
+    assert rc == 2 and "changed after Stage B was switched on" in out + err, out + err
+    assert len(host.k.log) == n and host.armed() == (1, 1)            # nothing read or sent; the row is armed but void
+    host.stops(True)
+    host.on()                                                         # on again: a new generation, every older approval revoked
+    host.stops(False)
+    rc, out, err = host.run("kt-exec", "prodcheck", "execute", "--run-id", p["run_id"], "--approve", p["approval_phrase"])
+    assert rc == 2 and len(host.k.log) == n and host.armed() == (0, 1), out + err
+    host.stops(True)
+    host.off()
+    host.switch(False)
     gc.collect()
     led = L.Ledger(str(host.new_db), readonly=True)
     with pytest.raises(L.LedgerError):
         led.authorization_usable(run_id=p["run_id"], kind="prodcheck", preview_hash=p["preview_hash"], account=p["account"], env="prod")
+    assert led.intents() == []
     led.close()
+    assert host.run("kt-exec", "disarm")[0] == 0
     rc, out, _ = host.run("kt-exec", "status")
     assert rc == 0 and json.loads(out)["ledgers"]["prodcheck.db"]["armed_authorizations"] == []
-    host.switch(False)
     assert host.review()[0] == 0
+    assert not [x for x in host.k.log if x[1] != "GET"]                 # no write at any point
 
 
 # ------------------------------------------------------------------------------------------------- when it runs
@@ -419,6 +451,7 @@ def test_a_witness_line_without_its_reservation_counts_as_an_attempt(host):
 
 def test_an_execute_stopped_before_its_reservation_spends_no_attempt_so_the_review_runs(host):
     host.switch(True)
+    host.on()
     rc, p = host.preview_now()
     assert rc == 0
     rc, out, err = host.run("kt-exec", "prodcheck", "execute", "--run-id", p["run_id"], "--approve", p["approval_phrase"])
@@ -431,6 +464,7 @@ def test_an_execute_stopped_before_its_reservation_spends_no_attempt_so_the_revi
 
 def test_an_expired_approval_is_not_armed_and_the_review_runs(host):
     host.switch(True)
+    host.on()
     assert host.preview_now()[0] == 0
     host.switch(False)
     host.write(lambda led: led.db.execute("UPDATE authorizations SET expires_ts = ?", (led.now() - 1,)))
@@ -561,6 +595,7 @@ def test_nothing_in_a_review_can_be_executed_even_after_stage_b_is_switched_on(h
     rc, out, err = host.review()
     assert rc == 0 and not SECRET.search(out + err)
     host.switch(True)
+    host.on()                                                         # switched on in the record as well
     host.stops(False)
     for run_id, phrase in (("pc-0000000000000000", "APPROVE pc-0000000000000000 0000000000000000"), ("", "")):
         rc, out, err = host.run("kt-exec", "prodcheck", "execute", "--run-id", run_id, "--approve", phrase)

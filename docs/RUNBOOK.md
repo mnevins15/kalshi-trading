@@ -416,8 +416,13 @@ the market's series and `membership_confirmed = true`.
 make install-live
 kt --config $CFG prod read-check --key data --ticker <UNRELATED-NON-CRYPTO-TICKER>       # the read-only key
 kt --config $CFG prod read-check --key execution --ticker <UNRELATED-NON-CRYPTO-TICKER>  # Stage A of the order key, valid 24 h
+kt --config $CFG prodcheck on          # Stage B's switch recorded on: after enabled = true, with STOP set; sends nothing
 kt --config $CFG prodcheck preview --ticker <T> --side <yes|no> --count <N> --limit <0.xx>
 ```
+
+`prodcheck on` records the switch for the configuration file exactly as it is then. Any later edit of that file,
+`prodcheck off`, `kt disarm`, the emergency stop or a restart switches Stage B off again, and every approval made
+before is void, even if the file is put back to the same text (docs/EXECUTION_KEY.md, "Stage B's switch, recorded").
 
 Two keys (docs/EXECUTION_KEY.md): the data key must hold read scopes only and no subaccount lock; the
 execution key exactly `read` and `write::trade` and a lock that Kalshi reports as the integer 0 (absent or

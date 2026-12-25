@@ -16,10 +16,8 @@ import json
 import os
 import re
 import sys
-import tomllib
-from decimal import Decimal
 
-from . import guards, importer, reconcile, stage_b_record
+from . import guards, importer, reconcile, stage_b_record, stage_b_switch
 from .engine import PermitError
 from .fees import FeeBook
 from .ledger import Ledger, LedgerError, SingleWriterError, is_ledger
@@ -31,6 +29,9 @@ _SWITCHES = (("prodcheck", "enabled"), ("production", "read_enabled"), ("pilot",
              ("fee_schedule", "membership_confirmed"), ("timing_diagnostic", "enabled"))
 PILOT_SOCKET = "/run/kt-pilot/pilot.sock"        # the isolated sender listens here (made by `sudo kt-pilot-start`, mode 2750 kt-exec:kt)
 PILOT_PUBLISHED = "/var/lib/kt/state/published"  # the feed owner's evidence for the sender (2750 kt:kt, made by the migration; kt-exec is in group kt)
+
+
+CONFIG_FILE = "_config_file"   # set by `_read_cfg`, never by the file: the instance it read (`stage_b_switch.read`)
 
 
 def _evaluator(cfg) -> dict | None:
@@ -48,9 +49,19 @@ def _read_cfg(path) -> dict:
     cfg = {"state_dir": "state", "artifacts_dir": "artifacts", "fees": [], "fee_schedule": {}, "account": {},
            "prodcheck": {"enabled": False}, "production": {"read_enabled": False}, "pilot": {"enabled": False}, "backfill": {"enabled": False},
            "timing_diagnostic": {"enabled": False}}
+    loaded = None
     if path:
-        with open(path, "rb") as fh:
-            cfg.update(tomllib.load(fh, parse_float=Decimal))
+        # One open: the settings parsed and the file instance Stage B's switch is bound to (`stage_b_switch`) are the same.
+        try:
+            data, ident = stage_b_switch.read(path)
+        except stage_b_switch.SwitchError as e:
+            raise ValueError(f"configuration: {e}") from e
+        parsed = stage_b_switch.parse(data)
+        if CONFIG_FILE in parsed:
+            raise ValueError(f"configuration: the top-level key {CONFIG_FILE} is reserved")
+        cfg.update(parsed)
+        loaded = dict(path=os.path.realpath(path), identity=ident)
+    cfg[CONFIG_FILE] = loaded
     for table, key in _SWITCHES:
         if not isinstance(cfg.get(table), dict):
             raise ValueError(f"configuration: [{table}] must be a table")
@@ -393,7 +404,8 @@ def _status(cfg) -> dict:
         # pilot's ledger are. The engine user's folder is not its to read. kt-emergency-stop and kt-update ask both users.
         folder = str(cfg["pilot"]["sender_state_dir"])
         return dict(_ledgers_status(folder), side="the isolated sender (kt-exec)", state_dir=folder,
-                    feed_owner_stop_switch=os.path.exists(_stop_file(cfg)), stage_b_record=_record(cfg))
+                    feed_owner_stop_switch=os.path.exists(_stop_file(cfg)), stage_b_record=_record(cfg),
+                    stage_b_switch=_switch_status(cfg))
     out = _ledgers_status(str(cfg["state_dir"]))
     control = _db(cfg, "control.db")
     out["release_acknowledged"] = bool(control.get_meta("release_ack"))
@@ -407,6 +419,7 @@ def _status(cfg) -> dict:
     out["stage_a_last_result"] = _stage_a(cfg)
     out["stage_b_reconciled_execution_on_record"] = _stage_b(cfg)
     out["stage_b_record"] = _record(cfg)
+    out["stage_b_switch"] = _switch_status(cfg)
     out["order_schema_docs_read_on"] = kalshi_client.SCHEMA_CHECKED_ON
     out["fee_schedule"] = dict(version=cfg["fee_schedule"].get("version", "unversioned"),
                                membership=cfg["fee_schedule"].get("membership", "direct"),
@@ -461,6 +474,8 @@ def _disarm_all(cfg, why: str) -> tuple[list[str], list[str]]:
         try:
             led = Ledger(path)
             notes = [f"revoked {led.revoke_authorizations()} outstanding authorization(s)"]
+            if name == stage_b_record.NAME and (sw := stage_b_switch.off_if_on(led, by=why)) is not None:
+                notes.append(f"Stage B's switch recorded off (generation {sw['generation']}): `prodcheck on` is needed again")
             if led.get_meta("pilot_armed") and not led.get_meta("pilot_stopped"):
                 led.set_meta("pilot_stopped", why)
                 notes.append(f"armed pilot stopped for good ({why})")
@@ -766,6 +781,22 @@ def _record(cfg) -> dict:
             out["marker"] = f"unreadable: {type(e).__name__}: {e}"
         out["proof"] = _proof_state(path)
     return out
+
+
+def _switch_status(cfg) -> dict | str:
+    """Stage B's recorded switch in this side's record (files only, read-only): on or off, its generation, and whether
+    it holds now for the configuration file this command read. No path identity, key, account or id."""
+    path = os.path.join(_check_state(cfg), stage_b_record.NAME)
+    if not os.path.exists(path):
+        return "no Stage B record on this side"
+    try:
+        led = Ledger(path, readonly=True)
+        try:
+            return stage_b_switch.describe(led, cfg.get(CONFIG_FILE))
+        finally:
+            led.close()
+    except Exception as e:  # noqa: BLE001 - shown, never assumed
+        return f"unreadable: {type(e).__name__}"
 
 
 def _proof_state(path) -> dict | str:
@@ -1156,8 +1187,86 @@ def _prodcheck_review(a, cfg) -> int:
     return 0
 
 
+def _prodcheck_switch(a, cfg):
+    """`prodcheck on` and `prodcheck off`: Stage B's recorded switch (`stage_b_switch`). Local only: no key is loaded
+    and no request is made. `off` always records (every open approval revoked, a new generation); `on` refuses
+    unless the configuration says `enabled = true`, every STOP switch is set and the record is usable."""
+    from .modes import prodcheck
+    if a.pc_cmd == "off":
+        try:
+            led = _db(cfg, stage_b_record.NAME)        # no writer lock, as `disarm`: it works while a preview or an execute runs
+        except Exception as e:  # noqa: BLE001 - nothing is known to be recorded: said so
+            print(f"OFF FAILED: Stage B's record cannot be opened ({type(e).__name__}: {e}). Nothing was recorded and no "
+                  "approval is known to be revoked. `enabled = false` in the configuration also stops Stage B and voids "
+                  "every approval (it changes the file); then look at the record")
+            return 1
+        try:
+            sw, n = stage_b_switch.switch_off(led, by="prodcheck off")
+        except Exception as e:  # noqa: BLE001 - the transaction did not commit: nothing changed
+            print(f"OFF FAILED: {type(e).__name__}: {e}. Nothing was recorded and no approval is known to be revoked. "
+                  "`enabled = false` in the configuration also stops Stage B and voids every approval; then run this again")
+            return 1
+        finally:
+            led.close()
+        print(f"Stage B switched OFF in its record (generation {sw['generation']}); {n} open approval(s) revoked, for good. "
+              "Every approval made before is void, whatever the configuration says later; Stage B stays off until "
+              "`prodcheck on`. Set `enabled = false` in the configuration as well.")
+        return 0
+    loaded = cfg.get(CONFIG_FILE)
+    if loaded is None:
+        print("REFUSED: no configuration file was given: Stage B's switch is recorded for one configuration file")
+        return 2
+    if cfg["prodcheck"].get("enabled") is not True:
+        print("REFUSED: the configuration does not say `[prodcheck] enabled = true`: switch it on there first")
+        return 2
+    try:
+        led = _db(cfg, stage_b_record.NAME, writer=True)
+    except SingleWriterError:
+        print("REFUSED: another kt command holds Stage B's record (its writer lock): nothing was switched on; run this "
+              "again once it has ended")
+        return 2
+    try:
+        prodcheck._local_record(led)                    # halted, superseded, or missing an order its witness saw: refused
+        if led.intents():
+            raise prodcheck.CheckRefused("Stage B's one attempt is on this record: nothing is switched on (no second attempt "
+                                         "is authorized; the owner reviews it: `prodcheck recover`, then `prodcheck status`)")
+        sw, n = stage_b_switch.switch_on(led, loaded["path"], loaded, stop_files=_stop_files(cfg))
+    except (prodcheck.CheckRefused, stage_b_switch.SwitchError) as e:
+        print(f"REFUSED: {e}")
+        return 2
+    finally:
+        led.close()
+    print(f"Stage B switched ON in its record (generation {sw['generation']}), for this configuration file exactly as it "
+          f"is now and for this boot; {n} earlier approval(s) revoked. Every STOP switch is still set: this sends "
+          "nothing and removes no switch. Any change to the configuration file, `prodcheck off`, `disarm`, an "
+          "emergency stop or a restart of the machine switches it off again.")
+    return 0
+
+
+def _switch_refusal(cfg) -> str | None:
+    """Before a preview or an execute loads a key: Stage B switched on in its record, for the configuration file this
+    command read (the same instance). Files only."""
+    path = os.path.join(_check_state(cfg), stage_b_record.NAME)
+    try:
+        led = Ledger(path, readonly=True)
+    except Exception as e:  # noqa: BLE001 - nothing is assumed about a record that cannot be read
+        return f"Stage B's record cannot be read ({type(e).__name__}): its switch is not known to be on"
+    try:
+        st = stage_b_switch.require(led)
+    except stage_b_switch.SwitchError as e:
+        return str(e)
+    finally:
+        led.close()
+    if not stage_b_switch.same_file(cfg.get(CONFIG_FILE), st):
+        return ("this command read another configuration file, or another instance of it, than the one Stage B was "
+                "switched on with: nothing was loaded or sent; `prodcheck on` again if that change was meant")
+    return None
+
+
 def cmd_prodcheck(a, cfg):
     from .modes import prodcheck
+    if a.pc_cmd in ("on", "off"):
+        return _prodcheck_switch(a, cfg)
     if a.pc_cmd == "review":
         return _prodcheck_review(a, cfg)
     if a.pc_cmd == "recover":
@@ -1173,18 +1282,31 @@ def cmd_prodcheck(a, cfg):
     if not cfg["prodcheck"].get("enabled"):
         print("REFUSED: the Stage B production order test is disabled (prodcheck.enabled is false in config).")
         return 2
+    led = None
+    if a.pc_cmd in ("preview", "execute"):
+        # Files only, before any key is loaded: the record's own refusals first (not the record, halted, superseded, an
+        # order its witness saw missing; for a preview, the one attempt already made), then Stage B's recorded switch
+        # for the very file this command read.
+        led = _db(cfg, stage_b_record.NAME, writer=True)
+        try:
+            if a.pc_cmd == "preview":
+                prodcheck._one_attempt(led)
+            prodcheck._local_record(led)
+            if (why := _switch_refusal(cfg)):
+                raise prodcheck.CheckRefused(why)
+        except BaseException:
+            led.close()
+            raise
     # status only reads, on the data key; the preview and the one order need the execution key
     api = _connect(cfg, "prod", role="data" if a.pc_cmd == "status" else "execution")
     fees = _fees(cfg)
     if a.pc_cmd == "preview":
-        led = _db(cfg, "prodcheck.db", writer=True)
         p = prodcheck.preview(api, led, fees, ticker=a.ticker, side=a.side, count=a.count, limit=a.limit,
                               account=api.account)
         _p(p)
         print("\nThis was READ-ONLY. To send this exact order with REAL MONEY, run:\n"
               f"  kt --config <cfg> prodcheck execute --run-id {p['run_id']} --approve \"{p['approval_phrase']}\"")
     elif a.pc_cmd == "execute":
-        led = _db(cfg, "prodcheck.db", writer=True)
         r = prodcheck.execute(api, led, fees, run_id=a.run_id, approval=a.approve, account=api.account,
                               stop_file=_stop_file(cfg), stop_files=_stop_files(cfg))
         _p(r)
@@ -1690,6 +1812,10 @@ def parser() -> argparse.ArgumentParser:
                                     "switches set; stores nothing (no approval: nothing to execute); the migrated sender only")
     for n in ("ticker", "side", "count", "limit"):
         o.add_argument("--" + n, required=True)
+    d.add_parser("on", help="record Stage B switched ON for this configuration file and boot (needs enabled = true and every "
+                            "STOP switch set; sends nothing; revokes every earlier approval)")
+    d.add_parser("off", help="record Stage B switched OFF and revoke every open approval for good (no writer lock needed; "
+                             "works while a preview or an execute runs)")
     o = d.add_parser("execute", help="REAL MONEY: send the previewed order once, on the execution key")
     o.add_argument("--run-id", required=True)
     o.add_argument("--approve", required=True)

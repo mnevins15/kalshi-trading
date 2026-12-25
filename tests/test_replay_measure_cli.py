@@ -175,6 +175,10 @@ def test_cli_prodcheck_enabled_in_config_still_needs_production_credentials(tmp_
     is sent whatever the configuration says, and the refusal names what is missing."""
     cfg = tmp_path / "c.toml"
     cfg.write_text(f'state_dir = "{tmp_path}/state"\n[prodcheck]\nenabled = true\n')
+    os.makedirs(tmp_path / "state")
+    (tmp_path / "state" / "STOP").touch()
+    assert cli.main(["--config", str(cfg), "prodcheck", "on"]) == 0           # recorded on, with its STOP switch set
+    capsys.readouterr()
     assert cli.main(["--config", str(cfg), "prodcheck", "execute", "--run-id", "x", "--approve", "y"]) == 2
     err = capsys.readouterr().err
     assert "no execution key is installed (KALSHI_PROD_EXEC_KEY_ID and KALSHI_PROD_EXEC_PRIVATE_KEY_FILE" in err

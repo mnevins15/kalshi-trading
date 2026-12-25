@@ -65,6 +65,11 @@ execute() {  # execute PREVIEW_OUT OUT: execute exactly that preview, through kt
     sudo kt-exec-run prodcheck execute --run-id "$(jf "$1" 'd["run_id"]')" --approve "$(jf "$1" 'd["approval_phrase"]')" > "$2" 2>&1
 }
 show() { sed 's/^/           | /' "$1" | head -n "${2:-40}"; }
+recorded() {  # recorded on|off: Stage B's switch in the record, by the candidate's own command
+    sudo kt-exec-run prodcheck "$1" > "$W/switch-$1.out" 2>&1 || { show "$W/switch-$1.out"; return 1; }
+    grep -q -F "Stage B switched $(echo "$1" | tr a-z A-Z) in its record" "$W/switch-$1.out"
+}
+switch_is() { is "$(ledger "json.loads(led.get_meta('stage_b_switch') or '{}').get('state')")" "$1"; }   # switch_is on|off|None
 passed_a() { grep -q '^STAGE A: PASSED' "$1"; }   # Stage A prints its checks, then this verdict line
 sender_summary() { grep -A 2 "the sender's ledgers" "$1" | grep -q "$2"; }   # the emergency stop's lines on kt-exec's ledgers
 since() {   # since N: what was signed after the first N requests, by key (role, method, path)
@@ -155,6 +160,10 @@ printf '\n[pilot]\nsender_state_dir = "/var/lib/kt-exec/state"\npeer_user = "kt"
 check "kt-exec-migrate check" bash "$REPO/deploy/admin/kt-exec-migrate" check
 echo "  the record pointer: $(cat /etc/kt/stage-b-record)"
 check "the sender's STOP switch is set by the migration" test -e "$NEW/STOP"
+check "Stage B's switch: never recorded on the sender's record" switch_is None
+n0=$(venue 'len(s["requests"])')
+check "Stage B's switch recorded on (sudo kt-exec-run prodcheck on: enabled = true, both STOP switches set, files only)" recorded on
+check "  ... and it signed nothing" is "$(venue 'len(s["requests"])')" "$n0"
 
 echo "== 4. both keys' Stage A through kt-exec-run, on the sender's record"
 preview "$W/p0.out"
@@ -206,6 +215,14 @@ kt-emergency-stop > "$W/estop1.out" 2>&1
 check "sudo kt-emergency-stop (nothing running)" is "$?" 0
 check "  it set both switches" test -e "$OLD/STOP" -a -e "$NEW/STOP"
 check "  its summary covers the sender's ledgers: nothing armed, nothing unresolved" sender_summary "$W/estop1.out" "unresolved orders     0"
+check "  it recorded Stage B's switch off (its disarm, as kt-exec)" grep -q -F "Stage B's switch recorded off" "$W/estop1.out"
+check "  ... in the record" switch_is off
+n0=$(venue 'len(s["requests"])')
+preview "$W/p4x.out"
+check "a preview after the emergency stop: refused before any request, Stage B's switch is off in its record" \
+    test "$?" = 2 -a "$(venue 'len(s["requests"])')" = "$n0"
+grep -q "switched off in its record" "$W/p4x.out" || bad "  it does not say why"
+check "Stage B's switch recorded on again (both STOP switches still set)" recorded on
 preview "$W/p4.out" && execute "$W/p4.out" "$W/e4.out"
 check "execute after the emergency stop: blocked, nothing sent" nothing_sent
 for f in e1 e2 e3 e4; do echo "  $f: $(jf "$W/$f.out" '(d["engine_status"], d["reason"], d["submitted"])')"; done
@@ -305,6 +322,7 @@ kt stop > /dev/null; sudo kt-exec-run stop > /dev/null
 check "both STOP switches set again at the end" test -e "$OLD/STOP" -a -e "$NEW/STOP"
 
 echo "== 9. Stage B's proof checked again (P1): both STOP switches set, Stage B switched off, the data key only"
+check "Stage B's switch recorded off (sudo kt-exec-run prodcheck off), then enabled = false" recorded off
 sed -i '/^\[prodcheck\]/,/^\[/ s/^enabled = true /enabled = false/' /etc/kt/local.toml
 n3=$(venue 'len(s["requests"])')
 sudo kt-exec-run prodcheck recheck > "$W/k1.out" 2>&1

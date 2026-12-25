@@ -42,6 +42,26 @@ def no_network(monkeypatch):
     monkeypatch.setattr(socket, "create_connection", deny)
 
 
+def stage_b_on(led, folder) -> str:
+    """Stage B switched on in the test record `led`, exactly as `kt prodcheck on` records it
+    (`stage_b_switch.switch_on`): a configuration file of its own in `folder` saying `enabled = true`, and a STOP switch
+    set while it switches on and removed after (each test hands execute its own STOP paths). Returns that file's path."""
+    import pathlib
+    from kalshi_trading import stage_b_switch
+    folder = pathlib.Path(folder)
+    cfg = folder / "stage-b-switch.toml"
+    if not cfg.exists():
+        cfg.write_text("[prodcheck]\nenabled = true\n")
+    stop = folder / "stage-b-switch.STOP"
+    stop.touch()
+    try:
+        snap = stage_b_switch.snapshot(str(cfg))
+        stage_b_switch.switch_on(led, str(cfg), dict(path=snap["path"], identity=snap["identity"]), stop_files=[str(stop)])
+    finally:
+        stop.unlink()
+    return str(cfg)
+
+
 class Clock:
     def __init__(self, t=1_900_000_000_000):
         self.t = t

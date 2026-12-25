@@ -772,7 +772,9 @@ def test_the_setup_guides_configuration_edits_do_what_the_guide_says(tmp_path):
         text = path.read_text().replace('"/var/lib/kt/state"', f'"{tmp_path / "state"}"')
         scratch = tmp_path / "read.toml"
         scratch.write_text(text)
-        return cli._cfg(str(scratch))
+        cfg = cli._cfg(str(scratch))
+        assert cfg.pop(cli.CONFIG_FILE)["path"] == str(scratch.resolve())   # which file was read: provenance, not a setting
+        return cfg
 
     stage_a, fees, stage_b_off = [b for b in guide_blocks() if "/etc/kt/local.toml" in b]
     assert "read_enabled" in stage_a and "tee -a" in fees and "membership_confirmed" in fees and "prodcheck" in fees

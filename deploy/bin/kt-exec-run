@@ -7,6 +7,10 @@
 #   sudo kt-exec-run prodcheck review --ticker <market> --side yes|no --count <n> --limit <price>
 #                                                    (REVIEW ONLY, while Stage B is switched off and both STOP switches
 #                                                     are set: a preview's checks and terms; stores nothing, no approval)
+#   sudo kt-exec-run prodcheck on                    (after `enabled = true` and with both STOP switches set: Stage
+#                                                     B's switch recorded on for the configuration as it is now)
+#   sudo kt-exec-run prodcheck off                   (Stage B's switch recorded off: every open approval revoked, for
+#                                                     good; files only, no key)
 #   sudo kt-exec-run prodcheck preview ...           (Stage B, the unrelated one-order check: its preview, then
 #   sudo kt-exec-run prodcheck execute ...            separately its execute, exactly as before, as kt-exec)
 #   sudo kt-exec-run pilot preview --ticker <market> (the BTC pilot; then, separately: sudo kt-pilot-start <run id>)
@@ -28,7 +32,7 @@ if [ "$(id -u)" != 0 ]; then
     exit 1
 fi
 if [ "$#" = 0 ]; then
-    sed -n '4,13p' "$0" >&2
+    sed -n '4,17p' "$0" >&2
     exit 2
 fi
 refuse() {

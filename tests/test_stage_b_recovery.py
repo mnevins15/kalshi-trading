@@ -7,7 +7,7 @@ from decimal import Decimal as D
 
 import pytest
 
-from conftest import Clock
+from conftest import Clock, stage_b_on
 from kalshi_trading import cli, keyscope, kalshi_client as kc, ledger as L, stage_b_record as sbr
 from kalshi_trading.engine import PermitError
 from kalshi_trading.exchange import ExchangeError, Fill, MockExchange, RateLimited
@@ -46,6 +46,7 @@ def rig(tmp_path, *, book=((D("0.10"), D("5")),)):
     ex.set_book(PC, yes_asks=list(book))
     led = L.Ledger(str(tmp_path / "prodcheck.db"), writer=True, clock=clock)
     fees = FeeBook([FeeSchedule("KXHIGHNY", D("0.07"), "t", "n/a", verified=True)], membership_confirmed=True)
+    stage_b_on(led, tmp_path)
     return ex, led, fees, clock
 
 
@@ -630,6 +631,7 @@ def test_fee_rounding_on_a_fragmented_ioc_fill_is_reconciled_fill_by_fill(tmp_pa
     ex.add_market(PC, category="Climate and Weather", title="Highest temperature in NYC today?")
     ex.set_book(PC, yes_asks=list(levels))
     led = L.Ledger(str(tmp_path / "prodcheck.db"), writer=True, clock=clock)
+    stage_b_on(led, tmp_path)
     fees = FeeBook([FeeSchedule("KXHIGHNY", D("0.07"), "t", "n/a", verified=True, precision=precision)],
                    membership=membership, membership_confirmed=True)
     assert prodread.read_check(ex, led, fees, account="acct", ticker=PC, sleep=lambda s: None)["passed"]

@@ -13,7 +13,7 @@ from kalshi_trading.exchange import ExchangeError, MockExchange, RateLimited
 from kalshi_trading.fees import FeeBook, FeeSchedule
 from kalshi_trading.modes import prodcheck, prodread
 
-from conftest import Clock
+from conftest import Clock, stage_b_on
 
 PC = "KXHIGHNY-TEST-1"
 EXEC = ["read", "write::trade"]
@@ -31,6 +31,7 @@ def rig(path, env="prod"):
     ex.set_book(PC, yes_asks=[(D("0.10"), D("5"))])
     led = L.Ledger(str(path / "prodcheck.db"), writer=True, clock=clock)
     book = FeeBook([FeeSchedule("KXHIGHNY", D("0.07"), "t", "n/a", verified=True)], membership_confirmed=True)
+    stage_b_on(led, path)
     return ex, led, book, clock
 
 
@@ -571,6 +572,9 @@ def test_commands_read_with_the_data_key_and_load_the_execution_key_only_for_sta
     bound = L.Ledger(str(tmp_path / "bound.db"), writer=True)
     bound.set_meta("binding", "prod|prod-key-aaaaaaaaaaaa-sub0")
     bound.close()
+    os.makedirs(tmp_path / "state", exist_ok=True)
+    (tmp_path / "state" / "STOP").touch()
+    assert cli.main(base + ["prodcheck", "on"]) == 0 and seen == []       # Stage B's switch recorded on: no key loaded
     for argv in (["prod", "read-check", "--ticker", PC],
                  ["prod", "read-check", "--ticker", PC, "--key", "execution"],
                  ["prodcheck", "preview", "--ticker", PC, "--side", "yes", "--count", "1", "--limit", "0.1"],

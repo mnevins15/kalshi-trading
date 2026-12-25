@@ -79,7 +79,24 @@ class Server:
     def stage_a(self, user, ticker=PC):
         return self.run(user, "prod", "read-check", "--key", "execution", "--ticker", ticker)
 
+    def switch_on(self, user):
+        """`kt prodcheck on` as `user`, as the owner runs it after setting `enabled = true` (SERVER_SETUP.md section 8):
+        with every STOP switch set (one this test had removed is set for it and removed again after). (exit code,
+        output): a refusal here is the preview's to report."""
+        unset = [d / "STOP" for d in (self.old_dir, self.new_dir) if d.is_dir() and not (d / "STOP").exists()]
+        for s in unset:
+            s.touch()
+        try:
+            rc, out, err = self.run(user, "prodcheck", "on")
+        finally:
+            for s in unset:
+                s.unlink()
+        return rc, out + err
+
     def preview(self, user, ticker=PC):
+        """`prodcheck on` (when the configuration says `enabled = true`), then the preview."""
+        if "[prodcheck]\nenabled = true\n" in self.cfg.read_text():
+            self.switch_on(user)
         rc, out, err = self.run(user, "prodcheck", "preview", "--ticker", ticker, "--side", "yes", "--count", "1", "--limit", "0.15")
         return rc, (json.loads(out[out.index("{"):out.rindex("}") + 1]) if rc == 0 else err)
 

@@ -81,6 +81,7 @@ PERMITTED = {
     ("prodcheck", "execute", "--run-id", "r", "--approve", "p"): True,
     ("pilot", "preview", "--ticker", "T"): True,
     ("status",): False, ("exposure",): False, ("disarm",): False, ("stop",): False, ("pilot", "report"): False,
+    ("prodcheck", "on"): False, ("prodcheck", "off"): False,             # Stage B's recorded switch: files only, no key
     ("prodcheck", "status"): False, ("prodcheck", "recover"): False, ("prodcheck", "recheck"): False,
     ("prodcheck", "review-proof"): False, ("prodcheck", "reinstate-proof", "--approve", "p"): False,
     ("resume", "--confirm", "REMOVE-STOP"): False, ("clear-halt", "--db", "d", "--by", "b"): False,

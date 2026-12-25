@@ -47,6 +47,16 @@ class PermitError(Exception):
     pass
 
 
+class PreSendRefused(Exception):
+    """Raised by a pre-send check that refuses this order for a reason that is not a fault of the ledger (Stage B
+    switched off during an execute, `stage_b_switch`): blocked and recorded under `kind`, nothing reserved, and the
+    ledger halted only when `halt` is true. Only Stage B raises it; the pilot's check never does."""
+
+    def __init__(self, why: str, *, kind: str, halt: bool = False):
+        super().__init__(why)
+        self.kind, self.halt = kind, halt
+
+
 class NotYet(Exception):
     """Raised by a pre-send check that cannot be made at this moment without breaking an exchange limit (the pilot's
     first-order proof inside the balance limit's one second): the order is blocked and recorded, the ledger is not
@@ -233,6 +243,8 @@ class Engine:
                 self.pre_send(sig)
             except NotYet as e:                    # cannot be checked at this moment: blocked and recorded, not a fault
                 return self._block(sig, "not_yet", str(e)[:400])
+            except PreSendRefused as e:            # refused for its own stated reason (Stage B's switch): halts only if it says so
+                return self._block(sig, e.kind, str(e)[:400], halt=e.halt)
             except Exception as e:  # noqa: BLE001 - what the check cannot prove blocks the order, before any reservation
                 return self._block(sig, "key_binding", f"{type(e).__name__}: {e}"[:400], halt=True)
 

@@ -12,7 +12,7 @@ from kalshi_trading.exchange import MockExchange
 from kalshi_trading.fees import FeeBook, FeeSchedule
 from kalshi_trading.modes import pilot, prodcheck, prodread
 
-from conftest import Clock
+from conftest import Clock, stage_b_on
 
 PC = "KXHIGHNY-TEST-1"
 
@@ -25,6 +25,7 @@ def rig(tmp_path, env="mock"):
     ex.set_book(PC, yes_asks=[(D("0.10"), D("5"))])
     led = L.Ledger(str(tmp_path / "prodcheck.db"), writer=True, clock=clock)
     book = FeeBook([FeeSchedule("KXHIGHNY", D("0.07"), "t", "n/a", verified=True)], membership_confirmed=True)
+    stage_b_on(led, tmp_path)
     return ex, led, book, clock
 
 

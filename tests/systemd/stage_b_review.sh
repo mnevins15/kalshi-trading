@@ -7,7 +7,10 @@
 #                                                  refusal reproduced; there is no review command
 #   bash tests/systemd/stage_b_review.sh review    the candidate (this checkout): the review alone, never a preview
 #   bash tests/systemd/stage_b_review.sh preview   the candidate: the preview alone, on a machine of its own, and the
-#                                                  approval it stores; then disarm, and a review shows the same terms
+#                                                  approval it stores; Stage B switched off and on again by direct
+#                                                  edits to the same bytes voids it (refused before any request, with
+#                                                  both STOPs removed); disarm revokes it and records the switch off;
+#                                                  `prodcheck on` again does not bring it back; a review shows the terms
 #
 # Every leg: Stage B switched OFF in /etc/kt/local.toml (as on the server), both STOP switches set, the migration
 # applied, both keys' Stage A through the wrapper. The terms of the one synthetic order (YES, 1 contract, limit 0.05,
@@ -100,6 +103,10 @@ review() {   # review OUT [LIMIT]: the review, through kt-exec-run
 }
 preview() {  # preview OUT: Stage B's preview, through kt-exec-run (its output holds an approval phrase: never shown)
     sudo kt-exec-run prodcheck preview --ticker "$T" --side yes --count 1 --limit 0.05 > "$1" 2>&1
+}
+recorded() {  # recorded on|off: Stage B's switch in the record, by the candidate's own command (both STOPs set)
+    sudo kt-exec-run prodcheck "$1" > "$W/switch-$1.out" 2>&1 || { show "$W/switch-$1.out"; return 1; }
+    grep -q -F "Stage B switched $(echo "$1" | tr a-z A-Z) in its record" "$W/switch-$1.out"
 }
 switch() { if [ "$1" = on ]; then sed -i '/^\[prodcheck\]/,/^\[/ s/^enabled = false/enabled = true /' /etc/kt/local.toml
            else sed -i '/^\[prodcheck\]/,/^\[/ s/^enabled = true /enabled = false/' /etc/kt/local.toml; fi
@@ -408,12 +415,14 @@ print("user-A")')
 
     echo "== 12. Stage B switched on afterwards (disposable): a review is refused, and nothing it printed executes"
     check "Stage B switched on" switch on
+    check "  and recorded on (sudo kt-exec-run prodcheck on, both STOP switches set)" recorded on
     n0=$(n_req); review "$W/r-on.out"; rc=$?
     check "a review with Stage B on: refused (exit $rc)" refused_with "$rc" "Stage B is switched on" "$W/r-on.out"
     check "  before any request" is "$(n_req)" "$n0"
     sudo kt-exec-run prodcheck execute --run-id pc-0123456789abcdef --approve "APPROVE pc-0123456789abcdef 0123456789abcdef" > "$W/e-made-up.out" 2>&1; rc=$?
     check "an execute with a made-up run id and phrase (both STOP switches set): refused (exit $rc)" refused_with "$rc" "unknown run id" "$W/e-made-up.out"
     check "  no order, no intent, no witness line" test "$(venue 's["posts"]')" = 0 -a "$(ledger 'len(led.intents())')" = 0 -a ! -e "$NEW/stage-b.witness"
+    check "Stage B recorded off (sudo kt-exec-run prodcheck off)" recorded off
     check "Stage B switched off again" switch off
     check "both STOP switches set at the end" both_stops
     if [ "$fail" = 0 ]; then echo "PASSED (review, $HEAD_): the review showed the owner's figures, signed eight reads, stored nothing, refused each STOP, a stale or missing Stage A, Stage B on, and every ambiguous wrapper call"; fi
@@ -423,6 +432,7 @@ fi
 # LEG=preview: the preview alone first, on this machine of its own
 echo "== 5. the preview, Stage B switched on (disposable): the approval it stores"
 check "Stage B switched on" switch on
+check "  and recorded on (sudo kt-exec-run prodcheck on, both STOP switches set)" recorded on
 n0=$(n_req)
 preview "$W/p1.out"; rc=$?
 check "the preview (exit $rc)" is "$rc" 0
@@ -432,21 +442,45 @@ check "an approval stored on the record (one), no intent, no order" test "$(arme
 RUN=$(jf "$W/p1.out" 'd["run_id"]')           # kept in this shell, never printed
 echo "  (its output holds a run id and an approval phrase: neither is shown here)"
 
-echo "== 6. the switch off and on again: the approval outlives it (the finding); disarm revokes it"
-check "Stage B switched off" switch off
+echo "== 6. the switch off and on again by direct edits, to the same bytes, no command between: the approval is void"
+cp /etc/kt/local.toml "$W/cfg-at-preview"
+check "Stage B switched off (a direct edit)" switch off
 n0=$(n_req); review "$W/r-armed.out"; rc=$?
 check "a review while an approval is armed: refused (exit $rc)" refused_with "$rc" "approval(s) armed on the record" "$W/r-armed.out"
 check "  before any request" is "$(n_req)" "$n0"
-check "Stage B switched on again" switch on
-check "the approval is still armed after the off/on cycle: not used, not revoked, not expired (nothing ties it to the switch)" \
+check "Stage B switched on again (a direct edit)" switch on
+check "  the configuration's bytes: the very same as at the preview" cmp -s /etc/kt/local.toml "$W/cfg-at-preview"
+unstop() { kt resume --confirm REMOVE-STOP > /dev/null; sudo kt-exec-run resume --confirm REMOVE-STOP > /dev/null; }
+restop() { kt stop > /dev/null; sudo kt-exec-run stop > /dev/null; }
+unstop                                        # this disposable machine only: nothing but the switch can stop it now
+check "  both STOP switches removed (disposable)" test ! -e "$OLD/STOP" -a ! -e "$NEW/STOP"
+n0=$(n_req)
+sudo kt-exec-run prodcheck execute --run-id "$RUN" --approve "$(jf "$W/p1.out" 'd["approval_phrase"]')" > "$W/e-void.out" 2>&1; rc=$?
+restop
+check "its execute, both STOP switches removed: refused (exit $rc), the file changed since Stage B was recorded on" \
+    refused_with "$rc" "changed after Stage B was switched on" "$W/e-void.out"
+check "  before any request: nothing signed, no order, no intent, no witness line" \
+    test "$(n_req)" = "$n0" -a "$(venue 's["posts"]')" = 0 -a "$(ledger 'len(led.intents())')" = 0 -a ! -e "$NEW/stage-b.witness"
+check "  the approval: not used (in the record, void, until disarm or prodcheck on/off revokes it)" \
     is "$(ledger "any(r['run_id'] == '$RUN' for r in led.armed())")" True
 sudo kt-exec-run disarm > "$W/disarm.out" 2>&1
 check "sudo kt-exec-run disarm" is "$?" 0
 check "  zero approvals armed on the record" is "$(armed)" 0
 check "  the record's journal: its last disarm line revoked one" \
     is "$(ledger "json.loads(led.db.execute(\"SELECT body FROM journal WHERE kind = 'disarm' ORDER BY id DESC LIMIT 1\").fetchone()[0])['revoked']")" 1
+check "  Stage B's switch recorded off by it" is "$(ledger "json.loads(led.get_meta('stage_b_switch'))['state']")" off
 sudo kt-exec-run status > "$W/st.out" 2>&1
 check "  sudo kt-exec-run status: no armed authorization in any ledger of the sender" jtrue "$W/st.out" 'all(not v["armed_authorizations"] for v in d["ledgers"].values())'
+check "  and the switch: off, not holding" jtrue "$W/st.out" 'd["stage_b_switch"]["state"] == "off" and d["stage_b_switch"]["holds_now"] is False'
+check "recorded on again (both STOP switches set): a new generation" recorded on
+unstop
+n0=$(n_req)
+sudo kt-exec-run prodcheck execute --run-id "$RUN" --approve "$(jf "$W/p1.out" 'd["approval_phrase"]')" > "$W/e-old.out" 2>&1; rc=$?
+restop
+check "  both STOP switches set again" both_stops
+check "the old approval under the new generation, STOP switches removed: refused (exit $rc)" refused_with "$rc" "Stage B was switched off (and on) since" "$W/e-old.out"
+check "  before any request, nothing sent" test "$(n_req)" = "$n0" -a "$(venue 's["posts"]')" = 0 -a "$(ledger 'len(led.intents())')" = 0
+check "recorded off (sudo kt-exec-run prodcheck off)" recorded off
 
 echo "== 7. Stage B off again: a review now passes, with the preview's terms"
 check "Stage B switched off" switch off
@@ -456,5 +490,5 @@ check "  its terms equal the preview's" is "$(terms "$W/r-after.out")" "$(terms 
 check "  the same eight reads" is "$(since "$n0")" "$SEQUENCE"
 check "  no new approval, no order" test "$(armed)" = 0 -a "$(venue 's["posts"]')" = 0
 check "both STOP switches set at the end" both_stops
-if [ "$fail" = 0 ]; then echo "PASSED (preview, $HEAD_): the preview showed the owner's figures and stored one approval, which outlived an off/on cycle until disarm revoked it; then a review showed the same terms"; fi
+if [ "$fail" = 0 ]; then echo "PASSED (preview, $HEAD_): the preview showed the owner's figures and stored one approval; an off/on cycle by direct edits to the same bytes voided it (its execute refused before any request, STOPs removed), disarm revoked it and recorded the switch off, and prodcheck on again did not bring it back; then a review showed the same terms"; fi
 exit "$fail"
