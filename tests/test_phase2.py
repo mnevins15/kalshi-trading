@@ -4,7 +4,7 @@ from decimal import Decimal as D
 
 import pytest
 
-from conftest import Clock, Rig, T
+from conftest import Clock, Rig, T, grant_all
 from kalshi_trading import feeds, guards, resolution, sizing
 from kalshi_trading import kalshi_client as kc
 from kalshi_trading import ledger as L
@@ -506,6 +506,7 @@ def test_live_loop_refuses_btc_market_while_sealed_or_with_synthetic_strategy(tm
     with pytest.raises(guards.IsolationError):
         LiveLoop(ticker="KXBTC15M-26DEC201500-00", control_ledger=control, **kw)
     guards.ack_release(control, guards.RELEASE_STATEMENT, "owner", read_completed_ms=guards.READ_SCHEDULED_MS, evidence="made up, in a test")
+    grant_all(control)
     with pytest.raises(LoopBlocked, match="synthetic"):
         LiveLoop(ticker="KXBTC15M-27JAN051500-00", control_ledger=control, **kw)
 

@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 
 import pytest
+from conftest import grant_all
 
 from kalshi_trading import guards
 from kalshi_trading import ledger as L
@@ -107,6 +108,7 @@ def kmsg(seq, kind="orderbook_delta", sid=1, sent_ms=None, ticker="SYN-A", **msg
 def released(tmp_path):
     control = L.Ledger(str(tmp_path / "control.db"), writer=True, clock=lambda: guards.EARLIEST_ACK_MS + 1)
     guards.ack_release(control, guards.RELEASE_STATEMENT, "owner", read_completed_ms=guards.READ_SCHEDULED_MS, evidence="made up, in a test")
+    grant_all(control)
     return control
 
 
@@ -575,6 +577,7 @@ def test_the_opener_reads_the_acknowledgment_from_the_file_at_every_attempt_and_
     with pytest.raises(guards.NotReleased, match="sealed"):
         open_()                                                  # the ledger exists; nothing is acknowledged
     guards.ack_release(control, guards.RELEASE_STATEMENT, "owner", read_completed_ms=guards.READ_SCHEDULED_MS, evidence="made up, in a test")
+    grant_all(control)
     got = []
     t = threading.Thread(target=lambda: got.append(open_()))    # another thread than the one that holds the ledger
     t.start()

@@ -157,3 +157,14 @@ def rig(tmp_path):
     r = Rig(tmp_path)
     yield r
     r.ledger.close()
+
+
+def grant_all(control, uses=None):
+    """Made-up data grants for every source this build lets anyone grant (a test of other rules of the gates). Deribit
+    is left out while its host is blocked: no grant can be recorded for it then."""
+    from kalshi_trading import guards
+    from kalshi_trading.strategy_a import sources
+    for s in guards.DATA_SUBJECTS:
+        if sources.SOURCES.get(s, {}).get("host") in sources.BLOCKED_HOSTS:
+            continue
+        guards.grant_data(control, s, uses or guards.DATA_USES, basis="made up, in a test", by="owner")

@@ -242,3 +242,149 @@ def require_release(control_ledger):
     if why is not None:
         raise NotReleased("BTC modes are sealed: " + why)
     return json.loads(raw)
+
+
+# ---- data rights, per source and use (Prompt 23) -------------------------------------------------------------
+# A public endpoint, a successful connection or an answer of HTTP 200 is never evidence of a right to use the data.
+# The owner records a grant per source and per use, with the basis they checked (an agreement, a written answer and its
+# date). No grant is recorded by this engine, none is implied by any other, and there is no wildcard: each use is named.
+# Every connection and every request of a BTC run checks the grants of its source for its use, read afresh from the
+# control ledger's file (`grants_hold`), and a running run checks them every second (`SeriesRun.tick`), so a withdrawal
+# blocks the source's next connection or request and ends the run. Stage A and Stage B (the unrelated KXFED checks)
+# are not BTC data uses and are not gated here.
+DATA_USES = ("diagnostic", "observe", "paper", "pilot", "history")
+DATA_SUBJECTS = {
+    "kalshi": "Kalshi market data: listings, order books and published candles of KXBTC15M and KXBTCD",
+    "brti": "the CF Benchmarks Bitcoin Real Time Index as published on Kalshi's cfbenchmarks_value channel",
+    "coinbase": "Coinbase Exchange BTC-USD trades and order book, live",
+    "coinbase_candles": "Coinbase Exchange BTC-USD one-minute candles",
+    "kraken": "Kraken BTC/USD trades and order book, live",
+    "bitstamp": "Bitstamp BTC/USD trades and order book, live",
+    "deribit": "Deribit BTC option trades",
+}
+# What each source of a run reads, as subjects. Kalshi's stream carries the index channel beside the books, so opening
+# it needs both grants; the hourly ladder's connection carries books only.
+SOURCE_SUBJECTS = {"kalshi": ("kalshi", "brti"), "kalshi_rest": ("kalshi",), "kalshi_hourly": ("kalshi",), "kalshi_hourly_rest": ("kalshi",),
+                   "kalshi_hourly_candles": ("kalshi",), "coinbase": ("coinbase",), "coinbase_candles": ("coinbase_candles",),
+                   "kraken": ("kraken",), "bitstamp": ("bitstamp",), "deribit": ("deribit",)}
+GRANT_FORM = 1
+GRANT_BASIS_MIN = 12
+
+
+class DataNotGranted(IsolationError):
+    """A source's data has no grant on record for this use: nothing was opened or asked."""
+
+
+def _grant_key(subject: str) -> str:
+    return f"data_grant:{subject}"
+
+
+def grant_problem(raw, use: str) -> str | None:
+    """Why a stored grant does not cover `use`, or None when it does."""
+    if not raw:
+        return "no grant on record"
+    try:
+        rec = json.loads(raw)
+        if not isinstance(rec, dict):
+            raise ValueError
+    except (TypeError, ValueError):
+        return "the grant on record cannot be read"
+    if rec.get("form") != GRANT_FORM:
+        return "the grant on record is of another form"
+    if rec.get("withdrawn"):
+        return "the grant was withdrawn"
+    uses = rec.get("uses")
+    if not isinstance(uses, list) or use not in uses:
+        return f"the grant on record does not cover {use} use"
+    if len(" ".join(str(rec.get("basis") or "").split())) < GRANT_BASIS_MIN or not str(rec.get("by") or "").strip():
+        return "the grant on record has no basis or no name"
+    return None
+
+
+def grant_data(control_ledger, subject: str, uses, *, basis: str, by: str) -> dict:
+    """Record the owner's grant for one source and the uses they name, with the basis they checked. Replaces any earlier
+    grant of that source. A source whose host is blocked in this build cannot be granted: a grant never lifts a block."""
+    if subject not in DATA_SUBJECTS:
+        raise DataNotGranted(f"unknown source {subject!r}: one of {', '.join(DATA_SUBJECTS)}")
+    uses = [uses] if isinstance(uses, str) else list(uses or ())
+    if not uses or any(u not in DATA_USES for u in uses):
+        raise DataNotGranted(f"name each use, one or more of {', '.join(DATA_USES)} (there is no wildcard)")
+    from .strategy_a import sources
+    host = sources.SOURCES[subject]["host"] if subject in sources.SOURCES else None
+    if host in sources.BLOCKED_HOSTS:
+        raise DataNotGranted(f"{subject}: its host is blocked in this build ({sources.BLOCKED_HOSTS[host][:80]}...); a grant "
+                             "cannot lift it, and a permitted route needs a reviewed change")
+    said = " ".join(str(basis or "").split())
+    if len(said) < GRANT_BASIS_MIN:
+        raise DataNotGranted("state the basis you checked: which agreement or written answer, its date and what it covers (--basis \"...\")")
+    if not str(by or "").strip():
+        raise DataNotGranted("a grant needs the owner's name")
+    rec = dict(form=GRANT_FORM, subject=subject, uses=sorted(set(uses), key=DATA_USES.index), basis=said, by=by.strip(), ts=control_ledger.now())
+    control_ledger.set_meta(_grant_key(subject), json.dumps(rec))
+    control_ledger.journal("data_grant", {"subject": subject, "uses": rec["uses"], "by": rec["by"]})
+    return rec
+
+
+def withdraw_data(control_ledger, subject: str, *, by: str, why: str) -> None:
+    """Withdraw a source's grant: its next connection or request is refused, and a running run ends within a second."""
+    if subject not in DATA_SUBJECTS:
+        raise DataNotGranted(f"unknown source {subject!r}: one of {', '.join(DATA_SUBJECTS)}")
+    if not str(by or "").strip() or len(" ".join(str(why or "").split())) < GRANT_BASIS_MIN:
+        raise DataNotGranted("a withdrawal needs the owner's name and the reason (--why \"...\")")
+    rec = dict(form=GRANT_FORM, subject=subject, withdrawn=True, by=by.strip(), why=" ".join(why.split()), ts=control_ledger.now())
+    control_ledger.set_meta(_grant_key(subject), json.dumps(rec))
+    control_ledger.journal("data_withdraw", {"subject": subject, "by": rec["by"]})
+
+
+def missing_grants(control_ledger, subjects, uses) -> list[str]:
+    """`subject: why` for every subject and use not covered now; empty when every one is."""
+    out = []
+    for s in dict.fromkeys(subjects):
+        raw = control_ledger.get_meta(_grant_key(s)) if control_ledger is not None else None
+        for u in ([uses] if isinstance(uses, str) else uses):
+            why = grant_problem(raw, u)
+            if why is not None:
+                out.append(f"{s} for {u} use: {why}")
+    return out
+
+
+def require_grants(control_ledger, subjects, uses) -> None:
+    gaps = missing_grants(control_ledger, subjects, uses)
+    if gaps:
+        raise DataNotGranted("no data right on record (kt data-grant): " + "; ".join(gaps) + "; nothing was opened or asked")
+
+
+def grants_hold(control_path: str, subjects, uses) -> None:
+    """The owner's release (`require_release`), THEN `require_grants`, read afresh from the control ledger's FILE: what a
+    connection or request asks first, in any thread. The release is asked first so that a sealed window is refused as
+    such (NotReleased), whatever the grants say."""
+    from .ledger import Ledger, LedgerError
+    try:
+        control = Ledger(control_path, readonly=True)
+    except LedgerError as e:
+        raise NotReleased(f"BTC modes are sealed: no control ledger to read an acknowledgment from ({e})") from e
+    try:
+        require_release(control)
+        require_grants(control, subjects, uses)
+    finally:
+        control.close()
+
+
+def grants_state(control_ledger) -> dict:
+    """What `status` shows: each source's uses on record (or why none), without the basis text."""
+    out = {}
+    for s in DATA_SUBJECTS:
+        raw = control_ledger.get_meta(_grant_key(s)) if control_ledger is not None else None
+        try:
+            rec = json.loads(raw) if raw else None
+        except ValueError:
+            rec = None
+        if not raw:
+            out[s] = "none"
+        elif not isinstance(rec, dict) or rec.get("form") != GRANT_FORM:
+            out[s] = "unreadable"
+        elif rec.get("withdrawn"):
+            out[s] = "withdrawn"
+        else:
+            out[s] = [u for u in rec.get("uses", []) if grant_problem(raw, u) is None] or "none"
+    return out

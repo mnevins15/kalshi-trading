@@ -227,6 +227,7 @@ def _require(control_ledger, enabled: bool, now_ms: int) -> dict:
     if guards.offline():
         raise BackfillBlocked("KT_OFFLINE=1: no data request is made")
     ack = guards.require_release(control_ledger)                 # raises NotReleased while the window is sealed
+    guards.require_grants(control_ledger, guards.SOURCE_SUBJECTS[SOURCE], ("history",))   # the owner's grant of the candles for history use
     guards.assert_ts_allowed(now_ms, "a candle backfill")
     return ack
 
@@ -681,6 +682,7 @@ def run(*, state_dir: str, enabled, stop_file: str | None = None, get=live.https
                 raise BackfillBlocked("the backfill authorization is closed")
             if sent["n"] >= permit.max_requests:
                 raise BackfillBlocked(f"the authorization's {permit.max_requests} requests are used up")
+            guards.grants_hold(control_path, guards.SOURCE_SUBJECTS[SOURCE], ("history",))   # withdrawn: the next request is not sent
             if lift is not None:                                         # revoked, or no longer adopted: the next request is not sent
                 c = L.Ledger(control_path, readonly=True)
                 try:

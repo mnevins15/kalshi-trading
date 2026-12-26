@@ -272,6 +272,13 @@ class Reader(_Source):
             state["next_app"] = now + self.app_ping_ns
         return None
 
+    def start(self) -> None:
+        """No thread for a reader with nothing to open: a source left out of the run (no data grant for its use: see
+        `series.data_rights_for`) or one whose messages a test hands in itself. It never connects and says nothing."""
+        if self.opener is None:
+            return
+        super().start()
+
     def _loop(self) -> None:
         failures = 0
         while not self._halt.is_set():

@@ -203,7 +203,16 @@ kt --config $CFG ack-release --by "<owner>" --read-completed-at <UTC time the re
     --statement "I confirm the official December 30 2026 read of the frozen test is complete, was an eligible read and its result is archived, and the protected window is closed"
 kt --config $CFG shadow check                    # the paper phase: every blocker, each input as the shadow runs' records show it
 kt --config $CFG shadow check --phase observe    # the observe phase: every blocker
+kt --config $CFG data-grant coinbase --use diagnostic --use observe --basis "<agreement or written answer, its date, what it covers>" --by "<owner>"
+kt --config $CFG data-withdraw coinbase --by "<owner>" --why "<reason>"
 ```
+
+**Data grants (Prompt 23):** every BTC source needs the owner's grant for the use of the run, recorded per source
+(`kalshi`, `brti`, `coinbase`, `coinbase_candles`, `kraken`, `bitstamp`; `deribit` cannot be granted in this build)
+and per use (`diagnostic`, `observe`, `paper`, `pilot`, `history`), with the basis the owner checked. A missing or
+withdrawn grant refuses that source before anything is opened or asked; a running run ends within a second of a
+withdrawal. The feed check attaches only the sources granted for diagnostic use. Which grant blocks which phase:
+`docs/DATA_SOURCES.md`, "Data grants per source and use".
 
 The paper phase's input gate reads files only (`pilot_live.observed_inputs`): every input but the options and the
 warm-up is ready only when the last eight markets the shadow runs reported (the observe run's, or after a restart

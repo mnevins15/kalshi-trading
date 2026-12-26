@@ -8,7 +8,7 @@ import types
 from decimal import Decimal
 
 import pytest
-from conftest import Clock
+from conftest import Clock, grant_all
 from kit import NS, T0, iso
 
 from kalshi_trading import guards, measure
@@ -502,6 +502,7 @@ def test_the_candle_read_is_refused_before_anything_is_sent(tmp_path):
     led = L.Ledger(path, clock=Clock(after * 1000))
     sealed = L.Ledger(str(tmp_path / "sealed.db"), clock=Clock(after * 1000))
     guards.ack_release(led, guards.RELEASE_STATEMENT, "owner", read_completed_ms=guards.READ_SCHEDULED_MS, evidence="made up, in a test")
+    grant_all(led)
     btc = [f"KXBTCD-27JAN0516-T{90000 + 250 * i}" for i in range(10)]
     for tickers, a, b, shown, error in (
             ([], after, after + 600, led, PermitError),                             # no ticker
@@ -546,6 +547,7 @@ def test_the_candle_poll_checks_the_release_at_every_call_and_asks_only_what_is_
     with pytest.raises(guards.NotReleased):                                         # sealed: the client is never reached
         fetch()
     guards.ack_release(led, guards.RELEASE_STATEMENT, "owner", read_completed_ms=guards.READ_SCHEDULED_MS, evidence="made up, in a test")
+    grant_all(led)
     led.close()
     assert fetch() == "{}" and api.calls == []                                      # nothing due: nothing asked
     due["x"] = {"market": A, "tickers": ["KXBTCD-27JAN0516-T90000"], "start_ts": after, "end_ts": after + 120, "first": after + 60, "last": after + 60, "round": 1}

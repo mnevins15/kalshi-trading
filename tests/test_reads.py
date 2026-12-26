@@ -6,7 +6,7 @@ import queue
 from datetime import datetime, timezone
 
 import pytest
-from conftest import Clock
+from conftest import Clock, grant_all
 from kit import Hand, iso
 
 from kalshi_trading import guards
@@ -31,6 +31,7 @@ def control(tmp_path, *, released=True):
     led = L.Ledger(path, clock=Clock(NOW * 1000))
     if released:
         guards.ack_release(led, guards.RELEASE_STATEMENT, "owner", read_completed_ms=guards.READ_SCHEDULED_MS, evidence="made up, in a test")
+        grant_all(led)
     led.close()
     return path
 

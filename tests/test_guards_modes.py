@@ -9,7 +9,7 @@ from decimal import Decimal as D
 
 import pytest
 
-from conftest import Clock, T, stage_b_on
+from conftest import Clock, T, stage_b_on, grant_all
 from kalshi_trading import guards
 from kalshi_trading import ledger as L
 from kalshi_trading.engine import Health
@@ -77,6 +77,7 @@ def test_unreleased_btc_strategy_is_rejected_everywhere(tmp_path):
 def test_release_alone_is_not_enough_for_shadow_or_pilot(tmp_path):
     control = L.Ledger(str(tmp_path / "control.db"), clock=Clock(ms(2027, 1, 2)))
     guards.ack_release(control, guards.RELEASE_STATEMENT, "owner", read_completed_ms=guards.READ_SCHEDULED_MS, evidence="made up, in a test")
+    grant_all(control)
     r = shadow.readiness(control, str(tmp_path))
     assert not r["ready"] and not any(b.startswith("release") for b in r["blockers"])
     assert any(b.startswith("input options:") and "fall back silently" in b for b in r["blockers"])   # no silent fallback

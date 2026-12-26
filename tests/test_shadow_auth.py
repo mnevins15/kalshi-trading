@@ -10,7 +10,7 @@ from decimal import Decimal
 
 import pytest
 
-from conftest import Clock
+from conftest import Clock, grant_all
 from kalshi_trading import cli, engine, guards
 from kalshi_trading import importer as im
 from kalshi_trading import kalshi_client as kc
@@ -57,6 +57,7 @@ class World:
         self.control = L.Ledger(str(tmp / "control.db"), clock=self.clock)
         if released:
             guards.ack_release(self.control, guards.RELEASE_STATEMENT, "owner", read_completed_ms=guards.READ_SCHEDULED_MS, evidence="made up, in a test")
+            grant_all(self.control)
         self.led = L.Ledger(str(tmp / "shadow.db"), clock=self.clock)
         self.feeds = {name: (True, "checked in this test") for name in shadow.INPUTS}
 

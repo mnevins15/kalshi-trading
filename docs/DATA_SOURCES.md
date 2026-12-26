@@ -136,6 +136,55 @@ Three things about it are yours to decide, and the preview states each before an
 * The candle history begins at the release acknowledgment unless you give `--history-from` an earlier time; it
   can never begin, or be filled in, inside the protected window.
 
+## Data grants per source and use (Prompt 23): what each missing grant blocks
+
+No permission is assumed. A public endpoint, a connection that opens or an answer of HTTP 200 is never evidence of a
+right to use the data. The owner records each right they have checked, per source and per use, with the basis
+(which agreement or written answer, its date, what it covers): `kt data-grant SOURCE --use USE [--use USE...]
+--basis "..." --by "..."`. There is no wildcard and no blanket override; a later grant replaces the earlier one; `kt
+data-withdraw SOURCE --by "..." --why "..."` withdraws it. `kt status` shows the uses on record per source, never the
+basis. The engine does not verify a right: the grant is the owner's own record, and it opens nothing by itself (the
+release, the model, parity and every authorization still apply). Deribit cannot be granted while its host is blocked
+in this build: a grant never lifts a block.
+
+Where it is checked (`guards.grant_problem`, `guards.grants_hold`, `series.source_check`, `series.data_rights_for`):
+before a run starts (refused before any process, folder, connection, listing, signature or request), at every
+connection and every request of each source (read afresh from the control ledger's file, after the release), and every
+second by a running run (`SeriesRun.tick`). A withdrawal refuses the source's next connection or request and ends a
+run within a second. Tests: `tests/test_data_rights.py`.
+
+| Source (`guards.DATA_SUBJECTS`) | What it covers | Read by |
+|---|---|---|
+| `kalshi` | Kalshi listings, order books and candles of KXBTC15M and KXBTCD | the 15-minute stream, the listings, the hourly ladder's stream, its listing and its candle comparison |
+| `brti` | the CF Benchmarks index as published on Kalshi's `cfbenchmarks_value` channel | the 15-minute stream (the index channel is on the same connection, so opening it needs both `kalshi` and `brti`) |
+| `coinbase` | Coinbase Exchange BTC-USD trades and book, live | the Coinbase stream |
+| `coinbase_candles` | Coinbase Exchange BTC-USD one-minute candles | the run's candle history and `kt backfill` (its own subject, so history can be granted apart from live use) |
+| `kraken` | Kraken BTC/USD trades and book, live | the Kraken stream |
+| `bitstamp` | Bitstamp BTC/USD trades and book, live | the Bitstamp stream |
+| `deribit` | Deribit BTC option trades | the options input; **cannot be granted in this build** |
+
+| Phase or command | Use it needs | Sources it needs | Without a grant |
+|---|---|---|---|
+| `kt feed-check` | `diagnostic` | any subset | a source without it is never attached, opened or asked, and is named in the report (`sources_left_out_without_a_grant`); with none granted it is refused. It qualifies nothing either way |
+| `kt shadow run`, observe phase | `observe` | `kalshi`, `brti`, `coinbase`, `coinbase_candles`, `kraken`, `bitstamp` (and `deribit` once its adapter is enabled) | refused before anything starts, every missing grant listed |
+| `kt shadow run`, paper phase | `paper` | the six above and `deribit` | refused (the disabled options adapter is refused first; `deribit` cannot be granted) |
+| the paper run as the pilot's feed owner, and the pilot's own live run | `paper` and `pilot` | all seven | refused |
+| `kt backfill` preview, arm and run (and the warm-up exception, which runs through it) | `history` | `coinbase_candles` | refused at preview, arm and run; a withdrawal stops the next request |
+| Stage A and Stage B (KXFED, unrelated, not BTC data) | none | none | not gated by data grants; their own gates apply |
+
+Owner checks before any grant (none is recorded by this engine, and none is assumed):
+
+* `kalshi`: Kalshi's API and developer terms for automated use of KXBTC15M and KXBTCD market data in your own trading.
+* `brti`: the scope of Kalshi's reported approval of the index channel's use (owner-reported, not seen by this engine):
+  record its wording and date as the basis. Fees, channel entitlement, field semantics and timing remain separate checks.
+* `coinbase`, `coinbase_candles`: the scope of Coinbase's reported permission (valuation, model validation, historical
+  candles, live use). The project's date restrictions are separate from that scope and stay in force: no grant lifts
+  the December 8-28 seal or the 5 pm exclusion, and no grant adopts the Coinbase-only warm-up exception.
+* `kraken`: Kraken's terms for public market data used by a New York resident.
+* `bitstamp`: Bitstamp's terms for an individual's use of its public data.
+* `deribit`: no documented permitted route for a US user; the adapter stays disabled and its host blocked. A
+  permitted route needs a reviewed change (`docs/OPTIONS_ADAPTER_SPEC.md`).
+
 ## What blocks arming, in order
 
 1. Release acknowledgment (owner, after the 30 December read). Nothing below can even be measured before it.

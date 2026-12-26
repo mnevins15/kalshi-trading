@@ -9,7 +9,7 @@ import json
 from datetime import datetime, timezone
 
 import pytest
-from conftest import Clock
+from conftest import Clock, grant_all
 
 from kalshi_trading import guards
 from kalshi_trading import ledger as L
@@ -232,6 +232,13 @@ def test_with_a_good_record_every_path_passes_the_release_and_reaches_its_next_g
     assert connect.calls == ["ws-feed.exchange.coinbase.com", "ws.kraken.com"]
     assert live.gates_open(path)["form"] == guards.RELEASE_FORM
     assert not any(b.startswith("release") for b in shadow.readiness(led, str(tmp_path / "art"))["blockers"])
+    # Since the data grants (Prompt 23 section 3), the next gate of the feed check and the backfill is the owner's grant
+    # of the data for that use: none is on record here, so each refuses there, after the release has passed.
+    assert feed_check.refusal(state_dir=str(tmp_path), artifacts_dir=str(tmp_path / "art"), seconds=feed_check.MIN_SECONDS,
+                              permission="made up, in a test").startswith("data rights:")
+    with pytest.raises(guards.DataNotGranted, match="coinbase_candles for history use: no grant on record"):
+        backfill._require(led, True, ACK)
+    grant_all(led)
     assert feed_check.refusal(state_dir=str(tmp_path), artifacts_dir=str(tmp_path / "art"), seconds=feed_check.MIN_SECONDS,
                               permission="made up, in a test").startswith("model:")
     assert backfill._require(led, True, ACK)["form"] == guards.RELEASE_FORM

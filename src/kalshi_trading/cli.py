@@ -434,6 +434,7 @@ def _status(cfg) -> dict:
     out["release_acknowledged"] = rel["acknowledged"]
     if rel["on_record"] and not rel["acknowledged"]:
         out["release_problem"] = rel["problem"]
+    out["data_grants"] = guards.grants_state(control)               # the uses on record per source; never the basis text
     out["model_approval_scope"] = list(approval_scope(cfg["artifacts_dir"]))
     out["shadow"] = shadow.readiness(control, cfg["artifacts_dir"])["blockers"]
     out["pilot_blockers"] = _pilot_gates(cfg, control)
@@ -716,6 +717,19 @@ def cmd_ack_release(a, cfg):
     guards.ack_release(_db(cfg, "control.db"), a.statement, a.by, read_completed_ms=guards.parse_utc_ms(a.read_completed_at),
                        evidence=a.evidence)
     print("release acknowledgment recorded. BTC modes still need import, parity, data grants, feeds and a separate arm.")
+    return 0
+
+
+def cmd_data_grant(a, cfg):
+    rec = guards.grant_data(_db(cfg, "control.db"), a.source, a.use, basis=a.basis, by=a.by)
+    print(f"data grant recorded: {rec['subject']} for {', '.join(rec['uses'])} use. It is your record of a right you checked; this "
+          "engine does not verify it, and it opens nothing by itself.")
+    return 0
+
+
+def cmd_data_withdraw(a, cfg):
+    guards.withdraw_data(_db(cfg, "control.db"), a.source, by=a.by, why=a.why)
+    print(f"data grant withdrawn: {a.source}. Its next connection or request is refused, and a run that uses it ends within a second.")
     return 0
 
 
@@ -1979,6 +1993,17 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--read-completed-at", required=True, help="when the read completed, UTC, as 2026-12-30T00:52:00Z")
     s.add_argument("--evidence", required=True, help="what you checked to confirm the read is complete, eligible and archived, where and when")
     s.set_defaults(fn=cmd_ack_release)
+    s = sub.add_parser("data-grant", help="owner record that one source's data may be used for the named uses, with the basis checked")
+    s.add_argument("source", choices=list(guards.DATA_SUBJECTS))
+    s.add_argument("--use", action="append", required=True, choices=list(guards.DATA_USES), help="one use; repeat for more (no wildcard)")
+    s.add_argument("--basis", required=True, help="the agreement or written answer you checked: which, its date and what it covers")
+    s.add_argument("--by", required=True)
+    s.set_defaults(fn=cmd_data_grant)
+    s = sub.add_parser("data-withdraw", help="withdraw one source's data grant: its next connection or request is refused")
+    s.add_argument("source", choices=list(guards.DATA_SUBJECTS))
+    s.add_argument("--by", required=True)
+    s.add_argument("--why", required=True)
+    s.set_defaults(fn=cmd_data_withdraw)
     s = sub.add_parser("reconcile", help="read-only reconciliation report for a ledger file")
     s.add_argument("--db", required=True)
     s.set_defaults(fn=cmd_reconcile)

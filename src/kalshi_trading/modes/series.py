@@ -261,6 +261,7 @@ class SeriesRun:
         self.core, self.view, self.hub, self.clock, self.series, self.phase, self.permit = core, view, hub, clock, series, phase, permit
         self.state_dir, self.fees, self.ticks_of, self.sim, self.sink = state_dir, fees, ticks_of, sim, sink
         self.control_ledger, self.parity_verified, self.result_wait_s = control_ledger, parity_verified, result_wait_s
+        self.data_rights = None                                  # (subjects, uses), set by `live_run`: checked every second
         self.run_id = run_id or (permit.run_id if permit is not None else "series")
         self.label = label
         self.detail = detail                                     # `(ticker, the market run's full result, the run)`: rehearsals compare with it
@@ -320,6 +321,8 @@ class SeriesRun:
         s = second // 1000
         if self.permit is not None:
             self.permit.require_live(now_ms)                     # the window is over: the run ends here
+        if self.data_rights is not None:                         # a grant withdrawn: the run ends here, within a second
+            guards.require_grants(self.control_ledger, *self.data_rights)
         guards.assert_ts_allowed(now_ms, "the clock")
         evs = self.hub.drain()
         for ev in evs:
@@ -948,6 +951,52 @@ def summarize(markets: list[dict]) -> dict:
 
 
 # ----------------------------------------------------------------------------------- the live assembly
+RUN_SOURCES = ("kalshi", "kalshi_rest", "kalshi_hourly", "kalshi_hourly_rest", "kalshi_hourly_candles", "coinbase", "kraken", "bitstamp",
+               "coinbase_candles")
+
+
+def source_check(permit, clock, control_path: str, name: str, uses):
+    """What every connection and every request of source `name` asks first, in this order: the authorization's window
+    still open (`permit.require_live`), the owner's release, then the owner's grant of the source's data for `uses`
+    (`guards.grants_hold`, read afresh from the control ledger's file). A refusal raises before anything is opened."""
+    subjects = guards.SOURCE_SUBJECTS[name]
+
+    def check():
+        permit.require_live(clock())
+        guards.grants_hold(control_path, subjects, uses)
+    return check
+
+
+def data_uses(*, phase: str, data_use: str | None, pilot: bool) -> tuple:
+    """The data uses a run needs: the diagnostic's alone, or its phase's (and the pilot's, for the pilot's feed owner)."""
+    if data_use is not None and data_use != "diagnostic":
+        raise ValueError(f"data_use is the feed check's (diagnostic), not {data_use!r}")
+    if data_use:
+        return ("diagnostic",)
+    if phase not in shadow.PHASES:
+        raise ValueError(f"no data use for phase {phase!r}")
+    return (phase,) + (("pilot",) if pilot else ())
+
+
+def data_rights_for(control, *, phase: str, data_use: str | None, pilot: bool, options: bool) -> tuple[tuple, list]:
+    """(the data uses a run needs, the sources it may attach). A shadow run needs every one of its sources granted for its
+    phase's use (and, as the pilot's feed owner, for pilot use too); refused (`guards.DataNotGranted`) otherwise, before
+    anything is started, opened or asked. The diagnostic (`data_use="diagnostic"`) attaches the granted subset only; it
+    is refused when no source is granted for it. Files only: no request."""
+    uses = data_uses(phase=phase, data_use=data_use, pilot=pilot)
+    names = RUN_SOURCES + (("deribit",) if options else ())
+    gaps = {n: guards.missing_grants(control, guards.SOURCE_SUBJECTS[n], uses) for n in names}
+    if data_use:
+        attach = [n for n in names if not gaps[n]]
+        if not attach:
+            raise guards.DataNotGranted("feed check: no source has a data grant for diagnostic use on record (kt data-grant); nothing was opened")
+        return uses, attach
+    missing = sorted({g for n in names for g in gaps[n]})
+    if missing:
+        raise guards.DataNotGranted(f"{phase} run: no data right on record (kt data-grant) for " + "; ".join(missing) + "; nothing was started, opened or asked")
+    return uses, list(names)
+
+
 def options_enabled() -> bool:
     """Whether this build may attach the options input: its adapter enabled by a reviewed change AND its host no longer
     blocked. False in this build: `deribit.ENABLED` is False and www.deribit.com is in `sources.BLOCKED_HOSTS`."""
@@ -1008,7 +1057,7 @@ def options_inputs(control_path: str, *, check, now_ms: int, connect=None, get=l
 def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, state_dir: str, api, fees, halt, repo_root: str | None = None,
              clock=None, connect=None, get=live.https_get, core=None, view=None, sim=None, on_ready=None,
              run_class=None, run_kw: dict | None = None, folder: str = "shadow", use: str | None = None, earliest_minute_s: int | None = None,
-             evaluator: dict | None = None, evaluator_core=None, evaluator_view=None) -> dict:
+             evaluator: dict | None = None, evaluator_core=None, evaluator_view=None, data_use: str | None = None) -> dict:
     """The series run on the real sources: READ-ONLY, after release, for the phase the owner's authorization names.
 
     `evaluator` (`{"socket_path", "publish_dir"}`, the `[pilot]` settings) makes this the feed owner of the pilot as
@@ -1029,9 +1078,16 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
     is attached by the paper phase, which refuses to start while its adapter is disabled (as in this build), and by the
     observe phase only once it is enabled; the gates of `kt shadow arm` do not let a paper phase be armed today.
 
+    DATA RIGHTS (`guards.DATA_USES`): every source's data must be granted by the owner for this run's use, checked at
+    every connection and request of that source, read afresh from the control ledger's file, and every second by the
+    run (`data_rights_for`). An observe run needs the observe use, a paper run the paper use and, as the pilot's feed
+    owner, the pilot use as well. A shadow run starts only when every source it attaches is granted; the feed check
+    (`data_use="diagnostic"`) attaches only the sources granted for diagnostic use and none other.
+
     `connect`, `get`, `core`, `view` and `sim` exist so that a test can stand fakes in their places. Returns the last status
     when `halt` is set; an error of the run (the window over, the strategy process failed) is raised after everything
     has been stopped and closed."""
+    from ..importer import REAL_MONEY
     from ..ledger import Ledger
     from ..strategy import approved_pin
     from ..strategy_a import client
@@ -1046,14 +1102,25 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
     own_core, own_sim = core is None, sim is None and phase == "paper"
     own_ecore = evaluator is not None and evaluator_core is None
 
-    def check():                                                 # every connection and every request asks this first
-        permit.require_live(clock())
+    pilot = evaluator is not None or use == REAL_MONEY
+    uses = data_uses(phase=phase, data_use=data_use, pilot=pilot)
+
+    def check_for(name: str):                                    # every connection and every request of `name` asks this first
+        return source_check(permit, clock, control_path, name, uses)
 
     # THE OPTIONS INPUT: the paper phase needs it, and refuses here, before any process is started or anything is
     # connected or asked, while the adapter is disabled (as in this build). The observe phase attaches it only once it
     # is enabled, to record whether it was current every second (`Watch`), which the paper phase's gate reads.
-    options = (options_inputs(control_path, check=check, now_ms=clock(), connect=connect, get=get)
-               if phase == "paper" or options_enabled() else None)
+    try:
+        options = (options_inputs(control_path, check=check_for("deribit"), now_ms=clock(), connect=connect, get=get)
+                   if phase == "paper" or options_enabled() else None)
+        with_options = options is not None
+        _uses, attach = data_rights_for(control, phase=phase, data_use=data_use, pilot=pilot, options=with_options)
+    except BaseException:
+        control.close()
+        raise
+    if "deribit" not in attach:
+        options = None                                           # the diagnostic, without a grant of the options for it
     minutes = quotes = None
     try:
         if own_core:
@@ -1073,6 +1140,7 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
                                        phase=phase, permit=permit, state_dir=folder if phase == "paper" else None, fees=fees, ticks_of=ticks_from_listing,
                                        control_ledger=control, parity_verified=verified, sim=sim,
                                        sink=MarketLog(os.path.join(folder, f"{permit.run_id}.markets.jsonl")), **(run_kw or {}))
+        run.data_rights = (sorted({s for n in attach for s in guards.SOURCE_SUBJECTS[n]}), uses)
         minutes = store.MinuteStore(os.path.join(state_dir, "spot-minutes.db"))
         five_pm = fivepm.Policy(shadow.LADDER_SERIES)            # the 5 pm policy: requests built around it, answers filtered by it first
         quotes = ladder.QuoteStore(os.path.join(folder, "ladder.db"), policy=five_pm)
@@ -1094,13 +1162,20 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
                 lifted.close()
         ladder_query = roll.Ladder(shadow.LADDER_SERIES).query
         holder: dict = {}
-        openers = {"kalshi": lambda tickers: live.opener("kalshi", control_path, tickers=tickers, headers=api.ws_headers, connect=connect, check=check),
-                   "kalshi_hourly": lambda tickers: live.opener("kalshi_hourly", control_path, tickers=tickers, headers=api.ws_headers, connect=connect, check=check),
-                   **{name: live.opener(name, control_path, connect=connect, check=check) for name in ("coinbase", "kraken", "bitstamp")}}
-        fetchers = {"kalshi_rest": live.listing_fetch(control_path, api, lambda: series.query(clock() // 1000), check=check, policy=five_pm),
-                    "kalshi_hourly_rest": live.listing_fetch(control_path, api, lambda: ladder_query(clock() // 1000), check=check, pages=True, policy=five_pm),
-                    "kalshi_hourly_candles": live.ladder_candle_fetch(control_path, api, lambda: holder["a"].backcheck.request(), check=check, policy=five_pm),
-                    "coinbase_candles": live.candle_fetch(control_path, lambda: holder["a"].backfill.request(), earliest_s=earliest, get=get, check=check)}
+        openers = {"kalshi": lambda tickers: live.opener("kalshi", control_path, tickers=tickers, headers=api.ws_headers, connect=connect,
+                                                         check=check_for("kalshi")),
+                   "kalshi_hourly": lambda tickers: live.opener("kalshi_hourly", control_path, tickers=tickers, headers=api.ws_headers, connect=connect,
+                                                                check=check_for("kalshi_hourly")),
+                   **{name: live.opener(name, control_path, connect=connect, check=check_for(name)) for name in ("coinbase", "kraken", "bitstamp")}}
+        fetchers = {"kalshi_rest": live.listing_fetch(control_path, api, lambda: series.query(clock() // 1000), check=check_for("kalshi_rest"), policy=five_pm),
+                    "kalshi_hourly_rest": live.listing_fetch(control_path, api, lambda: ladder_query(clock() // 1000), check=check_for("kalshi_hourly_rest"),
+                                                             pages=True, policy=five_pm),
+                    "kalshi_hourly_candles": live.ladder_candle_fetch(control_path, api, lambda: holder["a"].backcheck.request(),
+                                                                      check=check_for("kalshi_hourly_candles"), policy=five_pm),
+                    "coinbase_candles": live.candle_fetch(control_path, lambda: holder["a"].backfill.request(), earliest_s=earliest, get=get,
+                                                          check=check_for("coinbase_candles"))}
+        openers = {n: o for n, o in openers.items() if n in attach}          # a source without its grant is never attached
+        fetchers = {n: f for n, f in fetchers.items() if n in attach}
         a = holder["a"] = assemble(run, clock, options=options, openers=openers, fetchers=fetchers, ladder_series=shadow.LADDER_SERIES, minute_store=minutes,
                                    earliest_minute_s=earliest, status_path=os.path.join(folder, "status.json"), ladder_store=quotes, policy=five_pm)
         a.spot_minutes_handed_over_at_start = handed

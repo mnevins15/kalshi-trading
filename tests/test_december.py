@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import pytest
+from conftest import grant_all
 from test_deribit import MIN, Rig, Venue, trade
 from test_january import COMPARED_S, Q, reports, unclean_markets
 from test_pilot_live import ladder_record, shadow_record
@@ -100,6 +101,7 @@ def test_nothing_btc_can_happen_before_the_owner_acknowledges_the_read_and_a_dat
         with pytest.raises(guards.NotReleased):                                         # a date alone: still sealed
             guards.require_release(late)
         guards.ack_release(late, guards.RELEASE_STATEMENT, "owner", read_completed_ms=guards.READ_SCHEDULED_MS, evidence="made up, in a test")                     # made up, in a test
+        grant_all(late)
         assert guards.require_release(late)["ts"] == ACK * 1000
     finally:
         early.close()

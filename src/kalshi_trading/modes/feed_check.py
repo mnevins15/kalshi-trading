@@ -24,6 +24,8 @@ Its gates, each refused before the strategy process starts or anything is opened
 * the approved model and verified parity, which any BTC series run needs (`SeriesRun` checks them again);
 * the owner's statement of the basis on which this use of the sources' data is permitted (`permission`): shown in
   the report, never stored, never judged by the engine;
+* the owner's data grants on record for diagnostic use (`guards.grant_data`): only the sources granted for it are
+  attached, none other is opened or asked, and the report names the ones left out (`series.data_rights_for`);
 * no shadow run holding the feeds: it takes the shadow run's own lock (`<state>/shadow.lock`) for its whole life, so
   neither starts under the other and no second set of venue subscriptions is opened beside a running shadow run;
 * 10 to 900 seconds.
@@ -321,8 +323,11 @@ def refusal(*, state_dir: str, artifacts_dir: str, seconds: int, permission: str
     control = Ledger(control_path, readonly=True)
     try:
         guards.require_release(control)
+        series.data_rights_for(control, phase="observe", data_use="diagnostic", pilot=False, options=series.options_enabled())
     except guards.NotReleased as e:
         return f"release: {e}"
+    except guards.DataNotGranted as e:
+        return f"data rights: {e}"
     finally:
         control.close()
     from ..strategy import approved_pin
@@ -357,8 +362,10 @@ def run(*, state_dir: str, artifacts_dir: str, connect_api, seconds: int = DEFAU
         control = Ledger(control_path, readonly=True)
         try:
             ack = guards.require_release(control)                # again, under the lock
+            _uses, attach = series.data_rights_for(control, phase="observe", data_use="diagnostic", pilot=False, options=series.options_enabled())
         finally:
             control.close()
+        left_out = [n for n in series.RUN_SOURCES if n not in attach]  # without a grant for diagnostic use: never attached, never counted
         tmp = tempfile.mkdtemp(prefix="feed-check-", dir=state_dir)
         record = os.path.join(state_dir, "spot-minutes.db")
         copy = os.path.join(tmp, "spot-minutes.db")
@@ -376,7 +383,8 @@ def run(*, state_dir: str, artifacts_dir: str, connect_api, seconds: int = DEFAU
 
         def on_ready(a):
             held["a"] = a
-            tally.expected = sorted(a.pump.routes) + (["kalshi_index"] if "kalshi" in a.pump.routes else [])
+            on = [n for n in sorted(a.pump.routes) if n not in left_out]
+            tally.expected = on + (["kalshi_index"] if "kalshi" in on else [])
             a.pump.observers.append(tally.observe)
 
             def each(second: int) -> None:
@@ -406,7 +414,7 @@ def run(*, state_dir: str, artifacts_dir: str, connect_api, seconds: int = DEFAU
         try:
             status = series.live_run(permit=window, control_path=control_path, shadow_ledger=None, artifacts_dir=artifacts_dir, state_dir=tmp,
                                      api=shadow.ReadOnlyApi(api), fees=None, halt=halt, repo_root=repo_root, on_ready=on_ready, folder=FOLDER,
-                                     earliest_minute_s=earliest, clock=clock, **live_kw)
+                                     earliest_minute_s=earliest, clock=clock, data_use="diagnostic", **live_kw)
         except shadow.ShadowBlocked as e:
             if held["a"] is None or "feed check's window is over" not in str(e):
                 raise                                            # refused before anything ran, or a fault: the whole answer
@@ -420,6 +428,7 @@ def run(*, state_dir: str, artifacts_dir: str, connect_api, seconds: int = DEFAU
         markets = series.read_markets(os.path.join(tmp, FOLDER, f"{window.run_id}.markets.jsonl"))
         return report(status, tally, markets, before=before, after=_coverage(copy, clock() // 1000), seconds=seconds,
                       ran_s=held["last_s"] - start_s, ended=held["ended"], permission=permission,
+                      left_out=left_out,
                       paper_blockers=paper_phase_blockers(state_dir, artifacts_dir, clock() // 1000))
     finally:
         if tmp is not None:
@@ -456,7 +465,7 @@ def _counts_only(d) -> dict:
 
 
 def report(status: dict, tally: Tally, markets: list, *, before, after, seconds: int, ran_s: int, ended: str, permission: str,
-           paper_blockers: list[str]) -> dict:
+           paper_blockers: list[str], left_out=()) -> dict:
     """Counts only (see the module's text). `first_feed_fault`: a source that ended, else one that sent nothing in the
     whole run, else the first unhealthy second after the grace period. `first_blocking_reason` is that, or else the
     first blocker of the paper phase's own gate (`paper_blockers`)."""
@@ -510,6 +519,9 @@ def report(status: dict, tally: Tally, markets: list, *, before, after, seconds:
     return dict(what_this_is=WHAT, seconds_asked=seconds, seconds_run=ran_s, ended=ended, can_send_orders=False, qualifies_nothing=True,
                 data_permission_stated_by_the_owner=" ".join(str(permission).split()),
                 data_permission_note="the owner's statement; not stored, not verified and not judged by this engine",
+                sources_left_out_without_a_grant=list(left_out),
+                sources_left_out_note=("never attached, opened or asked; a run's health needs every source, so with any left out its "
+                                       "seconds count as unhealthy, and this check qualifies nothing either way") if left_out else None,
                 five_pm_policy=fivepm.POLICY, five_pm_exclusion=status.get("five_pm_exclusion"),
                 sources=by_source, receipt_lag_ms=tally.lag_summary(),
                 receipt_lag_note=("the receipt wall clock minus the sender's own stamp, from the fields the frozen reference reads for its "

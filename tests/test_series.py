@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 
 import pytest
+from conftest import grant_all
 from kit import MS, NS, T0, iso, listing
 
 from kalshi_trading import fivepm, guards
@@ -213,6 +214,7 @@ def control_file(tmp_path, *, released=True) -> str:
     led = L.Ledger(path, clock=lambda: guards.EARLIEST_ACK_MS + 1)
     if released:
         guards.ack_release(led, guards.RELEASE_STATEMENT, "owner", read_completed_ms=guards.READ_SCHEDULED_MS, evidence="made up, in a test")
+        grant_all(led)
     led.close()
     return path
 
