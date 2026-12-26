@@ -472,3 +472,78 @@ Both columns are lower bounds by the calendar alone.
   * KXBTC15M fee evidence;
   * the Stage B proof;
   * the pilot's own arm.
+
+## A release at 00:50: the first covered market, the first 50 minutes, the exact request (Prompt 23; `tests/test_release_calendar.py`)
+
+Invented times; nothing fetched; `ADOPTED` stays False; New York is UTC−5.
+
+**The first fully covered market after a missed open.**
+* The acknowledgment at 00:50 UTC on 30 December (19:50 on 29 December in New York). The feed owner's first receipt
+  is at 00:50:20.
+* The 00:45 market opened before that. It is never seen from its open and never counted.
+* The first market seen from its open is 01:00. The 01:00, 01:15, 01:30 and 01:45 markets each read the index from
+  before 00:50:20: their open − 1 h − 5.001 s (`lookback.needed_from_ms`). None of them counts. The index's hour is
+  the only blocker; the ladder's preceding minute and the 30-second venue flows are whole by then.
+* **The first market with every look-back held opens at 02:00 UTC on 30 December (21:00 on 29 December in New
+  York).** Eight in a row from it close at 04:00 UTC (23:00 in New York) at the earliest.
+* With the acknowledgment at the read's scheduled start (00:40), the first such market is 01:45.
+* These eight are the observe phase's markets. In this build they do not open the paper phase
+  (`pilot_live.observed_inputs`). That also needs:
+  * the options input, shown by the same markets (the adapter is disabled);
+  * the seven-day spot window: 6 January 00:01 UTC under the policy.
+
+**The first 50 minutes of 30 December.** No protected date covers them: the window ends at 00:00. But only what a
+venue serves afterwards can be had afterwards:
+
+| input | how it arrives | before 00:50:20 |
+|---|---|---|
+| Kalshi's BTC books, the hourly ladder's books, the index (BRTI through Kalshi) | live WebSocket, stamped on receipt | never received. No receipt is relabelled, no gap is bridged and nothing falls back |
+| Coinbase, Kraken and Bitstamp trades | live, stamped on receipt; the rule reads 30 s | not needed: whole 30 s after the start |
+| Coinbase minutes | REST candles | fetchable after the release from 00:00. The 23:59 minute of 29 December is refused. Needs a grant of the candles, then either the observe authorization's `--history-from` or the backfill's own authorization |
+| option trades | REST history from the record's start, 00:00 | blocked in this build (no permitted route). The first whole window is 31 December 00:00 either way |
+
+Nothing fetched afterwards moves a market's coverage. Coverage counts from each source's own first receipt.
+
+**The spot history under the policy.**
+* The seven-day window is first whole at 6 January 2027 00:01 UTC (5 January 19:01 in New York).
+* A start on 4 March 2027 reads from 30 December 23:59, which is held.
+* A start on 3 March reads from 29 December 23:59, which is never held. It is a day short until 4 March. Its 63 days
+  (30 December to 2 March) all lie outside the window: the preceding minute is what fails.
+* The first pilot opening is at 00:15 UTC on 4 March (19:15 on 3 March in New York). The 6 January and 4 March figures
+  are unchanged.
+
+**The hypothetical exception: exactly what it would ask.** This is not consent, and nothing here adopts it. The
+figures come from `warmup.interval(F)`:
+
+| forward start F | first minute | last minute | minutes | held under the exception | fetched under the policy |
+|---|---|---|---|---|---|
+| 30 Dec 00:50:20 | 27 Oct 23:59 | 30 Dec 00:49 | 90,771 | 33,120: 7 Dec 00:00 to 29 Dec 23:59, in 111 requests of at most 299 | 57,601 before, 50 after |
+| 31 Dec 05:30 | 28 Oct 23:59 | 31 Dec 05:29 | 91,051 | 33,120, the same | 56,161 before, 1,770 after |
+
+The held part crosses three protected areas:
+* the frozen test's 21 days (8 to 28 December);
+* both buffer days (7 and 29 December);
+* the 5 pm study's observed hours (20:00 to 22:00 UTC) on its protected dates, 16 to 29 December: 1,680 minutes.
+  These are Coinbase spot minutes only, with no KXBTCD quote. S1 protects the KXBTCD event and keeps unrelated feeds
+  independent. Whether the study's own seal reaches spot minutes is for research to say.
+
+The exception is refused for a start before the read's scheduled start. It is not used from 4 March. The day before,
+it would hold one minute: 29 December 23:59.
+
+**"Keep all December 8–28 data out of this repo permanently", and a minute history sourced independently.** These are
+three separate questions.
+
+* **Where the minutes would be.** Under the exception they would be fetched fresh from the venue after the release.
+  They would come from no research recording. They would be held only in `warmup-exception.db`, in the server's
+  private state directory, outside the Git checkout. They would be removed under the retention plan above. The Git
+  repository holds none, now or later: every test uses invented candles.
+* **Whether that keeps to the instruction.** If "this repo" means the Git repository, it does. If it means the trading
+  system as a whole, the exception departs from it. Only the owner can approve that, in writing, after the archived
+  read. The build follows the stricter reading: `ADOPTED = False`, and every minute of 7 to 29 December is refused
+  wherever it would go.
+* **License, research policy and availability**, each separate:
+  * the license: Coinbase's terms for historical candles and this use. The owner reports permission; its scope
+    against the date restriction is not confirmed.
+  * research policy: research reported no registration conflict (owner, 22 December). Adoption still needs the
+    completed, archived evaluation and the owner's release.
+  * technical availability: the venue serves historical minutes. This is not verified from Ohio.
