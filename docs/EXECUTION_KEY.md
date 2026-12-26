@@ -449,6 +449,88 @@ engine's own connections set it (`http.client`; `tests/test_https_pool.py`); the
 real round trip to Kalshi is still unmeasured, and the earlier 10.8 ms HTTP GET figure is not one either (the owner,
 23 December 2026).
 
+**Each stage, from the scheduled second to the first byte (Prompt 22).** There are three kinds of evidence here.
+
+* **Deterministic deadline tests.** These decide on a held or scripted clock; no measured time decides them. The
+  300 ms ceiling is anchored to the scheduled second and checked again at the transport, after every read, the
+  reservation and the signature:
+  * `tests/test_handoff.py`: a stall just before the write is refused, unsent; nothing opens a connection after the
+    last check;
+  * `tests/test_sender_e2e.py`: each deadline refusal names the anchored deadline.
+* **Measured local timing.** The sender's own work, in this container, across its real process boundary, over TLS to
+  a loopback stand-in. There is no network round trip in it.
+* **Modeled network time.** `request_budget` is SIMULATED: an assumed round trip, and an assumed amount of the
+  exchange's work per read. Nothing measured here stands in for the server's round trip to Kalshi.
+
+The engine now marks each stage:
+* `engine.on_stage`: the market's read, the account check, the proof check, the reservation, the signature, the
+  handover and the answer;
+* the pool's POST record: the signing, the last check, and the time from the last check to the first byte
+  (`checked_to_write_ms`);
+* the sender's outcome: each stage's time after the scheduled second, and whether the attempt was the market's first
+  order and made a proof.
+
+**The strategy's own step, MEASURED.** This is the part before the sender
+(`tests/test_step_timing_private.py`, private suite only). Each second's messages go to the real isolated strategy
+process, which parses them, computes the features and the frozen model and answers, over its pipe. It ran on the
+handoff's SYNTHETIC two-market scenario, with the decisions checked identical to the handoff's (900 of 900 seconds of
+each market).
+
+* **All 1,966 later steps:** median 12.0 ms, p95 14.5 ms, max 134.6 ms.
+* **The 33 steps at a minute's first second:** median 60.3 ms, p95 94.8 ms, max 134.6 ms. That is where the frozen
+  code does its once-a-minute work.
+* **Every step over 50 ms (30 of them) fell on second :00.** None had a garbage collection of the test's own process
+  inside it.
+
+The scenario carries 4 messages a second (median; 12 at most); a live second carries more. These are this
+container's figures, not the server's. A decision at a minute's first second therefore has about 60 to 135 ms less of
+the 300 ms left for the sender.
+
+The forty cases ran twice through the sender (`tests/test_sender_e2e.py`): idle, and beside load. The load was two
+processes, each busy for 150 ms from 5 ms past every second and decoding 1,000 made-up feed messages a second
+(`tests/e2e_load.py`). Another process also read the balance 801 ms after the open. The decision times (10 to 270 ms
+after the second) and a 200 ms market read every fifth second are SYNTHETIC; everything else is MEASURED.
+
+| step (ms) | the first order, idle | later orders, idle: median / p95 / max | later orders, beside load: median / p95 / max |
+|---|---|---|---|
+| the link to the sender | 0.91 | 0.69 / 1.24 / 1.25 | 0.77 / 1.22 / 1.29 |
+| the market's read and the first checks | 4.42 | 4.91 / 205.7 / 205.8 | 5.28 / 205.4 / 207.8 |
+| terms, fees, edge and the account's read | 3.55 | 3.24 / 3.57 / 3.71 | 3.18 / 3.56 / 3.66 |
+| the first order's proof: two reads for the first, local afterwards | 5.01 | 1.59 / 1.92 / 1.98 | 1.60 / 2.05 / 2.08 |
+| the STOP check, the witness and the reservation | 2.21 | 2.52 / 3.55 / 4.26 | 2.46 / 3.66 / 3.90 |
+| the connection and the signature | 0.49 | 0.22 / 0.28 / 0.29 | 0.20 / 0.27 / 0.28 |
+| the last check | 1.47 | 1.51 / 1.64 / 1.72 | 1.46 / 1.70 / 1.77 |
+| written to answered | 1.00 | 1.13 / 1.27 / 1.28 | 1.10 / 1.29 / 1.35 |
+
+From the last check to the first byte: median 0.028 ms idle (p95 0.032, max 0.036) and 0.028 ms beside load (p95
+0.046, max 0.057). Every order went on a kept connection, and the signature took 0.09 ms.
+
+The outcomes:
+
+| run | sent | late | not yet | first order handed over | worst sent |
+|---|---|---|---|---|---|
+| idle | 33 | 7 | 0 | 29 ms after its second | 286 ms |
+| beside load | 32 | 7 | 1 | 66 ms after its second (one second later) | 286 ms |
+
+* **Late.** Each late order was a late decision that also had the slow read. Each was refused at the handoff, proven
+  unsent.
+* **Not yet.** The first instruction came under a second after the other process's balance read, so its proof was
+  held back. The next second's instruction made it.
+
+**Why the in-process positive tests failed** (`test_sender.py:219` and `test_stage_b_proof.py:421` on 25 December,
+`test_pilot_record.py:357` on 97d26f3).
+
+* **The slack was small.** Those tests sent their instruction 200 ms after its second. The sender's own work took
+  10 to 15 ms, which left 85 to 100 ms before the ceiling.
+* **pytest's garbage collection filled it.** A pytest process with 120,000 to 180,000 objects pauses for each full
+  collection. Across one full suite on 9ddd5ac (1,989 tests, none failed) there were 233 of them: median 59.7 ms,
+  longest 136 ms, 16 over 100 ms. One of 74.8 ms fell inside a watched sender test.
+* **The sender was right to refuse.** A pause in that window makes the order late.
+* **Load alone did not reproduce it.** CPU load did not; a heap of 4 million objects paused for 504 ms.
+
+The fix (a14e1cb) holds the sender's clock in those five tests while it acts. Their assertions and every limit are
+unchanged. The refusals are still tested on scripted clocks. Nothing was rerun until it passed.
+
 **The two earlier forty-case results, reconciled (Prompt 16; SIMULATED, nothing measured)**
 (`request_budget.reconcile_forty`, `tests/test_request_budget.py`). `tests/test_handoff.py` counted 11 of 40 late;
 `run_cases` on the earlier path at a 10 ms round trip sent none. The same forty cases, the same 10 ms, the same

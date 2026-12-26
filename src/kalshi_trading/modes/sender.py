@@ -690,10 +690,20 @@ class _Loop:
         d = Decision(ts=ts, ticker=m["ticker"], gates={}, skip=None, side=m["side"], count=Decimal(m["count"]), limit=Decimal(m["limit"]),
                      fair_value=Decimal(m["fair_value"]))
         self.counts["submitted_to_the_engine"] += 1
-        out = self.session.on_decision(d, self.view.status(self.clock()))
+        marks: dict = {}                                         # each stage the order passed, on CLOCK_MONOTONIC (`Engine._stage`)
+        engine = self.session.engine
+        engine.on_stage = lambda name: marks.setdefault(name, self.mono())
+        proofs = getattr(self.guard, "proofs", 0)
+        first = not getattr(self.guard, "first_order_written", True)   # until an order may have left, each attempt is the first's
+        try:
+            out = self.session.on_decision(d, self.view.status(self.clock()))
+        finally:
+            engine.on_stage = None
         done_ns = self.mono()
         row = self.led.intent(out.intent_id) if out is not None and out.intent_id else None
-        timing.update(answered_after_ms=round((done_ns - self.mono_of(ts)) / 1e6, 3), in_the_sender_ms=round((done_ns - got_ns) / 1e6, 3))
+        timing.update(answered_after_ms=round((done_ns - self.mono_of(ts)) / 1e6, 3), in_the_sender_ms=round((done_ns - got_ns) / 1e6, 3),
+                      stages_after_ms={k: round((v - self.mono_of(ts)) / 1e6, 3) for k, v in marks.items()},
+                      first_order_attempt=first, first_order_proof=getattr(self.guard, "proofs", 0) > proofs)
         self.timings.append(dict(timing, decision_ts=ts, status=None if out is None else out.status))
         with self.led.tx():
             self.led.journal("sender_timing", dict(timing, decision_ts=ts, status=None if out is None else out.status,

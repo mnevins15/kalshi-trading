@@ -317,8 +317,11 @@ class PooledTransport:
                 except (OSError, http.client.HTTPException, ssl.SSLError) as e:
                     self.counts["not_sent"] += 1
                     raise NotSent(f"the connection to the exchange could not be opened ({type(e).__name__}); nothing was written", halt=True) from e
+            t_sign = self.mono()
             hdrs = self._sign(headers)                            # signed after the connection is there
+            t_check = self.mono()
             hand_over(handoff)                                    # the LAST check: NotSent if it refuses; nothing written
+            t_checked = self.mono()
             h = c.http
             h.auto_open = 0                                       # from here on nothing may open a connection
             if h.sock is None or not self._alive(c):
@@ -335,7 +338,10 @@ class PooledTransport:
             self.counts["requests"] += 1
             self.counts["reused"] += reused
             self.stats.append({"method": "POST", "path": path, "role": self.role, "reused": reused, "waited_ms": 0.0,
-                               "connect_ms": round(connect_s * 1000, 3), "request_ms": round((self.mono() - t1) * 1000, 3),
+                               "connect_ms": round(connect_s * 1000, 3), "sign_ms": round((t_check - t_sign) * 1000, 3),
+                               "last_check_ms": round((t_checked - t_check) * 1000, 3),
+                               "checked_to_write_ms": round((t1 - t_checked) * 1000, 3),     # the window a STOP set now cannot close
+                               "request_ms": round((self.mono() - t1) * 1000, 3),
                                "status": resp.status, "connection": c.serial})
             return resp.status, data
         except NotSent:

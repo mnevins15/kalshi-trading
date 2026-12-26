@@ -788,8 +788,10 @@ def _connection_stats(client) -> dict | None:
         return None
     stats = list(getattr(t, "stats", []))
     new = [r["connect_ms"] for r in stats if not r.get("reused")]
+    orders = [{k: r.get(k) for k in ("reused", "connect_ms", "sign_ms", "last_check_ms", "checked_to_write_ms", "request_ms", "status")}
+              for r in stats if r.get("method") == "POST"]
     return dict(role=getattr(client, "key_role", None), counts=dict(counts), new_connection_setup_ms=new[-50:],
-                request_ms_worst=max((r["request_ms"] for r in stats), default=None), requests_logged=len(stats))
+                request_ms_worst=max((r["request_ms"] for r in stats), default=None), requests_logged=len(stats), orders=orders[-50:])
 
 
 class TwoKeyClient:

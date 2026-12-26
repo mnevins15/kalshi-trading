@@ -22,8 +22,10 @@ plan names; the evaluator's own tests decide them), the real exchange."""
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import statistics
 import select
 import signal
 import subprocess
@@ -607,6 +609,62 @@ def test_a_sender_killed_after_the_arm_never_re_arms_and_its_budget_never_resets
 
 
 # ------------------------------------------------------------------------------------------ measured on this machine
+def _stats(xs) -> dict:
+    xs = sorted(float(x) for x in xs if isinstance(x, (int, float)) and not isinstance(x, bool))
+    if not xs:
+        return {"n": 0}
+    return {"n": len(xs), "median": round(statistics.median(xs), 3), "p95": round(xs[max(0, math.ceil(0.95 * len(xs)) - 1)], 3),
+            "max": round(xs[-1], 3)}
+
+
+# Each instruction's stages, as the sender records them (`_Armed._act`, `Engine._stage`), in ms after its second.
+STAGES = ("decided", "received", "market_read", "account_checked", "proof_checked", "reserved", "signed", "handed_over", "answered")
+STEPS = (("the decision (the feed owner's own claim)", None, "decided"), ("the link to the sender", "decided", "received"),
+         ("the market's read and the first checks", "received", "market_read"),
+         ("terms, fees, edge and the account's read", "market_read", "account_checked"),
+         ("the first order's proof", "account_checked", "proof_checked"), ("the STOP check, witness and reservation", "proof_checked", "reserved"),
+         ("connection and signing", "reserved", "signed"), ("the last check", "signed", "handed_over"), ("written to answered", "handed_over", "answered"))
+
+
+def stage_table(timings: list) -> dict:
+    """MEASURED on this machine: each stage of each instruction the sender acted on, in ms after its scheduled second
+    (CLOCK_MONOTONIC), and each step between two stages. The market's first-order attempts (every attempt until an
+    order may have left: each is proven in full, or blocked by the balance limit) apart from every later order. A step
+    is counted only where both its stages were reached."""
+    groups: dict = {"first_order_attempts": [], "later": []}
+    for t in timings:
+        if t.get("status") == "late_at_the_sender":
+            continue
+        at = dict(t.get("stages_after_ms") or {}, decided=t.get("decided_after_ms"), received=t.get("received_after_ms"),
+                  proof_made=bool(t.get("first_order_proof")))
+        groups["first_order_attempts" if t.get("first_order_attempt") else "later"].append(at)
+    out = {}
+    for g, rows in groups.items():
+        num = lambda r, k: isinstance(r.get(k), (int, float))   # noqa: E731
+        out[g] = {"instructions": len(rows), "proofs_made": sum(1 for r in rows if r.get("proof_made")),
+                  "after_the_second_ms": {k: _stats([r.get(k) for r in rows]) for k in STAGES},
+                  "steps_ms": {name: _stats([r[b] - (r[a] if a else 0) for r in rows if num(r, b) and (a is None or num(r, a))])
+                               for name, a, b in STEPS}}
+    return out
+
+
+def missed(outcomes: dict, sent: list) -> dict:
+    """Every instruction that sent nothing, by its recorded reason (the part before the first colon)."""
+    why: dict = {}
+    for ts, o in outcomes.items():
+        if ts not in sent:
+            r = str(o.get("reason") or o.get("status")).split(":")[0]
+            why[r] = why.get(r, 0) + 1
+    return dict(sorted(why.items()))
+
+
+def pool_orders(conns: dict) -> dict:
+    """The execution key's pool, each POST: a new or a reused connection, and the times it measured (`https_pool`)."""
+    rows = ((conns or {}).get("execution") or {}).get("orders") or []
+    return {"orders": len(rows), "on_a_reused_connection": sum(1 for r in rows if r.get("reused")),
+            **{k: _stats([r.get(k) for r in rows]) for k in ("connect_ms", "sign_ms", "last_check_ms", "checked_to_write_ms", "request_ms")}}
+
+
 def test_forty_synthetic_seconds_through_the_actual_sender_measured_on_loopback(rig):
     """MEASURED, on this machine, over loopback TLS (no network round trip): the forty synthetic seconds the
     simulation uses (`request_budget.forty_cases`), through the real feed owner, link, sender, pools and stand-in.
@@ -665,7 +723,90 @@ def test_forty_synthetic_seconds_through_the_actual_sender_measured_on_loopback(
         received_after_ms=sorted(t["received_after_ms"] for t in timings),
         connections={role: dict(opened=c["counts"]["opened"], reused=c["counts"]["reused"], requests=c["counts"]["requests"],
                                 new_connection_setup_ms=c["new_connection_setup_ms"]) for role, c in conns.items() if c},
-        decision_lateness_ms=[d for d, _s in cases])
+        decision_lateness_ms=[d for d, _s in cases],
+        stages=stage_table(timings), missed=missed(outcomes, sent), execution_pool=pool_orders(conns))
+    assert measured["stages"]["first_order_attempts"]["instructions"] + measured["stages"]["later"]["instructions"] == \
+        sum(1 for t in timings if t.get("status") != "late_at_the_sender")
     write_json(str(rig.tmp / "measured.json"), measured)
     if os.environ.get("KT_E2E_MEASURED"):
         write_json(os.environ["KT_E2E_MEASURED"], measured)
+
+
+def test_forty_synthetic_seconds_measured_beside_a_busy_feed_side_and_another_process_s_balance_read(rig):
+    """MEASURED, as the forty seconds above, while two other processes load the machine as the feed side does
+    (tests/e2e_load.py: busy for 150 ms from 5 ms past every second, the moment the sender works, and decoding
+    made-up venue messages between). Another process of the machine asks the balance 200 ms before the first
+    instruction (Kalshi allows one balance request a second, taken as shared: `kalshi_client.BalanceSpacing`). What
+    is checked is what must hold on any machine: one outcome a second; nothing written after its deadline; the
+    balance never asked again within the second; a proof the limit refuses sends nothing and is recorded, and a later
+    instruction makes it. How many are sent is measured, not required (`KT_E2E_MEASURED_LOAD` names a copy)."""
+    from kalshi_trading.kalshi_client import BalanceSpacing
+    from kalshi_trading.modes import request_budget as rb
+    from kalshi_trading.modes import sender as sender_mode
+    cases = rb.forty_cases()
+    slow_seconds = {OPEN_S + 1 + i for i, (_d, slow) in enumerate(cases) if slow}
+    slowed: set = set()
+
+    def slow_market(method, path, h):
+        sec = rig.now_ms() // 1000
+        if rig.opened and sec in slow_seconds and sec not in slowed and path.startswith(f"/trade-api/v2/markets/{BTC}"):
+            slowed.add(sec)
+            time.sleep(0.2)
+    until = time.monotonic() + (OPEN_S + 60) - rig.now_ms() / 1000 + 30
+    load = [subprocess.Popen([sys.executable, "-I", "-B", os.path.join(ROOT, "tests", "e2e_load.py"), f"{until:.3f}", str(rig.off), "150", "1000"],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for _ in range(2)]
+    stamp_at = (OPEN_S * 1000) + 800
+    took: dict = {}
+
+    def elsewhere():
+        while rig.now_ms() < stamp_at:
+            time.sleep(0.001)
+        BalanceSpacing(os.path.join(rig.sender_state, sender_mode.BALANCE_STAMP), wait_s=0.0).take()
+        took["ms"] = rig.now_ms()
+    other = threading.Thread(target=elsewhere, daemon=True)
+    other.start()
+    try:
+        plan = {"orders": [{"at": i + 1, "decided_after_ms": d, "limit": "0.01"} for i, (d, _s) in enumerate(cases)], "outcomes": 40, "wait_s": 20}
+        p, s, log, got = armed(rig, plan, hooks=[slow_market])
+    finally:
+        for proc in load:
+            proc.terminate()                                                       # it prints what it did, then ends
+        loaded = [proc.communicate(timeout=10)[0] for proc in load]
+    other.join(5)
+    assert "ms" in took, "the other process's balance request was not made"
+    outcomes = {o["decision_ts"]: o for o in got["got"] if o["type"] == "outcome"}
+    assert sorted(outcomes) == [(OPEN_S + 1 + i) * 1000 for i in range(40)], log
+    handoffs = {h["decision_ts"]: h for h in rig.journal("handoff")}
+    sent = [ts for ts, h in handoffs.items() if h["result"] == "handed_over"]
+    late = [ts for ts, h in handoffs.items() if h["result"] == "refused_late"]
+    assert len(rig.posts()) == len(sent) and len(sent) + len(late) == len(handoffs)
+    assert all(handoffs[ts]["handoff_after_ms"] <= 300 for ts in sent)
+    by_deadline = [ts for ts in late if handoffs[ts]["handoff_after_ms"] <= 300]          # as above: the feed owner's earlier deadline
+    assert all("after the deadline anchored to its second" in handoffs[ts]["why"] for ts in by_deadline), [handoffs[ts] for ts in by_deadline]
+    assert all(handoffs[ts]["handoff_after_ms"] >= 300 - link.CLOCK_AGREEMENT_MS for ts in by_deadline)
+    assert all(outcomes[ts]["status"] == "UNSENT" for ts in late)
+    # the balance: never asked by the execution key within the second after the other process asked it
+    balance_at = [t["at_ms"] for t in rig.times if t["key"] == "execution" and t["path"].endswith("/portfolio/balance") and t["at_ms"] >= took["ms"]]
+    assert all(t - took["ms"] >= 1000 for t in balance_at), (took, balance_at)
+    waited = sorted(ts for ts, o in outcomes.items() if str(o.get("reason") or "").startswith("not_yet"))
+    assert all(ts not in sent for ts in waited)
+    proven = [pr for pr in rig.journal("key_binding_proven") if "decision_ts" in pr]       # the first order's proofs (the arm's has none)
+    first_ts = (OPEN_S + 1) * 1000
+    if not str(outcomes[first_ts].get("reason") or "").startswith("late_at_the_sender"):
+        assert first_ts in waited, outcomes[first_ts]          # acted on before its deadline, its proof would ask the balance within the second
+    if sent:
+        assert proven and min(pr["decision_ts"] for pr in proven) > first_ts      # a later instruction made the proof
+    with open(os.path.join(rig.sender_state, "pilot", f"{p['run_id']}.report.json")) as fh:
+        report = json.load(fh)
+    timings, conns = report["sender"]["timings"], report["sender"]["connections"]
+    measured = dict(
+        measured_on="this machine, loopback TLS to the stand-in; no network round trip; beside two load processes (tests/e2e_load.py)",
+        load=[json.loads(x.strip().splitlines()[-1]) if x.strip() else None for x in loaded], cases=40, sent=len(sent), late=len(late),
+        balance_asked_elsewhere_ms_after_open=took["ms"] - OPEN_S * 1000, blocked_by_the_balance_limit=len(waited),
+        first_order=dict(decision_ts_offset_s=(min(sent) // 1000 - OPEN_S) if sent else None,
+                         handoff_after_ms=handoffs[min(sent)]["handoff_after_ms"] if sent else None),
+        handoff_after_ms_worst_sent=max((handoffs[ts]["handoff_after_ms"] for ts in sent), default=None),
+        stages=stage_table(timings), missed=missed(outcomes, sent), execution_pool=pool_orders(conns))
+    write_json(str(rig.tmp / "measured-load.json"), measured)
+    if os.environ.get("KT_E2E_MEASURED_LOAD"):
+        write_json(os.environ["KT_E2E_MEASURED_LOAD"], measured)

@@ -143,6 +143,9 @@ class Engine:
         # open and before one byte is written, after every read, the reservation, the durable SENT marker and the
         # signature. A refusal is proven unsent: the intent becomes UNSENT and its reservation is released.
         self.handoff = handoff
+        # A timing mark for the caller's report (`modes/sender.py`): called with a stage's name as the order passes it.
+        # It is never part of a decision, and `_stage` never lets it raise.
+        self.on_stage = None
         # Every STOP switch this engine obeys: `stop_file` and `stop_files` (the isolated sender's own and the feed
         # owner's, for Stage B after the migration). Fail closed: one that cannot be examined counts as set.
         self.stop_files = tuple(dict.fromkeys(p for p in (stop_file, *stop_files) if p))
@@ -193,6 +196,14 @@ class Engine:
     def _stopped(self) -> bool:
         return any(guards.stop_set(p) for p in self.stop_files)
 
+    def _stage(self, name: str) -> None:
+        """A timing mark for the report, nothing else: whatever the caller's mark does, the order's path is the same."""
+        if self.on_stage is not None:
+            try:
+                self.on_stage(name)
+            except Exception:  # noqa: BLE001 - a report's mark never changes what happens to an order
+                pass
+
     def _submit(self, sig: Signal, health: Health) -> Outcome:
         if self._stopped():
             return self._block(sig, "stop_switch")
@@ -211,6 +222,7 @@ class Engine:
             market = self.api.get_market(sig.ticker)
         except Exception as e:  # noqa: BLE001 - any read failure blocks
             return self._block(sig, "market_unavailable", str(e), halt=True)
+        self._stage("market_read")
         if market.status != "active":
             return self._block(sig, "market_not_active", market.status, halt=True)
         if market.close_ts is not None and self.ledger.now() >= market.close_ts:
@@ -238,6 +250,7 @@ class Engine:
         drift = self._account_drift(sig.ticker)
         if drift:
             return self._block(sig, "external_activity_or_drift", drift, halt=True)
+        self._stage("account_checked")
         if self.pre_send is not None:
             try:
                 self.pre_send(sig)
@@ -247,6 +260,7 @@ class Engine:
                 return self._block(sig, e.kind, str(e)[:400], halt=e.halt)
             except Exception as e:  # noqa: BLE001 - what the check cannot prove blocks the order, before any reservation
                 return self._block(sig, "key_binding", f"{type(e).__name__}: {e}"[:400], halt=True)
+            self._stage("proof_checked")
 
         if self._stopped():                         # again, after every read above: set during the checks, nothing is reserved
             return self._block(sig, "stop_switch", "set during the checks, before anything was reserved")
@@ -289,12 +303,18 @@ class Engine:
         # Durable SENT marker first, then exactly one network write.
         self.permit.used += 1
         self.ledger.update_intent(intent_id, status=L.SENT, send_ts=self.ledger.now())
+        self._stage("reserved")
         req = OrderRequest(sig.ticker, wire.book_side, wire.yes_price, count, intent["client_order_id"])
+
+        def last_check():                            # run by the transport: the connection is open, the request signed
+            self._stage("signed")
+            self.handoff(sig, intent_id)
+            self._stage("handed_over")               # the check passed: the first byte is written next
         try:
             if self.handoff is None:
                 ack = self.api.create_order(req)
             else:
-                ack = self.api.create_order(req, handoff=lambda: self.handoff(sig, intent_id))
+                ack = self.api.create_order(req, handoff=last_check)
         except NotSent as e:
             # Proven: not one byte of this order left the process. In one transaction: UNSENT with nothing charged (the
             # reservation released), the signal recorded as blocked with the check's own reason, and a fault (a feed
@@ -326,6 +346,7 @@ class Engine:
             self.ledger.halt(f"ambiguous submit for intent {intent_id}; reconcile read-only, never resend")
             self._handed(intent_id, "ambiguous")
             return Outcome(L.UNKNOWN, intent_id, str(e))
+        self._stage("answered")
         self._written()
         self.ledger.update_intent(intent_id, status=L.ACKED, ack_ts=self.ledger.now(), order_id=ack.order_id,
                                   exchange_ts=ack.exchange_ts)
