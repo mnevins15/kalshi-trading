@@ -205,7 +205,16 @@ def run_parity(artifacts_dir: str, outer_sha256: str | None = None, *, repo_root
             json.dump({k: report[k] for k in ("outer_sha256", "manifest_sha256", "wrapper", "wrapper_sha256", "policy", "config_digest", "model_digest",
                                               "btc_parity_verified", "approval_scope", "at")}, fh, indent=1)
     elif os.path.exists(ver):
-        os.remove(ver)                                         # a failed or incomplete run withdraws an earlier pass
+        # A failed or incomplete run withdraws this artifact's own earlier pass. Another artifact's run (a candidate,
+        # imported beside the approved one and not approved) leaves the approved one's record as it is: evaluating a
+        # later version never changes the release under test. A record that cannot be read is withdrawn either way.
+        try:
+            with open(ver) as fh:
+                held = json.load(fh).get("outer_sha256")
+        except (OSError, ValueError, AttributeError):
+            held = None
+        if held is None or held == outer:
+            os.remove(ver)
     return report
 
 
