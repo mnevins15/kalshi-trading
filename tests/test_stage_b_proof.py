@@ -434,11 +434,11 @@ def test_a_valid_proof_is_checked_once_at_the_preview_and_once_at_the_arm_and_ne
     ex_b, oid, moments = _stage_b_world(tmp_path, monkeypatch)
     w = ts.World(tmp_path / "w")
     p = w.preview()
-    peer = ts.Peer(w)
+    peer = ts.Peer(w, hold=True)                                        # each sent at its decision, the clock held (`ts.HeldMono`)
     t, box = ts.start(w, p, peer)
-    ts.at_open(w, 1.2)
+    ts.at_open(w, 1.0)
     peer.todo.put(dict(second_s=w.open_s + 1))
-    ts.at_open(w, 2.2)
+    ts.at_open(w, 2.0)
     peer.todo.put(dict(second_s=w.open_s + 2))
     end = time.monotonic() + 10
     while len(peer.outcomes()) < 2 and time.monotonic() < end:

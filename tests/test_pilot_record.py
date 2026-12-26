@@ -25,7 +25,7 @@ from kalshi_trading import ledger as L
 from kalshi_trading import pilot_record as pr
 from kalshi_trading.modes import pilot, pilot_run, standin
 from kalshi_trading.modes.pilot_run import Rehearsal
-from test_sender import World, Peer, at_open, finish, gates, start  # noqa: F401 - gates is a fixture
+from test_sender import World, Peer, at_open, blocks, finish, gates, start  # noqa: F401 - gates is a fixture
 from test_stage_b_record import _restore, _snapshot
 
 T0 = standin.T0_S
@@ -343,9 +343,9 @@ def test_the_record_is_named_after_its_ledger_so_a_rehearsal_and_the_pilot_never
 def test_the_isolated_sender_keeps_the_record_and_its_deleted_ledger_reopens_no_budget(tmp_path, gates):
     w = World(tmp_path)
     p = w.preview()
-    peer = Peer(w)
+    peer = Peer(w, hold=True)                                     # sent at its decision, the clock held (`test_sender.HeldMono`)
     t, box = start(w, p, peer)
-    at_open(w, 1.2)
+    at_open(w, 1.0)
     peer.todo.put(dict(second_s=w.open_s + 1))
     end = time.monotonic() + 10
     while not peer.outcomes() and time.monotonic() < end:
@@ -354,7 +354,7 @@ def test_the_isolated_sender_keeps_the_record_and_its_deleted_ledger_reopens_no_
     peer.todo.put(lambda pr_: {"v": link.VERSION, "type": "done", "session": pr_.hello["session"], "result": None})
     box = finish(w, t, box, peer)
     assert "error" not in box, box.get("error")
-    assert w.ex.create_calls == 1
+    assert w.ex.create_calls == 1, json.dumps(dict(out=box["out"], blocked=blocks(w)), default=str)[:6000]
     db = os.path.join(w.state, "pilot.db")
     lines = pr.entries(db)
     assert [e["kind"] for e in lines] == ["armed", "reserved"] and lines[0]["rehearsal"] is False and lines[0]["run_id"] == p["run_id"]
