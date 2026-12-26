@@ -46,6 +46,62 @@ The engine's pilot caps and safeguards sit on top and can only block (section 6)
 Not read by the rule and not built: Kraken futures (`kraken_futures` stream), Kalshi's 5 Hz index channel,
 the order-flow families of the wider research frame.
 
+## 2a. Each input by commit: built, reachable, enabled, tested, seen (Prompt 22)
+
+Commits: **8665c1d** (installed, as the owner reported) and **3588cc0** (Prompt 21) have the same feed code:
+`git diff --name-only 8665c1d 3588cc0 -- src` lists only Stage B and checker files. The **BTC branch** is
+a886c2f (`claude/loving-mccarthy-f251ue`): b3e31b9 plus three commits (shadow qualification, the pilot's own
+record, tests). The **candidate** is the integration branch `claude/btc-integration-3588cc0`.
+
+How to read each cell:
+- *built*: the code exists.
+- *reachable*: an installed unit's command leads to it. `kt-shadow.service` runs `kt shadow run`
+  (`series.live_run`); `deploy/bootstrap.sh` installs that unit and never enables or starts it.
+- *enabled*: it could run on the server today.
+
+No BTC input is enabled in any of the four commits. Every BTC source refuses until the owner's release
+acknowledgment is on record (`live.open_source`, `live.listing_fetch`, `live.candle_fetch`).
+
+No BTC input has been seen on the Ohio host. Stage A and the review there read KXFED-27JUN-T6.00, an unrelated
+market, and that is not evidence for any row below.
+
+| Input | Path: request → parse and stamp → features → decision | 8665c1d = 3588cc0 | BTC branch | Candidate | Fake-data tests |
+|---|---|---|---|---|---|
+| KXBTC15M listing, terms, result | `live.listing_fetch` (REST `/markets`, every 15 s, the 5 pm screen applied) → `roll.Series.on_listing` (`parse_markets`) → frozen `KalshiPass.on_rest` (open, close, `floor_strike`) → `to_close`, strike → the decision's market and side | built, reachable | same | same | test_roll, test_series, test_shadow_run, test_strategy_a (parity) |
+| KXBTC15M book: snapshot, deltas, gaps, rollover | `sources.market_subscribe` (`orderbook_delta`, `trade`) → `live.RawHub.on_raw` (receipt stamp, connection number, gap check) → `roll.Subscriber` (one subscription per connection; `get_snapshot` for every affected market within 10 s, else reconnect) → frozen `KalshiPass` → `mid`, `yes_bid_px`, `no_bid_px`, `eligible` | built, reachable | same | same | test_roll, test_connections, test_pipeline, test_evaluator, test_strategy_a |
+| KXBTCD hourly ladder, ten strikes, preceding minute | `roll.Ladder.wanted` → `sources.market_subscribe(..., policy=fivepm)` (a protected event is refused before the request) → `RawHub` → `live.HourlyQuotes` (books read at each minute's end) → frozen `e021/ladder.features` → `has_ladder`, `ladder_value` | built, reachable | same | same | test_ladder, test_ladder_hour, test_fivepm, test_ladder_private |
+| Ladder candle comparison | `ladder.Backcheck.plan` → `live.ladder_candle_fetch` (2 min after close, again 1 h later) → `QuoteStore.put_candles` → `Coverage.judge`; zero differences accepted; never given to the rule | built, reachable | same | same; the paper gate reads the result (eceac4f) | test_ladder, test_paper_readiness |
+| BRTI on Kalshi's stream | `KALSHI_INDEX_COMMAND` (`cfbenchmarks_value`, BRTI only) → `RawHub` → frozen `KalshiPass._index` (last value and age; the sixty values stamped in `[close − 60 s, close)`; listed `floor_strike` when not all sixty arrived) → `need_bp`, `money_bp`, strike | built, reachable | same | same | test_strategy_a (parity columns), test_roll (`index_value`), test_pipeline, test_connections |
+| Coinbase, Kraken, Bitstamp trades and books | `sources.subscriptions(name)` (the collector's own texts) → `RawHub` (raw text kept as received) → frozen `VenuePass._coinbase`, `_kraken`, `_bitstamp` (taker bought: Coinbase `side == "sell"`, Kraken `side == "buy"`, Bitstamp `type == 0`) → `*_flow_30`, `flow_30` (30 rows, fresh books only) | built, reachable | same | same | test_strategy_a (parity, later-change 1), test_connections, test_pipeline |
+| Coinbase one-minute history | `store.Backfill.plan` → `live.candle_fetch` (never a protected minute: `guards`, `store.protected_minute`) → `store.read_answer` → `MinuteStore.put` (revisions counted) plus `live.MinuteBuilder` for the minute just ended → frozen `e018/clock` → trailing means, seasonal factor | built, reachable | same | same | test_minutes, test_warmup, test_backfill, test_lookback, test_december, test_january |
+| Deribit option trades (implied volatility) | `series.options_inputs` → `strategy_a/deribit.py` (stream, bounded history, start-up, recovery) → `sources.deribit_trade_row` (block and RFQ excluded after the raw sequence is checked) → `LiveChain.add_option_trades` → frozen `e018/options` fit → `u_iv1`, `u_iv2`, `S3` | built, **not reachable**: no caller attached it to the live run | same, not reachable | reachable (3b5c6bb), **disabled** (`deribit.ENABLED = False`): the paper phase refuses with `AdapterDisabled` before anything starts | test_deribit, test_deribit_private, test_option_days, test_option_record, test_options_wiring |
+| Paper-phase input gate | `kt shadow check / preview / arm` | passes no input status: the paper phase could never be armed in production | same | reads the shadow runs' own records (`pilot_live.observed_inputs`, eceac4f) | test_paper_readiness, test_pilot_live |
+| Bounded look at the feeds | `kt feed-check` (data key only, release required) | absent | absent | built (97d26f3) | test_feed_check |
+
+The rule reads nothing else. These are not read and not built: Kraken futures, Kalshi's 5 Hz index channel and
+the wider research frame's order-flow families. The stream's own `windowed` average is not read either.
+
+Owner evidence still needed (none of it can come from this repository):
+- **Data rights.**
+  - Kalshi's index channel: the owner reported Kalshi's approval of the use asked about. The channel's
+    entitlement, field meaning and timing stay unverified until observed.
+  - Coinbase: the owner reported permission. Its scope is separate from the project's date restrictions.
+  - Kraken and Bitstamp: their terms are not read in full, and nothing is confirmed.
+  - **Deribit: live use needs the owner's decision on rights, or an approved provider with the same fields.**
+    The adapter stays disabled until then. One owner-reported REST request from Ohio answered HTTP 200 with zero
+    trades for a 1 December sample. That proves neither access nor coverage.
+- **KXBTC15M fees.**
+  - A `[[fees]]` rule for series KXBTC15M, read from the official schedule and marked `verified = true`.
+  - `membership_confirmed = true`.
+  - `fees.FeeBook.rule_for_market` refuses a production order without both. It also refuses when the
+    exchange's reported `fee_type` or `fee_multiplier` for the market differs from the rule.
+  - The KXFED rule cannot stand in: rules are chosen by series. Stage A refuses crypto tickers, so the
+    exchange's figures for KXBTC15M are first read by the pilot's preview, after release.
+- **Live-only questions.** The index channel's entitlement and rounding; whether a book read at a minute's last
+  instant equals the published candle; venue message shapes and keep-alives against real hosts; Deribit's IV
+  units and US reachability. Each is measured by the observe phase or `kt feed-check` after release
+  (`DATA_SOURCES.md`, `OPS_HANDOFF_COMPARISON.md`).
+
 ## 3. Transformations and timing
 
 * **Three clocks.** Decisions use the receipt timeline: a message counts at second T if its receipt stamp is at
