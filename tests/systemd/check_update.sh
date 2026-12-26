@@ -12,6 +12,9 @@
 #      last line and exit status are the candidate's set-up's; every FAIL line is accounted for: the four layout lines
 #      are gone and nothing else changed. Files, owners, modes, key access, units, both STOPs, the configuration, the
 #      ledgers' roles and every ledger's history compared; the review regression (one YES at 0.05, no approval)
+#  4b. A MAINTENANCE RESTART on the candidate (the owner's own step, `systemctl restart kt.service`, nothing else): a new
+#      run of the service, recovered into the disarmed state (one "disarm" line, nothing revoked), every record, both
+#      STOPs, the switch, the record's roles and the full check as after the update
 #   5. one broken fixture per affected path (and a stale wrapper, a malformed pointer, a missing unit): each FAILs,
 #      each is restored by hand, and the check passes again; the check itself changes nothing
 #   6. a FAILED FINAL CHECK: the set-up run with a broken key owner says unhealthy and counts it; the candidate's own
@@ -425,6 +428,27 @@ check "  REVIEW ONLY, nothing stored" grep -q '^REVIEW ONLY: IOC bid (YES-perspe
 check "  eight reads, no order" is "$(venue "(len(s['requests']) - $n0, s['posts'])")" "(8, 0)"
 check "  no approval, intent, reservation or witness: every record unchanged" test "$(armed)" = 0 -a "$(records)" = "$R1"
 check "  no witness line" no_witness
+
+echo "== 4b. A MAINTENANCE RESTART of the engine service on the candidate (the owner's step; no other command)"
+journals > "$W/before-restart.journals"; I0=$(inv); R2=$(records)
+systemctl restart kt.service; rc=$?
+check "systemctl restart kt.service: exit $rc" is "$rc" 0
+check "  a new run of the service, and active" test "$(inv)" != "$I0" -a "$(active kt.service)" = active
+check "  the journals gained only \"disarm\" lines (nothing revoked)" only_disarms_since "$W/before-restart.journals"
+check "  and it did disarm: at least one such line" grep -q -E '^[^ ]+ disarm \{"revoked": 0\}$' "$W/journals.new"
+check "  every ledger's records unchanged (kt's and the sender's)" is "$(records)" "$R2"
+check "  Stage B switched off" switch_off
+check "  both STOP switches set; no approval; no witness" at_rest
+check "  the record: still the sender's ledger, not halted" the_record
+check "  the engine user's ledger: still superseded and halted" old_superseded
+check "  the sender's unit not running, never enabled" \
+    test -z "$(systemctl list-units --no-legend 'kt-exec-sender@*' 2>/dev/null)" -a "$(systemctl is-enabled kt-exec-sender@x.service 2>/dev/null)" != enabled
+/usr/local/sbin/kt-server-check > "$W/check-restart.out" 2>&1; rc=$?
+check "  kt-server-check after it: exit $rc, its result line" \
+    is "$rc $(tail -n 1 "$W/check-restart.out")" "$([ "$(nfail "$W/check-restart.out")" = 0 ] && echo "0 kt-server-check: RESULT=pass FAILED=0 LAYOUT=migrated" || echo "1 kt-server-check: RESULT=fail FAILED=$(nfail "$W/check-restart.out") LAYOUT=migrated")"
+check "  the same result line as the independent check after the update" is "$(tail -n 1 "$W/check-restart.out")" "$(tail -n 1 "$W/check-cand.out")"
+check "  the same FAIL lines as after the update" is "$(fails_of "$W/check-restart.out")" "$(fails_of "$W/update.out")"
+check "  sudo kt-exec-run status" status_exec
 
 echo "== 5. one broken fixture per affected path; each restored by hand, then the check passes again"
 check "the layout check itself changed nothing" is "$(changed_paths "$W/cand.snap" <(snap))" ""
