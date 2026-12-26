@@ -303,6 +303,56 @@ that was running when a process stopped is not reported by the next process. Wit
 record the strategy process takes about a quarter of a second at the first second of each minute,
 close to the 300 ms decision-lag safeguard; the observe run measures it on the server.
 
+### A bounded look at the feeds: `kt feed-check` (read-only, after release)
+
+```
+kt feed-check --seconds 120 --permission "<your own statement of the basis for this use of the sources' data>"
+echo "exit: $?"
+```
+
+Run it as the engine user (`kt`, the data key alone). `kt-exec-run` refuses it. It runs the observe phase's own
+machinery for 10 to 900 seconds (`series.live_run`, the actual adapters): Kalshi's stream and listings, the hourly
+ladder with the 5 pm exclusion applied before any request, the three venues, and Coinbase's candle history for the
+last hour at most. The frozen strategy prices each second as a shadow run does. Deribit is opened only once its
+adapter is enabled; in this build it is not, and the report says so (`modes/feed_check.py`,
+`tests/test_feed_check.py`).
+
+* **It refuses before anything is opened** in these cases:
+  * offline;
+  * production reads off;
+  * no release acknowledged on the control ledger (a date alone opens nothing);
+  * no approved model, no `infrastructure-development` scope, or no verified parity;
+  * no statement of permission;
+  * a shadow run holding the feeds: it takes the same lock, so neither starts under the other.
+* **It changes nothing a gate reads.** It sends no order, creates no approval, phrase or run, and writes no ledger.
+  It reads neither STOP file nor Stage B's switch, so it works with both STOPs set and Stage B off. Its run lives in
+  a temporary folder that is removed at the end, beside a COPY of the spot record. `<state>/shadow/`, the spot
+  record and every ledger are unchanged; SQLite leaves only its empty side files beside the control ledger. It
+  qualifies no market: the paper phase's gate never reads it.
+* **What it reports:** counts and durations only, with every market or strike name shown as `<market>`. No price,
+  strike, connection id, key or account is shown. For each source:
+  * messages, data messages and connection events (connected, closed, failed, refused, gave up);
+  * reconnections, and the time to the first message;
+  * the longest silence, and the time beyond the 5-second silence limit;
+  * the fields the frozen reference reads that a message lacked;
+  * the venues' taker sides and size types;
+  * receipt lag against the stamp the reference reads (it includes this machine's clock offset).
+
+  It also reports the subscriptions (numbering breaks, recoveries, isolated refusals, book snapshots), the ladder
+  (strikes listed, minute ends whole or not), the spot history before and after, the seconds the feed was
+  unhealthy after a 30-second start, the paper phase's own blockers, and `first_blocking_reason`.
+* **Exit codes:**
+  * 0: no source ended or stayed silent, and no second after the start was unhealthy;
+  * 3: a feed fault, named in `first_feed_fault`: a source that ended, else one that sent nothing, else the first
+    unhealthy second;
+  * 2: refused, with nothing opened; or the run failed, with its message shown and every market or strike name
+    replaced.
+
+  An exit of 0 qualifies nothing: the paper phase still needs eight markets reported by a shadow run, and the
+  options input.
+* **`--permission` is your statement, not the engine's judgment:** it is shown in the report and never stored. The
+  data rights for each source are yours to settle first (`docs/DATA_SOURCES.md`, `docs/DATA_RIGHTS_INQUIRIES.md`).
+
 ### The hourly ladder: what was read, and what the exchange published afterwards
 
 The rule reads ten strikes of the hourly series around each 15-minute market's own strike, at the end of every

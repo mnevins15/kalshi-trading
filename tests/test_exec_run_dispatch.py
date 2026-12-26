@@ -60,6 +60,7 @@ REFUSED = {
     "another --key value": (["prod", "read-check", "--key", "admin", "--ticker", "T"], "data or execution"),
     "a --key with no value": (["prod", "read-check", "--ticker", "T", "--key"], "data or execution"),
     "the sender's own run": (["pilot", "run", "--run-id", "x"], "kt-pilot-start"),
+    "the feed check, a data command of the engine user": (["feed-check", "--seconds", "60", "--permission", "x"], "kt feed-check"),
 }
 MARKER = "APPROVE pc-5e1ec7ed0a11c0de 0ff1ce0fdeadbeef"      # made up: a phrase as it was given before Prompt 21
 REFUSED.update({

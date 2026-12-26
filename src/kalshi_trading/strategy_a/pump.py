@@ -434,6 +434,9 @@ class Pump:
         self.worst_handoff_ns = 0
         self._asked: set = set()
         self.recovers: dict[str, object] = {}            # source -> the subscriber that asks for fresh books in place after a break (D5)
+        # Each `fn(source, kind, payload, stamp_ns, wall_ns)` is shown every item, in stamp order, before it is routed.
+        # An observer only reads: it is given what the run is given and changes nothing (the feed check, `modes/feed_check.py`).
+        self.observers: list = []
         self.hub.checks.append(self._health)
 
     # ---- assembly ----------------------------------------------------------------------------------
@@ -483,6 +486,8 @@ class Pump:
 
     def _route(self, item) -> None:
         stamp, _, _, kind, name, gen, payload, wall = item
+        for fn in self.observers:
+            fn(name, kind, payload, stamp, wall)
         stream, handler = self.routes[name]
         if kind == "raw":
             number = self.conn.get((name, gen), gen)

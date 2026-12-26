@@ -882,6 +882,29 @@ def cmd_prod(a, cfg):
     return 0 if r["passed"] else 1
 
 
+def cmd_feed_check(a, cfg):
+    """BOUNDED and READ-ONLY (modes/feed_check.py): the observe phase's sources through the actual adapters, for 10 to
+    900 seconds, counted. The data key only; no order, approval, record a gate reads or qualification; it works with
+    both STOPs set and Stage B off. Every refusal comes before the data key is loaded or anything is opened. Exit 0:
+    no source gave trouble; 3: one did (`first_feed_fault`); 2: refused, or the run failed (its message redacted)."""
+    from .modes import feed_check as fc
+    from .modes import shadow
+    if not cfg["production"].get("read_enabled"):
+        print("REFUSED: production read access is disabled (production.read_enabled is false in config). Nothing was opened.")
+        return 2
+    try:
+        rep = fc.run(state_dir=cfg["state_dir"], artifacts_dir=cfg["artifacts_dir"], connect_api=lambda: _connect(cfg, "prod"),
+                     seconds=a.seconds, permission=a.permission)
+    except (fc.FeedCheckBlocked, guards.IsolationError, shadow.ShadowBlocked) as e:
+        print(f"REFUSED: {fc.redact(e)}")
+        return 2
+    except Exception as e:  # noqa: BLE001 - a fault of the run: its message with every market or strike name replaced
+        print(f"ERROR: {type(e).__name__}: {fc.redact(e)}")
+        return 2
+    _p(rep)
+    return 0 if rep["first_feed_fault"] is None else 3
+
+
 def cmd_timing_diagnostic(a, cfg):
     """OPT-IN and READ-ONLY (modes/timing_diagnostic.py): the pilot's six pre-order reads on the data key's own
     connection pool, timed. No order capability, no ledger, no Stage A record, no STOP change; it works with STOP set
@@ -1955,6 +1978,12 @@ def parser() -> argparse.ArgumentParser:
     o.add_argument("--key", choices=("data", "execution"), default="data",
                    help="data: the read-only key (the default); execution: the read + write::trade key Stage B needs")
     s.set_defaults(fn=cmd_prod)
+    s = sub.add_parser("feed-check", help="AFTER RELEASE, READ-ONLY, BOUNDED, data key only: the BTC feeds through the actual adapters for "
+                                          "10 to 900 s, counted (no order, approval, record or qualification; works with STOP set)")
+    s.add_argument("--seconds", type=int, default=120, help="10 to 900 (default 120)")
+    s.add_argument("--permission", required=True, help="your statement of the basis on which this use of the sources' data is permitted "
+                                                       "(shown in the report, never stored)")
+    s.set_defaults(fn=cmd_feed_check)
     s = sub.add_parser("timing-diagnostic", help="OPT-IN, READ-ONLY, data key only: time the pilot's six pre-order reads on its connection "
                                                  "pool, on one unrelated market (no order, no record; off in config by default)")
     s.add_argument("--ticker", required=True, help="one unrelated, non-crypto market you chose")

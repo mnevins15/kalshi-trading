@@ -69,6 +69,10 @@ if [ "${1:-}" = pilot ] && [ "${2:-}" = run ]; then
     echo "kt-exec-run: the sender is started by \`sudo kt-pilot-start <run id>\` only" >&2
     exit 2
 fi
+if [ "${1:-}" = feed-check ]; then
+    echo "kt-exec-run: the feed check runs as the engine user with the data key alone: \`kt feed-check ...\`; nothing was run" >&2
+    exit 2
+fi
 id -u kt-exec >/dev/null 2>&1 || { echo "kt-exec-run: no user kt-exec: the migration has not been applied" >&2; exit 2; }
 [ -f /var/lib/kt-exec/state/.kt-exec-state ] || { echo "kt-exec-run: the sender's folder is not set up" >&2; exit 2; }
 
