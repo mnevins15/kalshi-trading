@@ -532,8 +532,48 @@ under systemd in CI). Outside those sandboxes, any process running as `kt` can r
 every `kt` command typed through the wrapper and `sudo -u kt` shells. The wrapper change removes the settings from
 commands that do not need them. It does not stop a process running as `kt` from opening the files. Operating-system
 isolation (the isolated sender, below) is required before a real BTC pilot (the owner, 22 December 2026). After its
-migration the key file is root's alone and only the sender's unit gets a copy; while that unit runs, another process
-of user kt-exec can read the copy (CI, `systemd-sandbox`), and only root starts kt-exec processes.
+migration the key file is root's alone and only the sender's unit gets a copy. Until Prompt 22 another process of
+user kt-exec could read that copy while the unit ran; that is now closed for every process the deployment starts
+("Who can reach the execution key", below).
+
+### Who can reach the execution key, and who can submit (Prompt 22)
+
+After the migration, as built and tested. "Can submit" means holding the execution key, which is what a write needs:
+the data key's own Stage A proves it read-only at the exchange.
+
+| Process (who starts it) | User, group | Data key | Execution key | Can submit |
+| --- | --- | --- | --- | --- |
+| `kt.service`, `kt-shadow.service`, `kt feed-check`, `kt …` (the engine; root starts the units, `kt` runs as user kt) | kt, kt | file `/etc/kt/kalshi.key` (0600 kt:kt) | no: `/etc/kt/exec` cannot be opened by kt (0750 root:kt-exec), the services also have it `InaccessiblePaths` | no |
+| the strategy sandbox (`kt-strategy@.service`) | kt-strategy | no | no | no |
+| `sudo kt-exec-run <command>` that does not sign (status, recover, Stage A of the data key, …) | kt-exec, **kt-exec** | its own credential copy | no | no |
+| `sudo kt-exec-run prodcheck preview / execute / review`, `pilot preview`, Stage A `--key execution` | kt-exec, **kt-sender** | its own copy | its own copy, while it runs | `prodcheck execute` only, through its own gates (one Stage B attempt) |
+| the BTC pilot's sender `kt-exec-sender@<run>.service` (only `sudo kt-pilot-start <run>`) | kt-exec, **kt-sender**, non-dumpable | its own copy | its own copy, while it runs | yes, its one approved market, through its own gates |
+| root (the owner's sudo login) | root | yes | yes | anything: the administrator is trusted |
+
+How a process of one row is kept from another's copy, and what was checked:
+
+* **By path.** systemd puts each unit's copies in `/run/credentials/<unit>`, and gives every unit with a mount
+  namespace (all of the above have one: `ProtectSystem=strict`, `PrivateTmp`) a view of `/run/credentials` that holds
+  its own folder only. Checked under systemd: units with `kt-exec-run`'s own properties, signing and not, cannot list
+  or read the sender's folder, beside a control showing they ran and read their own copy.
+* **Through `/proc`.** Linux lets one process open another's `/proc/<pid>/root` (and through it that unit's private
+  credential folder), its open files, environment or memory only when user AND group match, or with CAP_SYS_PTRACE,
+  which no unit here has. The key's holders run in the group **kt-sender**, which no other process has and no user is
+  in (`kt-server-check` requires both on a migrated server); `kt-exec-run`'s other commands run in kt-exec. And the
+  sender makes itself non-dumpable (`guards.undumpable`, `prctl(PR_SET_DUMPABLE, 0)`) right after taking its approval
+  and before it reads anything else, so even a process of its own user and group is refused, and no core dump of its
+  memory is written (`LimitCORE=0` too, for its start). Checked: `tests/test_undumpable.py` with the real kernel
+  call (same user and group: refused; without the call: readable), and under systemd the sender's process groups,
+  its root-owned `/proc` entries, and the probes above through its `/proc/<pid>/root`, `fd` and `environ`, beside a
+  control that root reads the copy through the same path.
+* **What remains.** (1) root, and an unsandboxed process of kt-exec, which only root can start (CI shows it reads
+  the copy by its path). (2) Two key holders can reach each other's copies (same user and group; a signing
+  `kt-exec-run` command is not made non-dumpable): both hold the same key. (3) Every kt-exec process owns the
+  sender's folder: a compromised `kt-exec-run` command could alter the sender's ledgers and the pilot's run record
+  (`pilot-run.record`, `pilot_record.py`) in that folder; a command that does not sign still cannot sign with the
+  execution key, and Kalshi's own order history and fills (read by the data key) stay the outside evidence a review
+  compares. Separate users for the sender's folder would close this and are not built. (4) Signals: a kt-exec process
+  may still signal the sender (same user), which can only stop it, never make it send.
 
 ### The isolated order sender: built and tested offline, not installed
 
@@ -614,7 +654,8 @@ armed, and also refuses while a sender or `kt-exec-run` unit runs (`--even-if-ar
 | A sender killed after the arm | `tests/test_pilot_live.py` (a restart after a fault arms nothing) | never re-armed; the budget never reset | |
 | Keys from the unit's credentials; systemd's own modes | `tests/test_execution_key.py` | (keys given as files) | `tests/systemd/sender_isolation.sh` |
 | The key file: only the sender's unit gets it; kt, kt-strategy and kt-exec outside the unit cannot read it |  |  | `tests/systemd/sender_isolation.sh` |
-| The unit's credential copy while it runs: kt and kt-strategy cannot read it; **kt-exec outside the unit can** (only root starts kt-exec processes) |  |  | `tests/systemd/sender_isolation.sh` |
+| The unit's credential copy while it runs: kt and kt-strategy cannot read it; units with `kt-exec-run`'s own properties (signing and not) cannot read it by its path, through the sender's `/proc/<pid>/root`, its open files or its environment, each beside a control; an **unsandboxed** kt-exec process (only root starts one) can read it by its path | `tests/test_undumpable.py` (the real prctl: closed to its own user and group) |  | `tests/systemd/sender_isolation.sh` |
+| The sender runs in the group kt-sender and is non-dumpable before it loads a key | `tests/test_sender.py` (the order; a refusal when the kernel does not take it) | every sender of `tests/test_sender_e2e.py` makes the real call | `tests/systemd/sender_isolation.sh` (its process's groups, its `/proc` entries root's) |
 | Only `kt-shadow.service` reaches the socket; a kt process in `kt.service` is refused | `tests/test_link.py` (fake `/proc`) | the peer's uid only (one user, no units) | `tests/systemd/sender_isolation.sh` |
 | The migration: apply, check, rollback | `tests/test_exec_migrate.py` (dry run) | | `tests/systemd/sender_isolation.sh` |
 
@@ -627,8 +668,8 @@ Limits, as built:
   later has to cover the look-backs again.
 * After the hand-over the paper path for that market is closed, and the market counts as faulty for later gates.
 * `ProtectProc=default` in the sender's unit, so it can read the peer's cgroup; the feed units keep `invisible`.
-* While a sender runs, another process of user kt-exec can read its credential copy (CI shows it can). Only root
-  starts kt-exec processes: the sender's unit and `kt-exec-run`.
+* While a sender runs, an UNSANDBOXED process of user kt-exec can read its credential copy by its path (CI shows
+  it can). Only root starts one; `kt-exec-run`'s units and the sender's unit are sandboxed (below).
 
 ## 10. Stage B's one record (round 15R)
 
@@ -1118,3 +1159,5 @@ given as `--approve` arguments. None of them can make an order: a shadow authori
 * Decided on 22 December 2026: operating-system isolation of the execution key is required before a real BTC pilot,
   and the wrapper reads the execution settings only for the commands that use them (built, §9). The isolated
   sender of §9 is built and tested offline (`c51782e`), not installed: its migration waits for your review.
+  Prompt 22 closed the copy of the key that another kt-exec process could read while the sender ran (group
+  kt-sender, a non-dumpable sender, "Who can reach the execution key" in §9); what remains is listed there.

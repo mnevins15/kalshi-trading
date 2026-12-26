@@ -355,6 +355,12 @@ configuration() {
     # code it installs in their place, with the migration's own owners and modes (kt-server-check compares them with
     # the checkout). Before the migration, and after its rollback, none of them is installed here.
     if [ "${migrated:-no}" = yes ]; then
+        # The group of the processes that hold the execution key (the sender's unit and kt-exec-run's signing
+        # commands), with no member: a server migrated before it existed gets it here (kt-exec-migrate apply makes it
+        # on a new migration). kt-server-check requires it on a migrated server.
+        if [ -n "$ROOT" ] || ! getent group kt-sender >/dev/null 2>&1; then
+            sys groupadd --system kt-sender
+        fi
         put 0755 root:root "$SRC/deploy/bin/kt-exec-run" /usr/local/sbin/kt-exec-run
         put 0755 root:root "$SRC/deploy/bin/kt-pilot-start" /usr/local/sbin/kt-pilot-start
         put 0644 root:root "$SRC/deploy/systemd/kt-exec-sender@.service" /etc/systemd/system/kt-exec-sender@.service

@@ -64,6 +64,9 @@ SENDER_FILES = ((UNIT, "deploy/systemd/kt-exec-sender@.service"),
 # the two the same; this file runs without the engine's code).
 TOMBSTONE = "superseded by kt-exec-migrate {id}: Stage B's record is {where}; this ledger is kept as a record"
 SENDER_GROUPS = {"kt-exec", "kt", "kt-strategy"}     # kt-exec-migrate: useradd --user-group; usermod -a -G kt,kt-strategy
+# The group the execution key's holders run in (the sender's unit and kt-exec-run's signing commands), with no member:
+# kt-exec-migrate apply makes it, and the update's set-up on a server migrated before it existed (Prompt 22).
+KEY_HOLDERS = "kt-sender"
 LAYOUTS = ("original", "migrated", "rolled-back")
 
 # (path, mode, owner, group, must exist, what it is for), by layout. Each row is what the script named last wrote:
@@ -459,6 +462,22 @@ def sender_user(world: World, rep: Report) -> None:
               "execution key's settings")
 
 
+def key_holders(world: World, rep: Report, layout: str) -> None:
+    """The group kt-sender: required on a migrated server (the sender's unit and kt-exec-run's signing commands run in
+    it, and start nowhere without it), and never with a member, whatever the layout: a member could take it as its
+    group (newgrp, sg), and only the processes that hold the execution key may have it."""
+    m = world.members(KEY_HOLDERS)
+    if layout == "migrated" and not rep.check(
+            m is not None, "the group kt-sender exists (the processes that hold the execution key run in it)",
+            "there is no group kt-sender: the sender's unit and kt-exec-run's signing commands cannot start; the "
+            "update's set-up makes it on a migrated server (sudo bash /opt/kalshi-trading/deploy/bootstrap.sh)"):
+        return
+    if m is not None:
+        rep.check(m == set(), "no user is in the group kt-sender",
+                  f"the group kt-sender has members ({sorted(m)}): a member could take it as its group, which only the "
+                  "processes that hold the execution key may have")
+
+
 def config(world: World, rep: Report) -> None:
     import tomllib
     try:
@@ -517,6 +536,7 @@ def run(world: World, rep: Report) -> str:
             config(world, rep)
         if layout in ("migrated", "rolled-back"):
             sender_user(world, rep)
+            key_holders(world, rep, layout)
         boundaries(world, rep, layout)
     except Unreadable as e:
         rep.bad(f"layout: {e}")

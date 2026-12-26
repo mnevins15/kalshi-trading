@@ -21,7 +21,9 @@ def run(tmp_path):
     bin_.mkdir()
     (bin_ / "id").write_text('#!/bin/sh\ncase "$*" in "-u") echo 0 ;; "-u kt-exec") echo 990 ;; *) exit 1 ;; esac\n')
     (bin_ / "systemd-run").write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$KT_TEST_ARGS"\n')
-    for f in ("id", "systemd-run"):
+    # the group of the execution key's holders (Prompt 22), unless a test removes it ($KT_TEST_NO_GROUP)
+    (bin_ / "getent").write_text('#!/bin/sh\n[ -z "$KT_TEST_NO_GROUP" ] && [ "$*" = "group kt-sender" ] && echo "kt-sender:x:989:" && exit 0\nexit 2\n')
+    for f in ("id", "systemd-run", "getent"):
         os.chmod(bin_ / f, 0o755)
     state = tmp_path / "state"
     state.mkdir()
@@ -32,10 +34,10 @@ def run(tmp_path):
     script.write_text(text.replace("/var/lib/kt-exec/state/.kt-exec-state", str(state / ".kt-exec-state")))
     args = tmp_path / "args"
 
-    def go(*argv):
+    def go(*argv, no_group=False):
         if args.exists():
             args.unlink()
-        env = dict(os.environ, PATH=f"{bin_}:{os.environ['PATH']}", KT_TEST_ARGS=str(args))
+        env = dict(os.environ, PATH=f"{bin_}:{os.environ['PATH']}", KT_TEST_ARGS=str(args), KT_TEST_NO_GROUP="1" if no_group else "")
         r = subprocess.run(["bash", str(script), *argv], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
         return r.returncode, r.stderr, (args.read_text().splitlines() if args.exists() else None)
     return go
@@ -114,6 +116,11 @@ def test_permitted_commands_still_run_with_exactly_their_arguments_and_credentia
     assert "--description=kt-exec-run: one engine command as kt-exec" in called
     assert [a for a in called if a.startswith("--description")] == ["--description=kt-exec-run: one engine command as kt-exec"]
     assert "--uid=kt-exec" in called and "--pipe" in called and any(a.startswith("--unit=kt-exec-run-") for a in called)
+    # Prompt 22: what holds the execution key runs in the group kt-sender, everything else in kt-exec; no core file
+    signs = PERMITTED[argv]
+    assert [a for a in called if a.startswith("--gid=")] == ["--gid=kt-sender" if signs else "--gid=kt-exec"]
+    assert ("SupplementaryGroups=kt-exec kt kt-strategy" if signs else "SupplementaryGroups=kt kt-strategy") in called
+    assert "LimitCORE=0" in called
 
 
 def test_with_no_command_it_prints_its_usage_review_included(run):
@@ -121,3 +128,24 @@ def test_with_no_command_it_prints_its_usage_review_included(run):
     assert rc == 2 and called is None
     assert "prodcheck review --ticker <market> --side yes|no --count <n> --limit <price>" in err
     assert "REVIEW ONLY" in err and err.strip().splitlines()[-1].startswith("#   sudo kt-exec-run status | exposure")
+
+
+def test_a_command_that_signs_is_refused_without_the_key_holders_group_and_another_still_runs(run):
+    """Prompt 22: a server migrated before the group kt-sender existed and not yet updated: the commands that hold
+    the execution key are refused before systemd is asked for anything; the data commands are unchanged."""
+    rc, err, called = run("prodcheck", "review", "--ticker", "T", "--side", "yes", "--count", "1", "--limit", "0.05", no_group=True)
+    assert rc == 2 and called is None and "no group kt-sender" in err and "nothing was run" in err
+    rc, err, called = run("prod", "read-check", "--key", "execution", "--ticker", "T", no_group=True)
+    assert rc == 2 and called is None and "no group kt-sender" in err
+    rc, err, called = run("prod", "read-check", "--key", "data", "--ticker", "T", no_group=True)
+    assert rc == 0 and called is not None and "--gid=kt-exec" in called and EXEC_CRED not in called
+
+
+def test_the_unit_properties_block_is_marked_for_the_systemd_probes():
+    """tests/systemd/sender_isolation.sh evaluates the wrapper's own block of unit properties, between its two
+    markers, to run its probes as kt-exec-run's units run: the block must be there once, whole."""
+    text = open(WRAPPER).read()
+    start, end = "# ---- the unit's properties", "# ---- end of the unit's properties"
+    assert text.count(start) == 1 and text.count(end) == 1 and text.index(start) < text.index(end)
+    block = text[text.index(start):text.index(end)]
+    assert "props=(" in block and "--gid=$gid" in block and "LoadCredential=kalshi-exec.key" in block and "exec systemd-run" not in block

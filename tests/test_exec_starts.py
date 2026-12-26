@@ -32,7 +32,7 @@ DEPLOY = os.path.join(REPO, "deploy")
 
 # (file, a fragment of the line, how it runs). The fragment must appear on exactly one line of that file.
 STARTS = [
-    ("bin/kt-exec-run", "--uid=kt-exec --gid=kt-exec", "sandboxed"),
+    ("bin/kt-exec-run", '--uid=kt-exec "--gid=$gid"', "sandboxed"),       # $gid: kt-sender for a command that signs (Prompt 22)
     ("systemd/kt-exec-sender@.service", "User=kt-exec", "sandboxed"),
     ("bin/kt-emergency-stop", "sudo -u kt-exec -H '$KT' --config '$CONF' disarm", "root only"),
     ("bin/kt-emergency-stop", "ledgers kt-exec", "root only"),

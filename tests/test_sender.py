@@ -17,6 +17,7 @@ import pytest
 import test_pilot_live as tpl
 from kit import MS
 
+from kalshi_trading import guards
 from kalshi_trading import ledger as L
 from kalshi_trading.engine import NotYet
 from kalshi_trading.kalshi_client import BalanceSpacing
@@ -37,6 +38,17 @@ def gates(monkeypatch):
     monkeypatch.setattr(prodcheck, "stage_b_passed", lambda led: True)
     # Stage B's proof checked against the exchange (its own tests: test_stage_b_proof.py, which runs it in the sender)
     monkeypatch.setattr(prodcheck, "recheck_before_pilot", lambda api, state_dir, *, moment, clock=None: {"verdict": "valid", "stand_in": moment})
+
+
+@pytest.fixture(autouse=True)
+def undumpable_calls(monkeypatch):
+    """The sender makes its process non-dumpable before it reads anything but its approval (`guards.undumpable`,
+    Prompt 22). Here the sender runs in the test's own process, which stays as it is: the call is recorded instead.
+    The real call, in a process of its own, is tested by test_undumpable.py and made by every sender of
+    test_sender_e2e.py."""
+    calls = []
+    monkeypatch.setattr(guards, "undumpable", lambda: calls.append("undumpable"))
+    return calls
 
 
 class World(tpl.PilotWorld):
@@ -569,3 +581,36 @@ def test_order_violation_reasons():
         assert why in sender.order_violation(dict(base, **over), **kw), over
     assert "not later" in sender.order_violation(base, **dict(kw, last_ts=10_000))
     assert "before the arm" in sender.order_violation(base, **dict(kw, armed_ms=11_000))
+
+
+def test_the_sender_is_non_dumpable_before_it_loads_a_key_and_refuses_when_it_cannot_be(tmp_path, gates, monkeypatch):
+    """Prompt 22: the first thing the sender does after taking its approval is to make itself non-dumpable; every key
+    is loaded after that (here it ends at the hand-over, no evaluator connecting, with both keys loaded). When the
+    kernel does not take it, the sender refuses before a key is loaded or the exchange is asked anything, and the
+    approval is spent as on every other refusal."""
+    w = World(tmp_path / "a")
+    p = w.preview()
+    order, real = [], w.connect_api
+
+    def connect():
+        order.append("connect")
+        return real()
+    monkeypatch.setattr(guards, "undumpable", lambda: order.append("undumpable"))
+    kw = w.where(handover_within_s=0.2)
+    kw["connect_api"] = connect
+    with pytest.raises(pilot.PilotBlocked, match="did not connect within"):
+        sender.run(run_id=p["run_id"], approval_file=w.approve(p["approval_phrase"]), peer_uid=os.getuid(), signals=False,
+                   say=lambda line: None, **kw)
+    assert order[0] == "undumpable" and order.count("undumpable") == 1 and "connect" in order
+    assert w.ex.create_calls == 0
+
+    w2 = World(tmp_path / "b")
+    p2 = w2.preview()
+    n = w2.connected
+
+    def refused():
+        raise OSError("prctl(PR_SET_DUMPABLE, 0) was refused")
+    monkeypatch.setattr(guards, "undumpable", refused)
+    with pytest.raises(pilot.PilotBlocked, match=r"could not make itself non-dumpable \(prctl\(PR_SET_DUMPABLE, 0\) was refused\)"):
+        w2.run(p2)
+    assert w2.connected == n and w2.ex.create_calls == 0 and not os.path.exists(w2.approval)

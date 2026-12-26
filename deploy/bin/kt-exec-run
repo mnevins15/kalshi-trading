@@ -83,10 +83,24 @@ case "${1:-} ${2:-}" in
     "prodcheck preview" | "prodcheck execute" | "prodcheck review" | "pilot preview") exec_key=yes ;;
 esac
 if [ "$key" = execution ]; then exec_key=yes; fi
+# ---- the unit's properties (tests/systemd/sender_isolation.sh runs its probes with this block, evaluated as it is)
+# A command that holds the execution key runs in the group kt-sender, as the BTC pilot's sender does, and no other
+# process does: Linux lets one process open another's /proc entries (its root, and through it the unit's private
+# credential folder; its open files; its memory) only when user AND group are the same, so a command without the
+# key (user kt-exec, group kt-exec) cannot reach the copy of a command or sender that has it.
+if [ "$exec_key" = yes ]; then
+    getent group kt-sender >/dev/null 2>&1 || { echo "kt-exec-run: no group kt-sender (the group of the processes that hold" \
+        "the execution key): the update's set-up makes it on a migrated server (sudo bash /opt/kalshi-trading/deploy/bootstrap.sh);" \
+        "nothing was run" >&2; exit 2; }
+    gid=kt-sender groups="kt-exec kt kt-strategy"
+else
+    gid=kt-exec groups="kt kt-strategy"
+fi
 props=(
-    --uid=kt-exec --gid=kt-exec
-    -p "SupplementaryGroups=kt kt-strategy"
+    --uid=kt-exec "--gid=$gid"
+    -p "SupplementaryGroups=$groups"
     -p UMask=0077
+    -p LimitCORE=0
     -p WorkingDirectory=/var/lib/kt-exec
     -p EnvironmentFile=/etc/kt/env
     -p LoadCredential=kalshi-data.key:/etc/kt/kalshi.key
@@ -103,6 +117,7 @@ props=(
 if [ "$exec_key" = yes ]; then
     props+=(-p LoadCredential=kalshi-exec.key:/etc/kt/exec/kalshi-exec.key -E KALSHI_PROD_EXEC_PRIVATE_KEY_CREDENTIAL=kalshi-exec.key)
 fi
+# ---- end of the unit's properties
 if [ -t 0 ] && [ -t 1 ]; then io=--pty; else io=--pipe; fi
 exec systemd-run --quiet --wait --collect "$io" --unit="kt-exec-run-$(date -u +%Y%m%dT%H%M%S)-$$" \
     --description="kt-exec-run: one engine command as kt-exec" "${props[@]}" \

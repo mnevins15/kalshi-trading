@@ -60,11 +60,14 @@ def test_apply_gives_the_key_to_root_and_its_settings_to_kt_exec_and_rollback_pu
     before = {p: mode(root / p) for p in ("var/lib/kt/state", "etc/kt/exec/kalshi-exec.key", "etc/kt/exec/env")}
     r = migrate(root, "plan")
     assert r.returncode == 0 and "make the system user kt-exec" in r.stdout and not (root / ".would-run").exists()   # plan changes nothing
+    assert "make the system group kt-sender, with no member" in r.stdout
     r = migrate(root, "apply")
     assert r.returncode == 0, r.stderr
     cmds = would_run(root)
     assert cmds[0].startswith("useradd --system --user-group --home-dir /var/lib/kt-exec") and "--shell /usr/sbin/nologin kt-exec" in cmds[0]
     assert "usermod -a -G kt,kt-strategy kt-exec" in cmds
+    assert "groupadd --system kt-sender" in cmds                     # Prompt 22: the execution key's holders' group, no member
+    assert not any(c.startswith(("usermod", "gpasswd")) and "kt-sender" in c for c in cmds)
     for line in ("chown root:kt-exec /etc/kt/exec", "chown root:root /etc/kt/exec/kalshi-exec.key", "chown root:kt-exec /etc/kt/exec/env",
                  "chown root:kt-exec /etc/kt/exec/installed.json", "chown kt-exec:kt-exec /var/lib/kt-exec/state", "chown kt:kt /var/lib/kt/state/published",
                  "systemctl daemon-reload"):
@@ -97,6 +100,7 @@ def test_apply_gives_the_key_to_root_and_its_settings_to_kt_exec_and_rollback_pu
     assert not unit.exists() and not (root / "usr/local/sbin/kt-pilot-start").exists() and not (root / "usr/local/sbin/kt-exec-run").exists()
     assert pilot.exists() and L.Ledger(str(pilot), readonly=True).intents() == []                        # its ledgers are records: kept
     assert "LEFT IN PLACE" in r.stdout and not any(c.startswith(("userdel", "rm -rf", "rm -r ")) for c in cmds)
+    assert "the group kt-sender" in r.stdout and not any(c.startswith("groupdel") for c in cmds)
     assert migrate(root, "check").returncode != 0
 
 
@@ -162,8 +166,12 @@ def test_kt_pilot_start_asks_for_the_phrase_and_never_takes_it_as_an_argument():
 def test_kt_exec_run_loads_the_execution_key_only_for_the_commands_that_sign_with_it():
     text = open(os.path.join(DEPLOY, "bin", "kt-exec-run")).read()
     code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
-    always, _, rest = code.partition('if [ "$exec_key" = yes ]; then')
+    # Two such blocks since Prompt 22: the group choice (kt-sender for a command that signs), then the credential.
+    # Neither the code before the last one nor the first one names the execution key's file.
+    assert code.count('if [ "$exec_key" = yes ]; then') == 2
+    always, _, rest = code.rpartition('if [ "$exec_key" = yes ]; then')
     assert "kalshi-exec.key" not in always and "LoadCredential=kalshi-exec.key" in rest.split("fi", 1)[0]
+    assert "gid=kt-sender" in always.split('if [ "$exec_key" = yes ]; then', 1)[1].split("fi", 1)[0]
     assert "LoadCredential=kalshi-data.key:/etc/kt/kalshi.key" in always
     assert 'only kt-pilot-start starts the sender' in text or "started by `sudo kt-pilot-start" in code
     assert "--uid=kt-exec" in code and "ProtectSystem=strict" in code and "ReadWritePaths=/var/lib/kt-exec/state" in code

@@ -30,13 +30,21 @@ StartLimitIntervalSec=0
 Type=notify
 NotifyAccess=main
 User=kt-exec
-Group=kt-exec
+# Group kt-sender: the group of the processes that hold the execution key (this unit, and kt-exec-run's commands that
+# sign with it), and of no other process and no user. Linux lets one process open another's /proc entries (its root,
+# and through it this unit's private credential folder; its open files; its memory) only when user AND group are the
+# same, so kt-exec-run's other commands (user kt-exec, group kt-exec) cannot reach this unit's copy of the key. The
+# sender also makes itself non-dumpable before it reads anything (no core dump; no /proc entry for anyone but root).
+Group=kt-sender
+# kt-exec: the execution key's settings (/etc/kt/exec/env, 0640 root:kt-exec), read only.
 # kt: the configuration (/etc/kt/local.toml), the link's socket and the feed owner's published evidence, read only;
 # nothing of the feed owner's folder is listed or written (it is 0710 after the migration, its files 0600).
 # kt-strategy: the verified handoff's records (the model's approval), read only, as the strategy sandbox reads them;
 # nothing of it is run here.
-SupplementaryGroups=kt kt-strategy
+SupplementaryGroups=kt-exec kt kt-strategy
 UMask=0077
+# No core file of a process that holds a key (also the sender's own non-dumpable state; this covers its start).
+LimitCORE=0
 WorkingDirectory=/var/lib/kt-exec
 Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 # The data key's id (its private half comes as a credential below, never from its file).

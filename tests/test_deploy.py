@@ -163,6 +163,7 @@ def test_an_update_puts_its_own_sender_wrapper_in_place_on_a_migrated_server_onl
                     root / "etc/systemd/system/kt-exec-sender@.service": (os.path.join(DEPLOY, "systemd", "kt-exec-sender@.service"), "0o644")}
     first = bootstrap(root)
     assert not wrapper.exists() and not any("kt-exec-run" in c for c in first)
+    assert not any("kt-sender" in c for c in first)              # Prompt 22: the key holders' group, on a migrated server only
     assert not any(p.exists() for p in sender_files) and not any("kt-pilot-start" in c or "kt-exec-sender" in c for c in first)
     os.makedirs(root / "var/lib/kt-exec/state")
     (root / "var/lib/kt-exec/state/.kt-exec-state").write_text("the sender's folder\n")
@@ -178,6 +179,7 @@ def test_an_update_puts_its_own_sender_wrapper_in_place_on_a_migrated_server_onl
         assert open(path, "rb").read() == open(src, "rb").read() and oct(os.stat(path).st_mode & 0o777) == mode, path
         assert f"chown root:root /{path.relative_to(root)}" in again
     assert "systemctl daemon-reload" in again                    # the sender's unit was written in this run
+    assert "groupadd --system kt-sender" in again and again.index("groupadd --system kt-sender") < again.index("chown root:root /usr/local/sbin/kt-exec-run")
     before = os.stat(wrapper).st_mtime_ns
     same = bootstrap(root)                                       # the same code again: the file is left as it is
     assert os.stat(wrapper).st_mtime_ns == before and open(wrapper, "rb").read() == open(mine, "rb").read()

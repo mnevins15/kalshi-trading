@@ -69,6 +69,26 @@ def offline() -> bool:
     return os.environ.get("KT_OFFLINE", "").strip() not in ("", "0")
 
 
+PR_GET_DUMPABLE, PR_SET_DUMPABLE = 3, 4      # <linux/prctl.h>
+
+
+def undumpable() -> None:
+    """Make this process non-dumpable (`prctl(PR_SET_DUMPABLE, 0)`), before it loads a key. The kernel then writes no
+    core dump of its memory, and lets no process without CAP_SYS_PTRACE (no engine unit has it), of the same user
+    and group or not, open this process's /proc entries: its root (and through it the unit's private
+    /run/credentials), its open files, environment and memory. It holds until the process starts another program,
+    which the sender never does. Raises OSError when the kernel did not take it: the caller refuses (fail closed)."""
+    import ctypes
+    try:
+        prctl = ctypes.CDLL(None, use_errno=True).prctl
+    except (OSError, AttributeError) as e:
+        raise OSError("prctl is not available here: this process cannot be made non-dumpable") from e
+    if prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "prctl(PR_SET_DUMPABLE, 0) was refused")
+    if prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 0:
+        raise OSError("this process is still dumpable after prctl(PR_SET_DUMPABLE, 0)")
+
+
 class NotReleased(IsolationError):
     pass
 

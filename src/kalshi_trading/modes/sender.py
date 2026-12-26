@@ -8,6 +8,8 @@ own authorization on every instruction, independently of the evaluator, and tran
 hands a signature, a header, a request or a key to anyone: the evaluator is told outcomes only.
 
   1. Before anything connects: the pilot enabled; the approval read from its one-time file, and the file removed;
+     the process non-dumpable (`guards.undumpable`: no core dump, and no other process, its own user's included,
+     can open its /proc entries);
      every STOP switch unset (its own and the feed owner's; one that cannot be examined counts as set); its own lock
      and its ledger's single writer; an unused authorization made by THIS sender's preview, for this exact preview;
      every gate that needs no network (the release, the model approved for real money, parity, the safety check, the
@@ -394,6 +396,10 @@ def run(*, state_dir: str, feed_state_dir: str, published_dir: str, artifacts_di
     if not enabled:
         raise pilot.PilotBlocked(DISABLED)
     approval = read_approval(approval_file)                      # removed now, whatever follows
+    try:
+        guards.undumpable()                                      # before anything else is read: no core dump, no /proc way in
+    except OSError as e:
+        raise pilot.PilotBlocked(f"the sender could not make itself non-dumpable ({e}): it holds no key unless it is") from None
     if not guards.offline() and os.getuid() == peer_uid:
         raise pilot.PilotBlocked("the sender runs as its own user (kt-exec), never as the feed owner's: `sudo kt-pilot-start <run>` starts it")
     say = say or (lambda line: print(line, flush=True))

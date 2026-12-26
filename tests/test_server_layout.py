@@ -218,6 +218,7 @@ def server(tmp_path, layout: str = "original", *, key=True) -> FakeWorld:
         return w
     # kt-exec-migrate apply
     w.add_user("kt-exec", groups=("kt", "kt-strategy"), home=kl.SENDER)
+    w.group(kl.KEY_HOLDERS)                                  # groupadd --system kt-sender: no member
     w.mkdir(kl.SENDER, 0o750, "kt-exec", "kt-exec")
     w.mkdir(kl.SENDER_STATE, 0o700, "kt-exec", "kt-exec")
     w.put(kl.SENDER_MARK, 0o644, "kt-exec", "kt-exec")
@@ -533,10 +534,17 @@ def test_a_sender_file_that_is_a_pipe_or_link_in_the_checkout_is_never_read(tmp_
     ("login-shell", "is not the system user the migration makes"),
     ("kt-in-exec-group", "the group kt-exec has other members (['kt'])"),
     ("no-pilot-lines", "has no [pilot] lines"),
+    # Prompt 22: the group the execution key's holders run in, on a server migrated before it existed and not updated
+    ("no-key-holders-group", "there is no group kt-sender"),
+    ("member-of-key-holders", "the group kt-sender has members (['kt'])"),
 ])
 def test_the_senders_user_its_group_and_the_configuration(tmp_path, case, says):
     w = server(tmp_path, "migrated")
-    if case == "privileged-group":
+    if case == "no-key-holders-group":
+        del w.gids[kl.KEY_HOLDERS]
+    elif case == "member-of-key-holders":
+        w.users["kt"]["groups"].add(kl.KEY_HOLDERS)
+    elif case == "privileged-group":
         w.users["kt-exec"]["groups"].add("sudo")
         w.group("sudo", 27)
     elif case == "login-shell":

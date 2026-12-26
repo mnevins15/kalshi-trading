@@ -10,7 +10,10 @@
 #  3. A process of user kt in kt.service connects to the sender's socket: refused (not the shadow run's unit). The
 #     shadow run's unit (kt-shadow.service, a probe using link.connect) connects: accepted, one message each way.
 #  4. While the sender runs: user kt, user kt-strategy and user kt-exec OUTSIDE the sender's unit try to read the
-#     execution key's file and the sender's credential copy.
+#     execution key's file and the sender's credential copy. Prompt 22: the sender's process runs in the group
+#     kt-sender and is non-dumpable; units with kt-exec-run's OWN properties (its block, evaluated from the installed
+#     wrapper), for a command that signs and for one that does not, try the copy by its path, through the sender's
+#     /proc/<pid>/root, its open files and its environment, each with a control that the unit ran and the path is right.
 #  5. deploy/admin/kt-exec-migrate rollback, then check (which must now say it is NOT the migrated layout).
 set -uo pipefail
 [ "$(id -u)" = 0 ] || { echo "run it as root, in CI only"; exit 2; }
@@ -65,7 +68,8 @@ cat > /usr/local/libexec/kt-ci-sender <<PROBE
 #!$PY -I
 import os, pwd, socket, sys, time
 sys.path.insert(0, "/opt/kt-ci/src")
-from kalshi_trading import cli, kalshi_client as kc
+import grp
+from kalshi_trading import cli, guards, kalshi_client as kc
 from kalshi_trading.modes import handoff, link, sender
 run, bad = sys.argv[1], 0
 def ok(cond, what):
@@ -75,6 +79,11 @@ def ok(cond, what):
 print(f"sender probe: user {pwd.getpwuid(os.getuid()).pw_name}, groups {sorted(os.getgroups())}", flush=True)
 phrase = sender.read_approval(f"/run/kt-exec/arm/{run}")
 ok(phrase.startswith(f"ARM {run} ") and not os.path.exists(f"/run/kt-exec/arm/{run}"), "the approval kt-pilot-start wrote was read once and removed")
+guards.undumpable()                       # the sender's own next step (modes/sender.py run)
+ks = grp.getgrnam("kt-sender").gr_gid
+ok(os.getgid() == ks and os.getegid() == ks, "it runs in the group kt-sender (the unit's Group=)")
+ok({grp.getgrnam(g).gr_gid for g in ("kt-exec", "kt", "kt-strategy")} <= set(os.getgroups()),
+   "with kt-exec, kt and kt-strategy beside it (SupplementaryGroups=)")
 a = cli.parser().parse_args(["pilot", "run", "--run-id", run, "--approval-file", "unused"])
 cli.execution_settings(a, os.environ)
 creds = os.environ.get("CREDENTIALS_DIRECTORY", "")
@@ -179,10 +188,53 @@ for user in kt kt-strategy; do
 done
 must_fail "user kt-exec, outside the sender's unit, reads /etc/kt/exec/kalshi-exec.key" systemd-run --quiet --wait --pipe --collect -p User=kt-exec /bin/cat /etc/kt/exec/kalshi-exec.key
 if systemd-run --quiet --wait --pipe --collect -p User=kt-exec /bin/cat "$cred/kalshi-exec.key" >/dev/null 2>&1; then
-    echo "  NOTE     user kt-exec outside the sender's unit CAN read its credential copy while it runs (only root starts kt-exec processes)"
+    echo "  NOTE     an UNSANDBOXED process of kt-exec (no mount namespace: only root starts one, as here; neither kt-exec-run"
+    echo "           nor the sender's unit is one) CAN read the copy by its path while the sender runs"
 else
     echo "  refused  user kt-exec outside the sender's unit reads its credential copy"
 fi
+pid=$(systemctl show -p MainPID --value "$UNIT")
+ks=$(getent group kt-sender | cut -d: -f3)
+echo "  the sender's process: $(grep -E '^(Uid|Gid|Groups):' "/proc/$pid/status" | tr -s '\t ' ' ' | tr '\n' ';')"
+if [ -n "$ks" ] && [ "$(awk '/^Gid:/ {print $2, $3, $4, $5}' "/proc/$pid/status")" = "$ks $ks $ks $ks" ]; then
+    echo "  ok       the sender runs in the group kt-sender (real, effective, saved and file-system group)"
+else
+    echo "  FAIL     the sender's group is not kt-sender"; fail=1
+fi
+if [ "$(stat -c %u:%g "/proc/$pid/status")" = 0:0 ]; then
+    echo "  ok       the sender is non-dumpable (the kernel shows its /proc entries as root's)"
+else
+    echo "  FAIL     the sender is dumpable"; fail=1
+fi
+if [ "$(cat "/proc/$pid/root$cred/kalshi-exec.key" 2>/dev/null)" = "STAND-IN execution key" ]; then
+    echo "  control  root reads the copy through /proc/<pid>/root: the path the probes below try is the right one"
+else
+    echo "  FAIL     root could not read the copy through /proc/<pid>/root: the refusals below would prove nothing"; fail=1
+fi
+must_fail "an unsandboxed process of kt-exec reads the copy through the sender's /proc/<pid>/root" \
+    systemd-run --quiet --wait --pipe --collect -p User=kt-exec /bin/cat "/proc/$pid/root$cred/kalshi-exec.key"
+wrapper_props() {     # wrapper_props yes|no: PROPS = the installed wrapper's own unit properties, for a command that signs or not
+    local exec_key=$1 gid groups props
+    eval "$(sed -n "/^# ---- the unit's properties/,/^# ---- end of the unit's properties/p" /usr/local/sbin/kt-exec-run)"
+    PROPS=("${props[@]}")
+}
+for signs in no yes; do
+    wrapper_props "$signs"
+    probe="kt-ci-probe-$signs"
+    as="kt-exec-run's unit for a command that $([ "$signs" = yes ] && echo signs || echo 'does not sign') ($(printf '%s\n' "${PROPS[@]}" | grep -- '^--gid='))"
+    want_gid=$([ "$signs" = yes ] && echo kt-sender || echo kt-exec)
+    got=$(systemd-run --quiet --wait --pipe --collect --unit="$probe" "${PROPS[@]}" /bin/sh -c "id -gn; cat /run/credentials/$probe.service/kalshi-data.key" 2>&1)
+    if [ "$got" = "$want_gid"$'\n'"STAND-IN data key" ]; then
+        echo "  control  $as ran, in the group $want_gid, and read its own copy of the data key"
+    else
+        echo "  FAIL     $as did not run as kt-exec-run's units do (got: $got): the refusals below would prove nothing"; fail=1
+    fi
+    must_fail "$as reads the sender's copy by its path" systemd-run --quiet --wait --pipe --collect "${PROPS[@]}" /bin/cat "$cred/kalshi-exec.key"
+    must_fail "$as lists the sender's credential folder" systemd-run --quiet --wait --pipe --collect "${PROPS[@]}" /bin/ls "$cred"
+    must_fail "$as reads the copy through the sender's /proc/<pid>/root" systemd-run --quiet --wait --pipe --collect "${PROPS[@]}" /bin/cat "/proc/$pid/root$cred/kalshi-exec.key"
+    must_fail "$as lists the sender's open files (/proc/<pid>/fd)" systemd-run --quiet --wait --pipe --collect "${PROPS[@]}" /bin/ls "/proc/$pid/fd"
+    must_fail "$as reads the sender's environment (/proc/<pid>/environ)" systemd-run --quiet --wait --pipe --collect "${PROPS[@]}" /bin/cat "/proc/$pid/environ"
+done
 : > /run/kt-ci/done
 for _ in $(seq 1 60); do systemctl is-active --quiet "$UNIT" || break; sleep 1; done
 journalctl --no-pager -o cat -u "$UNIT" | grep -E '^(sender probe|  |Traceback|[A-Za-z]+(Error|Exception|Blocked): )' || true
