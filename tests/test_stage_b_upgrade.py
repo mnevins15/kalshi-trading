@@ -4,8 +4,9 @@
 below is made in a process of its own that runs 3588cc0's `src` and `tests`, taken from this clone with `git archive`
 (CI fetches the history for this: .github/workflows/ci.yml). That process uses 3588cc0's own Stage B rig: Stage A,
 the preview and the one order, on its in-process mock exchange (tests/test_stage_b_recovery.py `attempt`). It leaves
-the ledger, the witness file and the mock exchange's state, pickled; `kalshi_trading/exchange.py` is the same file in
-both commits, which a test here checks. This commit's code then reads all of it:
+the ledger, the witness file and the mock exchange's state, pickled, with BASE's own answers to every read the cases
+can make of that state. A test here checks that this commit's code answers each of them the same from the pickle
+(the mock's file may change; what the state BASE left answers may not). This commit's code then reads all of it:
 - whether the attempt qualifies;
 - whether it is used (a new preview says so);
 - what recovery and a recheck of the proof conclude;
@@ -13,6 +14,8 @@ both commits, which a test here checks. This commit's code then reads all of it:
 
 Nothing here reaches any exchange: every key is a made-up id, and every order is the mock's.
 """
+import dataclasses
+import inspect
 import json
 import os
 import pickle
@@ -27,6 +30,7 @@ import pytest
 import test_stage_b_proof as P
 import test_stage_b_recovery as R
 from kalshi_trading import ledger as L, stage_b_record as sbr
+from kalshi_trading.exchange import MarketInfo, MockExchange
 from kalshi_trading.fees import FeeBook, FeeSchedule
 from kalshi_trading.modes import prodcheck, stage_b_recovery as rec
 
@@ -39,7 +43,54 @@ STAGE_B_FILES = ("src/kalshi_trading/exchange.py", "src/kalshi_trading/ledger.py
                  "src/kalshi_trading/stage_b_switch.py", "src/kalshi_trading/modes/prodread.py", "src/kalshi_trading/fees.py",
                  "src/kalshi_trading/keyscope.py", "src/kalshi_trading/engine.py")
 
-DRIVER = r'''
+
+
+def plain(x):
+    """A read's answer as plain values, the same in both commits' processes (this function's source runs in both)."""
+    import dataclasses
+    from decimal import Decimal
+    if dataclasses.is_dataclass(x) and not isinstance(x, type):
+        return {f.name: plain(getattr(x, f.name)) for f in dataclasses.fields(x)}
+    if isinstance(x, dict):
+        return {str(k): plain(v) for k, v in sorted(x.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(x, (list, tuple)):
+        return [plain(v) for v in x]
+    if isinstance(x, Decimal):
+        return "D" + str(x)
+    if x is None or isinstance(x, (str, int, float, bool)):
+        return x
+    if hasattr(x, "__dict__"):
+        return {"__class__": type(x).__name__, **plain(vars(x))}
+    return type(x).__name__ + ":" + str(x)
+
+
+def reads(ex, ticker, client_ids):
+    """Every read the cases' recovery and recheck can make of the mock exchange, in one fixed order, each answered on
+    a copy of `ex` (reads move the mock's own counters) and made plain. Run by BASE's code before the pickle and by
+    this commit's code after it."""
+    import pickle
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)          # itertools.count's pickling, on Python 3.13
+        e = pickle.loads(pickle.dumps(ex))
+    calls = [("get_market", (ticker,), {}), ("resting_orders", (ticker,), {}), ("get_position", (ticker,), {}),
+             ("get_balance", (), {}), ("get_settlement", (ticker,), {}), ("historical_cutoff", (), {}),
+             ("order_records", (ticker,), {}), ("order_records", (ticker,), {"historical": True}),
+             ("fill_records", (), {"ticker": ticker}), ("fill_records", (), {"ticker": ticker, "historical": True}),
+             ("get_fills", (), {"ticker": ticker})]
+    calls += [("get_order", (oid,), {}) for oid in sorted(e.orders)]
+    calls += [("find_order_by_client_id", (ticker, c), {}) for c in client_ids]
+    out = {}
+    for name, a, kw in calls:
+        try:
+            v = plain(getattr(e, name)(*a, **kw))
+        except Exception as x:  # noqa: BLE001 - a refusal is an answer like any other
+            v = "raised " + type(x).__name__
+        out[f"{name} {list(a)} {sorted(kw.items())}"] = v
+    return out
+
+
+DRIVER = inspect.getsource(plain) + "\n\n" + inspect.getsource(reads) + r'''
 import json, os, pickle, sys, warnings
 from pathlib import Path
 old, out = Path(sys.argv[1]).resolve(), Path(sys.argv[2])
@@ -60,7 +111,9 @@ def keep(name, ex, led, r):
              create_calls=ex.create_calls, armed=len(led.armed()), blocked=[b["reason"] for b in led.blocked()],
              witness=len(sbr.witness_entries(str(out / name))),
              execute={k: (v if isinstance(v, (bool, int, str, type(None))) else str(v)) for k, v in (r or {}).items()
-                      if k in ("submitted", "fill_confirmed", "status", "engine_status", "position_reconciled")})
+                      if k in ("submitted", "fill_confirmed", "status", "engine_status", "position_reconciled")},
+             client_ids=[i["client_order_id"] for i in rows])
+    s["reads"] = reads(ex, R.PC, s["client_ids"])                    # BASE's own answers, before the pickle
     led.close()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)          # itertools.count's pickling, on Python 3.13
@@ -145,13 +198,35 @@ def test_the_outcomes_were_made_by_the_base_commit_s_own_code(made):
         assert "/base/src/kalshi_trading/" in s["code"] and "/base/" not in prodcheck.__file__
 
 
-def test_which_stage_b_files_differ_from_the_base_commit_is_known():
-    """The mock exchange is pickled across the two commits: its file must be the same in both. The others are listed
-    as they are, for the report (the cases below read whatever this commit has)."""
+def test_the_mock_exchange_left_by_the_base_commit_answers_every_read_the_same_after_the_update(made):
+    """The mock exchange is pickled across the two commits. Its file may change: since 3588cc0 a test can have it report
+    a series' fee figures (`add_market(fee_type=, fee_multiplier=)`, kept by `set_status` and `settle`; `MarketInfo`
+    had both fields already). What may not change is what the state BASE left answers:
+    - every attribute this commit's mock is made with is in it;
+    - every market record has every field this commit's `MarketInfo` declares;
+    - each read the cases can make, answered by BASE's own code before the pickle and by this commit's code after it,
+      is the same value.
+    The Stage B files that differ from BASE are listed for the report; the cases below read whatever this commit has."""
     differ = [f for f in STAGE_B_FILES
               if subprocess.run(["git", "-C", str(ROOT), "diff", "--quiet", BASE, "--", f], capture_output=True).returncode != 0]
-    assert "src/kalshi_trading/exchange.py" not in differ, "the mock exchange changed: its pickled state cannot be read across"
     print("Stage B files changed since", BASE[:7], ":", differ or "none")
+    made_with = set(vars(MockExchange()))
+    fields = {f.name for f in dataclasses.fields(MarketInfo)}
+    for name, folder in sorted(made.items()):
+        ex, s = _open(folder)
+        assert made_with <= set(vars(ex)), (name, sorted(made_with - set(vars(ex))))
+        for m in ex.markets.values():
+            assert fields <= set(vars(m)), (name, sorted(fields - set(vars(m))))
+        assert len(s["reads"]) >= 11, name
+        assert reads(ex, R.PC, s["client_ids"]) == s["reads"], name
+
+
+def test_the_read_comparison_sees_a_changed_answer(made, monkeypatch):
+    """The comparison above is not empty: this commit's mock answering one read differently is caught."""
+    ex, s = _open(made["full"])
+    assert reads(ex, R.PC, s["client_ids"]) == s["reads"]
+    monkeypatch.setattr(MockExchange, "get_position", lambda self, ticker: D("999"))
+    assert reads(ex, R.PC, s["client_ids"]) != s["reads"]
 
 
 @pytest.mark.parametrize("case, qualifies, status", [
