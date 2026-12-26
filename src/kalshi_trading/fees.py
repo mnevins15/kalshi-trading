@@ -21,9 +21,11 @@ about any series, KXBTC15M included.
 """
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, replace
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import ROUND_CEILING, Decimal
+from zoneinfo import ZoneInfo
 
 from .money import CENT, ZERO, ceil_to, dec, floor_to
 
@@ -32,6 +34,7 @@ SIX_DP = Decimal("0.000001")
 MIN_FILL = Decimal("0.01")                       # smallest contract increment
 PRECISION = {"direct": Decimal("0.0001"), "non_direct": Decimal("0.01")}
 SUPPORTED_FEE_TYPES = ("quadratic", "quadratic_with_maker_fees", "quadratic_with_combo_maker_fees")
+NEW_YORK = ZoneInfo("America/New_York")      # the schedule's dates are calendar days; which zone they are read in is not stated
 
 
 class FeeScheduleMissing(Exception):
@@ -108,6 +111,11 @@ class FeeSchedule:
         return ceil_to(self.worst_case(count, paid_limit), CENT) + self.rounding_slack
 
 
+def _terms(r: "FeeSchedule") -> tuple:
+    """What two rules must share to be one rule: everything but where and when the owner read it."""
+    return (r.taker_rate, r.multiplier, r.fee_type, r.effective_to, r.verified, r.fractional_fills, r.rounding_slack)
+
+
 def _flag(value, name: str) -> bool:
     """A yes-or-no setting of the fee schedule: the boolean itself. A quoted "false" or a 1 is an error, not a yes."""
     if not isinstance(value, bool):
@@ -148,8 +156,9 @@ class FeeBook:
                        membership_confirmed=_flag(meta.get("membership_confirmed", False), "membership_confirmed"))
 
     def for_ticker(self, ticker: str, event_ticker: str | None = None, on_date: str | None = None) -> FeeSchedule:
-        """Most specific rule in force on `on_date` (YYYY-MM-DD): event beats series, longest prefix, latest start."""
-        best = None
+        """Most specific rule in force on `on_date` (YYYY-MM-DD): event beats series, longest prefix, latest start.
+        Two equally specific rules that disagree are refused: the schedule then says two things."""
+        best, ties = None, []
         for r in self._rules:
             if on_date is not None and not (r.effective_from <= on_date <= r.effective_to):
                 continue
@@ -160,17 +169,56 @@ class FeeBook:
             if hit:
                 rank = (r.scope == "event", len(r.series), r.effective_from)
                 if best is None or rank > best[0]:
-                    best = (rank, r)
+                    best, ties = (rank, r), []
+                elif rank == best[0] and _terms(r) != _terms(best[1]):
+                    ties.append(r)
         if best is None:
             raise FeeScheduleMissing(f"no fee rule in schedule {self.version!r} for {ticker}"
                                      + (f" on {on_date}" if on_date else ""))
+        if ties:
+            raise FeeScheduleMissing(f"conflicting fee rules in schedule {self.version!r} for {ticker}: {len(ties) + 1} rules for "
+                                     f"{best[1].series} from {best[1].effective_from} with different terms")
         return replace(best[1], precision=self.precision)
 
-    def rule_for_market(self, market, *, env: str, on_date: str | None = None) -> FeeSchedule:
-        """Rule for a live market, cross-checked against what the exchange reports and gated for production."""
+    def in_force(self, ticker: str, now_ms: int) -> FeeSchedule:
+        """The rule in force at the instant `now_ms`. The schedule's dates are calendar days and the zone they are read
+        in is not stated, so the instant is read as its UTC day and as its New York day: when the two days choose
+        different rules (a scheduled change between them), or one of them has none, which rule the exchange applies
+        at that instant is not known here, and the rule is refused."""
+        t = int(now_ms) / 1000
+        days = sorted({datetime.fromtimestamp(t, timezone.utc).date().isoformat(), datetime.fromtimestamp(t, NEW_YORK).date().isoformat()})
+        try:
+            rules = [self.for_ticker(ticker, on_date=d) for d in days]
+        except FeeScheduleMissing as e:
+            if len(days) == 1:
+                raise
+            raise FeeScheduleMissing(f"{e} (this instant is {days[0]} in New York and {days[1]} in UTC: a scheduled change between "
+                                     "them leaves the rule in force unknown)") from None
+        if len(rules) == 2 and (rules[0].series, rules[0].effective_from, _terms(rules[0])) != (rules[1].series, rules[1].effective_from, _terms(rules[1])):
+            raise FeeScheduleMissing(f"a scheduled fee change for {ticker} falls between {days[0]} (New York) and {days[1]} (UTC): which "
+                                     "rule the exchange applies at this instant is not known here")
+        return rules[-1]
+
+    def rule_for_market(self, market, *, env: str, on_date: str | None = None, now_ms: int | None = None,
+                        strict: bool = False) -> FeeSchedule:
+        """Rule for a live market, cross-checked against what the exchange reports and gated for production.
+
+        The rule is the one IN FORCE: on `on_date`, or at the instant `now_ms` (`in_force`), so that a scheduled change
+        applies by its dates; in production the instant defaults to now. The rule and the membership must be the
+        owner's verified ones in production. `strict` is the BTC pilot's (its previews and its engine), in production: both of the
+        exchange's own fee figures for the series must be reported, since nothing to check the rule against is missing
+        evidence, and a series rule must name the series the exchange puts the market in. Stage B's check is as it was."""
         if market.fee_type and market.fee_type not in SUPPORTED_FEE_TYPES:
             raise FeeScheduleMissing(f"exchange reports fee model {market.fee_type!r}, which is not implemented")
-        rule = self.for_ticker(market.ticker, on_date=on_date)
+        strict = strict and env == "prod"                                        # the BTC pilot in production only
+        if strict and (not market.fee_type or market.fee_multiplier in ("", None)):
+            raise FeeScheduleMissing(f"the exchange does not report the fee type and multiplier of {market.ticker}'s series: "
+                                     "nothing to check the rule against")
+        if env == "prod" and on_date is None and now_ms is None:
+            now_ms = int(time.time() * 1000)
+        rule = self.for_ticker(market.ticker, on_date=on_date) if on_date is not None or now_ms is None else self.in_force(market.ticker, now_ms)
+        if strict and rule.scope == "series" and market.series and rule.series != market.series:
+            raise FeeScheduleMissing(f"the fee rule names series {rule.series}, but the exchange puts {market.ticker} in series {market.series}")
         if market.fee_multiplier not in ("", None):
             try:
                 reported = dec(str(market.fee_multiplier))

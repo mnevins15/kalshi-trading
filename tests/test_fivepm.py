@@ -652,7 +652,8 @@ def test_the_excluded_hour_between_the_eight_and_the_pilots_market_refuses_the_p
     # 21:50: the first market after the gap. The time in its name, 17:15, is 22:15 UTC read as New York time or 17:15
     # UTC read as UTC: neither is excluded, so the name check lets it through and the market's close decides.
     first_after = "KXBTC15M-27JAN051715-15"
-    w.ex.add_market(first_after, series="KXBTC15M", ticks=TickTable.linear_cent(), close_ts=(DAY + 22 * 3600 + 900) * 1000, status=pilot.NOT_YET_OPEN)
+    w.ex.add_market(first_after, series="KXBTC15M", ticks=TickTable.linear_cent(), close_ts=(DAY + 22 * 3600 + 900) * 1000, status=pilot.NOT_YET_OPEN,
+                    fee_type="quadratic", fee_multiplier="1")
     shadow_record(w.state, before)
     at(DAY + 21 * 3600 + 3000)
     assert pilot_live.shadow_evidence(w.state, w.clock() // 1000)["healthy"]      # the shadow gate alone is met
@@ -679,7 +680,8 @@ def test_the_excluded_hour_between_the_eight_and_the_pilots_market_refuses_the_p
     # 00:05: eight markets after the gap; the market closing 00:30 (opening 00:15) is previewed.
     later = "KXBTC15M-27JAN051930-30"                                             # 19:30 New York, 00:30 UTC on the 6th
     w2 = PilotWorld(tmp_path / "w2")
-    w2.ex.add_market(later, series="KXBTC15M", ticks=TickTable.linear_cent(), close_ts=(DAY + 24 * 3600 + 1800) * 1000, status=pilot.NOT_YET_OPEN)
+    w2.ex.add_market(later, series="KXBTC15M", ticks=TickTable.linear_cent(), close_ts=(DAY + 24 * 3600 + 1800) * 1000, status=pilot.NOT_YET_OPEN,
+                     fee_type="quadratic", fee_multiplier="1")
     shadow_record(w2.state, before + after)
     shift = (DAY + 24 * 3600 + 300) * NS - time.time_ns()
     w2.clock = pump.SteadyClock(wall_ns=lambda: time.time_ns() + shift)

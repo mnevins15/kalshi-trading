@@ -389,7 +389,8 @@ class PilotWorld(ts.FakeWorld):
         stage_a_records(os.path.join(self.state, "prodcheck.db"), self.clock)
         # The exchange's state; the pilot reaches it only through the two keys' clients (`twokeys.pair`, the real TwoKeyClient).
         self.ex = MockExchange(cash=D("100"), clock=self.clock, user_id="mock-user")
-        self.ex.add_market(BTC, series="KXBTC15M", ticks=TickTable.linear_cent(), close_ts=self.close_s * 1000, status=status)
+        self.ex.add_market(BTC, series="KXBTC15M", ticks=TickTable.linear_cent(), close_ts=self.close_s * 1000, status=status,
+                           fee_type="quadratic", fee_multiplier="1")                      # as the exchange reports its series
         self.calls: list = []                                                     # (key role, call): every call of either key, in order
         self.status = {"data": {}, "execution": {}}                               # answers to inject, per key and call
         self.exec_key, self.exec_account, self.one_key, self.api = "mock-exec-key", "acct-1", False, None

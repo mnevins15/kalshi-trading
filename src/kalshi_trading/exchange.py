@@ -171,9 +171,11 @@ class MockExchange:
 
     # ---- setup helpers ---------------------------------------------------------
     def add_market(self, ticker, *, category="Synthetic", series=None, title="synthetic test market",
-                   ticks=None, close_ts=None, status="active"):
+                   ticks=None, close_ts=None, status="active", fee_type="", fee_multiplier=""):
+        """`fee_type`, `fee_multiplier`: what the exchange reports for the market's series (GET /series), when the test
+        has it report them; empty, as before, when not."""
         self.markets[ticker] = MarketInfo(ticker, status, category, series or ticker.split("-")[0], title,
-                                          ticks or TickTable.linear_cent(), close_ts)
+                                          ticks or TickTable.linear_cent(), close_ts, None, fee_type, str(fee_multiplier))
         self.books[ticker] = _Book()
         self.pos[ticker] = {"yes": ZERO, "no": ZERO}
 
@@ -182,7 +184,8 @@ class MockExchange:
 
     def set_status(self, ticker, status):
         m = self.markets[ticker]
-        self.markets[ticker] = MarketInfo(m.ticker, status, m.category, m.series, m.title, m.ticks, m.close_ts, m.result)
+        self.markets[ticker] = MarketInfo(m.ticker, status, m.category, m.series, m.title, m.ticks, m.close_ts, m.result,
+                                          m.fee_type, m.fee_multiplier)
 
     # ---- write -----------------------------------------------------------------
     def create_order(self, req: OrderRequest, handoff=None) -> OrderAck:
@@ -265,7 +268,8 @@ class MockExchange:
                                 "raw": {"ticker": ticker, "market_result": result, "revenue_dollars": str(payout)}}
         self.pos[ticker] = {"yes": ZERO, "no": ZERO}
         m = self.markets[ticker]
-        self.markets[ticker] = MarketInfo(m.ticker, "settled", m.category, m.series, m.title, m.ticks, m.close_ts, result)
+        self.markets[ticker] = MarketInfo(m.ticker, "settled", m.category, m.series, m.title, m.ticks, m.close_ts, result,
+                                          m.fee_type, m.fee_multiplier)
 
     # ---- read ------------------------------------------------------------------
     def get_market(self, ticker) -> MarketInfo:

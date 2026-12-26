@@ -601,6 +601,67 @@ shadow run, and so no record of healthy shadow operation); the spot history (63 
 before them, which cannot exist before 4 March 2027); no real-money approval of the model; no verified
 KXBTC15M fee rule; no Stage B. Nothing in this build can meet those for you.
 
+### KXBTC15M fees: the read-only verification plan (Prompt 23; fixtures in `tests/test_fees_kxbtc15m.py`)
+
+Nothing here moves money or asks the exchange anything before the release. The KXFED rule is never evidence for
+KXBTC15M: rules are chosen by series, and one series' rule never applies to another. This build sets `verified`
+for no series.
+
+**Before the release (no market request).**
+1. Read the official schedule (kalshi.com/fee-schedule, and the document it links) for series KXBTC15M. Note:
+   * the fee type, the taker rate and the multiplier;
+   * any series or event exception;
+   * any scheduled change, with its date, and the time zone if the schedule states one;
+   * any waiver or promotion for crypto series;
+   * the date you read it.
+
+   Stop if the schedule does not name the series, or if two statements disagree: that is missing evidence, and
+   nothing should be marked verified.
+2. Confirm the membership: "direct" means an account opened with Kalshi itself, with a balance precision of $0.0001.
+   Set `membership_confirmed = true` only once you have confirmed it.
+3. Write one `[[fees]]` row for series KXBTC15M, with `source` and `as_of` set to the day you read the schedule. Add
+   an event row for each event exception. For a scheduled change, write one row up to the change (`effective_to`)
+   and one from it (`effective_from`). Leave `verified = false` until step 1 is complete.
+4. Check the arithmetic offline. This asks nothing of anyone:
+
+   ```
+   kt --config $CFG fees --ticker KXBTC15M-27JAN011215-15 --count 1 --limit 0.40 --date 2027-01-01
+   ```
+
+   Expect the expected fee, the worst case and the reservation as three separate numbers. The ticker only needs the
+   series' shape; it names no market.
+5. Compare with the frozen assumption: 7 % × p × (1 − p), rounded up to $0.000001 per slice, then cost plus fee
+   rounded up to the balance grid (`strategy_a.client.reference_order_fee`).
+   * If the verified rule is 7 % × 1, the two agree on a single fill.
+   * If it differs, the reference replay keeps 7 %. Execution uses the verified rule: a signal whose edge after the
+     expected fee falls below the frozen 2 cents is blocked and recorded (`margin_erased_by_costs`), and never
+     resized or repriced.
+
+**After the release (read-only).** The exchange's own figures are first read by the pilot's preview
+(`GET /markets`, `/events`, `/series`, data key). It shows `exchange_fee_model`, and before any approval is stored it
+refuses:
+* a missing fee type or multiplier;
+* a multiplier that differs from the rule;
+* a fee model this engine does not implement;
+* a series rule naming another series than the exchange's;
+* two equally specific rules that disagree;
+* an instant whose New York and UTC days fall on two sides of a scheduled change;
+* an unverified rule or an unconfirmed membership.
+
+Every order checks the same rule again, at its own instant. No separate read-only fee look-up exists for KXBTC15M:
+Stage A refuses crypto tickers. So a mismatch is first seen at the pilot's preview, which delays the pilot but
+never lets an order through.
+
+**After the first fill (read-only).** Every fill's `fee_cost` from the exchange is recorded. A fill record without
+it is refused ("cannot reconcile fees"). An order's fills must add up to its reported fees, and `kt reconcile`
+fails when an order's actual fee exceeds its reservation. The reservation is the worst case over every fragmentation
+into 0.01-contract fills, plus slack. It only reserves budget and never enters the edge.
+
+**Not built:** recomputing each order's fee from its actual fills, under the verified rule and the per-order rounding
+and rebate mechanics, and comparing it with `fee_cost` to $0.0001. A charge within the reservation but different from
+the schedule would today be reported only as a number. Proposed for the pilot only, as a halt for review, so that no
+Stage B qualification changes.
+
 ### The live run (`modes/pilot_live.py`, `modes/sender.py`): never run against a host
 
 Since the isolated sender (`docs/EXECUTION_KEY.md` §9, installed only by the migration) the shadow run keeps the

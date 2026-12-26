@@ -235,7 +235,7 @@ class Engine:
         except MoneyError as e:
             return self._block(sig, "invalid_terms", str(e))
         try:
-            rule = self.fees.rule_for_market(market, env=self.env)
+            rule = self.fees.rule_for_market(market, env=self.env, now_ms=self.ledger.now(), strict=self.mode == "pilot")
         except FeeScheduleMissing as e:
             return self._block(sig, "fee_schedule_missing", str(e))
         # Economics and risk are separate: the edge check uses the EXPECTED actual fee at the limit price;

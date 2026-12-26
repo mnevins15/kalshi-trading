@@ -621,7 +621,7 @@ def preview(*, state_dir: str, artifacts_dir: str, connect_api, fees, ticker: st
         _refuse(intervening_since_the_eight(ev["shadow"], m.close_ts))
         _refuse(coverage_blockers(m.close_ts, control.now()))   # the process that would run it can receive nothing from before now
         try:
-            rule = fees.rule_for_market(m, env=api.env)
+            rule = fees.rule_for_market(m, env=api.env, now_ms=control.now(), strict=True)
         except FeeScheduleMissing as e:
             raise pilot.PilotBlocked(f"fee rule: {e}") from e
         if m.close_ts is not None:
