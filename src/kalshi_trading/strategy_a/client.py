@@ -670,6 +670,14 @@ def approval_summary(artifacts_dir: str, outer_sha256: str | None = None) -> str
             nc = holes.get("negative_control")
             if nc:
                 lines.append(f"    negative control: the earlier (wrong) hole rule on one record {nc['did']}S, as it must ({nc['unexplained_values']} values differ)")
+            lr = holes.get("ladder_hour_rollover")
+            if lr:
+                lnc = lr["negative_control"]
+                lines.append(f"  ladder-hour rollover  {lr['result']}; four markets on two hourly events, no hole: {lr['rows_from_the_chain']} of "
+                             f"{lr['rows_from_the_frozen_batch_code']} rows, {lr['values_compared']} values against the frozen batch code, {lr['unexplained']['values']} unexplained")
+                lines.append(f"    negative control: the chain holding one hourly event's candles at a time {lnc['did']}S"
+                             + (", as it must" if lnc["did"] == "FAIL" else ": the record no longer tests two events held at once")
+                             + f" ({lnc['unexplained_values']} values differ)")
         day = rep.get("day_boundary")
         if day:
             k, st = day["kalshi"], day["state"]

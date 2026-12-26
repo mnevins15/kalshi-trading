@@ -359,6 +359,12 @@ def cmd_parity(a, cfg):
             print(f"  {x['result']}  {x['name']}: {x['values_compared']} values, {x['unexplained']['values']} unexplained")
         if holes.get("negative_control"):
             print(f"  negative control (the earlier, wrong rule): {holes['negative_control']['did']}S as it must")
+        lr = holes.get("ladder_hour_rollover")
+        if lr:
+            nc = lr["negative_control"]
+            print(f"ladder-hour rollover: {lr['result']}; {lr['name']}: {lr['rows_from_the_chain']}/{lr['rows_from_the_frozen_batch_code']} rows, "
+                  f"{lr['values_compared']} values, {lr['unexplained']['values']} unexplained; one hourly event at a time: "
+                  + ("FAILS as it must" if nc["did"] == "FAIL" else "PASSES: the record no longer tests two events held at once"))
     day = r.get("day_boundary")
     if day:
         k = day["kalshi"]

@@ -41,6 +41,15 @@ What is checked
      row of the Kalshi pass and of the three venues' passes must be identical, and so must the state left behind:
      which markets, books and settlement averages are still held, the frozen contract check and the market rows.
      Its negative control is the chain run without its day boundary, which must leave a different state.
+
+  5. The ladder-hour rollover (`rollover_check`, R6 across two hourly events). The handoff's scenario, then the same
+     messages 30 minutes later under new names, on the SAME connections: no hole, no reconnect, every subscription's
+     sequence running on. The first two markets (closing 10:45 and 11:00) read the hourly event closing at 11:00; the
+     next two (closing 11:15 and 11:30) read the one closing at 12:00, whose candles arrive from 10:56 while the
+     second market still reads the 11:00 event to its close. One listing poller shows every market of both halves.
+     Every row of the frozen batch code must come out of the chain, all columns equal, nothing explained away; the
+     orders of all four markets go through the frozen arrival and fill code. Its negative control is the chain
+     holding one hourly event's candles at a time (the newest received), which must FAIL.
 """
 from __future__ import annotations
 
@@ -635,15 +644,189 @@ def day_check(ctx, inp: dict, parity) -> dict:
     return out
 
 
+# ------------------------------------------------------------------------------------------ 5. the ladder-hour rollover
+ROLL_S = 1800                               # the second half: half an hour later, its markets closing at 11:15 and 11:30
+ROLL_RENAME = {"SYN15M-A": "SYN15M-C", "SYN15M-B": "SYN15M-D", "SYNBTCD-H11": "SYNBTCD-H12"}
+ROLL_CLOSE = "2026-11-29T12:00:00Z"         # the event the second half reads: the next hourly close at or after 11:15 and 11:30
+ROLL_CUT = -145.0 + ROLL_S                  # the second half's first receipt (s after t0); the first half's streams end before it
+ROLL_KEEP = "SYN15M-B"                      # ... except this market's book and trades, which go on to its close at 11:00
+
+
+def _roll_kalshi_ws(inp: dict) -> list:
+    """ONE connection: the second market's book and trades go on to its close; the index, and the next two markets,
+    come from the second half from ROLL_CUT on. Every subscription's seq is renumbered in receipt order, so that it
+    runs on without a gap or a repeat."""
+    first = []
+    for at, _, raw in inp["kalshi_ws"]:
+        d = json.loads(raw)
+        keep = d["type"] in ("orderbook_snapshot", "orderbook_delta", "trade") and d["msg"].get("market_ticker") == ROLL_KEEP
+        if at < ROLL_CUT or keep:
+            first.append((at, 0, d["seq"], raw))
+    second = [(at + ROLL_S, 1, json.loads(raw)["seq"], _later_ws(raw, ROLL_S, ROLL_RENAME)) for at, _, raw in inp["kalshi_ws"]]
+    seq, out = {}, []
+    for at, _, _, raw in sorted(first + second, key=lambda r: (r[0], r[1], r[2])):
+        d = json.loads(raw)
+        seq[d["sid"]] = seq.get(d["sid"], 0) + 1
+        d["seq"] = seq[d["sid"]]
+        out.append([at, 1, j(d)])
+    return out
+
+
+def _roll_venue(rows: list, key: str) -> list:
+    """The venue's connections go on: the second half's first connection is the first half's last (no reconnect at
+    the cut; a reconnect inside the second half is the handoff's own). The second half opens with the venue's own
+    book snapshot on the open connection. Kraken futures' book seq runs on (its ticker messages carry none)."""
+    first = [r for r in rows if r[0] < ROLL_CUT]
+    last = max(c for _, c, _ in first)
+    remap = {c: last + i for i, c in enumerate(sorted({c for _, c, _ in rows}))}
+    second = [[at + ROLL_S, remap[c], raw] for at, c, raw in rows]
+    if key == "kraken_futures":
+        n = max(json.loads(raw).get("seq", 0) for _, _, raw in first)
+        for r in second:
+            d = json.loads(r[2])
+            if "seq" in d:
+                n += 1
+                d["seq"] = n
+                r[2] = j(d)
+    return first + second
+
+
+def _roll_rest(inp: dict) -> list:
+    """One listing poller: at each poll of either half, every market of both halves as last shown at or before it
+    (so a result appears no earlier than the handoff's own poll showed it)."""
+    first = [(at, json.loads(raw)["markets"]) for at, _, raw in inp["kalshi_rest"]]
+    second = [(at + ROLL_S, json.loads(_later_listing(raw, None, ROLL_S, ROLL_RENAME))["markets"]) for at, _, raw in inp["kalshi_rest"]]
+    out = []
+    for t in sorted({at for at, _ in first} | {at for at, _ in second}):
+        seen = {}
+        for half in (first, second):
+            last = [ms for at, ms in half if at <= t][-1:]
+            for m in (last[0] if last else []):
+                seen[m["ticker"]] = m
+        out.append([t, 1, j({"markets": list(seen.values())})])
+    return out
+
+
+def rollover(inp: dict) -> dict:
+    """The rollover record (section 5): SYNTHETIC, the handoff's day label kept."""
+    t0_s = int(inp["t0_ns"]) // SECOND
+    day = next(iter(inp["option_trades"]))
+    out = {"note": inp["note"], "what": "the handoff's made-up scenario, then the same 30 minutes later on the same connections: for the ladder-hour rollover check only",
+           "t0_ns": inp["t0_ns"], "t0": inp["t0"]}
+    for key in VENUE_KEYS:
+        out[key] = _roll_venue(inp[key], key)
+    out["kalshi_ws"] = _roll_kalshi_ws(inp)
+    out["kalshi_rest"] = _roll_rest(inp)
+    out["daily_check"] = {"markets": inp["daily_check"]["markets"] + [{"ticker": ROLL_RENAME[m["ticker"]], "why_not": []} for m in inp["daily_check"]["markets"]]}
+    out["spot_minutes"] = inp["spot_minutes"] + _more_minutes(inp["spot_minutes"], t0_s + ROLL_S + 2100)
+    out["option_trades"] = {day: sorted(inp["option_trades"][day] + _more_option_trades(inp["option_trades"][day], (t0_s + ROLL_S + 2100) * 1000), key=lambda r: r[0])}
+    (old_event,) = inp["ladder_candles"]
+    new_event = ROLL_RENAME[old_event]
+    listing2 = []
+    for m in inp["ladder_listing"]:
+        m2 = dict(m)
+        m2["event_ticker"], m2["ticker"] = m2["event_ticker"].replace(old_event, new_event), m2["ticker"].replace(old_event, new_event)
+        m2["open_time"], m2["close_time"] = _iso_later(m["open_time"], ROLL_S), ROLL_CLOSE
+        listing2.append(m2)
+    out["ladder_listing"] = inp["ladder_listing"] + listing2
+    moved = []
+    for r in inp["ladder_candles"][old_event]:
+        r2 = json.loads(json.dumps(r))
+        r2["ticker"], r2["end_period_ts"] = r2["ticker"].replace(old_event, new_event), int(r2["end_period_ts"]) + ROLL_S
+        moved.append(r2)
+    out["ladder_candles"] = {old_event: inp["ladder_candles"][old_event], new_event: moved}
+    return out
+
+
+ROLL_SPEC = {"key": "rollover", "name": "a clean ladder-hour rollover",
+             "what": "four markets one after another, the first two on the hourly event closing at 11:00 and the next two on the one closing at "
+                     "12:00, with no hole and no reconnect: the 12:00 event's candles arrive from 10:56 while the second market reads the 11:00 event to its close",
+             "build": {}, "kalshi_holes": 0}
+
+
+def _one_event_at_a_time(good):
+    """The negative control's chain: after each write it forgets every event but the newest one received."""
+    def write(self, t):
+        good(self, t)
+        have = sorted(ev for ev, held in self.candles.items() if any(rec <= t for rec, _ in held.values()))
+        for ev in have[:-1]:
+            path = Path(self._candle_dir) / f"{ev}.parquet"
+            if path.exists():
+                path.unlink()
+            self._candle_written.pop(ev, None)
+    return write
+
+
+def rollover_check(ctx, inp: dict, parity) -> dict:
+    """Section 5: the rollover record through the frozen batch code and through the chain, compared as the hole
+    records are (`run_variant`: no hole is expected and nothing may be explained away), plus what each market read
+    from the hourly ladder and the negative control."""
+    import chain
+    rec = rollover(inp)
+    cache = {ROLL_SPEC["key"]: (rec,) + _batch(ctx, rec, ROLL_SPEC["key"])}
+    res = run_variant(ctx, inp, ROLL_SPEC, parity, cache)
+    batch = cache[ROLL_SPEC["key"]][1]
+    t0_s = int(inp["t0_ns"]) // SECOND
+    reads = {}
+    for (ticker, s), row in sorted(batch.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+        d = reads.setdefault(ticker, {"rows": 0, "hourly_closes_read_s_after_t0": set(), "minute_read_at_the_first_row_s_after_t0": row["minute_read_end_s"] - t0_s,
+                                      "first_row_s_after_t0": s - t0_s, "rows_with_a_ladder_value": 0, "orders": 0})
+        d["rows"] += 1
+        d["hourly_closes_read_s_after_t0"].add(row["hourly_close_s"] - t0_s)
+        d["rows_with_a_ladder_value"] += bool(row["has_ladder"])
+        d["orders"] += row["side"] is not None
+    for d in reads.values():
+        d["hourly_closes_read_s_after_t0"] = sorted(d["hourly_closes_read_s_after_t0"])
+    res["what_each_market_read"] = reads
+    want = {"SYN15M-A": [1800], "SYN15M-B": [1800], "SYN15M-C": [5400], "SYN15M-D": [5400]}
+    got = {t: d["hourly_closes_read_s_after_t0"] for t, d in reads.items()}
+    if got != want:
+        res["problems"].append(f"the hourly events read are {got}, not {want}")
+    good = chain.LiveChain._write_candles
+    chain.LiveChain._write_candles = _one_event_at_a_time(good)
+    try:
+        neg = run_variant(ctx, inp, ROLL_SPEC, parity, cache)
+    finally:
+        chain.LiveChain._write_candles = good
+    res["negative_control"] = {"changed": "the chain holds one hourly event's candles at a time (the newest received)", "must": "FAIL", "did": neg["result"],
+                               "problems_it_raised": neg["problems"], "unexplained_values": neg["unexplained"]["values"], "earliest": neg["unexplained"]["earliest"],
+                               "result": "PASS" if neg["result"] == "FAIL" else "FAIL"}
+    if neg["result"] != "FAIL":
+        res["problems"].append("the negative control passed: the rollover record has stopped testing the two events held at once")
+    res["result"] = "PASS" if not res["problems"] else "FAIL"
+    return res
+
+
+def rollover_fixture(ctx, inp: dict, expected: dict, parity) -> dict:
+    """The rollover record and what the frozen batch code made of it, in the shape of the handoff's expected output
+    (markets, per-second columns, the registered one-second ledger), for the engine's own test of the same record
+    through the series run (tests/test_ladder_rollover.py). `expected` is the handoff's own (its markets)."""
+    from strategy_a_reference import suites
+    rec = rollover(inp)
+    core = suites.scenario_core(ctx, rec, "hole_rollover_fixture")
+    rest = suites.scenario_rest(ctx, rec, core)
+    cols = suites.clean(suites._columns(core["frame"], core, rest))
+    markets = dict(expected["markets"])
+    for old, new in ROLL_RENAME.items():
+        if old in markets:
+            m = dict(markets[old])
+            m["open_ns"], m["close_ns"] = m["open_ns"] + ROLL_S * SECOND, m["close_ns"] + ROLL_S * SECOND
+            markets[new] = m
+    out = {"markets": markets, "per_second": cols, "ledgers": {parity.PRIMARY: suites.clean(suites._ledger(rest["ledgers"][parity.PRIMARY]))},
+           "orders_decided": sum(x is not None for x in cols["side"])}
+    return {"what": "SYNTHETIC: the ladder-hour rollover record and the frozen batch code's output for it; says nothing about any market", "record": rec, "expected": out}
+
+
 def run(ctx, inp: dict, parity, *, quick: bool = False) -> dict:
     out = {"what": "the live chain across holes in the record, against the frozen batch code, on SYNTHETIC records; says nothing about any market",
-           "frozen_clock": clock_check(ctx, sequences=40 if quick else 300), "records": [], "negative_control": None}
+           "frozen_clock": clock_check(ctx, sequences=40 if quick else 300), "records": [], "negative_control": None, "ladder_hour_rollover": None}
     if not quick:
         cache = {}
         for spec in VARIANTS:
             out["records"].append(run_variant(ctx, inp, spec, parity, cache))
         out["negative_control"] = negative_control(ctx, inp, parity, cache)
+        out["ladder_hour_rollover"] = rollover_check(ctx, inp, parity)
     out["complete"] = not quick
     out["result"] = "PASS" if (out["frozen_clock"]["result"] == "PASS" and all(r["result"] == "PASS" for r in out["records"])
-                               and (quick or out["negative_control"]["result"] == "PASS")) else "FAIL"
+                               and (quick or (out["negative_control"]["result"] == "PASS" and out["ladder_hour_rollover"]["result"] == "PASS"))) else "FAIL"
     return out

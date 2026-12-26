@@ -140,7 +140,7 @@ restates the lines after the guard, or supplies the same data from memory. Code:
 | R3 | `e018.options.surface` / `build` | one grid time at a time, computed when first needed from trades received by then | option columns |
 | R4 | `e018.struct.index_seconds` | from this process's index rows | `trailing_means[0..1]` |
 | R5 | `e014.features.day_frame` and the lines of `panel` / `world_new` / `market_new` behind the rule's columns | restated per second | `mid`, `eligible`, `need_bp`, `money_bp`, `to_close`, flow columns, `S0` |
-| R6 | the ladder's candle files | written from memory; `frame_keys` and `features` run frozen. `features` reads one minute of an event's file, the minute that ended last, so a candle leaves memory 300 s after the minute that could last read it (research kept whole files; no value read differs) | ladder columns: the frozen batch code keeps whole files, the chain drops, and every value matches |
+| R6 | the ladder's candle files | written from memory; `frame_keys` and `features` run frozen. `features` reads one minute of an event's file, the minute that ended last, so a candle leaves memory 300 s after the minute that could last read it (research kept whole files; no value read differs) | ladder columns: the frozen batch code keeps whole files, the chain drops, and every value matches; across two hourly events, the ladder-hour rollover record of section 5 (`holes.rollover_check`), with a negative control |
 | R7 | the research universe (markets a daily check saw whole) | not applied; `seen_from_open` is reported and `live.safeguards` blocks a market not observed from its open | unit test |
 | R8 | no rows across a hole longer than one hour | rows already produced inside the hole are withdrawn when the stream resumes; the hole is measured as the frozen passes measure it (Kalshi: from the second being priced; venues: from the second after the stream's last message) | the feed-hole records and the hole clock of section 5 (`strategy_a/holes.py`), with a negative control |
 | R9 | the day boundary: research ran one pass a day and carried state to the next with the frozen `KalshiPass.save` / `resume` | a process that runs through midnight applies the same lines to its state in memory at the first second of each UTC day (markets, books and settlement averages older than two days are left behind; the delay samples begin again). It also drops its own notes about markets no longer held and spot minutes older than 70 days | the day-boundary record of section 5 (`holes.day_check`), with a negative control |
@@ -360,6 +360,12 @@ number is evidence about a real market: real delays are for shadow to measure.
 
 ## 5. Parity result (`kt parity`, run 2026-12-20, no network)
 
+**Rerun on 2026-12-26 (Prompt 23):** the four wrapper files now hash to `5cf83661…889c`, because the parity
+code (`holes.py`, `parity.py`) gained the ladder-hour rollover record below. The live files `chain.py` and
+`worker.py` are byte for byte those of `7273a210…8147`. Complete run, 414 s, the same container: every
+comparison below gave the same result again, and the new record passes. A server that imports the model
+runs `kt-offline parity` on its own installed wrapper, so its record carries the new hash.
+
 Wrapper `strategy-a-wrapper-3` (SHA-256 of the four wrapper files `7273a210…8147`), complete run, 267 s, in
 the development container (Python 3.13.18, the strategy process in an empty network namespace, libraries from
 the handoff's own lock). The run before it, of `strategy-a-wrapper-2` (`6e27ac2c…2132`), gave the same result
@@ -422,6 +428,28 @@ orders that the research ledger, with hindsight, does not contain. Nothing can r
 changing the rule or knowing the future. The pilot's own safeguard (any stream silent for 5 s is a fault,
 section 6) ends the run at that point, and the orders are inside the caps like any other. The simulated
 fill ledgers of those two markets are reported as not comparable rather than compared loosely.
+
+### The ladder-hour rollover (R6 across two hourly events; Prompt 23)
+
+The handoff's scenario has one hourly event, so the moment the ladder's event changes was not compared with the
+frozen code. `holes.rollover` builds a record from the scenario and the same messages 30 minutes later under new
+names, on the same connections: one Kalshi connection whose every subscription's sequence runs on, the venues'
+connections going on, no hole, one listing poller. Markets A and B (closing 10:45 and 11:00) read the event
+closing at 11:00; C and D (closing 11:15 and 11:30) read the one closing at 12:00, whose candles arrive from 10:56
+while B still reads the 11:00 event to its close. Each market's first row reads the minute that ended at its open.
+All made up.
+
+| Check | Result |
+|---|---|
+| Per-second rows of the frozen batch code against the chain (`holes.rollover_check`, part of `kt parity`) | 3,592 of 3,592, 60 columns, 215,520 values, **0 unexplained**, no hole explanation used |
+| Hourly event read by each market | A, B: 11:00; C, D: 12:00 (the frozen `frame_keys`) |
+| Orders through the frozen arrival and fill code, three ledgers | the same orders in all four markets (192, 78, 208, 135); no divergence |
+| Negative control: the chain holding one hourly event's candles at a time (the newest received) | **fails as it must**: 1,381 values differ, the first at 10:56 in B (`gate_has_ladder`) |
+| The same record through the series run (listing, roll, subscriptions, runner, one strategy process, paper path; `tests/test_ladder_rollover.py`, private) | every second of all four markets and every order of the primary ledger identical to the frozen batch code's |
+
+Not covered here: the ladder's own subscriptions and minute-end reads across an hour. The record hands the ladder
+in whole, as research had its files. That path is `tests/test_ladder_hour.py`, with the scripted stand-in, not
+Strategy A. Nothing here says anything about real feeds.
 
 ### The day boundary (R9)
 

@@ -261,6 +261,8 @@ def main() -> int:
     ap.add_argument("--artifact", required=True, help="the extracted, manifest-verified handoff")
     ap.add_argument("--out", required=True)
     ap.add_argument("--quick", action="store_true", help="columns, decisions, fills and the clock check only (no later changes, no records with holes, no day boundary)")
+    ap.add_argument("--rollover-out", help="write the SYNTHETIC ladder-hour rollover record and the frozen batch code's output for it here, "
+                                           "for the engine's test of it through the series run, and stop: NOT a parity run (its --out says so)")
     a = ap.parse_args()
     root = Path(a.artifact).resolve()
     sys.path.insert(0, str(HERE))
@@ -272,6 +274,12 @@ def main() -> int:
     import numpy, pandas, scipy
     inp = json.loads((root / "fixtures" / "scenario" / "input.json").read_text())
     exp = json.loads((root / "fixtures" / "scenario" / "expected.json").read_text())
+    if a.rollover_out:
+        import holes
+        Path(a.rollover_out).write_text(json.dumps(holes.rollover_fixture(ctx, inp, exp, sys.modules[__name__]), allow_nan=True) + "\n")
+        Path(a.out).write_text(json.dumps({"what": "the ladder-hour rollover fixture only: NOT a parity run", "result": "NOT A PARITY RUN", "complete": False}) + "\n")
+        print(f"rollover fixture written: {a.rollover_out} (not a parity run)")
+        return 0
     report = {"what": "live chain against the handoff's SYNTHETIC scenario; says nothing about any market", "wrapper": WRAPPER_VERSION, "policy": ctx.pol.VERSION,
               "config_digest": ctx.pol.CONFIG.digest(), "model_digest": ctx.model["digest"], "python": sys.version.split()[0], "numpy": numpy.__version__,
               "pandas": pandas.__version__, "scipy": scipy.__version__, "tolerance": {"absolute": ATOL, "relative": RTOL}}
