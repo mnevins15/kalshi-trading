@@ -445,6 +445,17 @@ class RawHub:
         read-backs, its warm-up). What a hand-over to the pilot asks: readiness shown, never assumed from time."""
         if not self.options_required:
             return Health(True, "")
+        return self._options_verdict(now)
+
+    def options_judged(self, now: int) -> Health:
+        """The options input's own verdict whatever this run asks of it: what the observe phase records second by second
+        as evidence (`series.Watch`). The same verdict as `options_health` gives when the input is required, with one
+        reason made plain: nothing attached (no adapter's check) and nothing ever shown is "not attached"."""
+        if self.options_ok_ms is None and not self.option_checks:
+            return Health(False, "options input: not attached to this run")
+        return self._options_verdict(now)
+
+    def _options_verdict(self, now: int) -> Health:
         if self.options_ok_ms is None:
             return Health(False, "options input: never shown ready")
         if now - self.options_ok_ms > self.options_max_age_ms:

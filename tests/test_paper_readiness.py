@@ -17,7 +17,7 @@ import pytest
 from kalshi_trading import cli, fivepm
 from kalshi_trading import ledger as L
 from kalshi_trading.modes import pilot_live, shadow, shadow_run
-from kalshi_trading.strategy_a import deribit, store
+from kalshi_trading.strategy_a import deribit, sources, store
 from test_pilot_live import covered, ladder_record
 from test_shadow_auth import World
 from test_shadow_run import cfg_file
@@ -154,11 +154,52 @@ def test_the_warm_up_is_ready_only_once_the_frozen_clocks_seven_day_window_is_wh
     assert ok is True and "the pilot's own gate asks for all of them" in why
 
 
-def test_enabling_the_adapter_alone_does_not_make_the_options_input_ready(tmp_path, monkeypatch):
+def with_options(current: int = 900, judged: int = 900, why: dict | None = None) -> dict:
+    """A market's options evidence as `series.Watch` counts it (`RawHub.options_judged`, each second of its life)."""
+    return {"inputs": {"seconds_the_options_input_was_judged": judged, "seconds_the_options_input_was_current": current,
+                       "why_the_options_input_was_not_current": why or {}}}
+
+
+def unblocked(monkeypatch):
     monkeypatch.setattr(deribit, "ENABLED", True)
-    on_record(str(tmp_path), eight())
+    monkeypatch.delitem(sources.BLOCKED_HOSTS, "www.deribit.com")
+
+
+def test_enabling_the_adapter_alone_does_not_make_the_options_input_ready(tmp_path, monkeypatch):
+    monkeypatch.setattr(deribit, "ENABLED", True)                                 # its host still blocked: not enabled at all
+    on_record(str(tmp_path), [seen(i, LAST_CLOSE - 900 * (7 - i), **with_options()) for i in range(8)])
+    assert pilot_live.observed_inputs(str(tmp_path), NOW)["options"] == (False, pilot_live.OPTIONS_NOT_OBSERVED)
+    unblocked(monkeypatch)                                                        # enabled, but records that hold no options evidence
+    on_record(str(tmp_path / "old"), eight())
+    ok, why = pilot_live.observed_inputs(str(tmp_path / "old"), NOW)["options"]
+    assert ok is False and why.startswith(pilot_live.OPTIONS_ENABLED_NOT_OBSERVED) and "no second's options input was judged" in why
+    assert "Nothing stands in for it" in why
+
+
+def test_a_disabled_build_never_counts_options_evidence_however_good(tmp_path):
+    on_record(str(tmp_path), [seen(i, LAST_CLOSE - 900 * (7 - i), **with_options()) for i in range(8)])
     fs = pilot_live.observed_inputs(str(tmp_path), NOW)
-    assert fs["options"] == (False, pilot_live.OPTIONS_ENABLED_NOT_OBSERVED) and "Nothing stands in for it" in fs["options"][1]
+    assert fs["options"] == (False, pilot_live.OPTIONS_NOT_OBSERVED) and all(fs[n][0] for n in shadow.INPUTS if n not in ("options", "warmup"))
+
+
+def test_once_enabled_the_options_input_is_ready_only_when_every_second_of_the_eight_showed_it_current(tmp_path, monkeypatch):
+    unblocked(monkeypatch)
+    on_record(str(tmp_path / "all"), [seen(i, LAST_CLOSE - 900 * (7 - i), **with_options()) for i in range(8)])
+    ok, why = pilot_live.observed_inputs(str(tmp_path / "all"), NOW)["options"]
+    assert ok is True and "every second of the last 8 markets" in why
+    rows = [seen(i, LAST_CLOSE - 900 * (7 - i), **with_options()) for i in range(8)]
+    rows[5] = seen(5, LAST_CLOSE - 900 * 2, **with_options(current=899, why={"options input: last shown ready 61000 ms ago": 1}))
+    on_record(str(tmp_path / "one"), rows)
+    ok, why = pilot_live.observed_inputs(str(tmp_path / "one"), NOW)["options"]
+    assert ok is False and "KXBTC15M-27JAN10-05: the options input was current in 899 of 900 second(s) (options input: last shown ready" in why
+    rows[5] = seen(5, LAST_CLOSE - 900 * 2, **with_options(judged=600, current=600))      # a second not judged is not current
+    on_record(str(tmp_path / "part"), rows)
+    ok, why = pilot_live.observed_inputs(str(tmp_path / "part"), NOW)["options"]
+    assert ok is False and "current in 600 of 900" in why
+    rows[5] = seen(5, LAST_CLOSE - 900 * 2, inputs={**with_options()["inputs"], "seconds_the_feed_was_unhealthy": 3})
+    on_record(str(tmp_path / "feed"), rows)                                       # the other inputs' faults hold the options input back too
+    fs = pilot_live.observed_inputs(str(tmp_path / "feed"), NOW)
+    assert fs["options"][0] is False and "the markets' records are not whole" in fs["options"][1] and fs["kalshi"][0] is False
 
 
 # ------------------------------------------------------------------------------------------ the production commands read it

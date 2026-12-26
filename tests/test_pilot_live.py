@@ -353,6 +353,18 @@ def stage_a_records(path: str, clock, *, data_key="mock-data-key", exec_key="moc
     check.close()
 
 
+
+REAL_OPTIONS_INPUTS = series.options_inputs                                      # as built, before any fixture stands in for it
+
+
+@pytest.fixture(autouse=True)
+def _options_route_stood_in(monkeypatch):
+    """A paper-phase live run, the pilot's included, builds the options input's transports first and refuses while the
+    Deribit adapter is disabled, as in this build (tests/test_options_wiring.py shows that refusal, before anything is
+    armed). These tests stand the hub's health in for every input (`PilotWorld.start`), as they did before that route
+    existed: so the route is stood in for too, and nothing here enables the adapter."""
+    monkeypatch.setattr(series, "options_inputs", lambda *a, **kw: None)
+
 class PilotWorld(ts.FakeWorld):
     """Every gate of the pilot met with made-up records, a market that opens five seconds after the timeline begins,
     and a script that orders in its first seconds."""
@@ -1016,3 +1028,25 @@ def test_the_commands_are_disabled_in_configuration_and_the_rehearsal_runs_offli
     assert cli.main(base + ["status"]) == 0
     st = json.loads(capsys.readouterr().out)
     assert st["pilot_enabled_in_config"] is True and any(b.startswith("release:") for b in st["pilot_blockers"])
+
+
+def test_while_the_options_adapter_is_disabled_the_pilot_refuses_before_it_arms_and_its_authorization_stays_unspent(tmp_path, gates_open, monkeypatch):
+    """The route itself, as built (Prompt 22): `series.live_run` builds the options input's transports before any
+    process, connection or arm, and the disabled adapter refuses there. The previewed authorization is not spent, the
+    ledger holds no arm, no intent and no stop, the exchange saw neither order nor request, and no venue was opened."""
+    from kalshi_trading.strategy_a import deribit
+    monkeypatch.setattr(series, "options_inputs", REAL_OPTIONS_INPUTS)
+    w = PilotWorld(tmp_path)
+    p = w.preview()
+    calls_at_preview = len(w.calls)
+    with pytest.raises(deribit.AdapterDisabled, match=r"disabled \(deribit.ENABLED is False\)"):
+        w.start(p, lambda a: True)
+    assert getattr(w, "assembly", None) is None and w.sockets == [] and w.ex.orders == {} and w.ex.by_client == {}
+    assert not [c for c in w.calls[calls_at_preview:] if "order" in str(c).lower()]
+    led = w.ledger()
+    try:
+        assert led.intents() == [] and led.get_meta("pilot_armed") is None and led.get_meta("pilot_stopped") is None
+        row = led.db.execute("SELECT * FROM authorizations WHERE run_id=?", (p["run_id"],)).fetchone()
+        assert row is not None and row["consumed_ts"] is None and row["revoked_ts"] is None
+    finally:
+        led.close()

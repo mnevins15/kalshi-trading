@@ -628,12 +628,35 @@ def test_the_live_assembly_attaches_every_guarded_source_and_observes_read_only(
     w.shadow.close()
 
 
-def test_a_paper_phase_live_run_has_no_options_source_and_so_its_paper_pilot_stops_and_buys_nothing(tmp_path, monkeypatch):
-    """What a paper-phase run would do today if it could be armed (it cannot: `kt shadow arm` refuses while the
-    options input has no permitted source). The hub asks for the options input, nothing attached provides it, and so
-    the market's paper pilot stops at its first second. The fee row here is made up for the test."""
+def test_a_paper_phase_live_run_refuses_before_anything_starts_while_the_options_adapter_is_disabled(tmp_path, monkeypatch):
+    """Since Prompt 22 the paper phase attaches its options input (`series.options_inputs`), and refuses to start
+    while the adapter is disabled, as in this build: before a folder is made, a process started, or anything connected,
+    listed, signed or asked."""
+    from kalshi_trading.strategy_a import deribit
     monkeypatch.delenv("KT_OFFLINE")
     monkeypatch.setattr(shadow, "parity_blocker", lambda artifacts_dir, pin: None)
+    w = FakeWorld(tmp_path)
+    with pytest.raises(deribit.AdapterDisabled, match=r"disabled \(deribit.ENABLED is False\)"):
+        w.run(permit_for("paper"), lambda a: True, artifacts=str(tmp_path / "artifacts"), core=Approved(), sim=series.InlineSim(None),
+              fees=sr._rehearsal_fees("KXBTC15M"))
+    assert (w.sockets, w.gets, w.listings, w.headers, w.candles, w.assembly) == ([], [], [], 0, [], None)
+    assert not os.path.exists(os.path.join(w.state, "shadow"))
+    w.shadow.close()
+
+
+def without_options(monkeypatch):
+    """As if a paper-phase run could start with no options input attached (it cannot: the test above)."""
+    monkeypatch.setattr(series, "options_inputs", lambda *a, **k: None)
+
+
+def test_a_paper_phase_live_run_has_no_options_source_and_so_its_paper_pilot_stops_and_buys_nothing(tmp_path, monkeypatch):
+    """What a paper-phase run would do if it could start with no options input (it cannot: it refuses at its start
+    while the adapter is disabled, and `kt shadow arm` refuses before that). The hub asks for the options input,
+    nothing attached provides it, and so the market's paper pilot stops at its first second. The fee row here is made
+    up for the test."""
+    monkeypatch.delenv("KT_OFFLINE")
+    monkeypatch.setattr(shadow, "parity_blocker", lambda artifacts_dir, pin: None)
+    without_options(monkeypatch)
     w, core, seen = FakeWorld(tmp_path), Approved(), {}
 
     def until(a):                                                                 # (another thread: plain attributes only, never the ledger)
@@ -662,6 +685,7 @@ def test_a_paper_phase_live_run_has_no_options_source_and_so_its_paper_pilot_sto
 def test_a_listing_without_a_price_grid_gives_no_paper_pilot_and_says_why(tmp_path, monkeypatch):
     monkeypatch.delenv("KT_OFFLINE")
     monkeypatch.setattr(shadow, "parity_blocker", lambda artifacts_dir, pin: None)
+    without_options(monkeypatch)
     w, core, seen = FakeWorld(tmp_path, price_grid=False), Approved(), {}
 
     def until(a):
@@ -692,6 +716,10 @@ def test_the_live_assembly_refuses_before_any_transport_while_sealed_offline_or_
         w.run(permit_for(end_s=jan(15)), lambda a: True, artifacts=art)
     with pytest.raises(shadow.ShadowBlocked, match="approved Strategy A"):
         w.run(permit_for(), lambda a: True, artifacts=art, core=standin.ScriptedCore())
+    from kalshi_trading.strategy_a import deribit
+    with pytest.raises(deribit.AdapterDisabled):                                  # a paper authorization: refused first for its options input
+        w.run(permit_for("paper"), lambda a: True, artifacts=art, sim=series.InlineSim(None))
+    without_options(monkeypatch)
     with pytest.raises(ValueError, match="the paper phase needs"):                # a paper authorization without a fee book: nothing is built
         w.run(permit_for("paper"), lambda a: True, artifacts=art, sim=series.InlineSim(None))
     # KT_OFFLINE=1 (as in every test and in CI): the run can be built, and every one of its nine sources refuses.

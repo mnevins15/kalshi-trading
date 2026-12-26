@@ -159,7 +159,12 @@ def test_nothing_outside_the_adapter_and_its_tests_attaches_or_imports_it():
     assert users == [os.path.join("modes", "series.py")]                   # the run's assembly, which hands it `options`
     callers = [os.path.relpath(os.path.join(d, f), root) for d, _, fs in os.walk(root) for f in fs
                if f.endswith(".py") and re.search(r"assemble\([^)]*\boptions\s*=", open(os.path.join(d, f)).read(), re.S)]
-    assert callers == []                                                    # and no caller hands it any
+    assert callers == [os.path.join("modes", "series.py")]                 # one caller: the live run (Prompt 22), ...
+    ser = open(os.path.join(root, "modes", "series.py")).read()
+    assert ser.count("options=options") == 1 and ser.count("options_inputs(control_path, check=check") == 1      # ... with what `options_inputs` built,
+    body = ser[ser.index("def options_inputs("):ser.index("def live_run(")]
+    assert body.index("deribit.refuse_unless_enabled()") < body.index("def gate():")                 # refused before anything is built
+    assert body.count("gate()") >= 3 and "live.gates_open(control_path, check)" in body              # and at every connection and request
     src = open(deribit.__file__).read()
     assert not re.search(r"^\s*(import|from)\s+(socket|ssl|http|urllib|requests|asyncio|websockets)\b", src, re.M)
     assert "ENABLED = False" in src and not re.search(r"\bos\.environ\b|getenv\(|^import os|^from os", src, re.M)   # no setting turns it on

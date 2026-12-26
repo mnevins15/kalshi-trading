@@ -116,7 +116,29 @@ Today (all tested):
   `live.safeguards` blocks every signal while that lasts. A paper pilot stops on it; nothing is bought.
 * No setting unblocks any of this. There is no configuration key for an options source.
 * The Deribit adapter of §5c exists and is disabled: `strategy_a.deribit.ENABLED` is False, its `attach` and
-  `opener` refuse before anything is opened or asked, no caller attaches it, and its host stays blocked.
+  `opener` refuse before anything is opened or asked, and its host stays blocked.
+* **Its route into the live run (Prompt 22, `tests/test_options_wiring.py`).** `series.options_inputs` builds the
+  adapter's transports: the stream (wss://www.deribit.com/ws/api/v2, no header, no message; the adapter sets its
+  heartbeat and subscribes once connected) and the two public REST methods (one GET each request, one attempt, no
+  redirect, at most 4 MB). It refuses while the adapter is disabled or its host blocked, before anything is built and
+  again at every connection and request, each of which also passes the gates of every guarded read (not offline, the
+  authorization's window open, the release on record at that moment); a history window touching 7-29 December 2026
+  is refused before it is asked. `series.live_run` calls it for a **paper-phase** run, which therefore refuses to
+  start in this build (`AdapterDisabled`, before a folder, a process or a connection), and for an **observe-phase**
+  run only once the adapter is enabled (`series.options_enabled`: ENABLED and the host unblocked). The record starts
+  at `series.options_record_start(now)`: 24 hours before the current grid time, never before 30 December 2026
+  00:00 UTC.
+* **The evidence the paper phase's gate reads.** Every market of every shadow run counts, second by second, the hub's
+  own verdict on the options input (`RawHub.options_judged`, whatever the phase asks of it): judged, current, and why
+  not (`series.Watch`: `seconds_the_options_input_was_judged`, `..._was_current`,
+  `why_the_options_input_was_not_current`). `pilot_live.observed_inputs` gives the options input as ready only when
+  the adapter is enabled and each of the last eight markets shows it current in every second of its life; in this
+  build it never counts any evidence (`OPTIONS_NOT_OBSERVED`). The observe preview names Deribit among the sources it
+  connects to only once enabled (and its hash then differs).
+* **What an enabling change is now.** Two lines (`ENABLED = True`; the host out of `sources.BLOCKED_HOSTS`, with its
+  `rights` entry replaced), reviewed and deployed like any code, after items 1 to 3 below. It changes no frozen code
+  and no gate. Still unverified until observed on the server: the stream's path, the instrument method's parameters,
+  the IV units, the venue's US availability (the Ohio check, not run).
 
 "Resolved" will mean all four of the following, and the last is a code change that is reviewed, tested and
 deployed like any other, never a switch:

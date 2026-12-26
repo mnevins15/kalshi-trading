@@ -193,19 +193,21 @@ def preview(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, env:
             raise ShadowBlocked("the pilot's evaluator runs in a paper-phase shadow run only")
         p["pilot_evaluator"] = dict(configured=True, can_send_orders=False, holds_a_key=False, what=EVALUATOR_NOTE)
     if phase == "observe":
+        from . import series as _series                          # (imported here: series imports this module)
+        opts = _series.options_enabled()                         # False in this build: the options input is never opened
         ack_s = -(-int(guards.require_release(control_ledger)["ts"]) // 1000)
         first = ack_s if history_from_s is None else int(history_from_s)
         guards.assert_ts_allowed(first * 1000, "the first minute of the candle history")
         p.update(what_it_does="OBSERVATION ONLY: connects to the sources listed, fills the spot-minute record and counts what each market's "
                               "inputs looked like. The model stays unarmed: no decision, paper order or profit and loss is recorded",
-                 sources_it_connects_to=list(OBSERVE_SOURCES), ladder_series=LADDER_SERIES,
+                 sources_it_connects_to=list(OBSERVE_SOURCES) + (["deribit"] if opts else []), ladder_series=LADDER_SERIES,
                  kalshi_channels=[*sources.KALSHI_MARKET_CHANNELS, *sources.KALSHI_INDEX_COMMAND["channels"]],
                  open_question="the index channel (BRTI, through Kalshi's own API) is among the channels read: whether an automated reader may "
                                "use it has not been asked of Kalshi. And this run reads Kalshi's API for a period in which no order is placed, "
                                "under an agreement that limits API use to a member's own trading. Both are in the drafted message "
                                "(docs/KALSHI_SUPPORT_QUESTION.md, questions 1 and 8), which has not been sent. Arming this authorization is "
                                "the owner's decision to read for observation all the same",
-                 sources_it_never_opens=["deribit (options): rights unresolved"],
+                 sources_it_never_opens=[] if opts else ["deribit (options): rights unresolved"],
                  inputs_not_ready={i["input"]: i["detail"] for i in r["inputs"] if not i["ready"]},
                  candle_history_from_s=first,
                  candle_history_note="minutes before this second are never asked of the venue; minutes of the protected window are never "

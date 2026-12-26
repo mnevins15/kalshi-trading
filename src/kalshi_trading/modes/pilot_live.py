@@ -278,10 +278,24 @@ def shadow_evidence(state_dir: str, now_s: int) -> dict:
 
 
 OPTIONS_NOT_OBSERVED = ("no observed record of the options input: the Deribit adapter is disabled in this build (deribit.ENABLED is "
-                        "False) and the observe phase never opens it; the change that enables it must also add the evidence that "
-                        "shows it ready. Nothing stands in for it, and the realized-variance value is never put in its place")
-OPTIONS_ENABLED_NOT_OBSERVED = ("no observed record of the options input: the adapter is enabled, and the observe phase does not open it; "
-                                "the evidence that shows it ready is still to be added. Nothing stands in for it")
+                        "False and its host blocked), so no shadow run attaches it; a run's own record is counted only once it is "
+                        "enabled. Nothing stands in for it, and the realized-variance value is never put in its place")
+OPTIONS_ENABLED_NOT_OBSERVED = ("no observed record of the options input: the adapter is enabled, and the shadow runs' records do not "
+                                "show it current every second of the last markets. Nothing stands in for it")
+
+
+def _options_faults(m: dict) -> list[str]:
+    """Why a reported market's record does not show the options input current in every second of its life: the hub's
+    own verdict, counted per second by the run (`series.Watch`, `RawHub.options_judged`)."""
+    inputs = m.get("inputs") or {}
+    seconds, judged = inputs.get("seconds") or 0, inputs.get("seconds_the_options_input_was_judged")
+    current = inputs.get("seconds_the_options_input_was_current") or 0
+    if not seconds or not judged:
+        return ["no second's options input was judged"]
+    if judged != seconds or current != judged:
+        why = sorted((inputs.get("why_the_options_input_was_not_current") or {}).items(), key=lambda kv: -kv[1])[:1]
+        return [f"the options input was current in {current} of {seconds} second(s)" + (f" ({why[0][0]})" if why else "")]
+    return []
 
 
 def _observed_faults(m: dict) -> list[str]:
@@ -335,15 +349,17 @@ def observed_inputs(state_dir: str, now_s: int) -> dict:
       feed healthy every second, its hourly ladder read whole and its look-backs received unbroken, and the ladder's
       comparison with the exchange's published candles clean (`ladder_evidence`, none accepted). One verdict for all
       of them: the run's health is one check of every source. PROVISIONAL: the same eight as the pilot's gate.
-    * The options input: never ready in this build (`OPTIONS_NOT_OBSERVED`).
+    * The options input: ready only when the adapter is enabled (`series.options_enabled`: never in this build,
+      `OPTIONS_NOT_OBSERVED`) and the same markets each show it current in every second of their life, by the hub's own
+      verdict (`_options_faults`).
     * The warm-up: ready when the frozen clock's seven-day window is whole now (it has no value before), with the
       warm-up exception's minutes counted only while it is in force and its start has come. The pilot's own gate asks
       for the full 63 days separately (`backfill.history_evidence`).
 
     The paper phase records decisions and paper orders only; it can never send an order, and this opens nothing for
     the pilot, whose gates read the paper phase's own record."""
-    from ..strategy_a import deribit
     out: dict = {}
+    last: list = []
     try:
         rows = _reported_markets(state_dir)
     except Exception as e:  # noqa: BLE001 - a record that cannot be read shows nothing
@@ -367,7 +383,16 @@ def observed_inputs(state_dir: str, now_s: int) -> dict:
     for name in shadow.INPUTS:
         if name not in ("options", "warmup"):
             out[name] = seen
-    out["options"] = (False, OPTIONS_NOT_OBSERVED if not deribit.ENABLED else OPTIONS_ENABLED_NOT_OBSERVED)
+    if not series.options_enabled():
+        out["options"] = (False, OPTIONS_NOT_OBSERVED)
+    else:
+        opt = [f"{m.get('ticker')}: " + "; ".join(bad) for m in last for bad in [_options_faults(m)] if bad]
+        if why or len(last) < HEALTHY_MARKETS:
+            out["options"] = (False, OPTIONS_ENABLED_NOT_OBSERVED + ": the markets' records are not whole (" + "; ".join(why[:2]) + ")")
+        elif opt:
+            out["options"] = (False, OPTIONS_ENABLED_NOT_OBSERVED + ": " + "; ".join(opt[:4]) + (f"; and {len(opt) - 4} more" if len(opt) > 4 else ""))
+        else:
+            out["options"] = (True, f"shown current in every second of the last {HEALTHY_MARKETS} markets the shadow runs reported")
     out["warmup"] = _seven_days(state_dir, now_s)
     return out
 

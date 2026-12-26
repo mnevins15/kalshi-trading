@@ -136,8 +136,10 @@ class Watch:
                   "seconds_the_value_fell_back_to_realized_variance": 0, "seconds_with_a_ladder_value": 0, "seconds_with_flow": 0,
                   "seconds_the_feed_was_unhealthy": 0, "seconds_the_ladder_read_was_judged": 0, "seconds_the_ladder_read_was_whole": 0,
                   "seconds_with_a_ladder_value_from_a_read_that_was_not_whole": 0, "seconds_the_ladder_read_held_a_strike_in_its_first_minute": 0,
+                  "seconds_the_options_input_was_judged": 0, "seconds_the_options_input_was_current": 0,
                   **{k: 0 for k in REFUSAL_COUNTS}}
         self.ladder_not_whole: dict = {}
+        self.options_not_current: dict = {}
         self.value_blockers: dict = {}
         self.unhealthy: dict = {}
         self.strike_sources: dict = {}
@@ -148,13 +150,22 @@ class Watch:
         self.first_eligible_s = self.last_eligible_s = None
 
     def on_second(self, row: dict | None, health, ladder_read: dict | None = None, look_backs: list | None = None,
-                  second_s: int | None = None) -> None:
+                  second_s: int | None = None, options=None) -> None:
         """`ladder_read` is `ladder.Coverage`'s verdict on the minute this second's row read, where there is one.
         `look_backs` is the run's `lookback.InputCoverage.short` for this second (empty when every look-back the rule
         reads was received unbroken up to it), where the run judges them; it changes nothing the rule or the paper
-        pilot does, and is read only by the pilot's gate (`pilot_live._market_faults`)."""
+        pilot does, and is read only by the pilot's gate (`pilot_live._market_faults`). `options` is the hub's own
+        verdict on the options input this second (`RawHub.options_judged`, whatever the phase asks of it): evidence
+        only, read by the paper phase's gate (`pilot_live.observed_inputs`); it changes nothing the rule does."""
         c = self.c
         c["seconds"] += 1
+        if options is not None:
+            c["seconds_the_options_input_was_judged"] += 1
+            if options.ok:
+                c["seconds_the_options_input_was_current"] += 1
+            elif len(self.options_not_current) < 20 or options.reason in self.options_not_current:
+                why = str(options.reason)[:200]
+                self.options_not_current[why] = self.options_not_current.get(why, 0) + 1
         if look_backs is not None and second_s is not None:
             self.look_backs[second_s] = (str(look_backs[0])[:300] if look_backs else None)
         if row is not None and row.get("eligible") and second_s is not None:
@@ -214,7 +225,8 @@ class Watch:
 
     def report(self) -> dict:
         return dict(self.c, seen_from_open=self.seen_from_open, strike_taken_from=self.strike_sources, why_no_value=self.value_blockers,
-                    why_the_ladder_read_was_not_whole=self.ladder_not_whole, why_unhealthy=self.unhealthy, kalshi_reconnections_in_market=self.reconnections,
+                    why_the_ladder_read_was_not_whole=self.ladder_not_whole, why_the_options_input_was_not_current=self.options_not_current,
+                    why_unhealthy=self.unhealthy, kalshi_reconnections_in_market=self.reconnections,
                     kalshi_hole_in_market=self.hole, look_backs=self.look_back_record())
 
 
@@ -326,13 +338,15 @@ class SeriesRun:
         self.counts["seconds"] += 1
         self.counts["seconds_the_feed_was_unhealthy"] += not health.ok
         short = None if self.look_backs is None else self.look_backs.short(now_ms)
+        judged = getattr(self.hub, "options_judged", None)
+        options = None if judged is None else judged(now_ms)     # evidence only: the rule's own options check is in `health`
         in_life = 0
         for e in list(self.live.values()):
             m = e["market"]
             if e.get("closing") or not m["open_ts"] <= second < m["close_ts"]:
                 continue
             in_life += 1
-            e["watch"].on_second(rows.get(m["ticker"]), health, self.ladder_reads.get(m["ticker"]), short, s)
+            e["watch"].on_second(rows.get(m["ticker"]), health, self.ladder_reads.get(m["ticker"]), short, s, options)
             if e["run"] is not None:
                 e["run"].tick(now_ms)                            # the rule's last second is 897 and its paper order arrives at 898
         self.counts["seconds_without_a_market"] += not in_life
@@ -584,7 +598,7 @@ class Assembly:
         self.subs: dict = {}
         self.builder = self.store = self.backfill = self.ladder = self.quotes = self.ladder_feed = None
         self.coverage = self.ladder_store = self.backcheck = self.ladder_reader = None
-        self.options = None                                      # the options adapter, when one is attached (none is: `deribit.ENABLED`)
+        self.options = None                                      # the options adapter, when one is attached (`live_run`: none while disabled)
         self.evaluator = None                                    # the pilot's evaluator, on a feed owner configured with one
         self.five_pm: fivepm.Policy | None = None
         self.status_path: str | None = None
@@ -644,8 +658,9 @@ def assemble(run: SeriesRun, clock, *, openers: dict, fetchers: dict, ladder_ser
     when none is named), so that a rehearsal of a made-up ladder series is held to it the same way.
 
     THE OPTIONS INPUT (`options`: the keyword arguments of `deribit.attach`) is attached first, so that a refusal
-    leaves nothing attached. DISABLED: `deribit.attach` refuses while `deribit.ENABLED` is False, and no caller passes
-    `options`. Without it the hub's options check stays unhealthy and every signal is blocked."""
+    leaves nothing attached. DISABLED: `deribit.attach` refuses while `deribit.ENABLED` is False; the one caller that
+    passes `options` is `live_run` (`options_inputs`, refused the same way). Without it the hub's options check stays
+    unhealthy and every signal is blocked."""
     p = pump.Pump(run, clock, lag_ms=lag_ms)
     a = Assembly(run, p)
     if options is not None:
@@ -933,6 +948,63 @@ def summarize(markets: list[dict]) -> dict:
 
 
 # ----------------------------------------------------------------------------------- the live assembly
+def options_enabled() -> bool:
+    """Whether this build may attach the options input: its adapter enabled by a reviewed change AND its host no longer
+    blocked. False in this build: `deribit.ENABLED` is False and www.deribit.com is in `sources.BLOCKED_HOSTS`."""
+    return bool(deribit.ENABLED) and deribit.HOST not in sources.BLOCKED_HOSTS
+
+
+def options_record_start(now_ms: int) -> int:
+    """The options record's first millisecond for a run that starts at `now_ms`: the first trade the value at the
+    current grid time may read (`deribit.lookback`: 24 hours before it), and never a millisecond of the protected
+    window (from 30 December 2026 00:00 UTC: `guards.PROTECTED_END_MS`)."""
+    return max(guards.PROTECTED_END_MS, deribit.lookback(int(now_ms) // 1000)["first_ms"])
+
+
+def options_inputs(control_path: str, *, check, now_ms: int, connect=None, get=live.https_get, timeout: float = 10.0) -> dict:
+    """The keyword arguments of `deribit.attach` for a live run, on this engine's own guarded transports.
+
+    REFUSED (`deribit.AdapterDisabled`) while the adapter is disabled or its host blocked: here, before anything is
+    built, and again at every connection and every request, each of which also passes the gates of every guarded read
+    (`live.gates_open`: not under KT_OFFLINE, the authorization's window still open, the owner's release on record in
+    the control ledger at that moment). A history window that touches the protected December window is refused before
+    it is asked, by the adapter (`deribit.History`) and again here.
+
+    * The stream: wss://www.deribit.com/ws/api/v2, opened with no header and no message; the adapter sets its
+      heartbeat and subscribes to `deribit.CHANNEL` once connected (`OptionFeed.on_connection`).
+    * The history and the instrument list: one unauthenticated GET of /api/v2/<method> per request (one attempt, no
+      redirect followed, at most 4 MB read: `live.https_get`), paced and capped by the adapter (`MAX_REQUESTS`).
+    * The record's start: `options_record_start(now_ms)`.
+
+    UNVERIFIED until observed on the server (docs/OPTIONS_ADAPTER_SPEC.md; the Ohio check): the stream's path, the
+    instrument method's parameters, the IV units, and whether the venue serves that machine at all."""
+    from urllib.parse import urlencode
+    deribit.refuse_unless_enabled()
+
+    def gate():
+        deribit.refuse_unless_enabled()
+        live.gates_open(control_path, check)
+
+    def open_():
+        gate()
+        c = connect
+        if c is None:
+            from ..strategy_a.wsclient import WsClient as c
+        ws = c(deribit.HOST, deribit.WS_PATH, headers={})
+        ws.subscribed = ()
+        return ws
+
+    def rest(method: str, history: bool):
+        def ask(params: dict):
+            if history and deribit.touches_protected(params["start_timestamp"], params["end_timestamp"]):
+                raise guards.IsolationError("options history: the window touches the protected December 2026 window; nothing is asked")
+            gate()
+            return get(deribit.HOST, f"/api/v2/{method}?{urlencode(params)}", timeout)
+        return ask
+    return dict(opener=open_, ask=rest(deribit.HISTORY_METHOD, True), ask_instruments=rest(deribit.INSTRUMENTS_METHOD, False), gate=gate,
+                start_ms=options_record_start(now_ms))
+
+
 def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, state_dir: str, api, fees, halt, repo_root: str | None = None,
              clock=None, connect=None, get=live.https_get, core=None, view=None, sim=None, on_ready=None,
              run_class=None, run_kw: dict | None = None, folder: str = "shadow", use: str | None = None, earliest_minute_s: int | None = None,
@@ -953,8 +1025,9 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
     NEVER RUN AGAINST A HOST by this engine: no test, CI job, rehearsal or startup path calls it with real transports,
     and every source it attaches refuses on its own until the release acknowledgment is on record (`live.opener`,
     `live.listing_fetch`, `live.candle_fetch`), refuses under KT_OFFLINE, and refuses once the authorization's window
-    is over. `api` is a `shadow.ReadOnlyApi`: it has no way to write. Deribit is not among the sources; a paper-phase
-    run therefore stays unhealthy on the options input (the gates of `kt shadow arm` do not let one be armed today).
+    is over. `api` is a `shadow.ReadOnlyApi`: it has no way to write. The options input (Deribit, `options_inputs`)
+    is attached by the paper phase, which refuses to start while its adapter is disabled (as in this build), and by the
+    observe phase only once it is enabled; the gates of `kt shadow arm` do not let a paper phase be armed today.
 
     `connect`, `get`, `core`, `view` and `sim` exist so that a test can stand fakes in their places. Returns the last status
     when `halt` is set; an error of the run (the window over, the strategy process failed) is raised after everything
@@ -976,6 +1049,11 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
     def check():                                                 # every connection and every request asks this first
         permit.require_live(clock())
 
+    # THE OPTIONS INPUT: the paper phase needs it, and refuses here, before any process is started or anything is
+    # connected or asked, while the adapter is disabled (as in this build). The observe phase attaches it only once it
+    # is enabled, to record whether it was current every second (`Watch`), which the paper phase's gate reads.
+    options = (options_inputs(control_path, check=check, now_ms=clock(), connect=connect, get=get)
+               if phase == "paper" or options_enabled() else None)
     minutes = quotes = None
     try:
         if own_core:
@@ -1023,7 +1101,7 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
                     "kalshi_hourly_rest": live.listing_fetch(control_path, api, lambda: ladder_query(clock() // 1000), check=check, pages=True, policy=five_pm),
                     "kalshi_hourly_candles": live.ladder_candle_fetch(control_path, api, lambda: holder["a"].backcheck.request(), check=check, policy=five_pm),
                     "coinbase_candles": live.candle_fetch(control_path, lambda: holder["a"].backfill.request(), earliest_s=earliest, get=get, check=check)}
-        a = holder["a"] = assemble(run, clock, openers=openers, fetchers=fetchers, ladder_series=shadow.LADDER_SERIES, minute_store=minutes,
+        a = holder["a"] = assemble(run, clock, options=options, openers=openers, fetchers=fetchers, ladder_series=shadow.LADDER_SERIES, minute_store=minutes,
                                    earliest_minute_s=earliest, status_path=os.path.join(folder, "status.json"), ladder_store=quotes, policy=five_pm)
         a.spot_minutes_handed_over_at_start = handed
         a.warm_up_exception_at_start = lift_id                   # the approval whose minutes were handed over, or None
