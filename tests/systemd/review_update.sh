@@ -93,7 +93,9 @@ expected_changes() {  # expected_changes FROM TO: the installed files whose sour
     for pair in $MAP $SENDER_FILES; do
         sudo -u kt-deploy -H git -C "$REPO" diff --quiet "$1" "$2" -- "${pair#*=}" || out="$out ${pair%%=*}"
     done
-    at "$2" deploy/admin/kt_layout.py >/dev/null 2>&1 && ! at "$1" deploy/admin/kt_layout.py >/dev/null 2>&1 && out="$out $LAYOUT_PY"
+    if at "$2" deploy/admin/kt_layout.py >/dev/null 2>&1; then     # root's copy of the layout check: new, or changed since FROM
+        sudo -u kt-deploy -H git -C "$REPO" diff --quiet "$1" "$2" -- deploy/admin/kt_layout.py || out="$out $LAYOUT_PY"
+    fi
     echo "$out" | tr ' ' '\n' | grep . | sort -u | tr '\n' ' ' | sed 's/ $//'
 }
 # ended_as_checked RC FILE LAYOUT: the set-up's exit status and last line agree with the FAIL lines of its own final
