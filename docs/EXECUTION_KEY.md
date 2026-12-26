@@ -1233,6 +1233,67 @@ SIGTERM or SIGQUIT. In CI the phrase is typed on a pseudo-terminal and the termi
 given as `--approve` arguments. None of them can make an order: a shadow authorization never reaches the sender
 (`tests/test_shadow_auth.py`), and the backfill and warm-up approve data use only.
 
+### Stage B across an update, a stranded approval and the last check (Prompt 22)
+
+**An attempt made on 3588cc0, read after the update** (`tests/test_stage_b_upgrade.py`). Each outcome is made in a
+process of its own that runs 3588cc0's `src` and `tests`, taken from this clone with `git archive`. That process uses
+3588cc0's own Stage B rig: Stage A, the preview and the one order, on the in-process mock exchange. This commit's code
+then reads what it left: the record, the witness file and the mock exchange as it stood. Reading changes nothing: the
+record's digest is the same before and after. Since 3588cc0, only `engine.py` changed among Stage B's files, to add the
+timing marks below: one optional callback, whose errors are swallowed. The test prints that list each run.
+
+| on 3588cc0 | qualifies, read by this commit | the one attempt | afterwards |
+|---|---|---|---|
+| a full fill | yes | used | a preview is refused: "no second attempt is authorized" |
+| a partial fill, the rest canceled | yes | used | the same |
+| no fill | no | used | the same |
+| rejected | no | used | the same |
+| unknown (acknowledgment lost) | no: halted | used | read-only recovery with the data key finds the order by its client id, never writes; still halted until you clear it; then it qualifies, once |
+| a further fill appears after the update | the proof becomes invalid, for good | used | the recheck (data key, read-only) halts the record; a cleared halt does not bring the proof back |
+| STOP set before the reservation | no attempt was made | not used | no order and no witness line on record; a fresh preview works |
+
+Stage B's switch is bound to its record where it was recorded. A copy of the record elsewhere voids the switch
+(Prompt 21), so the last case reads the record in place, as an update leaves it.
+
+**A stranded approval** (`tests/test_stage_b_stranded.py`, through the CLI as the user kt-exec). A preview stores its
+approval, then prints its JSON, then shows the phrase on your terminal (`cli.py` 1452–1462). The process can end
+between the two: a dropped session's hang-up, or SIGKILL. Then one approval stays armed and nobody saw its phrase. Its
+limits:
+
+* **It cannot send without its phrase.** The phrase was never shown, and only kt-exec or root can derive it from the
+  stored preview hash, which no command prints. A wrong phrase is refused, and nothing is sent.
+* **It lapses five minutes after its preview.**
+* **It shows up.** `sudo kt-exec-run status` (your filter's `approvals armed: 1`), and `prodcheck review` refuses while
+  it is armed.
+* **`sudo kt-exec-run disarm` revokes it.** Disarm also sets STOP and switches Stage B off in its record, so a later
+  phrase is refused as "switched off". `prodcheck off` voids it too.
+* **The attempt is not used.** After `prodcheck on` and a fresh preview, the new phrase alone sends the one order.
+
+If the terminal refuses the write (an OSError), the approval is revoked at once and nothing is stranded. One case
+looks the same as a normal preview: the write "succeeds", but you never saw it, say because the iPad app was sent to
+the background. So treat any preview whose phrase you did not see as stranded: run status, then disarm.
+
+Stage B's code was kept as it is on 3588cc0. Catching a hang-up and revoking first would narrow the gap, but SIGKILL
+cannot be caught, so the guarantee is detection plus revocation, not prevention.
+
+**The last check and the first byte.** The engine runs these in order:
+1. STOP is checked, then the Stage B switch. Either refuses with no intent and no witness line, so the attempt is
+   not spent and a fresh preview is needed.
+2. The witness line is written, then the reservation is made, then the SENT marker, then the signature.
+3. At the transport, the last look (`prodcheck.py` 308–315, `https_pool.py` 323) checks each STOP file and the switch
+   once more. A refusal there means the order is proven unsent; the attempt is used, and nothing is resent.
+
+Once the last look passes, nothing local can stop that order. `auto_open = 0` and the connection's alive check come
+next, then the first byte. The pool now reports that window as `checked_to_write_ms`: about 0.03 ms on loopback,
+0.057 ms at most (section 9). A STOP set in it is too late for this order: it is sent once, its evidence is kept and
+recovery reconciles it read-only. It is never resent.
+
+The tests, all of them earlier:
+* `test_stage_b_switch.py::test_off_or_stop_after_the_reservation_is_seen_at_the_handoff_and_the_order_is_proven_unsent`;
+* `::test_off_after_the_handoff_is_too_late_the_order_is_sent_once_and_its_evidence_kept`;
+* `test_stage_b_record.py::test_either_stop_switch_refuses_stage_b_before_any_reservation_and_a_fresh_preview_is_needed`;
+* `test_handoff.py::test_nothing_can_open_a_connection_after_the_last_check`.
+
 ## 11. Your decisions
 
 * Which route: `register` (preferred, documented fields) or the website, only if its form offers exactly read, trade

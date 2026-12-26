@@ -17,6 +17,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0    # tests/test_stage_b_upgrade.py runs 3588cc0's own Stage B code, taken from this clone
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
