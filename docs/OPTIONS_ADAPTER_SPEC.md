@@ -424,6 +424,50 @@ history only (and, where the private handoff is present, `tests/test_deribit_pri
   the 30 s lead, the 30 s settling of every window's end, the 60 s stream lag, the re-read waits, the request limit
   and the window length.
 
+## 5d. The window at the end of the exclusion, to the millisecond
+
+Asked: at the 31 December 2026 00:00 UTC grid time, does the value need 24 hours ending 60 s earlier (from
+29 December 23:59, inside the exclusion), or 23 h 59 min? The frozen code answers it; no research clarification is
+needed for the window.
+
+* **The fit window** (`Book.fit`, e018/options.py): the usable screen trades stamped in **(g − w, g − 60 s]**,
+  w = 90 minutes, then 6 hours, then 24 hours while fewer than eight are kept. Both ends are
+  `searchsorted(..., side="right")`: open at g − w, closed at g − 60 s. The widest window is **23 h 59 min**.
+  "24 hours ending 60 s before g" is not the frozen rule; under it the first grid time from a 30 December record
+  would be 00:05, not 00:00.
+* **The choice of expiries reads further** (`Book.listed`): any usable screen trade at or before g − 60 s, however
+  old. That is why an expiry created before the record and not traded since is in doubt (below).
+* **Publication lag.** The frozen code has none: it read the history after the fact and took each trade as known
+  60 s after its stamp, "a margin, not a measurement" (section 2). The live adapter asks the history at g − 30 s for
+  every trade to g − 60 s. A screen trade published after that window was confirmed blocks the input until a clean
+  answer holds it; it is counted as late and reaches only the seconds after its receipt. No decision is made again.
+  Whether the measured count of late trades is acceptable is the owner's decision at Ohio (section 6, item 3);
+  zero is the registered convention.
+
+| Grid time (UTC / New York) | Stamps the widest window reads | Served from a record begun 30 December 00:00:00.000 |
+|---|---|---|
+| 30 Dec 23:55 / 18:55 | 29 Dec 23:55:00.001 to 30 Dec 23:54:00.000 | **never**: 4 min 59.999 s of it lie in the exclusion |
+| 31 Dec 00:00 / 19:00 | 30 Dec 00:00:00.001 to 30 Dec 23:59:00.000 | yes: the first grid time served (`first_grid`) |
+| 31 Dec 00:05 / 19:05 | 30 Dec 00:05:00.001 to 31 Dec 00:04:00.000 | yes |
+
+* **Requests.** The first request starts at 30 December 00:00:00.000, the first millisecond after the exclusion,
+  and is made only after the release (the stamp is permitted; nothing is fetched before the release). Every window
+  is checked against the exclusion three times before it is asked (`History.read`, `History._one`,
+  `series.options_inputs`). Splits, overlap with the stream and recovery reads stay inside the record. A stream
+  batch carrying a stamp inside the exclusion (a delayed block trade keeps its original stamp) is refused whole,
+  and what it may have held is read again from the history, never from inside the exclusion.
+* **Expiries in doubt.** An expiry created before the record and not traded since would need a read-back from
+  before 30 December 00:00. None is asked; the input stays blocked until that expiry trades again. An unknown
+  expiry is never assumed to have no trades.
+* **Not done: a data-dependent earlier start.** When the 90-minute window already holds eight kept trades, the
+  frozen fit never reads older ones, so a value could in principle be exact before 31 December 00:00. That would
+  make readiness depend on live trade density and expiry listings. It needs research's agreement and a parity test,
+  and the adapter does not do it. The required window is never shortened.
+* **Tests.** `tests/test_options_interval.py` covers the three grid times to the millisecond, pagination, overlap,
+  a millisecond with more than a page, a trade stamped exactly at 23:59:00.000 and published late, a recovery with
+  a protected-stamp block, and an expiry in doubt. `tests/test_options_interval_private.py` runs research's own
+  `Book.fit` and `Book.listed` with no network on trades a millisecond either side of each end.
+
 ## 6. Acceptance of a route, before the model may be armed on it
 
 Run after release, read-only, on the route's real data, and reported with every count:
