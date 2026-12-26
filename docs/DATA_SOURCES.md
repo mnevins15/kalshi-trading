@@ -185,6 +185,34 @@ Owner checks before any grant (none is recorded by this engine, and none is assu
 * `deribit`: no documented permitted route for a US user; the adapter stays disabled and its host blocked. A
   permitted route needs a reviewed change (`docs/OPTIONS_ADAPTER_SPEC.md`).
 
+## Ohio: what each source must show, and which check shows it (Prompt 23)
+
+Three separate kinds of evidence. None stands in for another:
+* **Connectivity, diagnostic only** (`kt feed-check`): one bounded, read-only look, after release and a diagnostic
+  grant. It reports per-source counts, receipt lag, gaps, disconnections, recoveries, stale time, missing fields and
+  the first blocking reason. It qualifies nothing, stores no approval and never holds the execution key. Raw data
+  never leaves the run.
+* **Observed qualification**: the observe-phase shadow run's own records. That is eight consecutive clean markets,
+  each seen from its open with every look-back received unbroken, and the ladder's comparison with the published
+  candles clean. The paper phase then needs its own eight. Only those runs produce it.
+* **Execution**: only the pilot's orders, through the isolated sender. Stage B on an unrelated market is the only
+  evidence of execution before then.
+
+| source | before any request | the feed check must show | the observe record must show | state in this build |
+|---|---|---|---|---|
+| Kalshi KXBTC15M books, and the roll from market to market | release; grants for kalshi and brti | messages received, sequence unbroken (a gap leads to a snapshot), each quarter-hour's market listed and subscribed | each market seen from its open, priced, healthy every second | built; untested against the host |
+| KXBTCD hourly ladder: ten strikes, the preceding minute, the later candles | the same; the protected 5 pm event never asked for | strikes listed and subscribed, books whole at each minute's end, refused tickers counted | the ladder read whole; the comparison with the published candles has no difference (none accepted) | built; untested |
+| BRTI through Kalshi's index channel | grants for kalshi and brti | index messages, gaps, stale time | the strike's and the settlement's 60-second windows whole | built. Owner-reported approval from Kalshi; units, rounding and the scope of the entitlement unverified |
+| Coinbase trades and book | coinbase grant | counts, receipt lag, sequence | 30 s of flow unbroken before each decision | built; untested |
+| Kraken trades and book | kraken grant | the same | the same | built; untested. Terms for a New York resident not read |
+| Bitstamp trades and book | bitstamp grant | the same, and the venue's reconnect requests | the same | built; untested |
+| Coinbase minutes | coinbase_candles grant; the backfill's own authorization for history | minutes on hand, minutes missing | the seven-day window (6 January) and the 63 days (4 March) | built; untested |
+| Options | **no permitted route**: Deribit's host is blocked and the adapter disabled | never opened | never shown, so the paper phase cannot be armed | **BLOCKED** |
+
+A source counts only once the evaluator has read it. Its receipt, freshness and valid fields alone are not enough:
+the feed check names a source that was received but never reached a decision. A connection that opens is never
+evidence of a right, and a right is never evidence that the data is whole.
+
 ## What blocks arming, in order
 
 1. Release acknowledgment (owner, after the 30 December read). Nothing below can even be measured before it.
