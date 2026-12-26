@@ -4,7 +4,12 @@
   protected permanently: no data stamped inside it, and no market whose ticker
   encodes a date inside it, may enter this repo -- before or after release.
 * BTC shadow/live modes need an explicit owner acknowledgment that the
-  official read occurred. The calendar is necessary but never sufficient.
+  official read occurred. The calendar is necessary but never sufficient:
+  the acknowledgment is refused before the read's scheduled start
+  (2026-12-30 00:40 UTC), and it must state when the read completed and what
+  the owner checked to confirm it was completed, eligible and archived. Every
+  gate reads the stored acknowledgment again and refuses one that does not
+  meet these rules (one recorded by an earlier build included).
 * The unrelated-market checks must stay away from anything crypto-related
   (which also keeps them away from the daily 5 pm BTC study's tickers).
 """
@@ -18,10 +23,15 @@ from datetime import datetime, timezone
 # Padded by a day on each side so no timezone interpretation can leak the window.
 PROTECTED_START_MS = int(datetime(2026, 12, 7, tzinfo=timezone.utc).timestamp() * 1000)
 PROTECTED_END_MS = int(datetime(2026, 12, 30, tzinfo=timezone.utc).timestamp() * 1000)
-EARLIEST_ACK_MS = int(datetime(2026, 12, 30, tzinfo=timezone.utc).timestamp() * 1000)
+# The read's scheduled start (2026-12-30 00:40 UTC, 19:40 on 29 December in New York). An acknowledgment is refused
+# before it, and so is a stated completion before it: the calendar is the lower bound, never the permission.
+READ_SCHEDULED_MS = int(datetime(2026, 12, 30, 0, 40, tzinfo=timezone.utc).timestamp() * 1000)
+EARLIEST_ACK_MS = READ_SCHEDULED_MS
 
-RELEASE_STATEMENT = ("I confirm the official December 30 2026 read of the frozen test has occurred "
-                     "and the protected window is closed")
+RELEASE_FORM = 2                    # the acknowledgment's form; one of another form (an earlier build's) opens nothing
+RELEASE_STATEMENT = ("I confirm the official December 30 2026 read of the frozen test is complete, was an eligible read "
+                     "and its result is archived, and the protected window is closed")
+RELEASE_EVIDENCE_MIN = 12           # characters: what the owner checked, where and when (as `resolve-unknown --evidence`)
 
 _CRYPTO_WORDS = ("BTC", "BITCOIN", "ETH", "ETHEREUM", "CRYPTO", "SOL", "SOLANA", "XRP", "DOGE", "BRTI",
                  "COINBASE", "BINANCE", "STABLECOIN", "ALTCOIN", "LITECOIN", "LTC", "BNB", "ADA", "HYPE")
@@ -141,22 +151,94 @@ def assert_unrelated_market(ticker: str, *, series: str = "", category: str = ""
     assert_ticker_allowed(ticker)
 
 
-def ack_release(control_ledger, statement: str, by: str):
-    """Record the owner's explicit acknowledgment. Date alone never enables anything."""
+def parse_utc_ms(text: str) -> int:
+    """An ISO 8601 time with an explicit offset (`2026-12-30T00:52:00Z`, `...+00:00`, `...-05:00`) as UTC milliseconds.
+    A time without an offset is refused: UTC and New York must never be guessed."""
+    t = str(text or "").strip()
+    try:
+        d = datetime.fromisoformat(t[:-1] + "+00:00" if t.endswith(("Z", "z")) else t)
+    except ValueError:
+        raise NotReleased(f"{t!r} is not a time of the form 2026-12-30T00:52:00Z") from None
+    if d.tzinfo is None or d.utcoffset() is None:
+        raise NotReleased(f"{t!r} has no offset: write the time in UTC with a Z, as in 2026-12-30T00:52:00Z")
+    return int(d.timestamp() * 1000)
+
+
+def release_problem(raw) -> str | None:
+    """Why a stored acknowledgment opens nothing, or None when it meets every rule: this build's form and statement,
+    made at or after the read's scheduled start, a stated completion between that start and the acknowledgment, the
+    owner's evidence and their name."""
+    if not raw:
+        return "no owner acknowledgment that the official read occurred (kt ack-release)"
+    try:
+        rec = json.loads(raw)
+        if not isinstance(rec, dict):
+            raise ValueError
+    except (TypeError, ValueError):
+        return "the acknowledgment on record cannot be read; a new one is needed (kt ack-release)"
+    if rec.get("form") != RELEASE_FORM or rec.get("statement") != RELEASE_STATEMENT:
+        return ("the acknowledgment on record is of an earlier form (it does not state that the read completed, was "
+                "eligible and is archived); a new one is needed (kt ack-release)")
+    ts, done = rec.get("ts"), rec.get("read_completed_ms")
+    if not isinstance(ts, int) or isinstance(ts, bool) or not isinstance(done, int) or isinstance(done, bool):
+        return "the acknowledgment on record has no time or no completion time; a new one is needed (kt ack-release)"
+    if ts < READ_SCHEDULED_MS:
+        return ("the acknowledgment on record was made before the read's scheduled start (2026-12-30 00:40 UTC); "
+                "a new one is needed (kt ack-release)")
+    if not READ_SCHEDULED_MS <= done <= ts:
+        return ("the acknowledgment on record states a completion before the read's scheduled start or after the "
+                "acknowledgment itself; a new one is needed (kt ack-release)")
+    if len(" ".join(str(rec.get("evidence") or "").split())) < RELEASE_EVIDENCE_MIN or not str(rec.get("by") or "").strip():
+        return "the acknowledgment on record has no evidence or no name; a new one is needed (kt ack-release)"
+    return None
+
+
+def ack_release(control_ledger, statement: str, by: str, *, read_completed_ms: int | None = None, evidence: str = ""):
+    """Record the owner's explicit acknowledgment. Date alone never enables anything: it is refused before the read's
+    scheduled start, and it needs the owner's statement that the read is complete, was eligible and is archived, the
+    time the read completed (between that start and now), the owner's evidence (what they checked, where and when)
+    and their name. Nothing is recorded when anything is refused."""
     now = control_ledger.now()
-    if now < EARLIEST_ACK_MS:
-        raise NotReleased("the official read is scheduled for 2026-12-30; acknowledgment refused before then")
-    if statement.strip() != RELEASE_STATEMENT:
-        raise NotReleased("acknowledgment statement does not match the required text exactly")
-    if not by.strip():
+    if now < READ_SCHEDULED_MS:
+        raise NotReleased("the official read is scheduled for 2026-12-30 00:40 UTC; acknowledgment refused before then")
+    if str(statement or "").strip() != RELEASE_STATEMENT:
+        raise NotReleased("acknowledgment statement does not match the required text exactly (it confirms that the read "
+                          "is complete, was eligible and is archived)")
+    if not str(by or "").strip():
         raise NotReleased("acknowledgment needs the owner's name")
-    control_ledger.set_meta("release_ack", json.dumps({"statement": statement, "by": by, "ts": now}))
-    control_ledger.journal("release_ack", {"by": by})
+    if read_completed_ms is None:
+        raise NotReleased("state when the read completed, in UTC (--read-completed-at 2026-12-30T00:52:00Z)")
+    done = int(read_completed_ms)
+    if done < READ_SCHEDULED_MS:
+        raise NotReleased("the stated completion is before the read's scheduled start (2026-12-30 00:40 UTC); refused")
+    if done > now:
+        raise NotReleased("the stated completion is later than now: a read that has not completed cannot be acknowledged "
+                          "(a postponed read is acknowledged after it completes)")
+    ev = " ".join(str(evidence or "").split())
+    if len(ev) < RELEASE_EVIDENCE_MIN:
+        raise NotReleased("state what you checked to confirm the read completed, was eligible and is archived, where and "
+                          "when (--evidence \"...\")")
+    rec = {"form": RELEASE_FORM, "statement": RELEASE_STATEMENT, "by": by.strip(), "ts": now, "read_completed_ms": done,
+           "evidence": ev}
+    assert release_problem(json.dumps(rec)) is None
+    control_ledger.set_meta("release_ack", json.dumps(rec))
+    control_ledger.journal("release_ack", {"by": by.strip(), "form": RELEASE_FORM, "read_completed_ms": done})
+
+
+def release_state(control_ledger) -> dict:
+    """What `status` shows: whether the acknowledgment on record opens the BTC gates, and if not, why."""
+    raw = control_ledger.get_meta("release_ack") if control_ledger is not None else None
+    why = release_problem(raw)
+    return dict(acknowledged=why is None, on_record=bool(raw), problem=why)
 
 
 def require_release(control_ledger):
-    """BTC shadow/live gate: explicit owner acknowledgment on file."""
+    """BTC shadow/live gate: an acknowledgment on file that meets every rule of `release_problem`, read afresh at every
+    call (every connection, request, start-up, restart, diagnostic and backfill passes here)."""
     raw = control_ledger.get_meta("release_ack") if control_ledger is not None else None
     if not raw:
         raise NotReleased("BTC modes are sealed: no owner acknowledgment that the official read occurred")
+    why = release_problem(raw)
+    if why is not None:
+        raise NotReleased("BTC modes are sealed: " + why)
     return json.loads(raw)

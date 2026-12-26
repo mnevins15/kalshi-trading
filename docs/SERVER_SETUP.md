@@ -416,12 +416,17 @@ What must already be true on the server: step 7 (the read-only key is installed 
 `read_enabled = true`, because the authorization is bound to that key), and step 9 (the handoff imported,
 your approval recorded here, and `parity` ending in `PASS`).
 
-1. Record the release. This is your statement, made once, on or after 30 December 2026, after the official
-   read. Any other wording, or an earlier date, is refused.
+1. Record the release. This is your statement, made once, after research confirms the official read is
+   complete, was an eligible read and is archived. It is refused before 30 December 2026 00:40 UTC, with any
+   other wording, without the time the read completed (UTC, with a `Z`), and without your note of what you
+   checked. If the read failed, was not eligible or was postponed, do not run it: the window stays sealed.
+   An acknowledgment made by an earlier build is not accepted by this one; make it again.
 
    ```sh
-   kt ack-release --by "YOUR NAME" --statement "I confirm the official December 30 2026 read of the frozen test has occurred and the protected window is closed"
+   kt ack-release --by "YOUR NAME" --read-completed-at 2026-12-30T00:52:00Z --evidence "WHAT YOU CHECKED, WHERE AND WHEN" --statement "I confirm the official December 30 2026 read of the frozen test is complete, was an eligible read and its result is archived, and the protected window is closed"
    ```
+
+   Put the read's actual completion time in place of the example time.
 
 2. Remove the STOP switch (nothing starts while it exists; removing it arms nothing), and see what the observe
    phase still needs. The last line must begin `SHADOW (observe phase): ready`; if it says `BLOCKED`, the

@@ -56,7 +56,7 @@ class World:
                                                                    "wrapper_sha256": client.wrapper_sha256() if parity == "ok" else "an older wrapper"})
         self.control = L.Ledger(str(tmp / "control.db"), clock=self.clock)
         if released:
-            guards.ack_release(self.control, guards.RELEASE_STATEMENT, "owner")
+            guards.ack_release(self.control, guards.RELEASE_STATEMENT, "owner", read_completed_ms=guards.READ_SCHEDULED_MS, evidence="made up, in a test")
         self.led = L.Ledger(str(tmp / "shadow.db"), clock=self.clock)
         self.feeds = {name: (True, "checked in this test") for name in shadow.INPUTS}
 
@@ -168,7 +168,8 @@ def test_the_shadow_window_must_be_short_in_the_future_and_outside_the_protected
         with pytest.raises(shadow.ShadowBlocked, match="within 31 days"):
             w.preview(end_ts=end)
     early = World(tmp_path / "early", released=False, now=ms(2026, 12, 29, 12))             # inside the padded protected days
-    write_release = dict(statement=guards.RELEASE_STATEMENT, by="owner", ts=early.clock.t)
+    write_release = dict(form=guards.RELEASE_FORM, statement=guards.RELEASE_STATEMENT, by="owner", ts=guards.READ_SCHEDULED_MS,
+                         read_completed_ms=guards.READ_SCHEDULED_MS, evidence="made up, in a test")
     early.control.set_meta("release_ack", json.dumps(write_release))                         # even with an acknowledgment forced into the file
     with pytest.raises(guards.IsolationError, match="protected"):
         early.preview(end_ts=ms(2027, 1, 5))

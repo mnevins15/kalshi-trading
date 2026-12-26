@@ -94,7 +94,8 @@ def opener(name: str, control_path: str, *, tickers=None, headers=None, connect=
 def _released(control_path: str, check=None) -> dict:
     """The gates every guarded read passes at EVERY call, before anything leaves this machine: not offline, the
     caller's authorization still open (`check` raises otherwise), and the owner's release acknowledgment on record in
-    the control ledger's file at this moment. Returns the acknowledgment."""
+    the control ledger's file at this moment, meeting every rule of `guards.release_problem` (an acknowledgment of an
+    earlier build's form, or made before the read's scheduled start, opens nothing). Returns the acknowledgment."""
     if guards.offline():
         raise SourceBlocked("KT_OFFLINE=1: no data request is made")
     if check is not None:
@@ -265,7 +266,8 @@ def ladder_candle_fetch(control_path: str, api, want, *, check=None, policy=None
 
 
 class _Ack:
-    """The acknowledgment just read from the control ledger's file, in the shape `guards.require_release` reads."""
+    """The acknowledgment just read from the control ledger's file, in the shape `guards.require_release` reads (which
+    checks it against every rule again)."""
 
     def __init__(self, ack: dict):
         self._raw = json.dumps(ack)

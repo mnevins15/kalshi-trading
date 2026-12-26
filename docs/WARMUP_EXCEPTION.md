@@ -378,7 +378,8 @@ markets closing 21:15 to 22:00 UTC (16:15 to 17:00 New York) are never paper mar
 | the 5 pm exclusion: the feed owner from 19:00:20 (14:00:20) | 19:15 to 20:00; then 20:15 to 20:45 count but the excluded hour breaks the run | 00:15 on 5 January (19:15 on 4 January) |
 
 **Calendar constraints** (dates, whatever the data):
-* The release: no acknowledgment before 30 December 00:00.
+* The release: no acknowledgment before the read's scheduled start, 30 December 00:40 UTC, and none without the
+  owner's stated completion time and evidence (`guards.release_problem`).
 * The spot history under the policy: 4 March 2027.
 * The exception's approval: its seven-day planning horizon and five-minute approval window (both provisional), its
   lapse 15 minutes after an unused forward start, and its end at a reboot.
@@ -424,12 +425,13 @@ False). New York is UTC−5. Results are taken 60 s and candle comparisons 130 s
 
 **The calendar the code enforces.**
 * The read: 30 December 00:40 UTC (29 December 19:40 New York), as scheduled. An acknowledgment is refused before
-  30 December 00:00 UTC (`guards.EARLIEST_ACK_MS`), and a date alone opens nothing. A made-up one at 00:50 is the
-  earliest case below.
+  that start (`guards.READ_SCHEDULED_MS`; builds up to f5ec049 allowed 00:00 UTC) and without the owner's statement
+  that the read is complete, was eligible and is archived, its completion time and their evidence; a date alone opens
+  nothing. A made-up one at 00:50 is the earliest case below.
 * Observation can start once the acknowledgment is on record and the owner has armed an observe-phase shadow run:
   00:50:20 at the earliest. Its index look-back is whole 1 h 5.001 s later (01:50:26).
-* The options record's first whole 24-hour window: **31 December 00:00:00 UTC (30 December 19:00 New York)**. The
-  window (g − 24 h, g − 60 s] must lie wholly after 30 December 00:00 (`deribit.first_grid`); no request touches
+* The options record's first whole widest window: **31 December 00:00:00 UTC (30 December 19:00 New York)**. The
+  window (g − 24 h, g − 60 s], 23 h 59 min, open at its start and closed at its end, must lie wholly after 30 December 00:00 (`deribit.first_grid`); no request touches
   7–29 December, and an expiry whose only trades lie inside the window has no permitted read-back
   (`deribit.read_back_span` gives none at the record's start). Such an expiry stays in doubt until it trades again:
   with one first trading at 00:52:30, its grids 00:00 to 00:50 are refused and its first good grid is 00:55. This is a

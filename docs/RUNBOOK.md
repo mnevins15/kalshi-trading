@@ -198,7 +198,9 @@ is refused by the client's write gate. Exchange integration is tested on product
 ## 4. BTC shadow (read-only, after release)
 
 ```
-kt --config $CFG ack-release --by "<owner>" --statement "I confirm the official December 30 2026 read of the frozen test has occurred and the protected window is closed"
+kt --config $CFG ack-release --by "<owner>" --read-completed-at <UTC time the read completed, e.g. 2026-12-30T00:52:00Z> \
+    --evidence "<what you checked to confirm the read is complete, eligible and archived, where and when>" \
+    --statement "I confirm the official December 30 2026 read of the frozen test is complete, was an eligible read and its result is archived, and the protected window is closed"
 kt --config $CFG shadow check                    # the paper phase: every blocker, each input as the shadow runs' records show it
 kt --config $CFG shadow check --phase observe    # the observe phase: every blocker
 ```
@@ -212,7 +214,13 @@ this build (the Deribit adapter is disabled, and the observe phase does not open
 be armed. `preview`, `arm` and the run's own start and resume read the same gate. The eight are PROVISIONAL, the
 same number as the pilot's gate. The paper run is a new process: its look-backs start again from its own start.
 
-`ack-release` is refused before 2026-12-30 and with any other wording. A calendar date enables
+`ack-release` is refused before the read's scheduled start (2026-12-30 00:40 UTC, 19:40 on 29 December in New
+York), with any other wording, without the read's completion time (an explicit offset; between that start and now:
+a postponed read is acknowledged after it completes) and without the owner's evidence. There is no wording for a
+read that failed or was not eligible: the window then stays sealed. Every gate reads the stored acknowledgment again
+at every use (start-up, each connection and request, restarts, the feed check, the backfill): one of an earlier
+build's form, or stamped before the scheduled start, opens nothing, and `kt status` shows `release_problem`; a new
+acknowledgment replaces it (`guards.release_problem`, tests/test_release_gate.py). A calendar date enables
 nothing. December 8-28 data never enters this repo, before or after release: no listing dated
 inside the protected window is used, no candle of it is asked for or stored, and no clock inside
 it is decided on.

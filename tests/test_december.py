@@ -4,7 +4,8 @@ shipped (the owner's date policy) and under the Coinbase-only warm-up exception,
 
 Nothing here is a measurement, an observation or a forecast. Every option trade, listing, paper market, report and time
 is made up, and nothing is fetched (conftest forbids every socket). The release acknowledgment is a made-up record made
-at a made-up time: the code refuses one before 30 December 00:00 UTC, and only the owner may make it, after the read.
+at a made-up time: the code refuses one before the read's scheduled start (30 December 00:40 UTC), and only the owner
+may make it, after the read completes.
 The options adapter is the disabled one (`deribit.ENABLED` is False) on the fake rig of tests/test_deribit.py. The
 gate is read through its own functions on made-up shadow records, as in tests/test_january.py. The table these tests
 pin is in docs/WARMUP_EXCEPTION.md, "30 December 2026, on invented data"."""
@@ -84,18 +85,21 @@ def earliest_pilot(tmp_path, rows, *, first_s, last_s, feed_from_ms):
 
 # ------------------------------------------------------------------------------------------ the release and the calendar
 def test_nothing_btc_can_happen_before_the_owner_acknowledges_the_read_and_a_date_alone_opens_nothing(tmp_path):
-    """The acknowledgment is refused before 30 December 00:00 UTC, so before the read only by the calendar; after it,
-    only the owner's statement opens anything. The read (00:40 UTC) is 19:40 on 29 December in New York."""
+    """The acknowledgment is refused before the read's scheduled start, 30 December 00:40 UTC (19:40 on 29 December in
+    New York); after it, only the owner's statement opens anything (with the read's completion and their evidence:
+    tests/test_release_gate.py). The options record may still begin at 30 December 00:00, 40 minutes earlier: what it
+    holds is fetched after the release, never before (`series.options_record_start`)."""
     assert (hm(READ), ny(READ)) == ("12-30 00:40", "12-29 19:40")
-    assert guards.EARLIEST_ACK_MS == REC == at(2026, 12, 30) * 1000
+    assert guards.EARLIEST_ACK_MS == guards.READ_SCHEDULED_MS == READ * 1000
+    assert REC == at(2026, 12, 30) * 1000 < guards.READ_SCHEDULED_MS
     early = L.Ledger(str(tmp_path / "early.db"), clock=lambda: guards.EARLIEST_ACK_MS - 1)
     late = L.Ledger(str(tmp_path / "late.db"), clock=lambda: ACK * 1000)
     try:
         with pytest.raises(guards.NotReleased, match="refused before then"):
-            guards.ack_release(early, guards.RELEASE_STATEMENT, "owner")
+            guards.ack_release(early, guards.RELEASE_STATEMENT, "owner", read_completed_ms=guards.READ_SCHEDULED_MS, evidence="made up, in a test")
         with pytest.raises(guards.NotReleased):                                         # a date alone: still sealed
             guards.require_release(late)
-        guards.ack_release(late, guards.RELEASE_STATEMENT, "owner")                     # made up, in a test
+        guards.ack_release(late, guards.RELEASE_STATEMENT, "owner", read_completed_ms=guards.READ_SCHEDULED_MS, evidence="made up, in a test")                     # made up, in a test
         assert guards.require_release(late)["ts"] == ACK * 1000
     finally:
         early.close()

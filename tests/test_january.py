@@ -392,7 +392,7 @@ def test_under_the_exception_adopted_here_only_the_spot_history_is_whole_at_15_0
     early = L.Ledger(str(tmp_path / "early.db"), clock=lambda: guards.EARLIEST_ACK_MS - 1)
     try:
         with pytest.raises(guards.NotReleased, match="refused before then"):
-            guards.ack_release(early, guards.RELEASE_STATEMENT, "owner")
+            guards.ack_release(early, guards.RELEASE_STATEMENT, "owner", read_completed_ms=guards.READ_SCHEDULED_MS, evidence="made up, in a test")
     finally:
         early.close()
 

@@ -47,14 +47,14 @@ def test_calendar_date_alone_never_releases(tmp_path):
         guards.ack_release(control, "yes it happened", "owner")              # wrong statement
     with pytest.raises(guards.NotReleased):
         guards.ack_release(control, guards.RELEASE_STATEMENT, " ")
-    guards.ack_release(control, guards.RELEASE_STATEMENT, "owner")
+    guards.ack_release(control, guards.RELEASE_STATEMENT, "owner", read_completed_ms=guards.READ_SCHEDULED_MS, evidence="made up, in a test")
     assert guards.require_release(control)["by"] == "owner"
 
 
 def test_acknowledgment_refused_before_the_scheduled_read(tmp_path):
     control = L.Ledger(str(tmp_path / "control.db"), clock=Clock(ms(2026, 12, 29, 23)))
     with pytest.raises(guards.NotReleased):
-        guards.ack_release(control, guards.RELEASE_STATEMENT, "owner")
+        guards.ack_release(control, guards.RELEASE_STATEMENT, "owner", read_completed_ms=guards.READ_SCHEDULED_MS, evidence="made up, in a test")
     assert control.get_meta("release_ack") is None
 
 
@@ -76,7 +76,7 @@ def test_unreleased_btc_strategy_is_rejected_everywhere(tmp_path):
 
 def test_release_alone_is_not_enough_for_shadow_or_pilot(tmp_path):
     control = L.Ledger(str(tmp_path / "control.db"), clock=Clock(ms(2027, 1, 2)))
-    guards.ack_release(control, guards.RELEASE_STATEMENT, "owner")
+    guards.ack_release(control, guards.RELEASE_STATEMENT, "owner", read_completed_ms=guards.READ_SCHEDULED_MS, evidence="made up, in a test")
     r = shadow.readiness(control, str(tmp_path))
     assert not r["ready"] and not any(b.startswith("release") for b in r["blockers"])
     assert any(b.startswith("input options:") and "fall back silently" in b for b in r["blockers"])   # no silent fallback

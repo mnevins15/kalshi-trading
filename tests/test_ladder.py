@@ -501,7 +501,7 @@ def test_the_candle_read_is_refused_before_anything_is_sent(tmp_path):
     path = str(tmp_path / "control.db")
     led = L.Ledger(path, clock=Clock(after * 1000))
     sealed = L.Ledger(str(tmp_path / "sealed.db"), clock=Clock(after * 1000))
-    guards.ack_release(led, guards.RELEASE_STATEMENT, "owner")
+    guards.ack_release(led, guards.RELEASE_STATEMENT, "owner", read_completed_ms=guards.READ_SCHEDULED_MS, evidence="made up, in a test")
     btc = [f"KXBTCD-27JAN0516-T{90000 + 250 * i}" for i in range(10)]
     for tickers, a, b, shown, error in (
             ([], after, after + 600, led, PermitError),                             # no ticker
@@ -545,7 +545,7 @@ def test_the_candle_poll_checks_the_release_at_every_call_and_asks_only_what_is_
     monkeypatch.delenv("KT_OFFLINE")
     with pytest.raises(guards.NotReleased):                                         # sealed: the client is never reached
         fetch()
-    guards.ack_release(led, guards.RELEASE_STATEMENT, "owner")
+    guards.ack_release(led, guards.RELEASE_STATEMENT, "owner", read_completed_ms=guards.READ_SCHEDULED_MS, evidence="made up, in a test")
     led.close()
     assert fetch() == "{}" and api.calls == []                                      # nothing due: nothing asked
     due["x"] = {"market": A, "tickers": ["KXBTCD-27JAN0516-T90000"], "start_ts": after, "end_ts": after + 120, "first": after + 60, "last": after + 60, "round": 1}

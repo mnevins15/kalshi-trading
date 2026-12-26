@@ -30,7 +30,7 @@ def control(tmp_path, *, released=True):
     path = str(tmp_path / "control.db")
     led = L.Ledger(path, clock=Clock(NOW * 1000))
     if released:
-        guards.ack_release(led, guards.RELEASE_STATEMENT, "owner")
+        guards.ack_release(led, guards.RELEASE_STATEMENT, "owner", read_completed_ms=guards.READ_SCHEDULED_MS, evidence="made up, in a test")
     led.close()
     return path
 

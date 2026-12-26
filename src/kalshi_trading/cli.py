@@ -430,7 +430,10 @@ def _status(cfg) -> dict:
                     stage_b_switch=_switch_status(cfg))
     out = _ledgers_status(str(cfg["state_dir"]))
     control = _db(cfg, "control.db")
-    out["release_acknowledged"] = bool(control.get_meta("release_ack"))
+    rel = guards.release_state(control)
+    out["release_acknowledged"] = rel["acknowledged"]
+    if rel["on_record"] and not rel["acknowledged"]:
+        out["release_problem"] = rel["problem"]
     out["model_approval_scope"] = list(approval_scope(cfg["artifacts_dir"]))
     out["shadow"] = shadow.readiness(control, cfg["artifacts_dir"])["blockers"]
     out["pilot_blockers"] = _pilot_gates(cfg, control)
@@ -710,8 +713,9 @@ def cmd_fees(a, cfg):
 
 
 def cmd_ack_release(a, cfg):
-    guards.ack_release(_db(cfg, "control.db"), a.statement, a.by)
-    print("release acknowledgment recorded. BTC modes still need import, parity, feeds and a separate arm.")
+    guards.ack_release(_db(cfg, "control.db"), a.statement, a.by, read_completed_ms=guards.parse_utc_ms(a.read_completed_at),
+                       evidence=a.evidence)
+    print("release acknowledgment recorded. BTC modes still need import, parity, data grants, feeds and a separate arm.")
     return 0
 
 
@@ -1969,9 +1973,11 @@ def parser() -> argparse.ArgumentParser:
         s.add_argument("--" + n, required=True)
     s.add_argument("--date", help="YYYY-MM-DD for effective-dated rules")
     s.set_defaults(fn=cmd_fees)
-    s = sub.add_parser("ack-release", help="owner acknowledgment that the official read occurred")
+    s = sub.add_parser("ack-release", help="owner acknowledgment that the official read is complete, eligible and archived")
     s.add_argument("--statement", required=True)
     s.add_argument("--by", required=True)
+    s.add_argument("--read-completed-at", required=True, help="when the read completed, UTC, as 2026-12-30T00:52:00Z")
+    s.add_argument("--evidence", required=True, help="what you checked to confirm the read is complete, eligible and archived, where and when")
     s.set_defaults(fn=cmd_ack_release)
     s = sub.add_parser("reconcile", help="read-only reconciliation report for a ledger file")
     s.add_argument("--db", required=True)

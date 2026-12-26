@@ -505,7 +505,7 @@ def test_live_loop_refuses_btc_market_while_sealed_or_with_synthetic_strategy(tm
         LiveLoop(ticker="KXBTC15M-27JAN051500-00", control_ledger=control, **kw)
     with pytest.raises(guards.IsolationError):
         LiveLoop(ticker="KXBTC15M-26DEC201500-00", control_ledger=control, **kw)
-    guards.ack_release(control, guards.RELEASE_STATEMENT, "owner")
+    guards.ack_release(control, guards.RELEASE_STATEMENT, "owner", read_completed_ms=guards.READ_SCHEDULED_MS, evidence="made up, in a test")
     with pytest.raises(LoopBlocked, match="synthetic"):
         LiveLoop(ticker="KXBTC15M-27JAN051500-00", control_ledger=control, **kw)
 

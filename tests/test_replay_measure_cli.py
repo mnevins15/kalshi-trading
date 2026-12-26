@@ -165,7 +165,8 @@ def test_cli_offline_commands(tmp_path, capsys):
     assert cli.main(base + ["demo", "order", "--ticker", "KXHIGHNY-1", "--side", "yes", "--count", "1",
                             "--limit", "0.1"]) == 2                           # no demo credentials configured
     assert cli.main(base + ["shadow", "check"]) == 1 and cli.main(base + ["pilot", "gates"]) == 1
-    assert cli.main(base + ["ack-release", "--statement", "it is after the 30th", "--by", "owner"]) == 2
+    assert cli.main(base + ["ack-release", "--statement", "it is after the 30th", "--by", "owner", "--read-completed-at",
+                            "2026-12-30T00:52:00Z", "--evidence", "made up, in a test"]) == 2
     assert cli.main(base + ["disarm"]) == 0 and os.path.exists(tmp_path / "state" / "STOP")
     assert cli.main(base + ["resume"]) == 2 and cli.main(base + ["resume", "--confirm", "REMOVE-STOP"]) == 0
     assert cli.main(base + ["status"]) == 0

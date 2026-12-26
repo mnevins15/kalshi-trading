@@ -65,7 +65,7 @@ class World:
         self.clock = backfill_demo.Clock(now)
         control = L.Ledger(os.path.join(self.state, "control.db"), clock=lambda: guards.EARLIEST_ACK_MS + 1)
         if released:
-            guards.ack_release(control, guards.RELEASE_STATEMENT, "owner")
+            guards.ack_release(control, guards.RELEASE_STATEMENT, "owner", read_completed_ms=guards.READ_SCHEDULED_MS, evidence="made up, in a test")
         control.close()
         self.record = backfill_demo.made_up_minutes(venue_from, venue_days) if record is None else record
         self.venue = backfill_demo.Venue(self.record, **faults)
