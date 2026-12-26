@@ -137,6 +137,20 @@ closed on anything else; if it rejects the real manifest, fix the parser, do not
 6. Owner only: `kt --config $CFG approve-model --digest <outer_sha256> --reviewed-by <name>
    --statement "<your own words>"`, then `kt parity` again; only then is `PARITY_VERIFIED.json`
    written. A changed wrapper file or artifact invalidates it. BTC stays blocked without it.
+7. `kt --config $CFG model-check` (seconds; on the server `sudo kt-offline model-check`) verifies the frozen
+   model version from files alone. It checks the approval, the import record, every file against the manifest,
+   and that parity was verified for this artifact, this manifest and the wrapper as it is now. It prints the
+   model pin each run records, and exits 1 with the reason on any mismatch. It starts no process, needs no
+   network and writes nothing. Each strategy start repeats the digest comparison itself (`start_verified`).
+
+**A later version, validated separately.** Import it beside the approved one with
+`kt import-model --zip <new archive> --expected "<its EXPECTED_SHA256 line>"`; it gets its own folder. Then
+read `kt model-summary --digest <new>` and run `kt parity --digest <new>`. Its report is offline evaluation
+only: the new version is not approved, so it unlocks nothing. Its run leaves the approved artifact's
+`PARITY_VERIFIED.json` as it was (before Prompt 22 it deleted it; that is fixed and tested). `kt model-check`
+still passes for the release under test and lists the new one as "imported, NOT approved". With two imports,
+`kt parity` and `kt model-summary` must name `--digest`. Adopting the new version is a separate owner decision.
+`approve-model` never overwrites `APPROVED_MODEL.json`, and this build has no command that replaces an approval.
 
 **What the approval covers.** `approve-model` records a limited approval: infrastructure
 development, offline replay and paper trading. It does not release the protected window and it

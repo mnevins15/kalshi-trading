@@ -226,6 +226,90 @@ def parity_record(artifacts_dir: str) -> dict | None:
         return json.load(fh)
 
 
+def _imported(artifacts_dir: str) -> list:
+    """The outer digest of every import record here (None for one that cannot be read)."""
+    out = []
+    for f in sorted(os.listdir(artifacts_dir)) if os.path.isdir(artifacts_dir) else []:
+        if f.startswith("IMPORT_RECORD-") and f.endswith(".json"):
+            try:
+                with open(os.path.join(artifacts_dir, f)) as fh:
+                    out.append(str(json.load(fh)["outer_sha256"]))
+            except (OSError, ValueError, KeyError, TypeError):
+                out.append(None)
+    return out
+
+
+def model_check(artifacts_dir: str) -> dict:
+    """`kt model-check`, from files alone: no network, no strategy process, nothing written. Is the approved artifact the
+    one parity verified, every file of it as imported, with the wrapper as it is now? It also gives the model pin every
+    run records (`Core.MODEL_PIN`): the strategy process reports its digests at each start and is refused when they
+    differ from parity's (`start_verified`). Another imported artifact is listed as a candidate that unlocks nothing.
+    Returns {"passed", "problems", "lines"}."""
+    from ..importer import REAL_MONEY
+    problems, lines = [], []
+    try:
+        pin = approved_pin(artifacts_dir)
+    except (OSError, ValueError) as e:
+        pin = None
+        problems.append(f"the approval record cannot be read ({e.__class__.__name__})")
+    if pin is None and not problems:
+        problems.append("no approved model: `kt import-model`, `kt model-summary`, then `kt approve-model`")
+    outer = str((pin or {}).get("outer_sha256") or "")
+    if pin is not None:
+        scope = approval_scope(artifacts_dir)
+        lines.append(f"approved: {pin.get('version')} outer={outer[:16]} for {', '.join(s for s in scope if s != REAL_MONEY) or 'nothing'}")
+        lines.append("real money: in the approval's scope (REAL_MONEY_APPROVAL.json)" if REAL_MONEY in scope else "real money: NOT in the approval's scope")
+        try:
+            rec = import_record(artifacts_dir, outer)
+            if os.path.realpath(rec["extracted_to"]) != os.path.realpath(pin.get("path") or ""):
+                problems.append("the approval names another folder than its import record")
+            else:
+                lines.append("import record: matches the approval")
+        except ModelNotAvailable as e:
+            problems.append(str(e))
+        payload = None
+        try:
+            payload = verify_payload(pin.get("path") or "")
+            lines.append(f"{payload['files']} file(s) re-hashed against the manifest: unchanged (manifest {payload['manifest_sha256'][:16]})")
+        except (ModelNotAvailable, OSError) as e:
+            problems.append(str(e))
+        try:
+            par = parity_record(artifacts_dir)
+        except (OSError, ValueError):
+            par, _ = None, problems.append("the parity record cannot be read: run `kt parity`")
+        if par is None:
+            if not any(p.startswith("the parity record") for p in problems):
+                problems.append("parity is not verified for the approved artifact: run `kt parity`")
+        elif par.get("outer_sha256") != outer:
+            problems.append("parity was verified for another artifact, not the approved one: run `kt parity`")
+        elif not par.get("btc_parity_verified"):
+            problems.append("parity is not verified for the approved artifact: run `kt parity`")
+        else:
+            if payload is not None and par.get("manifest_sha256") != payload["manifest_sha256"]:
+                problems.append("the manifest changed since parity was verified")
+            if par.get("wrapper_sha256") != wrapper_sha256():
+                problems.append("the wrapper changed since parity was verified: run `kt parity` again")
+            else:
+                lines.append(f"parity: verified for this artifact, this manifest and this wrapper ({par.get('wrapper')}:{wrapper_sha256()[:12]})")
+            lines.append(f"model pin: {pin.get('version')} outer={outer[:16]} config={str(par.get('config_digest'))[:16]} "
+                         f"model={str(par.get('model_digest'))[:16]} {par.get('wrapper')}:{wrapper_sha256()[:12]}")
+    others = [o for o in _imported(artifacts_dir) if o is None or o != outer]
+    lines.append("other imported artifacts: " + ("none" if not others else f"{len(others)}"))
+    for o in others:
+        if o is None:
+            lines.append("  an import record that cannot be read")
+            continue
+        seen, rep = "no parity report", os.path.join(artifacts_dir, f"PARITY_REPORT-{o[:16]}.json")
+        if os.path.exists(rep):
+            try:
+                with open(rep) as fh:
+                    seen = f"its parity report: {json.load(fh).get('result')}, offline evaluation only"
+            except (OSError, ValueError, AttributeError):
+                seen = "its parity report cannot be read"
+        lines.append(f"  {o[:16]}: imported, NOT approved: it unlocks nothing ({seen})")
+    return {"passed": not problems, "problems": problems, "lines": lines}
+
+
 # --------------------------------------------------------------------------- the hourly ladder's study
 LADDER_STUDIES = ("sensitivity", "revalue", "windows")
 

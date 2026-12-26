@@ -390,11 +390,13 @@ The strategy is not needed for stages A and B. When you want it on the server:
    ```sh
    sudo kt-offline approve-model --digest PUT-THE-64-CHARACTER-DIGEST-HERE --reviewed-by "YOUR NAME" --statement "YOUR OWN WORDS"
    sudo kt-offline parity
+   sudo kt-offline model-check
    kt pilot rehearse
    sudo kt-server-check
    ```
 
-   `parity` must end `RESULT: PASS   BTC PARITY VERIFIED: True`. The rehearsal uses synthetic input and the
+   `parity` must end `RESULT: PASS   BTC PARITY VERIFIED: True`. `model-check` must start `MODEL CHECK: PASS`
+   and show the digest you approved on its `approved:` and `model pin:` lines; it reads files only. The rehearsal uses synthetic input and the
    in-process mock exchange only. The server check's "strategy sandbox" line then shows the strategy process
    running as another user with only the loopback interface.
 

@@ -327,6 +327,17 @@ def cmd_model_summary(a, cfg):
     return 0
 
 
+def cmd_model_check(a, cfg):
+    from .strategy_a import client
+    r = client.model_check(cfg["artifacts_dir"])
+    print("MODEL CHECK: " + ("PASS" if r["passed"] else "FAIL") + " (read-only: no network, no strategy process, nothing written)")
+    for line in r["lines"]:
+        print(line)
+    for p in r["problems"]:
+        print("FAIL: " + p)
+    return 0 if r["passed"] else 1
+
+
 def cmd_parity(a, cfg):
     from .strategy_a import client
     r = client.run_parity(cfg["artifacts_dir"], a.digest, quick=a.quick)
@@ -1904,6 +1915,8 @@ def parser() -> argparse.ArgumentParser:
     s = sub.add_parser("model-summary", help="what the owner is asked to approve: digests, review findings, parity")
     s.add_argument("--digest", default=None)
     s.set_defaults(fn=cmd_model_summary)
+    sub.add_parser("model-check", help="read-only: the approved model, its files, its import record and its verified parity as they are now; "
+                   "the model pin each run records").set_defaults(fn=cmd_model_check)
     s = sub.add_parser("parity", help="offline: the live wrapper against the handoff's synthetic scenario, second by second")
     s.add_argument("--digest", default=None)
     s.add_argument("--quick", action="store_true", help="skip the later-change replays (never counts as verified)")

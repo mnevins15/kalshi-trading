@@ -712,7 +712,7 @@ def test_every_engine_command_in_the_setup_guide_exists_with_those_options(capsy
             pytest.fail("the guide has a command the engine does not accept: " + " ".join(words) + "\n" + capsys.readouterr().err)
         assert a.config is None                                             # the server's commands add the configuration themselves
         if words[0] == "kt-offline":                                        # only what needs no network and no credential goes there
-            assert a.cmd in ("import-model", "model-summary", "approve-model", "parity", "pilot"), words
+            assert a.cmd in ("import-model", "model-summary", "model-check", "approve-model", "parity", "pilot"), words
     assert ours["kt"] >= 8 and ours["kt-offline"] >= 4
     said = {" ".join(w[1:] if w[0] == "sudo" else w) for w in guide_commands()}
     for needed in ("kt status", "kt stop", "kt resume --confirm REMOVE-STOP", "kt-offline parity", "kt pilot rehearse", "kt-emergency-stop", "kt-set-key"):

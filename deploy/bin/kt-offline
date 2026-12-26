@@ -6,6 +6,7 @@
 #   sudo kt-offline import-model --zip /var/lib/kt/incoming/strategy-a-v1.zip --expected <EXPECTED_SHA256>
 #   sudo kt-offline model-summary
 #   sudo kt-offline parity
+#   sudo kt-offline model-check
 #   sudo kt-offline pilot rehearse
 #
 # It is a one-off systemd unit: user kt, an empty network namespace, a read-only system, no new privileges.
