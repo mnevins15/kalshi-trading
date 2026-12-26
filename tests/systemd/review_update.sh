@@ -11,7 +11,9 @@
 #      migration is NOT run again: the candidate's bootstrap puts its own kt-exec-run in place because the record
 #      pointer names the sender's ledger. Every check before and after; the review through the installed wrapper.
 #   5. the code-only rollback to b3e31b9; the wrapper the candidate installed STAYS (b3e31b9's bootstrap does not
-#      install it: the deployment gap), and the one command that puts b3e31b9's back; then exactly as migrated.
+#      install it: the deployment gap), and so does each other sender file of the candidate's whose source differs
+#      from b3e31b9's (kt-pilot-start, the sender's unit: listed from the commits, never by name); the commands that
+#      put b3e31b9's back; then exactly as migrated.
 #
 # REAL: systemd (PID 1), apt, the users, both commits' own bootstrap.sh and kt-update, b3e31b9's kt-exec-migrate, the
 # pinned uv and Python, the hash-locked environments, the units and their restarts, sudo with Ubuntu's own rules.
@@ -362,8 +364,15 @@ check "every file b3e31b9's bootstrap installs is b3e31b9's own again" all_from 
 echo "  what differs from the migrated machine now: $(changed_paths "$W/migrated.snap" <(snap))"
 check "GAP: the wrapper the candidate installed stays (b3e31b9's bootstrap does not install it)" \
     test -z "$(cmp /usr/local/sbin/kt-exec-run <(at "$CANDIDATE" deploy/bin/kt-exec-run) 2>&1)"
-check "  everything else exactly as migrated, but root's copy of the layout check (b3e31b9 never runs it): LEFT BEHIND too" \
-    is "$(changed_paths "$W/migrated.snap" <(snap))" "$LAYOUT_PY /usr/local/sbin/kt-exec-run"
+# b3e31b9's set-up installs none of the sender's files: each of the candidate's whose source differs from b3e31b9's stays
+LEFT_PAIRS=""
+for pair in $SENDER_FILES; do
+    sudo -u kt-deploy -H git -C "$REPO" diff --quiet "$BASE" "$CANDIDATE" -- "${pair#*=}" || LEFT_PAIRS="$LEFT_PAIRS $pair"
+done
+LEFT=$(for pair in $LEFT_PAIRS; do echo "${pair%%=*}"; done; echo "$LAYOUT_PY")
+LEFT=$(echo "$LEFT" | grep . | sort -u | tr '\n' ' ' | sed 's/ $//')
+check "  everything else exactly as migrated, but root's copy of the layout check (b3e31b9 never runs it) and the candidate's sender files: LEFT BEHIND ($LEFT)" \
+    is "$(changed_paths "$W/migrated.snap" <(snap))" "$LEFT"
 check "  every ledger's records unchanged; the journals gained only \"disarm\" lines" as_migrated_but_wrapper
 check "  both STOP switches set; Stage B off" stops_and_off
 # b3e31b9's code under the candidate's (stricter, compatible) wrapper: the owner's commands still work
@@ -374,10 +383,16 @@ review "$W/r-gap.out"; rc=$?
 check "  prodcheck review: b3e31b9's engine has no such command (exit $rc)" refused_with "$rc" "invalid choice: 'review'" "$W/r-gap.out"
 sudo kt-exec-run prod read-check --key data --ticker "$T" > "$W/a-gap.out" 2>&1
 check "  Stage A of the data key through it" grep -q '^STAGE A: PASSED' "$W/a-gap.out"
-echo "  the one command that puts b3e31b9's wrapper back (root, from the code now checked out):"
-echo "           sudo install -m 0755 -o root -g root /opt/kalshi-trading/deploy/bin/kt-exec-run /usr/local/sbin/kt-exec-run"
-install -m 0755 -o root -g root /opt/kalshi-trading/deploy/bin/kt-exec-run /usr/local/sbin/kt-exec-run
+echo "  the commands that put b3e31b9's sender files back (root, from the code now checked out):"
+reload=no
+for pair in $LEFT_PAIRS; do
+    mode=0755; case "${pair%%=*}" in *.service) mode=0644; reload=yes ;; esac
+    echo "           sudo install -m $mode -o root -g root /opt/kalshi-trading/${pair#*=} ${pair%%=*}"
+    install -m "$mode" -o root -g root "/opt/kalshi-trading/${pair#*=}" "${pair%%=*}"
+done
+if [ "$reload" = yes ]; then echo "           sudo systemctl daemon-reload"; systemctl daemon-reload; fi
 check "the wrapper is b3e31b9's again" sameas "$BASE" /usr/local/sbin/kt-exec-run deploy/bin/kt-exec-run
+check "  and every other sender file" all_from "$BASE" $SENDER_FILES
 check "the machine exactly as migrated (owners, modes, contents, users, units, the pointer, both folders), but for root's copy of the layout check" \
     is "$(changed_paths "$W/migrated.snap" <(snap))" "$LAYOUT_PY"
 check "  which nothing of b3e31b9 runs or names" not grep -r -q -F kt_layout "$REPO/deploy"

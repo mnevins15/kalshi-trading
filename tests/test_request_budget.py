@@ -9,6 +9,7 @@ import pytest
 
 import test_pilot_keys as tk
 from test_pilot_live import PilotWorld, gates_open  # noqa: F401 - the fixture
+from test_pilot_live import _options_route_stood_in  # noqa: F401 - autouse here too: the options route stood in, as there
 from kalshi_trading import kalshi_client as kc
 from kalshi_trading import ledger as L
 from kalshi_trading.modes import pilot, pilot_keys, pilot_live

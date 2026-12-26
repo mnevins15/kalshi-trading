@@ -21,6 +21,10 @@
 #   8. an INTERRUPTED update (8665c1d's updater, the candidate's set-up stopped by SIGTERM while it waits for the
 #      package system): incomplete, disarmed, nothing lost; the recovery by running the set-up again
 #
+# With KT_UPDATE_VIA (a full hash: Prompt 22 runs it with 3588cc0, the Prompt 21 candidate), 8665c1d is updated to that
+# commit first by its own kt-update (step 3b), and steps 4 to 8 start from THERE: the candidate is installed by VIA's
+# updater, rolled back to VIA, and interrupted from VIA. Without it they start from 8665c1d, as before.
+#
 # REAL: systemd (PID 1), apt, the users, the commits' own bootstrap.sh, kt-update and kt-server-check, b3e31b9's
 # kt-exec-migrate, the pinned uv and Python, the hash-locked environments, the units and their restarts, sudo.
 # STAND-INS: GitHub and the read-only deploy key (a bare copy of this repository in /srv, read as kt-deploy over
@@ -36,6 +40,8 @@ export LC_ALL=C              # one collation for every sort and comparison below
 OWNER_START=b3e31b99a6e40ec4dc4da69d13602c085275182a   # migrated there; updated from there to the installed commit
 BASE=8665c1d4053392660f0112cbec91abb14de4d019           # the installed commit (the owner's report of December 25)
 CANDIDATE=${KT_UPDATE_TARGET:-${GITHUB_SHA:-}}          # the commit CI is testing, or a pinned full hash; never a branch
+VIA=${KT_UPDATE_VIA:-}                                  # optional: a migrated commit between 8665c1d and the candidate
+FROM=${VIA:-$BASE}                                      # the commit the candidate is installed from, and rolled back to
 BRANCH=claude/loving-mccarthy-f251ue
 REPO=/opt/kalshi-trading
 ORIGIN=/srv/kt-origin.git
@@ -64,7 +70,11 @@ SELF=$(readlink -f "$0")
 case "$CANDIDATE" in *[!0-9a-f]* | "") echo "check_update.sh: the target must be a full commit hash" >&2; exit 2 ;; esac
 [ "${#CANDIDATE}" = 40 ] || { echo "check_update.sh: the target must be a full 40-character commit hash" >&2; exit 2; }
 [ "$CANDIDATE" != "$BASE" ] || { echo "check_update.sh: the target is the installed commit itself" >&2; exit 2; }
-echo "installed: $BASE (migrated); requested target: $CANDIDATE"
+if [ -n "$VIA" ]; then
+    printf '%s' "$VIA" | grep -q -E '^[0-9a-f]{40}$' || { echo "check_update.sh: KT_UPDATE_VIA must be a full commit hash" >&2; exit 2; }
+    [ "$VIA" != "$BASE" ] && [ "$VIA" != "$CANDIDATE" ] || { echo "check_update.sh: KT_UPDATE_VIA is the installed commit or the target" >&2; exit 2; }
+fi
+echo "installed: $BASE (migrated); requested target: $CANDIDATE${VIA:+; by way of $VIA}"
 [ -n "${KT_UPDATE_TARGET:-}" ] || [ "$(git -c safe.directory='*' -C "$WS" rev-parse HEAD)" = "$CANDIDATE" ] \
     || { echo "check_update.sh: the checkout is not the commit under test" >&2; exit 2; }
 cd /
@@ -239,7 +249,7 @@ git -c safe.directory='*' -C "$WS" for-each-ref --format='%(refname:strip=3) %(o
     [ "$b" = HEAD ] || git -c safe.directory='*' -C "$ORIGIN" update-ref "refs/heads/$b" "$h"
 done
 chown -R kt-deploy:kt-deploy "$ORIGIN"
-for c in "$OWNER_START" "$BASE" "$CANDIDATE"; do check "commit $c is in the stand-in" sudo -u kt-deploy -H git -C "$ORIGIN" cat-file -e "$c^{commit}"; done
+for c in "$OWNER_START" "$BASE" $VIA "$CANDIDATE"; do check "commit $c is in the stand-in" sudo -u kt-deploy -H git -C "$ORIGIN" cat-file -e "$c^{commit}"; done
 check "the branch the server clones is there" sudo -u kt-deploy -H git -C "$ORIGIN" rev-parse --verify --quiet "refs/heads/$BRANCH"
 
 echo "== 1. the owner's path: $OWNER_START installed and migrated by its own scripts"
@@ -332,8 +342,34 @@ check "  every ledger's records unchanged" is "$(records)" "$(cat "$W/base.recor
 rm -f "$REPO/.git/index.lock"
 systemctl start kt-strategy.socket kt.service
 check "recovered by hand: the lock removed, the services started again (STOP stays set)" test "$(active kt.service)" = active -a -e "$OLD/STOP"
+cp "$W/base.snap" "$W/from.snap"
+no_key_holders_group() { ! getent group kt-sender > /dev/null; }
+key_holders_alone() {   # the group kt-sender exists and has no member; kt-exec is not in it
+    local g; g=$(getent group kt-sender) || { echo "           (there is no group kt-sender)"; return 1; }
+    is "$(echo "$g" | cut -d: -f4)" "" && ! id -nG kt-exec | tr ' ' '\n' | grep -q -x kt-sender
+}
+check "  no group kt-sender on 8665c1d" no_key_holders_group
 
-echo "== 4. THE FIRST UPGRADE: 8665c1d's kt-update to $CANDIDATE (no force flag, no armed override)"
+if [ -n "$VIA" ]; then
+    echo "== 3b. THE HOP: 8665c1d's kt-update to $VIA (no force flag, no armed override)"
+    /usr/local/sbin/kt-update "$VIA" > "$W/via-update.out" 2>&1; rc=$?
+    tail -n 6 "$W/via-update.out" | sed 's/^/           | /'
+    check "sudo kt-update $VIA: exit $rc and its last line, as its own final check says" ended_as_checked "$rc" "$W/via-update.out" migrated
+    check "  the four layout lines are gone, and every other FAIL line is as it was on 8665c1d" \
+        is "$(fails_of "$W/via-update.out")" "$(comm -23 <(fails_of "$W/check-base.out") <(printf '%s\n' "$LAYOUT4"))"
+    check "HEAD is $VIA" is "$(head_)" "$VIA"
+    check "kt-server-check --layout: passes, migrated" layout_ok migrated
+    check "  every installed file is ${VIA:0:7}'s own" all_from "$VIA" $MAP $SENDER_FILES "$NEWFILE"
+    check "every ledger's records unchanged" is "$(records)" "$(cat "$W/base.records")"
+    check "  the journals gained only the restarts' \"disarm\" lines (nothing revoked)" only_disarms_since "$W/base.journals"
+    check "both STOP switches set; Stage B off; no approval; no witness" at_rest
+    check "the record: the sender's ledger, not halted" the_record
+    check "the engine user's ledger: superseded and halted" old_superseded
+    check "  still no group kt-sender (${VIA:0:7} knows none)" no_key_holders_group
+    snap > "$W/from.snap"
+fi
+
+echo "== 4. THE FIRST UPGRADE: ${FROM:0:7}'s kt-update to $CANDIDATE (no force flag, no armed override)"
 journals > "$W/before-update.journals"
 /usr/local/sbin/kt-update "$CANDIDATE" > "$W/update.out" 2>&1; rc=$?
 tail -n 8 "$W/update.out" | sed 's/^/           | /'
@@ -357,10 +393,13 @@ for line in "PASS  /var/lib/kt/state 710 kt:kt (migrated:" "PASS  /etc/kt/exec 7
     check "  $line" grep -q -F -e "$line" "$W/layout.out"
 done
 snap > "$W/cand.snap"; records > "$W/cand.records"
-WANT=$(expected_changes "$BASE" "$CANDIDATE")
+WANT=$(expected_changes "$FROM" "$CANDIDATE")
 echo "  the installed files whose sources differ, and the new file: $WANT"
-check "only those changed (owners, modes and contents of everything else, users, units: as on 8665c1d)" \
-    is "$(changed_paths "$W/base.snap" "$W/cand.snap")" "$WANT"
+check "only those changed (owners, modes and contents of everything else, users, units: as on ${FROM:0:7})" \
+    is "$(changed_paths "$W/from.snap" "$W/cand.snap")" "$WANT"
+if at "$CANDIDATE" deploy/admin/kt_layout.py | grep -q '^KEY_HOLDERS = "kt-sender"'; then
+    check "  the group kt-sender: made by the update's set-up, with no member (kt-exec's own groups as they were)" key_holders_alone
+fi
 check "  every installed file is the candidate's own" all_from "$CANDIDATE" $MAP $SENDER_FILES "$NEWFILE"
 check "  root's copy of the layout check: 0644 root:root" is "$(stat -c '%a %U:%G' "$LAYOUT_PY")" "644 root:root"
 check "  the migration was not run again: the pointer's bytes and time, the folders and the markers as they were" \
@@ -434,7 +473,7 @@ check "the candidate's updater, an unknown commit: refused, nothing changed" \
     is "$rc $(tail -n 1 "$W/c-unknown.out")" "3 kt-update: RESULT=refused EXIT=3 (nothing was changed)"
 check "  HEAD and the engine service (same invocation) as they were" test "$(head_)" = "$CANDIDATE" -a "$(inv)" = "$inv1"
 sudo -u kt-deploy -H touch "$REPO/.git/index.lock"
-/usr/local/sbin/kt-update "$BASE" > "$W/c-lock.out" 2>&1; rc=$?
+/usr/local/sbin/kt-update "$FROM" > "$W/c-lock.out" 2>&1; rc=$?
 tail -n 6 "$W/c-lock.out" | sed 's/^/           | /'
 check "the candidate's updater, a checkout that cannot be made: incomplete" is "$rc $(tail -n 1 "$W/c-lock.out")" "5 kt-update: RESULT=incomplete EXIT=5"
 check "  it left: HEAD unchanged, the engine service stopped, both STOP switches set" \
@@ -444,22 +483,51 @@ bash "$REPO/deploy/bootstrap.sh" > "$W/rerun2.out" 2>&1; rc=$?
 check "recovery: the set-up of the checked-out code run again (exit $rc, as its check says)" ended_as_checked "$rc" "$W/rerun2.out" migrated
 check "  the machine as after the update; the services back" test -z "$(changed_paths "$W/cand.snap" <(snap))" -a "$(active kt.service)" = active
 
-echo "== 7. the code-only rollback to $BASE, with the candidate's updater"
-/usr/local/sbin/kt-update "$BASE" > "$W/rollback.out" 2>&1; rc=$?
-check "sudo kt-update $BASE: exit $rc: 8665c1d's set-up hides its failing check again" is "$rc" 0
-check "  its own lines show the four layout FAILs again" is "$(fails_of "$W/rollback.out" | grep -F -x -f <(printf '%s\n' "$LAYOUT4"))" "$LAYOUT4"
-check "HEAD is 8665c1d again" is "$(head_)" "$BASE"
-check "  every installed file is 8665c1d's" all_from "$BASE" $MAP $SENDER_FILES
-echo "  what differs from the machine before the update: $(changed_paths "$W/base.snap" <(snap))"
-check "LEFT BEHIND by a checkout alone: root's copy of the layout check (8665c1d never runs it); nothing else" \
-    is "$(changed_paths "$W/base.snap" <(snap))" "$LAYOUT_PY"
+echo "== 7. the code-only rollback to $FROM, with the candidate's updater"
+/usr/local/sbin/kt-update "$FROM" > "$W/rollback.out" 2>&1; rc=$?
+if [ "$FROM" = "$BASE" ]; then
+    check "sudo kt-update $BASE: exit $rc: 8665c1d's set-up hides its failing check again" is "$rc" 0
+    check "  its own lines show the four layout FAILs again" is "$(fails_of "$W/rollback.out" | grep -F -x -f <(printf '%s\n' "$LAYOUT4"))" "$LAYOUT4"
+else
+    check "sudo kt-update $FROM: exit $rc and its last line, as its own final check says" ended_as_checked "$rc" "$W/rollback.out" migrated
+    check "  the same FAIL lines as before the update (this runner's own)" is "$(fails_of "$W/rollback.out")" "$(fails_of "$W/via-update.out")"
+fi
+check "HEAD is ${FROM:0:7} again" is "$(head_)" "$FROM"
+# What FROM's set-up does not put back: 8665c1d's refreshes only kt-exec-run of the sender's files (kt-pilot-start and
+# the sender's unit are its migration's alone), and never installs root's copy of the layout check. Listed from the
+# commits themselves, never by name: each file of the candidate's whose source differs from FROM's.
+LEFT=""
+if ! at "$FROM" deploy/admin/kt_layout.py > /dev/null 2>&1; then LEFT="$LAYOUT_PY"; fi
+if [ "$FROM" = "$BASE" ]; then
+    for pair in /usr/local/sbin/kt-pilot-start=deploy/bin/kt-pilot-start /etc/systemd/system/kt-exec-sender@.service=deploy/systemd/kt-exec-sender@.service; do
+        sudo -u kt-deploy -H git -C "$REPO" diff --quiet "$FROM" "$CANDIDATE" -- "${pair#*=}" || LEFT="$LEFT ${pair%%=*}"
+    done
+fi
+LEFT=$(echo "$LEFT" | tr ' ' '\n' | grep . | sort -u | tr '\n' ' ' | sed 's/ $//')
+echo "  what differs from the machine before the update: $(changed_paths "$W/from.snap" <(snap))"
+check "LEFT BEHIND by a checkout alone: ${LEFT:-nothing} (what ${FROM:0:7}'s set-up does not install)" \
+    is "$(changed_paths "$W/from.snap" <(snap))" "$LEFT"
+if [ "$FROM" = "$BASE" ] && [ -n "$(echo "$LEFT" | tr ' ' '\n' | grep -v -x -F "$LAYOUT_PY")" ]; then
+    # The owner's rollback steps put them back from the rolled-back checkout, as root, then reload systemd.
+    for pair in /usr/local/sbin/kt-pilot-start=deploy/bin/kt-pilot-start; do
+        install -m 0755 -o root -g root "$REPO/${pair#*=}" "${pair%%=*}"
+    done
+    install -m 0644 -o root -g root "$REPO/deploy/systemd/kt-exec-sender@.service" /etc/systemd/system/kt-exec-sender@.service
+    systemctl daemon-reload
+    check "  put back by hand from the rolled-back checkout: then only root's copy of the layout check differs" \
+        is "$(changed_paths "$W/from.snap" <(snap))" "$LAYOUT_PY"
+fi
+check "  every installed file is ${FROM:0:7}'s" all_from "$FROM" $MAP $SENDER_FILES
+if at "$CANDIDATE" deploy/admin/kt_layout.py | grep -q '^KEY_HOLDERS = "kt-sender"'; then
+    check "  the group kt-sender left in place, with no member (nothing of ${FROM:0:7} uses it)" key_holders_alone
+fi
 check "  every ledger's records unchanged" is "$(records)" "$(cat "$W/base.records")"
 check "  the journals gained only \"disarm\" lines since 8665c1d (nothing revoked)" only_disarms_since "$W/base.journals"
 check "  both STOP switches set; Stage B off; no approval" at_rest
-check "  8665c1d's kt-exec-migrate check" bash "$REPO/deploy/admin/kt-exec-migrate" check
+check "  ${FROM:0:7}'s kt-exec-migrate check" bash "$REPO/deploy/admin/kt-exec-migrate" check
 check "  sudo kt-exec-run status" status_exec
 
-echo "== 8. an INTERRUPTED update: 8665c1d's updater, the candidate's set-up stopped while it waits for apt"
+echo "== 8. an INTERRUPTED update: ${FROM:0:7}'s updater, the candidate's set-up stopped while it waits for apt"
 "$PY" -I -c 'import fcntl, os, sys, time
 f = open("/var/lib/apt/lists/lock", "a")
 fcntl.lockf(f, fcntl.LOCK_EX)
@@ -499,7 +567,7 @@ check "the migration's apply ran once, before 8665c1d" is "$(grep -v '^\s*#' "$S
 
 if [ "$fail" = 0 ]; then
     echo "PASSED: the owner's path reproduced (8665c1d's update returned 0 with the four layout FAILs; its check 1);"
-    echo "        8665c1d's kt-update to $CANDIDATE reported the candidate's result (unhealthy only for"
+    echo "        ${FROM:0:7}'s kt-update to $CANDIDATE reported the candidate's result (unhealthy only for"
     echo "        this runner's own lines, which 8665c1d fails alike), the four layout lines gone; broken fixtures FAIL;"
     echo "        a failed final check, a refusal, a part-way stop and an interruption each said so; recovered; rolled back"
 else

@@ -235,6 +235,13 @@ jobs:
     # (the December 25 discrepancy reproduced: exit 0 with four failed checks), then the update under test, one broken
     # fixture per path, a failed final check, refusals, an interruption, the recovery and the rollback.
     # tests/systemd/check_update.sh says what is real and what is a stand-in. Nothing leaves this machine.
+    # Two legs (Prompt 22): from 8665c1d itself, and from a migrated 3588cc0 (the Prompt 21 candidate) reached by
+    # 8665c1d's own kt-update first; each installs this commit with the updater of the commit it starts from, and
+    # rolls back to it.
+    strategy:
+      fail-fast: false
+      matrix:
+        via: ["", "3588cc09a98f13d84ea62167367b99bda86d70ba"]
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     steps:
@@ -258,5 +265,5 @@ jobs:
             GIT_CONFIG_VALUE_0="$GITHUB_WORKSPACE" "$RUNNER_TEMP/root-tests/bin/python" -m pytest -p no:cacheprovider -rs \
             --junitxml="$RUNNER_TEMP/layout.xml" tests/test_server_layout.py tests/test_setup_result.py tests/test_switch_base.py
           python3 -c "import sys, xml.etree.ElementTree as E; r = E.parse(sys.argv[1]).getroot(); s = r if r.tag == 'testsuite' else r[0]; c = {k: int(s.get(k)) for k in ('tests', 'failures', 'errors', 'skipped')}; print('layout.xml:', c); sys.exit(0 if c['tests'] >= 109 and not (c['failures'] or c['errors'] or c['skipped']) else 1)" "$RUNNER_TEMP/layout.xml"
-      - name: Migrated b3e31b9, then 8665c1d, then this commit with 8665c1d's own kt-update; broken fixtures; recovery; rollback
-        run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" GITHUB_WORKSPACE="$GITHUB_WORKSPACE" GITHUB_SHA="$GITHUB_SHA" KT_CI_PYTHON="$(command -v python3)" bash tests/systemd/check_update.sh
+      - name: Migrated b3e31b9, then 8665c1d (then ${{ matrix.via || 'nothing' }}), then this commit with the installed kt-update; broken fixtures; recovery; rollback
+        run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" GITHUB_WORKSPACE="$GITHUB_WORKSPACE" GITHUB_SHA="$GITHUB_SHA" KT_UPDATE_VIA="${{ matrix.via }}" KT_CI_PYTHON="$(command -v python3)" bash tests/systemd/check_update.sh
