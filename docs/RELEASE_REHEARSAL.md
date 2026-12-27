@@ -34,10 +34,11 @@ Nothing is written in advance: every record is the commands' own. The engine STO
 A second test sets the clock to 15 January 2027 12:00 with no acknowledgment: every path stays sealed. A date
 alone opens nothing.
 
-**Where one passing run stops, and why.** The observe run itself needs the network. Past that point the paper phase
-cannot be armed in this build: the options input is never observed, because the Deribit adapter is disabled and
-there is no permitted route. A single passing run from the release to a pilot order would need readiness injected,
-which this round forbids. The remaining steps are shown by separate tests:
+**Where this run stops.** It stops at observing. In the stock build the paper phase cannot be armed: the options
+input is never observed, because the Deribit adapter is disabled and there is no permitted route. §11 describes one
+continuous run that goes on to a capped pilot order. It uses a labelled, hypothetical options route and made-up venues
+at the transport boundary, and injects nothing readiness-related. The separate tests below still cover each step on
+its own:
 
 | Step | Shown by | What kind of test |
 |---|---|---|
@@ -250,3 +251,155 @@ An administrator with root is trusted.
 * **Restart:** the proof is durable in its ledger, and nothing re-arms.
 * **Model import:** importing and approving a model leaves the proof's file byte for byte as it was, and the
   pilot's gate still reads it as passed (`tests/test_stage_b_across_import.py`).
+
+## 11. One continuous run, from the model check to a capped pilot order (Prompt 24; `tests/test_btc_continuous.py`, private)
+
+Prompt 23's single run stopped before observing (§1). This one goes on: one test and one set of state folders, from
+the model check to one reconciled pilot market. It runs about 20 minutes (19 min 3 s here). It is private: it needs the approved
+model's records, so CI skips it.
+
+**What is real.** The engine's own entry points and the files they leave behind:
+
+* the owner's `kt …` commands: `cli.main` in-process, or a process of their own once the pilot's clock flows;
+* the feed owner, through `shadow_run.start` (what `kt shadow run` calls), with the CLI's own arguments;
+* the feed check, through `feed_check.run` (what `kt feed-check` calls);
+* the real normalizers, series run, frozen strategy process, evaluator, safety tests and parity records;
+* the isolated sender as a process of its own (`kt pilot run`), reached over its Unix socket;
+* Stage A and Stage B through `prodread` and `prodcheck`, on the sender's own ledger.
+
+Nothing readiness-related is written in advance. Every record is what the commands themselves wrote.
+
+**What is substituted, at the boundaries only:**
+
+* **the clock:** a virtual timeline (`tests/vtime.py`). It steps through the long quiet stretches, then flows at the
+  machine's rate from two minutes before the pilot's market. Processes started by the test get the same clock
+  through `KT_TEST_CLOCK_OFFSET_MS`, which is refused outside offline mode.
+* **the venues:** scripted WebSocket and REST answers (`tests/btc_world.py`) in the documented message shapes. They
+  are fed at the transport boundary: the adapters' `connect` and `get`.
+* **the exchange for orders:** a strict fake Kalshi over TLS on loopback (`tests/local_venue.py`), with two made-up
+  Ed25519 keys: a data key (read) and an execution key (read and write::trade, lock 0).
+
+**What is hypothetical, and only for this test:**
+
+* a June 2027 calendar, so that every look-back can be met without any protected date;
+* made-up data grants for six sources;
+* an options route. Deribit's adapter is enabled and its host unblocked in this process only, with a made-up grant
+  for US-OH. The stock refusal is shown first: "its host is blocked in this build … a grant cannot lift it".
+* the owner's real-money approval, written in a disposable copy of the artifacts (the real folder is checked
+  unchanged at the end);
+* lifting both STOP switches, which is the owner's decision each time;
+* a pilot market priced so that the rule trades: a YES ask of 0.30;
+* the fake's listing and candle timing: KXBTCD events listed 3 h ahead, and no candle for a strike before it opens.
+
+The 5 pm New York block registers 16 Dec 2026 to 9 Mar 2027, so no hour is excluded in June; its own tests are
+listed in §1.
+
+### The trace (UTC; New York is EST in December and EDT, UTC−4, in June)
+
+| UTC | New York | Step | Result, and why it passed |
+|---|---|---|---|
+| 30 Dec 00:30 | 29 Dec 19:30 | `kt model-check` | PASS, `outer=43df7dbed5b592de`: the pinned digest and its parity record |
+| same | same | `kt ack-release`, completion stated 00:29 | refused: `scheduled for 2026-12-30 00:40 UTC` |
+| same | same | `kt shadow check --phase observe` | 1: `release: BTC modes are sealed` |
+| 30 Dec 00:50 | 29 Dec 19:50 | `kt ack-release`, completion 00:48, with statement and evidence | recorded: after the scheduled start and before now |
+| 14 Jun 18:30 | 14:30 | `kt data-grant` for kalshi, brti, coinbase, coinbase_candles, kraken, bitstamp | recorded (made-up basis) |
+| same | same | `kt data-grant deribit --use observe` | refused by the build: the host is blocked |
+| same | same | feed check, 120 s, both STOPs set | every source but options `usable for diagnosis only`; options `disabled`; `can_send_orders: false`, `qualifies_nothing: true` |
+| same | same | `kt shadow check --phase paper` | 1: the diagnostic earned nothing, and no observe record exists |
+| 18:32 | 14:32 | HYPOTHETICAL options route and its grant | recorded for observe, paper and pilot, region US-OH |
+| 18:58 | 14:58 | `kt shadow preview / arm --phase observe` | armed, `can_send_orders: false` |
+| same | same | `kt shadow run` | 2: the STOP switch is set |
+| same | same | `kt resume --confirm REMOVE-STOP` | the engine's STOP lifted. The sender's stays set: the feed owner's configuration names no sender folder |
+| 18:58:01 | 14:58:01 | the feed owner starts | one process, one set of venue subscriptions |
+| 18:58–20:00 | 14:58–16:00 | five markets observed (the first from 18:58, partly) | none counts: at their first decisions the index had been heard for less than its 1 h 5 s look-back |
+| 20:00–22:00 | 16:00–18:00 | eight observed markets | each has every look-back from its first eligible decision to its last; the hourly ladder rolls from the 21:00 event to the 22:00 event inside them |
+| 22:01:00 | 18:01:00 | the eighth market's result | listed 60 s after its 22:00 close (the fake's delay) |
+| 22:02:10 | 18:02:10 | the published-candle comparison | zero ladder discrepancies, 130 s after the close |
+| 22:02:30 | 18:02:30 | the observe record's inputs all ready | the test's first 30 s check after the comparison |
+| same | same | `kt shadow check --phase paper`; `kt safety-check`; real-money approval | ready; passed for this build; written in the copy |
+| same | same | Stage A for both keys; Stage B, one IOC on the unrelated market | both checks passed; the fill confirmed and reconciled; the proof is in the sender's record |
+| same | same | `kt shadow preview --phase paper` | refused: "a shadow run is already authorized on this ledger; end it with `kt disarm` first" |
+| same | same | `kt disarm`; paper preview and arm; `kt resume` | both STOPs set, the observe run ended; the paper run armed; the engine's STOP lifted, the sender's still set |
+| same | same | `kt pilot preview` | refused: the pilot is disabled in configuration |
+| about 22:03 | 18:03 | the paper feed owner starts | a new process: the look-backs build up again (the warm-up reuse is deferred, as asked) |
+| 23:15–01:15 | 19:15–21:15 | eight paper markets | full look-backs throughout; zero ladder discrepancies |
+| 01:16:00 / 01:17:10 | 21:16:00 / 21:17:10 | the eighth's result; its candle comparison | the same 60 s and 130 s |
+| 01:15–01:30 | 21:15–21:30 | one intervening quarter-hour | the most the initial pilot allows |
+| 01:28:00 | 21:28:00 | `kt pilot preview` with the sender's STOP set | refused: "a STOP switch is set … nothing is previewed while it is" |
+| same | same | `kt resume`; `kt pilot gates` | the sender's STOP lifted; every gate read from files is met, and the account is judged at the preview |
+| 01:28 | 21:28 | `kt pilot preview` on its own terminal; `kt pilot run` with the phrase | the phrase is shown on the terminal only; the sender is armed before the 2 s lead |
+| 01:30:00–01:30:33 | 21:30:00–21:30:33 | the pilot market, `KXBTC15M-27JUN142145-45` | 15 instructions in 15 distinct seconds, each 1 contract YES, IOC, filled at the 0.30 ask: $4.50 cost and $0.30 fees, $4.80 charged against both the market's and the pilot's budgets. The 16th was refused (`cap exceeded on pilot: charged 4.800000 + 0.5100 > cap 5.00`). The sender stopped (cap) and reconciled once: 15 intents FILLED, 15 fills, `STATUS: RECONCILED` once |
+| after the cap | | a second `kt pilot run` with the same phrase | refused: "this pilot ledger has already been used" |
+| 01:46:00 | 21:46:00 | the market's result | the evaluator's report is written (`state/shadow/evaluator/<run>.report.json`) and the feed owner goes on |
+| 01:50:00 | 21:50:00 | the test halts the feed owner | ended `stopped`, phase paper, `can_send_orders: false` |
+
+### What survived each handoff
+
+Only files. Nothing passes in memory from one phase to the next, except inside the one feed-owner process.
+
+| File | Written by | Read later by |
+|---|---|---|
+| `state/control.db` | the release acknowledgment, the grants, the safety record, the approvals | every gate after them |
+| `state/shadow.db` and `shadow-<run>.markets.jsonl` | the observe run, then the paper run (each with its own run id) | `shadow check --phase paper`, the pilot's gates |
+| `state/spot-minutes.db`, `state/ladder.db` | the feed owner (the history and the published candles) | the paper run, the pilot's gates |
+| the published folder | the feed owner (evaluator coverage, shadow evidence, history, control snapshot) | the sender's preview and arm |
+| `sender/prodcheck.db`, `sender/stage-b.witness` | Stage A for both keys; Stage B | the pilot's preview, arm and first order |
+| `sender/pilot.db`, `sender/pilot-run.record` | the sender | the report; any later start (refused) |
+
+**Two defects found by this run, both fixed and reproduced first:**
+
+1. **a8428c3.** A shadow ledger kept `shadow_ended` and `shadow_started` across runs. After a `kt disarm`, or after a
+   restart that the run could not survive, no new shadow run could ever start on that ledger: the observe-to-paper
+   handoff would have been blocked on the server. Now the next arm drops the previous run's markers in the same
+   transaction.
+2. **64bb858.** The sender reported each order's outcome without a price. Once the pilot market's result was listed,
+   the evaluator's account of that market failed on the first filled order, ending the feed owner. This happened
+   after the pilot had stopped at its cap and been reconciled, so no order or budget was affected. Now the outcome
+   carries the average fill price from the sender's own ledger.
+
+A third discrepancy was misleading but failed closed (**bba266c**). `kt pilot gates` read Stage B from the engine
+user's superseded record, so it listed a qualifying Stage B as missing while the sender's preview passed. It now
+reads the sender's record, or says "not judged here".
+
+**How the sender stays stopped during observe and paper:**
+
+* its own STOP stays set: the feed owner's `kt resume` cannot see the sender's folder;
+* `[pilot] enabled = false` until the pilot step, so `kt pilot preview` refuses;
+* no sender process exists until `kt pilot run`, which needs a fresh preview's phrase;
+* the evaluator only observes until an armed sender listens on the socket;
+* the feed owner never loads the execution key: `ReadOnlyApi` and the data key.
+
+This single-user test cannot show OS-level isolation. CI's `systemd-sandbox` job does: `key_isolation.sh` and
+`sender_isolation.sh`.
+
+**Negative controls, reused rather than repeated here:**
+
+| Case | Test |
+|---|---|
+| shadow-only authority; a plausible paper signal | `test_sender_e2e.py::test_shadow_only_authority_…`, `test_sender.py::test_a_shadow_only_authority_or_a_rehearsal_preview_can_never_arm_the_sender` |
+| forged, replayed or earlier instruction | `test_sender_e2e.py::test_a_forged_session_token_…`, `::test_a_replayed_instruction_…`; `test_sender.py::test_a_forged_replayed_or_malformed_instruction_…` |
+| stale data; a feed break; no health line | `test_sender.py::test_a_brief_break_reported_after_the_hand_over_latches_…`, `::test_no_health_line_…`; `test_sender_e2e.py::test_a_brief_feed_break_…` |
+| a look-back 1 ms short; a feed restart before the arm | `test_sender_e2e.py::test_a_look_back_one_millisecond_short_…` |
+| a revoked or withdrawn right | `test_data_rights.py::test_a_grant_withdrawn_while_a_run_is_up_…`; `test_options_route.py::test_a_grant_withdrawn_while_it_runs_…`, `::test_a_reconnect_after_withdrawal_…` |
+| a revoked key or changed permission | `test_pilot_keys.py::test_the_proof_refuses_a_revoked_or_unmatched_key_…`, `::test_a_permission_change_after_the_arm_…` |
+| competing authority: a second sender; either STOP | `test_sender.py::test_one_sender_at_a_time_and_a_stop_switch_of_either_process_refuses_the_start` |
+| STOP during an order's checks | `test_sender_e2e.py::test_stop_set_while_the_first_order_s_checks_run_…`; `test_sender.py::test_stop_set_while_an_order_s_checks_run_…` |
+| restart: no re-arm, no budget reset | `test_sender_e2e.py::test_a_sender_killed_after_the_arm_never_re_arms_…`; `test_shadow_auth.py::test_resuming_after_a_restart_…` |
+| lost acknowledgment: one submission, never resent | `test_sender_e2e.py::test_a_lost_acknowledgment_…`; `test_sender.py::test_a_lost_acknowledgment_…`; `test_pilot_keys.py::test_a_lost_acknowledgement_…` |
+| late handoff | `test_sender_e2e.py::test_a_first_order_whose_checks_end_past_its_deadline_…`; `test_sender.py::test_an_instruction_past_its_deadline_…` |
+
+**Timings: measured, not modelled.** In the pilot window the clock flows at this machine's rate. The sender's own
+journal (`sender_timing`) records each instruction from its scheduled second:
+
+* this run: 16 instructions (15 sent, 1 refused at the cap), answered 48.6–66.0 ms after their scheduled second (median 53.4 ms), all inside the 300 ms ceiling;
+* an earlier scratch run of the same sender code, by stage: market read at a median 35.1 ms, account checked 37.7 ms, proof checked 39.1 ms, reserved 41.1 ms, signed 41.3 ms and handed to the transport at 42.1 ms (max 49.7 ms).
+
+They are measured on this container against a loopback venue: no real network, no real exchange. The registered
+one-second arrival assumption is used only by the replay. Live latency stays unmeasured until Ohio.
+
+**Synthetic, and not evidence of anything about the market:**
+
+* the fills and P&L above;
+* in an earlier scratch run of this scenario, the frozen one-second simulation filled none of the 776 orders it
+  decided in the normal markets, while the capped paper pilot filled nine at NO 0.52. The two simulators read
+  synthetic books differently, as built; this is a note, not a finding.
