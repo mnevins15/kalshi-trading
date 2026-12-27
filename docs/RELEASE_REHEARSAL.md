@@ -98,8 +98,8 @@ shadow run each. Moving from observe to paper is a new preview and arm, and the 
 | Arm at least 2 s before the opening | owner, provisional | `pilot.ARM_LEAD_MIN_MS` | none: the arm falls inside the intervening quarter-hour |
 | 300 ms from the second to the transport hand-off | owner, provisional | `pilot_core`, the sender | refusals only |
 | Eight consecutive whole **observed** markets before the paper phase can be armed | implementation, provisional ("the same eight as the pilot's gate") | `pilot_live.observed_inputs` | 2 h plus the checks |
-| The paper run is a new process, so its look-backs start again | implementation (a process boundary) | `shadow_run.start` | 1 h 15 min |
-| Results taken 60 s, candle comparison 130 s after a close | implementation, following the exchange's publication; provisional | `series.RESULT_WAIT_S`, `pilot_live.ladder_evidence` | 2 min 10 s, inside the intervening quarter-hour |
+| The paper run is a new process, so its look-backs start again | implementation (a process boundary) | `shadow_run.start` | 1 h on the earliest path (first paper market 03:15 instead of 02:15) |
+| The published candles are asked for 120 s after a close (once more after 1 h; given up after 6 h) | implementation, provisional | `ladder.FIRST_ASK_S`, `SECOND_ASK_S`, `GIVE_UP_S`; read by `pilot_live.ladder_evidence` | 2 min, plus the exchange's time to answer, which is not known. The traces here INVENT 10 s for the answer (130 s in all) and 60 s for the result; `series.RESULT_WAIT_S` (900 s) is only how long the listing is asked for a closed market's result. All inside the intervening quarter-hour, if the exchange is that quick |
 | The last of the eight closed within an hour | implementation | `HEALTHY_WITHIN_S` | none on the earliest path |
 
 So the "two sets of eight" are real, and they are of different kinds. The eight paper markets are the owner's
@@ -140,8 +140,12 @@ Variations:
     (`tests/test_sender_e2e.py`).
   * A break inside a market latches the pilot's stop; later healthy ticks do not erase it.
 * **The current policy, no exception.** The seven-day window is first whole on 6 January 00:01 UTC (5 January 19:01
-  New York). The 63 days are first whole on 4 March, so the first pilot opening is **4 March 00:15 UTC** (3 March
-  19:15 New York), if every other gate were met.
+  New York). The 63 days are first whole on 4 March at 00:00 UTC. Under the launch criteria (27 December) a market
+  counts only on a whole history at its own open, in the observe phase too, so the sequence starts there: eight
+  observed markets 00:00 to 01:45, the paper gate at 02:02:10, eight paper markets 03:15 to 05:00, and the first pilot
+  opening at **4 March 05:30 UTC** (00:30 New York), if every other gate were met. The earlier figure, 00:15 UTC,
+  rested on paper markets of 3 March, none of which counts (`docs/LAUNCH_CRITERIA.md`, "The calendar under these
+  criteria"; `tests/test_launch_calendar.py`).
 
 ## 6. Avoiding the duplicate warm-up (a proposal, not built)
 
@@ -149,9 +153,9 @@ The paper run's look-backs start again because it is a new process. The pilot's 
 is fed from the feed owner's bounded, ordered in-memory history, with a gap-free switch to streaming. The paper
 consumer could be attached the same way.
 
-**What it would save.** About 1 h 15 min. By arithmetic, not tested: the paper gate is met at 02:02:10 and the paper
-consumer attaches at about 02:03. The first paper market seen from its open is then 02:15, the eighth closes at
-04:15, and the pilot could open at **04:30 UTC** (23:30 New York) instead of 05:30.
+**What it would save.** One hour on this path. By arithmetic, not tested: the paper gate is met at 02:02:10 and the
+paper consumer attaches at about 02:03. The first paper market seen from its open is then 02:15, the eighth closes at
+04:15, and the pilot could open at **04:30 UTC** (23:30 New York) instead of 05:30. The owner deferred it (Prompt 24).
 
 **Requirements before it could be built.**
 * The same authorized input state: the same release record, grants, model pin and 5 pm policy.
@@ -259,8 +263,12 @@ An administrator with root is trusted.
 ## 11. One continuous run, from the model check to a capped pilot order (Prompt 24; `tests/test_btc_continuous.py`, private)
 
 Prompt 23's single run stopped before observing (§1). This one goes on: one test and one set of state folders, from
-the model check to one reconciled pilot market. It runs about 20 minutes (19 min 3 s here). It is private: it needs the approved
-model's records, so CI skips it.
+the model check to one reconciled pilot market. It runs about 17 minutes (17 min 13 s on 27 December). It is private:
+it needs the approved model's records, so CI skips it.
+
+Since 27 December (Prompt 26) the test also asserts **what counted and why**: it reads the two shadow runs' own market
+reports, judges each market with the gates' own functions and checks the evidence behind every counted market (the
+table "What counted" below). Until then it asserted only that the gates opened.
 
 **What is real.** The engine's own entry points and the files they leave behind:
 
@@ -315,8 +323,8 @@ listed in §1.
 | same | same | `kt shadow run` | 2: the STOP switch is set |
 | same | same | `kt resume --confirm REMOVE-STOP` | the engine's STOP lifted. The sender's stays set: the feed owner's configuration names no sender folder |
 | 18:58:01 | 14:58:01 | the feed owner starts | one process, one set of venue subscriptions |
-| 18:58–20:00 | 14:58–16:00 | five markets observed (the first from 18:58, partly) | none counts: at their first decisions the index had been heard for less than its 1 h 5 s look-back |
-| 20:00–22:00 | 16:00–18:00 | eight observed markets | each has every look-back from its first eligible decision to its last; the hourly ladder rolls from the 21:00 event to the 22:00 event inside them |
+| 18:58–20:00 | 14:58–16:00 | five markets observed (the first from 18:58, partly) | none counts: at their first decisions the index had been heard for less than its 1 h 5 s look-back. Three of them (19:15 to 19:45) meet the launch criteria alone; the gate asks for the look-backs beside them |
+| 20:00–22:00 | 16:00–18:00 | eight observed markets (opens 20:00 to 21:45) | each has every look-back from its first eligible decision to its last, and meets the launch criteria on all 898 scheduled seconds; the hourly ladder rolls from the 21:00 event to the 22:00 event inside them |
 | 22:01:00 | 18:01:00 | the eighth market's result | listed 60 s after its 22:00 close (the fake's delay) |
 | 22:02:10 | 18:02:10 | the published-candle comparison | zero ladder discrepancies, 130 s after the close |
 | 22:02:30 | 18:02:30 | the observe record's inputs all ready | the test's first 30 s check after the comparison |
@@ -326,9 +334,10 @@ listed in §1.
 | same | same | `kt disarm`; paper preview and arm; `kt resume` | both STOPs set, the observe run ended; the paper run armed; the engine's STOP lifted, the sender's still set |
 | same | same | `kt pilot preview` | refused: the pilot is disabled in configuration |
 | about 22:03 | 18:03 | the paper feed owner starts | a new process: the look-backs build up again (the warm-up reuse is deferred, as asked) |
-| 23:15–01:15 | 19:15–21:15 | eight paper markets | full look-backs throughout; zero ladder discrepancies |
+| 22:15–23:15 | 18:15–19:15 | four paper markets (opens 22:15 to 23:00) | none counts: the paper run's own look-backs are not yet whole. All four meet the launch criteria alone |
+| 23:15–01:15 | 19:15–21:15 | eight paper markets (opens 23:15 to 01:00, the 00:00 market across UTC midnight) | full look-backs throughout; zero ladder discrepancies; the launch criteria met on all 898 scheduled seconds of each; every frozen order met a readable book |
 | 01:16:00 / 01:17:10 | 21:16:00 / 21:17:10 | the eighth's result; its candle comparison | the same 60 s and 130 s |
-| 01:15–01:30 | 21:15–21:30 | one intervening quarter-hour | the most the initial pilot allows |
+| 01:15–01:30 | 21:15–21:30 | one intervening quarter-hour | the most the initial pilot allows. This market itself does not count: one decision (second 840, at 01:29:00) came more than 300 ms after its second, while the sender was starting on the same machine. No gate needs it |
 | 01:28:00 | 21:28:00 | `kt pilot preview` with the sender's STOP set | refused: "a STOP switch is set … nothing is previewed while it is" |
 | same | same | `kt resume`; `kt pilot gates` | the sender's STOP lifted; every gate read from files is met, and the account is judged at the preview |
 | 01:28 | 21:28 | `kt pilot preview` on its own terminal; `kt pilot run` with the phrase | the phrase is shown on the terminal only; the sender is armed before the 2 s lead |
@@ -395,7 +404,7 @@ This single-user test cannot show OS-level isolation. CI's `systemd-sandbox` job
 **Timings: measured, not modelled.** In the pilot window the clock flows at this machine's rate. The sender's own
 journal (`sender_timing`) records each instruction from its scheduled second:
 
-* this run: 16 instructions (15 sent, 1 refused at the cap), answered 48.6–66.0 ms after their scheduled second (median 53.4 ms), all inside the 300 ms ceiling;
+* the run of 27 December: 16 instructions (15 sent, 1 refused at the cap), answered 39.8–51.1 ms after their scheduled second (median 43.0 ms), all inside the 300 ms ceiling;
 * an earlier scratch run of the same sender code, by stage: market read at a median 35.1 ms, account checked 37.7 ms, proof checked 39.1 ms, reserved 41.1 ms, signed 41.3 ms and handed to the transport at 42.1 ms (max 49.7 ms).
 
 They are measured on this container against a loopback venue: no real network, no real exchange. The registered
@@ -404,6 +413,81 @@ one-second arrival assumption is used only by the replay. Live latency stays unm
 **Synthetic, and not evidence of anything about the market:**
 
 * the fills and P&L above;
-* in an earlier scratch run of this scenario, the frozen one-second simulation filled none of the 776 orders it
-  decided in the normal markets, while the capped paper pilot filled nine at NO 0.52. The two simulators read
-  synthetic books differently, as built; this is a note, not a finding.
+* how many orders the rule decided and how many filled, in either simulation. They are whatever the made-up books
+  give, and no count is a quota.
+
+**Corrected on 27 December.** This list used to end with a note: in a scratch run the frozen one-second simulation
+had filled none of its 776 orders in a normal market while the capped paper pilot filled nine, "as built". That was
+not a difference between two simulators. The frozen fill code could not read the test's book messages at all (they
+were written with spaces and without the exchange's stamp), so the outcome of every frozen order was unknown, and
+the reports scored it as zero. Both are fixed (`docs/LAUNCH_CRITERIA.md`): the fixture now writes the text the
+frozen reader reads, an unreadable book is reported as unknown and never as a miss, and such a market does not count.
+
+### What counted, and the evidence behind it (the run of 27 December)
+
+Judged by the gates' own functions, market by market (`pilot_live._observed_faults` and `_options_faults` for an
+observed market, `pilot_live._market_faults` for a paper market). Units are in the column heads.
+
+| | Observe run | Paper run |
+|---|---|---|
+| markets reported | 13 | 15 |
+| markets meeting the launch criteria alone | 11 | 12 |
+| markets the gate counts (criteria and look-backs and the earlier requirements) | 8, consecutive: opens 20:00 to 21:45 | 8, consecutive: opens 23:15 to 01:00 |
+| scheduled seconds per counted market, each with a finite on-time value on a whole history, the options input current and the book readable by the frozen code | 898 of 898 | 898 of 898 |
+| spot minutes held at each counted market's open | all needed: 91,921 at 20:00, rising by 15 a market | all needed: 92,116 at 23:15, then 90,721 at 00:00 (the window moves on a day at UTC midnight) |
+
+The paper run's decisions and orders, over its 15 reported markets (orders, not dollars):
+
+| Count | Orders |
+|---|---|
+| decisions with a side (the rule wanted an order) | 12,006 |
+| of those, not given to the frozen code: the first market was not seen from its open, and research would have had no row for it | 711 |
+| given to the frozen one-second code | 11,295 |
+| of those: filled / readable book and no fill / partial / book unavailable / market closed | 3,117 / 8,178 / 0 / 0 / 0 |
+| sent by the capped paper pilot (nine a market for 13 markets, then its $5 a market is spent) | 117 |
+| of those, with the same fill and price in the frozen ledger | 117 of 117 |
+| of those, with the same fee in the frozen ledger | 117 of 117 |
+
+**11,295 and 12,179 reconciled.** Prompt 25 compared 11,295 frozen attempts with 12,179 paper decisions. They are two
+populations, and they should not match:
+
+* 12,179 is every decision with a side in all 18 paper ledger files: the 15 reported markets (12,006), the market
+  after the pilot's, which the run ended inside and never reported (173), and two later markets (0);
+* 11,295 is 12,006 less the 711 decisions of the first paper market, which the frozen code is not given by design
+  (the run started inside it).
+
+In every reported market that was seen from its open the two counts are equal, market by market (776, 814, 818, 806,
+786, 770, 822, 813, 796, 777, 812, 819, 806 and 880). There is no first divergence. The test asserts the identity
+for every reported market, and for each market's paper ledger file.
+
+**Why the frozen and the paper totals still differ** (frozen $1,438.61, capped paper pilot $54.11, on made-up books;
+neither is evidence of anything about the market):
+
+| Cause | Decisions | Frozen P&L of those decisions | What it is |
+|---|---|---|---|
+| the caps: an order refused at the cap, or after the pilot had stopped at it | 10,297 | $1,288.94 | the cap effect, on identical inputs, at the frozen ledger's own fills and fees |
+| the paper pilot stopped for the live pilot's hand-over (the pilot's own market) | 880 | $95.12 | not a cap effect |
+| the 300 ms safeguard (one late decision) | 1 | $0.44 | not a cap effect |
+| the market not seen from its open | 711 | none: not given to the frozen code | no frozen figure exists |
+| sent by the paper pilot | 117 | $54.11, and the paper pilot's own $54.11 | identical order by order |
+
+The first three rows sum to the all-cause difference, $1,384.50. On the 117 orders both simulations hold, nothing
+differs: the same fill, price and fee.
+
+* **Exchange time against receipt time.** The frozen code reads the book by the exchange's stamp, the paper exchange
+  by receipt time. On this fixture the two clocks never separate an order's outcome. A live feed can, and the
+  comparison names the first order where it does (`paper_vs_frozen_on_the_same_orders.first_difference`).
+* **Depth reuse.** Both simulations take their own earlier fills off the depth the next order is shown. They differ
+  in when that depth comes back. The frozen code counts a level as new again once the recorded book shows it fell
+  below what was taken and was filled again (`Taken` in the handoff's e021 replay, unchanged). The paper exchange
+  never gives it back within a market (`pilot_run.MarketRun.taken`, `live.BookMirror.asks`). On the 117 common orders
+  the two do not differ. Past the cap there is nothing to compare: the paper pilot sends no more, while the uncapped
+  frozen ledger goes on to fill 140 to 310 orders a market on these made-up books. An uncapped paper run was not
+  made, so how far the two conventions would drift over a whole market is not measured.
+* **Fees.** Two conventions (the frozen assumption and the engine's schedule), compared only on orders filled alike
+  and reported apart (`paper_vs_frozen_fees_on_the_same_orders`). They agree on all 117 here.
+
+**The live pilot's market.** Fifteen orders, $4.80 spent, the 16th refused at the cap. The evaluator's paper account
+of the same market nets $10.2795 and the sender's actual ledger $10.2000: the difference of $0.0795 is all fees,
+because the stand-in venue rounds each fill's fee up to the cent. That is the stand-in's convention, not evidence of
+the exchange's.

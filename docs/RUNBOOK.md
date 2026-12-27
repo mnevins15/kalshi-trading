@@ -756,9 +756,22 @@ sudo kt-exec-run pilot report                 # files only
   nothing else. Both Stage A records must be passing, of these keys, within 24 hours, and still within 24 hours at
   the market's close: run them shortly before the preview. A Stage A record of other keys after the preview means
   a new preview. Any 401 or 403 to either key during the run, a newer record of other keys, or one that has grown
-  stale ends the pilot for good. A pilot that ended unresolved is followed up read-only with
-  `kt resolve-unknown --db state/pilot.db --key execution …`; that command never loads the execution key's private
-  half. Never run `prod read-check` while the pilot runs: it is not needed, and it spends requests.
+  stale ends the pilot for good. Never run `prod read-check` while the pilot runs: it is not needed, and it spends
+  requests.
+* **A pilot that ended unresolved** (its report says `NOT RECONCILED`). The order's reservation stays charged against
+  both caps, the ledger stays halted and the run can never be started again. That is the safe state, and it is where
+  this build leaves it:
+  * An order that **never reached the exchange** (its client order id absent there, at least ten minutes on) is
+    resolved by the owner with `resolve-unknown --db <the pilot's ledger> --key execution …` ("UNKNOWN orders (never
+    resent)" above). The engine never loads the execution key's private half for it. After the migration the pilot's
+    ledger belongs to the sender's user, so the command has to go through `sudo kt-exec-run`; that form has not been
+    rehearsed under systemd.
+  * An order that **is at the exchange** but whose fill the records did not show by the sender's end has **no
+    follow-up command in this build**. The sender reads once more as it ends, and nothing reads again later:
+    `reconcile --db` reads the ledger only, `recover` reads no exchange, and `prodcheck recover` is Stage B's
+    record only. A read-only `pilot recover` (data key, no order capability, the halt left in place) is the smallest
+    missing piece; it is listed in `docs/LAUNCH_CRITERIA.md` ("A sent order whose outcome is not known") as open
+    before a real BTC pilot.
 
 What the gates read. These are defaults chosen in the code, kept as PRELIMINARY ENGINEERING SETTINGS on the owner's
 instruction of 21 December 2026 (`MAPPING.md`, section 6a): they hold back a preview, they never change the rule or
@@ -847,8 +860,8 @@ connected to a host.
 
 | Symptom | Meaning | What to do |
 |---|---|---|
-| intent `UNKNOWN` | outcome of a send is ambiguous | never resend; `reconcile` read-only until the order is found; budget stays reserved |
-| intent `ACKED`, halted | accepted but fills not yet consistent | wait, reconcile again |
+| intent `UNKNOWN` | outcome of a send is ambiguous | never resend; budget stays reserved. Stage B: `prodcheck recover` (read-only). A never-arrived order: `resolve-unknown`. A pilot order that did arrive: no follow-up command in this build (see "A pilot that ended unresolved") |
+| intent `ACKED`, halted | accepted, and the exchange's records do not yet show a final state that agrees with the order's own answer | never resend; budget stays reserved. Stage B: `prodcheck recover`. The pilot's ledger: no follow-up command in this build |
 | `external_activity_or_drift` | exchange position differs from ledger, or a foreign resting order | investigate manually; this engine never cancels anything |
 | `cap` | reservation would exceed an immutable cap | expected end of a pilot; budgets never reset |
 | `fee_schedule_missing` | no `[[fees]]` row for that series | add one after re-checking the schedule |

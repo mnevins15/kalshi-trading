@@ -311,7 +311,7 @@ futures is not an input**: the rule's flow is the three spot venues' (frozen `e0
 | `coinbase` | `match`: price, size, side, time; `l2update`: changes; `snapshot`: bids, asks | `time` | silence | 5 s |
 | `kraken` | `trade`: price, qty, side | the book's `timestamp` | silence | 5 s |
 | `bitstamp` | `trade`: price, amount, type; `order_book`: bids, asks, microtimestamp | the book's `microtimestamp` | silence, the venue's reconnect requests | 5 s |
-| `coinbase_candles` | minutes on hand and missing | none | every required minute present | 7 and 63 whole UTC days |
+| `coinbase_candles` | minutes on hand and missing | none | every required minute present | the trailing seven days (10,080 minutes, a rolling window) and the 63 whole UTC days before the day, with the minute before them |
 | `deribit`, `deribit_history` | `trade`: timestamp, iv, index_price, amount, instrument_name, direction, trade_id, trade_seq | `timestamp` | the record's open faults; gaps after a reconnect | the start-up load complete. The units of `iv` are unverified |
 
 The feed check never shows a decision. Evidence that an input reached the evaluator's decisions comes only from the

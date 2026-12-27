@@ -40,6 +40,11 @@ These all ask that one function, so they cannot disagree:
 The sender also refuses evidence that was judged under another rules tag, or none: a feed owner from an older build
 cannot hand it a verdict.
 
+**The criteria are asked beside the earlier requirements, not in their place.** A gate still needs every look-back
+unbroken from a market's first eligible decision, a healthy feed in every second, zero ladder differences, the
+market's result, the run's identity and fresh evidence. In the continuous rehearsal 11 observed and 12 paper markets
+meet the criteria alone; the gates count 8 and 8, because the first markets of each run still lack look-backs.
+
 ## The criteria
 
 A market counts only if **all** of these hold. Each failure is reported with its own count and the first second it
@@ -216,6 +221,16 @@ changes the frozen rule; these only decide what counts.
    notice". Such a second counts only when its value is finite and the options input was current; how many there were
    is reported (`took_the_realized_value`). It is never a substitute for an options input that is not current.
 
+4. **One late second.** A value in hand more than 300 ms after its second is not on time, and one such second in 898
+   keeps a market from counting. In each of three runs of the continuous rehearsal the same two markets lost one
+   second this way, both while the sender's process was starting on the same four-CPU machine with the clock flowing:
+   the paper market opening 01:15 (second 840) and the pilot's own market 01:30 (second 0). No gate needed either,
+   and the test does not excuse them. How often a server under live feed load is late is not known from here.
+5. **A minute left to the venue's history.** When Coinbase's stream breaks, the minute it broke in is taken from the
+   venue's candle history once that candle is published. Until it arrives the seconds decided are not on a whole
+   history, and that market does not count. In the calendar test a candle answered 100 s after its minute closed
+   costs 100 scheduled seconds of one market, and the pilot's opening moves by 15 minutes.
+
 ## What a restart, a gap or a failed market resets
 
 - A market that does not count breaks the streak: the eight must be the newest eight, consecutive, each counting.
@@ -224,6 +239,120 @@ changes the frozen rule; these only decide what counts.
 - The observed eight and the paper eight are separate streaks from separate runs; neither carries into the other.
 - The existing protections are unchanged: run identity, the one-quarter-hour hand-over limit, freshness of the
   evidence, input coverage for every look-back, the 5 pm exclusion.
+
+## The continuous rehearsal under these criteria
+
+`tests/test_btc_continuous.py` (private) now asserts what counted and why, from the runs' own reports, with the gates'
+own functions. The figures, the reconciliation of 11,295 frozen attempts with 12,179 paper decisions, and the
+difference between the frozen and the paper totals by cause are in `docs/RELEASE_REHEARSAL.md` §11. In short, on the
+run of 27 December:
+
+- 8 observed and 8 paper markets counted, each on 898 of 898 scheduled seconds, the paper eight across UTC midnight;
+- the frozen code read the book in every one of those seconds; of the 11,295 orders it was given, 3,117 filled, 8,178
+  met a readable book and did not fill, and none met a book it could not read;
+- the 117 orders both simulations hold have the same fill, price and fee in both;
+- everything else in the $1,384.50 all-cause difference is orders the capped paper pilot never sent.
+
+The fill and order counts are whatever the made-up books give. None is a quota and none says anything about a market.
+
+## A sent order whose outcome is not known
+
+The same principle as "unknown is not a miss", for the actual ledger.
+
+| What happens | What the engine and the sender now do | Test |
+|-|-|-|
+| The order's own answer reports a fill, and the first reads of orders and fills show less | Not final. The answer's count is stored before the order is marked acknowledged; records that show less are behind it (`records_behind_the_acknowledgment`). The reservation stays, the ledger halts, nothing is resent | `tests/test_fill_reconciliation.py` (38); before this build the same case ended as a final zero fill |
+| The fill shows by the sender's closing read | Settled then: charged once, at the venue's price and fee | `tests/test_sender_e2e.py::test_a_fill_the_first_reads_do_not_show_is_never_a_zero_fill_and_the_sender_s_closing_read_settles_it` |
+| No read shows it by the sender's end | The sender reports NOT RECONCILED. The reservation stays charged against both caps, the ledger stays halted, and the run cannot start again | `…::test_a_fill_no_read_shows_by_the_sender_s_end_stays_unresolved_with_its_reservation_and_nothing_releases_it` |
+| The acknowledgment is lost | One submission, never resent. The order is looked up by its own client id with the data key | `…::test_a_lost_acknowledgment_of_a_partly_filled_no_buy_is_found_by_its_id_and_charged_once` |
+| A NO buy; a partial IOC fill | One ask at the complemented YES price, charged at the NO price the venue's records show; a partial fill is charged for what filled and the rest is released once the order is terminal, whichever of `executed` and `canceled` the venue reports for it | `…::test_a_no_buy_is_one_ask_…`, `…::test_a_partial_ioc_fill_…` (both sides, both statuses) |
+| Measurement | An unresolved actual order has no figure: not a zero, not a miss. The execution drag of its market and day is NOT STATED | `tests/test_measure_unresolved.py` (8) |
+
+**Two limits, both fail-closed, both to settle before a real BTC pilot.**
+
+1. **No later command settles such an order in the pilot's ledger.** If the exchange holds the order and no read
+   showed its fill by the sender's end, nothing in this build can settle it afterwards. `kt reconcile` and `kt recover`
+   read no exchange. `kt resolve-unknown` is for an order that never arrived (and, on the sender's ledger after the
+   migration, has not been rehearsed under systemd). `prodcheck recover` reads Stage B's record only. The
+   reservation stays charged and the ledger halted, so nothing more can be spent, but the record stays open and the
+   position at the exchange is not in the ledger. The smallest piece that closes it: a read-only `pilot recover` on
+   the sender's side, with the data key only, that never resends and never clears a halt. It is not built in this
+   candidate: a new command on the sender's side belongs in a change of its own, rehearsed under systemd.
+2. **With no count in the answer, a read that lags cannot be told from no fill.** If the answer is lost, or carries no
+   usable count, and the first reads show the order terminal with nothing filled, nothing local can tell that a fill
+   is still to appear. The position check before the next order then halts on the difference. How far the read host
+   can lag behind the trading host is not documented and is unknown until measured live.
+
+The shared engine carries the first safeguard for Stage B too. It is strictly more cautious there, and the
+one-attempt rule is unchanged.
+
+## The calendar under these criteria
+
+Computed from the gates' own functions on an invented spot record (`tests/test_launch_calendar.py`, 16 tests, CI).
+Every date after the release is invented. A calendar bound is not readiness: each line assumes every source permitted
+and healthy, which is not so today (the options input is blocked, so in the stock build the paper phase's gate is
+never met, whatever the date).
+
+**Under the owner's date policy, no exception.**
+
+| UTC | New York | Step |
+|-|-|-|
+| 3 March, any second | | not on a whole history: each reads 29 December 23:59, which the policy never holds |
+| 4 March 00:00:00 | 3 March 19:00 | the first second on a whole history; the first observed market that can count opens |
+| 00:00 to 01:45 | 19:00 to 20:45 | eight observed markets (opens) |
+| 02:02:10 | 21:02:10 | the paper phase's gate: the eighth's close, the candle request 120 s later, 10 s invented for its answer |
+| 03:15 | 22:15 | the first paper market that counts: the paper run is a new process, and its look-backs take an hour |
+| 03:15 to 05:00 | 22:15 to 00:00 | eight paper markets (opens) |
+| 05:17:10 | 00:17:10 | the pilot's gate |
+| **4 March 05:30** | **00:30** | **the first pilot opening**; the arm at least 2,000 ms before it (refused at 1,999 ms) |
+
+The earlier figure, 4 March 00:15 UTC, rested on eight paper markets of 3 March 22:00 to 00:00. Each is one minute of
+history short in every second, and none counts.
+
+**What moves it** (each asserted; openings in UTC, New York in brackets):
+
+| Case (invented) | Paper gate | First pilot opening |
+|-|-|-|
+| the release acknowledged 10 March 14:07 | 10 March 17:17:10 | 10 March 20:45 (15:45) |
+| the release acknowledged 15 March 13:00, after the clock change | 15 March 16:17:10 | 15 March 19:45 (15:45) |
+| the release acknowledged 4 March 16:00: the 5 pm exclusion breaks the paper run | 4 March 19:17:10 | 5 March 00:15 (4 March 19:15) |
+| an observed market fails: one decision 301 ms late in the 00:30 market | 02:47:10 | 4 March 06:15 (01:15) |
+| a paper market fails: one order of the 04:15 market met an unreadable book | 02:02:10 | 4 March 06:45 (01:45) |
+| the published candles of the observed 00:45 market never answered | 03:02:10 | 4 March 06:30 (01:30) |
+| a spot candle arrives late: minute 00:07, left to the venue's history after a stream break, answered at 00:09:40 | 02:17:10 | 4 March 05:45 (00:45) |
+| a spot minute the venue has no candle for (17 January 03:12) | 22 March 02:02:10 | 22 March 05:30 (01:30) |
+| the same on a 23:59 minute | | one day later still |
+
+The last two rows are the first conflict listed above: the pilot's own history gate passes on 4 March with that minute
+noted absent, and the criteria do not until the minute has left the history, 64 days after its day.
+
+**What a restart resets.**
+
+| Reset by a restart of the feed owner | Not reset |
+|-|-|
+| every look-back (the index's hour: 3,606 s; the ladder's minute: 60 s; each venue's flow: 30 s) | the spot-minute record on disk |
+| the run of eight: the market the restart cut does not count, and eight new ones are needed | the release, the grants, the model's pin, Stage B's proof and the pilot's budget record |
+
+A restart of the observe run at 00:40:00 on 4 March moves its first covered market to 01:45 and the paper phase's gate
+from 02:02:10 to 03:47:10. By the same steps the pilot would open at 07:15 UTC (02:15 New York); that last figure is
+arithmetic, not asserted. A reboot does the same and also ends any warm-up approval. A pilot run is never armed again.
+
+**UTC midnight.** At 00:00 the history window moves on a day: the last second of a day needs 92,160 minutes and the
+first second of the next 90,721. The rehearsal's counted paper markets include the one that opens at 00:00.
+
+**The hypothetical Coinbase-only exception** (`warmup.ADOPTED` is False; arithmetic and a test-only stand-in):
+
+- The forward start must be the observe run's start. For observation from 30 December 22:40 UTC the interval is
+  27 October 23:59 to 30 December 22:39: 92,081 minutes, of which 33,120 would be held under the exception. The
+  first market that run covers opens at 23:45 and reads from 27 October 23:59.
+- The 5 pm study's hours hold 1,680 of the exception's minutes (16 to 29 December, 120 a day). The whole interval of
+  this example holds 1,800: the other 120 are 30 December 20:00 to 22:00, outside the exception.
+- With the options record first whole at 31 December 00:00 (made up): observed from 00:00, the paper gate 02:02:10,
+  paper from 03:15, the first pilot opening **31 December 05:30 UTC (00:30 New York)**.
+- With the study's 1,680 minutes left out instead: **3 March 05:30 UTC (00:30 New York)**, one day before the policy.
+
+The activation plan, with `/run/kt-warmup` and what a reboot does, is in `docs/WARMUP_EXCEPTION.md` ("The smallest
+activation plan"). The production options adapter stays blocked, and nothing here adopts the exception.
 
 ## Stage B's proof and the archive
 

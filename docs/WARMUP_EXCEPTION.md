@@ -261,7 +261,58 @@ ledger and in no snapshot or file backup, so copying ledgers back cannot touch i
 **What adoption must add (not done; nothing is installed by this change).** The folder at every boot, user kt, mode
 0700: one systemd-tmpfiles line (`d /run/kt-warmup 0700 kt kt -`) and write access to it for the units that run
 `kt recover` and `kt disarm` (`ReadWritePaths=/run/kt-warmup`). Until then no approval can be made, and none is in
-force: the failure is closed.
+force: the failure is closed. The whole plan is in the next section.
+
+## The smallest activation plan, after the owner's decisions (a plan only, 27 December; nothing here is built or installed)
+
+**The owner's decisions come first, and none is made.** A date decides none of them.
+
+1. Adopt the exception, in writing, after the completed and archived read and the release acknowledgment.
+2. The scope of Coinbase's permission: these dates, this use.
+3. Whether the 5 pm study's 1,680 Coinbase spot minutes are inside it. Research reports that Coinbase spot minutes
+   alone do not violate that study (owner, 27 December). Every other exclusion stays as it is.
+4. The forward start F, at most seven days ahead of its approval.
+
+**Then four small changes, each reviewed apart, in this order.**
+
+| # | Change | Where | Why |
+|---|---|---|---|
+| 1 | `ADOPTED = True`, one line, with the tests that pin it false changed in the same commit | `modes/warmup.py`; `tests/systemd/check_update.sh` step 8b and the warm-up tests | everything else is refused until then |
+| 2 | The runtime folder at every boot: `d /run/kt-warmup 0700 kt kt -` as `/etc/tmpfiles.d/kt-warmup.conf`, written by the bootstrap and created once at install (`systemd-tmpfiles --create`) | `deploy/bootstrap.sh` | without the folder no approval can be made |
+| 3 | `ReadWritePaths=/run/kt-warmup` for `kt.service` and `kt-shadow.service` | `deploy/systemd/` | both run under `ProtectSystem=strict`, where `/run` is read-only. `kt.service` runs the restart's recovery, which writes a revocation there first. The feed owner must find the folder writable to treat an approval as in force (`warmup._runtime_ok`). Without the line both fail closed: no approval is in force for them |
+| 4 | A rehearsal of the three under real systemd on a disposable machine: approve, feed owner start, service restart, `kt disarm`, an emptied `/run` | a CI job beside `check_update.sh` | none of this has run under systemd |
+
+The owner's own commands (`kt warmup …`, `kt backfill …`, `kt disarm`, `kt recover`) run outside a unit, as user kt:
+they need the folder only. The isolated sender never reads it: it takes the history evidence the feed owner
+published.
+
+**The forward start is the observe run's start, not the pilot's opening.** Under the launch criteria an observed
+market counts only on a whole history, so the exception's minutes must be on hand when observation starts.
+
+* For observation starting 30 December 22:40 UTC: `warmup.interval(F)` runs from 27 October 23:59 to 30 December
+  22:39, 92,081 minutes. Of them 33,120 are held under the exception (7 December 00:00 to 29 December 23:59), 57,601
+  come before and 1,360 after, both under the existing policy. The first market that run covers by its look-backs
+  opens at 23:45 on 30 December, and reads from 27 October 23:59: the lower bound holds.
+* A forward start at the pilot's opening instead (31 December 05:30) would begin at 28 October 23:59, and an observe
+  run of 30 December would be handed nothing: its markets could not count.
+* A strategy process must start under the approval within 15 minutes of F (`LAPSE_UNUSED_S`), or it lapses. Once
+  used, it stays in force for the paper run and the pilot's gate on the same boot.
+* The study's minutes: 1,680 lie in the part held under the exception (14 dates, 16 to 29 December, 120 minutes
+  each). The whole interval of this example holds 1,800: the other 120 are 30 December 20:00 to 22:00, outside the
+  window and fetched under the existing policy.
+
+**Reboot behaviour.**
+
+* `/run` is emptied at every boot, and the approval is bound to the boot's id: a reboot ends the approval for good.
+  The next `kt recover` or `kt disarm` writes that into the ledger.
+* The minutes already fetched stay on disk, read by nothing. A new approval, with a new forward start, is needed
+  before any process reads them again. If the new start falls on a later UTC day, the interval begins a day later
+  and stays inside what is held.
+* A reboot also restarts the feed owner, so the look-backs and the run of eight start again whatever the exception.
+* The host's pending reboot (reported 27 December) should therefore come before any approval, not after it.
+
+**Not part of this plan.** The options input: its production adapter stays blocked, and no market can count without
+it. Removal of the held minutes follows the retention plan below.
 
 **What it does not cover.**
 
@@ -338,9 +389,17 @@ the pilot's own coverage are read through the gate's own functions.
 * The 63-day history is incomplete. The seven-day mean has no value: its window reaches 28 and 29 December.
 * The seven days are whole from 6 January 00:01:00. The 63 days and their preceding minute are whole from a start on
   4 March 00:00:00.
-* The first pilot the gate then allows opens at **00:15 on 4 March**: eight markets 22:00 to 00:00 after the
-  3 March gap, checks done 00:02:10.
+* The first pilot opening the whole sequence then allows is **05:30 UTC on 4 March** (00:30 New York). The figure
+  given here until 27 December, 00:15 on 4 March, rested on eight paper markets of 3 March 22:00 to 00:00: each is one
+  minute of history short, and under the launch criteria none counts (`tests/test_launch_calendar.py`).
 * This is a calendar limit, not missing data.
+
+**How to read the tables below (27 December).** They show what the pilot's gate alone allows once a paper run is in
+place at F. They were written before the paper phase needed its own eight observed markets (Prompt 23) and before
+the launch criteria (Prompt 26). From one feed owner's start the whole sequence takes at least 6 h 30 min: an hour
+of look-back, eight observed markets, the checks, an hour of look-back for the paper run, eight paper markets and
+the quarter-hour between. None of the 4 January openings below is reachable from a 15:00:20 start. The tests behind
+the tables still hold for the pilot's gate; the sequence as a whole is in `docs/LAUNCH_CRITERIA.md`.
 
 **With the exception.** The spot history is whole at F. That is all the exception decides: every other gate is
 unchanged.
@@ -438,8 +497,9 @@ False). New York is UTC−5. Results are taken 60 s and candle comparisons 130 s
   calendar lower bound; live availability from Ohio is unknown.
 * The 5 pm exclusion on 30 and 31 December: the markets closing 21:15, 21:30, 21:45 and 22:00 UTC are never run.
 * The spot history under the owner's policy: the seven-day window is first whole on **6 January 2027 00:01 UTC
-  (5 January 19:01 New York)**; the 63 days on 4 March 2027, the first pilot then at 00:15 UTC on 4 March (19:15 on
-  3 March New York). Unchanged from the March 4 estimate.
+  (5 January 19:01 New York)**; the 63 days on 4 March 2027 at 00:00 UTC. Under the launch criteria (27 December)
+  the first pilot opening is then **05:30 UTC on 4 March (00:30 New York)**, not 00:15: see "The spot history under
+  the policy" below.
 
 **The first pilot opening if every other gate were met** (the exception adopted, the options input attached and
 healthy, every paper market otherwise clean). Two readings:
@@ -455,7 +515,10 @@ The second column is the early answer's reading. The third is what the build now
 * The paper phase is armed only once the observe phase's own record shows its inputs whole for eight consecutive
   markets (`pilot_live.observed_inputs`).
 * The paper run is a new process, and its look-backs start again from its own start. The index's hour costs a
-  further hour and a quarter.
+  further hour: the first paper market is 03:15 instead of 02:15.
+* Since 27 December a market counts, in either phase, only on a whole spot history at its own open and in every
+  scheduled second (`docs/LAUNCH_CRITERIA.md`). With the exception adopted and its forward start at the observe
+  run's start, the third column is unchanged.
 * It also assumes what this build cannot do: that the observe phase shows the options input. In this build the
   options input is never shown, so the paper phase cannot be armed at all.
 
@@ -509,20 +572,29 @@ Nothing fetched afterwards moves a market's coverage. Coverage counts from each 
 * A start on 4 March 2027 reads from 30 December 23:59, which is held.
 * A start on 3 March reads from 29 December 23:59, which is never held. It is a day short until 4 March. Its 63 days
   (30 December to 2 March) all lie outside the window: the preceding minute is what fails.
-* The first pilot opening is at 00:15 UTC on 4 March (19:15 on 3 March in New York). The 6 January and 4 March figures
-  are unchanged.
+* The first pilot opening is at **05:30 UTC on 4 March (00:30 in New York)**. The 6 January and 4 March 00:00 figures
+  are unchanged. The earlier figure, 00:15 UTC, is withdrawn: see "What the 63 days gate" below.
 * **3 March 00:01 or 4 March?** 30 December 00:00 UTC + 63 days + 1 minute = 3 March 00:01 UTC is the arithmetic of a
   rolling window. The frozen clock does not read one. A second reads the 63 whole UTC days before its own day and the
   minute before them (`warmup.needed_from`). Every second of 3 March therefore reads 29 December 23:59, which the
   policy never holds. The history is first whole at 4 March 00:00:00 UTC (3 March 19:00 New York), 23 h 59 min after
   the rolling figure (tests/test_history_calendar.py).
-* **What the 63 days gate.** The pilot's preview and arm read the whole history, so the pilot's own market rests on it.
-  The eight paper markets before it (3 March 22:00 to 00:00 UTC) run with all 63 days on hand but not the minute
-  before them. The paper phase's warm-up gate is the seven-day window, and the shadow qualification reads the live
-  look-backs. If every counted paper market must have the whole 63 days and that minute, the first opening is 4 March
-  02:15 UTC (21:15 on 3 March New York). That reading is the owner's to choose; the build does not apply it.
+* **What the 63 days gate (the owner's launch criteria, 27 December; applied by the build since).** Every counted
+  market, observed or paper, needs the 63 days and the minute before them at its own open, and the whole rolling
+  windows in each scheduled second after it. The pilot's preview and arm read the whole history as before.
+  * The eight paper markets of 3 March 22:00 to 00:00 UTC, on which the 00:15 figure rested, are each one minute
+    short in every second. None counts. Observed markets of 3 March do not count either.
+  * So the sequence starts at 4 March 00:00 UTC: eight observed markets (opens 00:00 to 01:45), the paper phase's
+    gate at 02:02:10, the paper run a new process (its first covered market 03:15), eight paper markets (opens 03:15
+    to 05:00), the pilot's gate at 05:17:10, and the first pilot opening at **05:30 UTC on 4 March (00:30 New
+    York)**. The arm must come at least 2 s before the opening.
+  * An earlier note here gave 02:15 UTC for this reading. It counted paper markets only, and no new process for
+    the paper run. Both are corrected by `tests/test_launch_calendar.py`, which drives the gates' own functions.
+  * What moves it later (a later release, a late or absent candle, a failed market, a restart) is listed in
+    `docs/LAUNCH_CRITERIA.md`, "The calendar under these criteria".
 * **The hypothetical exception with the study's 1,680 minutes left out.** The 63 days are first whole on 3 March
-  00:00 UTC, so the pilot opens at 00:15 on 3 March (19:15 on 2 March New York): one day earlier than the policy. The
+  00:00 UTC, so by the same sequence the pilot opens at 05:30 UTC on 3 March (00:30 New York): one day earlier than
+  the policy. The
   seven-day window is whole from 5 January 22:01 UTC (17:01 New York). The build's exception holds the window whole
   or not at all (`warmup.Lift`), so leaving minutes out would be a further reviewed change; the test shows the
   arithmetic with a test-only stand-in. Decisions for the owner: adopting the exception after the archived read,
