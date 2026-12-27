@@ -511,6 +511,24 @@ Nothing fetched afterwards moves a market's coverage. Coverage counts from each 
   (30 December to 2 March) all lie outside the window: the preceding minute is what fails.
 * The first pilot opening is at 00:15 UTC on 4 March (19:15 on 3 March in New York). The 6 January and 4 March figures
   are unchanged.
+* **3 March 00:01 or 4 March?** 30 December 00:00 UTC + 63 days + 1 minute = 3 March 00:01 UTC is the arithmetic of a
+  rolling window. The frozen clock does not read one. A second reads the 63 whole UTC days before its own day and the
+  minute before them (`warmup.needed_from`). Every second of 3 March therefore reads 29 December 23:59, which the
+  policy never holds. The history is first whole at 4 March 00:00:00 UTC (3 March 19:00 New York), 23 h 59 min after
+  the rolling figure (tests/test_history_calendar.py).
+* **What the 63 days gate.** The pilot's preview and arm read the whole history, so the pilot's own market rests on it.
+  The eight paper markets before it (3 March 22:00 to 00:00 UTC) run with all 63 days on hand but not the minute
+  before them. The paper phase's warm-up gate is the seven-day window, and the shadow qualification reads the live
+  look-backs. If every counted paper market must have the whole 63 days and that minute, the first opening is 4 March
+  02:15 UTC (21:15 on 3 March New York). That reading is the owner's to choose; the build does not apply it.
+* **The hypothetical exception with the study's 1,680 minutes left out.** The 63 days are first whole on 3 March
+  00:00 UTC, so the pilot opens at 00:15 on 3 March (19:15 on 2 March New York): one day earlier than the policy. The
+  seven-day window is whole from 5 January 22:01 UTC (17:01 New York). The build's exception holds the window whole
+  or not at all (`warmup.Lift`), so leaving minutes out would be a further reviewed change; the test shows the
+  arithmetic with a test-only stand-in. Decisions for the owner: adopting the exception after the archived read,
+  Coinbase's scope, whether the study's minutes are inside it (research's seal), and the forward start, through the
+  existing backfill preview and authorization. To implement: the reviewed `ADOPTED` change, and holes in the held
+  window if the study's minutes stay out.
 
 **The hypothetical exception: exactly what it would ask.** This is not consent, and nothing here adopts it. The
 figures come from `warmup.interval(F)`:
