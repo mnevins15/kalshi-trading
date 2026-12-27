@@ -514,6 +514,7 @@ class SeriesRun:
                        feed_faults=r["feed_faults"][:5], connection_break_in_market=r.get("connection_break_in_market"), handoff=r.get("handoff"),
                        unhealthy_seconds_in_market=r["unhealthy_seconds_in_market"], frozen_ledger=r["frozen_ledger"],
                        paper_vs_frozen_on_the_same_orders=r["paper_vs_frozen_on_the_same_orders"], paper_stopped=r["paper_stopped"],
+                       paper_vs_frozen_fees_on_the_same_orders=r.get("paper_vs_frozen_fees_on_the_same_orders"),
                        frozen=_per(r["measurement"]["frozen"]), pilot=_per(r["measurement"]["pilot"]),
                        frozen_available=note is None, frozen_orders_with_an_unknown_outcome=unknown,
                        frozen_pnl=_s(mk.get("frozen")) if result is not None and known else None,

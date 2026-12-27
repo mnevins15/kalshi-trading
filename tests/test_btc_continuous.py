@@ -66,7 +66,7 @@ from conftest import stage_b_on
 from local_venue import host_of
 from vtime import NS, Halt, VTime, attach
 
-from kalshi_trading import cli, guards, importer
+from kalshi_trading import cli, guards, importer, qualify
 from kalshi_trading import ledger as L
 from kalshi_trading.modes import feed_check, pilot_live, prodcheck, prodread, shadow, shadow_run
 from kalshi_trading.strategy_a import deribit, sources
@@ -555,6 +555,114 @@ verified = true
         return L.Ledger(os.path.join(self.sender_state, "pilot.db"), readonly=True)
 
 
+# ================================================================================================== what counted, and why
+SCHEDULED = 898                                 # the seconds of a market the frozen rule schedules for scoring (`qualify.schedule`)
+
+
+def what_counted(state: str) -> dict:
+    """The evidence behind each run of eight, read from the shadow runs' own market reports and judged market by market
+    by the gates' own functions: `pilot_live._observed_faults` and `_options_faults` for an observed market (what the
+    paper phase's gate reads), `pilot_live._market_faults` for a paper market (what the pilot's gate reads). Both
+    include the launch criteria (`qualify.faults`) and the earlier requirements beside them, the look-backs received
+    unbroken among them. For every market that counted it asserts what docs/LAUNCH_CRITERIA.md names; for every
+    reported paper market, that the decisions and the orders given to the frozen code are one population. Nothing here
+    is a quota: how many orders the rule decided, and how many of them filled, is whatever the made-up books gave."""
+    faults = {"observe": lambda m: pilot_live._observed_faults(m) + pilot_live._options_faults(m), "paper": pilot_live._market_faults}
+    by_phase: dict = {}
+    for f in glob.glob(os.path.join(state, "shadow", "*.markets.jsonl")):
+        with open(f) as fh:
+            for line in fh:
+                m = json.loads(line)
+                by_phase.setdefault(m["phase"], []).append(m)
+    out = {}
+    for phase in ("observe", "paper"):
+        rows = sorted(by_phase.get(phase, []), key=lambda m: m["open_ts"])
+        assert rows, phase
+        counted, best, run, prev = [], 0, 0, None
+        for m in rows:
+            if faults[phase](m):
+                run, prev = 0, None
+                continue
+            assert qualify.faults(m, phase) == [], m["ticker"]         # a market the gate counts meets the launch criteria
+            run = run + 1 if prev is not None and m["open_ts"] - prev == Q * 1000 else 1
+            best, prev = max(best, run), m["open_ts"]
+            counted.append(m)
+        assert best >= pilot_live.HEALTHY_MARKETS, (phase, best, [faults[phase](m)[:1] for m in rows])
+        by_the_criteria_alone = sum(1 for m in rows if not qualify.faults(m, phase))   # more: the look-backs are asked for beside them
+        for m in counted:
+            q = m["qualification"]
+            book, model, hist, opts = q["frozen_book"], q["model"], q["history"], q["options"]
+            assert q["rules"] == qualify.RULES and q["schedule"]["expected"] == SCHEDULED
+            # the frozen reader could use the book at every scheduled second, on the very text that was received
+            assert book["readable"] == book["expected"] == SCHEDULED and book["unavailable"] == book["closed"] == 0, book
+            assert book["text"]["same_as_received"] is True and book["text"]["messages"] > 0, book
+            tape = book["tape"]
+            assert tape["snapshots"] >= 1 and tape["changes_without_a_stamp"] == tape["sequence_gaps"] == tape["stamps_running_backwards"] == 0, tape
+            # a valid, finite, on-time value on every scheduled second, each on a whole history, with the options input current
+            assert model["expected"] == SCHEDULED == model["covered"] == model["on_time"] == model["with_a_finite_value"] == model["on_a_whole_history"], model
+            assert opts["current"] == opts["expected"] == SCHEDULED, opts
+            minute_of_day = m["open_ts"] // 1000 % 86400 // 60
+            assert hist["whole_days_before_the_day"] == 63 and hist["minutes_needed_at_open"] == 63 * 1440 + 1 + minute_of_day, hist
+            assert hist["at_open"] == {"first_minute_missing_s": None, "minutes_held": hist["minutes_needed_at_open"],
+                                       "minutes_needed": hist["minutes_needed_at_open"]}, hist
+            assert hist["first_not_whole"] is None and hist["scheduled_seconds_on_a_whole_history"] == SCHEDULED, hist
+        tot = dict(reported=len(rows), counted=len(counted), longest_run_of_consecutive_counted_markets=best,
+                   meeting_the_launch_criteria_alone=by_the_criteria_alone,
+                   opens_utc=[datetime.fromtimestamp(m["open_ts"] / 1000, UTC).strftime("%d %H:%M") for m in counted])
+        if phase == "observe":                               # observation needs no order and no fill ledger
+            assert all("frozen_orders" not in (m.get("qualification") or {}) for m in rows)
+            out[phase] = tot
+            continue
+        # ---- paper: one population. A decision with a side is given to the frozen code unless research would have had
+        # no row for its market (here: the one market the run did not see from its open); the frozen ledger answers for
+        # every order it was given; the paper ledger's own file holds the same decisions.
+        sums: dict = {}
+        for m in rows:
+            q = m["qualification"]
+            dec, fo = q["decisions"], q["frozen_orders"]
+            given, not_given = dec["orders_given_to_the_frozen_code"], dec["not_given_because_research_would_have_had_no_row"]
+            assert dec["with_a_side"] == given + not_given == m["orders_decided_by_the_rule"], dec
+            assert (given == 0) if m["inputs"]["seen_from_open"] is False else (not_given == 0 or m["inputs"]["kalshi_hole_in_market"]), (dec, m["inputs"])
+            assert m["frozen_available"] is True and fo["attempted"] == given, (fo, dec)
+            assert fo["attempted"] == fo["readable"] + fo["unavailable"] + fo["closed"] and fo["readable"] == fo["filled"] + fo["partial"] + fo["readable_no_fill"], fo
+            db = os.path.join(state, "shadow", "paper", f"{m['run_id']}-{m['ticker']}-paper.db")     # the run's own ledger of that market
+            led = L.Ledger(db, readonly=True)
+            try:
+                (n,) = led.db.execute("SELECT count(*) FROM opportunities WHERE ledger_kind='decision' AND side != ''").fetchone()
+            finally:
+                led.close()
+            assert n == dec["with_a_side"], (n, dec)
+            same, fees = m["paper_vs_frozen_on_the_same_orders"], m["paper_vs_frozen_fees_on_the_same_orders"]
+            assert 0 <= same["identical_fill_and_price"] <= same["orders_given_to_both"] <= fo["attempted"]
+            assert (same["first_difference"] is None) == (same["identical_fill_and_price"] == same["orders_given_to_both"])
+            assert fees["identical_fee"] <= fees["orders_filled_alike"] <= same["identical_fill_and_price"]
+            for k, v in (("decisions_with_a_side", dec["with_a_side"]), ("given_to_the_frozen_code", given), ("not_given", not_given),
+                         ("frozen_filled", fo["filled"]), ("frozen_partial", fo["partial"]), ("frozen_readable_no_fill", fo["readable_no_fill"]),
+                         ("frozen_unavailable", fo["unavailable"]), ("frozen_closed", fo["closed"]),
+                         ("orders_given_to_both", same["orders_given_to_both"]), ("identical_fill_and_price", same["identical_fill_and_price"]),
+                         ("filled_alike", fees["orders_filled_alike"]), ("identical_fee", fees["identical_fee"])):
+                sums[k] = sums.get(k, 0) + v
+        for m in counted:
+            q = m["qualification"]
+            dec, fo, same = q["decisions"], q["frozen_orders"], m["paper_vs_frozen_on_the_same_orders"]
+            assert dec["on_scheduled_seconds"] == SCHEDULED == dec["with_a_side"] + dec["abstained"], dec       # an abstention is a covered second
+            assert fo["unavailable"] == fo["closed"] == fo["accepted_unavailable"] == 0 == m["frozen_orders_with_an_unknown_outcome"], fo
+            assert fo["attempted"] == dec["with_a_side"] and same["orders_the_frozen_code_could_not_read"] == 0
+            if m["close_ts"] <= LIVE_FROM * 1000:
+                # Wholly on the stepped timeline: the same order at the same second, on the same book (the stream's own
+                # stamps equal its receipt times there), with nothing taken before it that the other did not take: fill and
+                # price agree on every such order. (Fees are compared apart and reported: research's fee and the account's
+                # are two conventions.) Past this point the timeline flows at the machine's rate; a difference there is
+                # reported with its first case.
+                assert same["first_difference"] is None, same
+        midnight = [m for m in counted if m["open_ts"] // 1000 % 86400 == 0]
+        assert midnight and midnight[0]["qualification"]["history"]["minutes_needed_at_open"] == 63 * 1440 + 1     # the day rolled over in a counted market
+        opens = {m["open_ts"] for m in counted}
+        assert {midnight[0]["open_ts"] - Q * 1000, midnight[0]["open_ts"] + Q * 1000} <= opens                  # and its neighbours counted too
+        out[phase] = dict(tot, **sums)
+    return out
+
+
 # =============================================================================================================== the test
 def test_one_continuous_run_from_the_model_check_to_a_capped_pilot_order_reconciled_once(tmp_path, monkeypatch):
     s = Scenario(tmp_path, monkeypatch)
@@ -631,11 +739,13 @@ def test_one_continuous_run_from_the_model_check_to_a_capped_pilot_order_reconci
         want = sum(D(r["filled_count"]) * payoff - D(r["actual_cost"]) - D(r["actual_fee"]) for r in rows if r["side"] == "yes" and r["filled_count"])
         want += sum(D(r["filled_count"]) * (1 - payoff) - D(r["actual_cost"]) - D(r["actual_fee"]) for r in rows if r["side"] == "no" and r["filled_count"])
         assert D(actual["contracts"]) == filled and D(actual["net_pnl"]) == want, (actual, want)
+        # ---- what counted towards each run of eight, and on what evidence (no count is injected, no verdict prewritten)
+        counted = what_counted(s.state)
         # ---- the real artifacts folder: untouched
         assert real_tree(ART) == s.real_before
         print("\n" + json.dumps(dict(trace=s.trace, refused=refused, feed_check={k: v["state"] for k, v in diag["source_states"].items()},
                                      observe_ready_at=datetime.fromtimestamp(s.observe_ready_s, UTC).isoformat(), paper_ready=ready.get("ready"),
-                                     stage_b=stage_b, pilot_orders=len(pilot_posts), spent=spent, gates=pilot.get("gates"),
+                                     stage_b=stage_b, pilot_orders=len(pilot_posts), spent=spent, gates=pilot.get("gates"), counted=counted,
                                      answered_after_ms=sorted(t["answered_after_ms"] for t in timings), report=actual), default=str, indent=1)[:20000])
     finally:
         s.close()

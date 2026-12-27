@@ -132,6 +132,24 @@ def same_orders(frozen: dict, paper: dict) -> dict:
                 orders_the_frozen_code_could_not_read=len(unknown))
 
 
+def same_fees(frozen: dict, paper: dict) -> dict:
+    """On the orders both were given and that filled alike in both (`same_orders`): is the fee the same? The frozen
+    ledger carries research's fee, a direct member's as the frozen code computes it; the paper exchange charges by the
+    account's own schedule and rounding. A difference here is a fee convention. It is not the book, the clock or the
+    cap, and it is in the all-cause difference whatever the cap does."""
+    both = [k for k in sorted(frozen) if k in paper and paper[k]["status"] in ("filled", "partial") and frozen[k].get("frozen_status", "ok") == "ok"
+            and dec(frozen[k]["filled"]) == dec(paper[k]["filled"]) and frozen[k].get("fee") is not None and paper[k].get("fee") is not None
+            and not (frozen[k]["avg_price"] is not None and paper[k]["avg_price"] is not None and dec(frozen[k]["avg_price"]) != dec(paper[k]["avg_price"]))]
+    differ = [k for k in both if dec(frozen[k]["fee"]) != dec(paper[k]["fee"])]
+    first = None
+    if differ:
+        k = differ[0]
+        first = dict(ticker=k[0], decision_ts=k[1], side=k[2], frozen=str(frozen[k]["fee"]), paper=str(paper[k]["fee"]))
+    total = lambda ledger: str(sum((dec(ledger[k]["fee"]) for k in both), Decimal(0)))  # noqa: E731
+    return dict(orders_filled_alike=len(both), identical_fee=len(both) - len(differ), first_difference=first,
+                frozen_fees=total(frozen), paper_fees=total(paper))
+
+
 class MarketRun:
     def __init__(self, *, strategy, market: dict, paper: PilotSession, clock, actual: PilotSession | None = None, hub=None,
                  control_ledger=None, parity_verified: bool = False, shadow_permit=None, frozen_sim=frozen_simulation,
@@ -332,6 +350,7 @@ class MarketRun:
                     frozen_ledger=frozen_note or _ledger_sentence(len(frozen), evidence["orders"]),   # for a person; no gate reads it
                     frozen_available=frozen is not None, qualification_evidence=evidence,
                     paper_vs_frozen_on_the_same_orders=same_orders(frozen, paper) if frozen is not None else None,
+                    paper_vs_frozen_fees_on_the_same_orders=same_fees(frozen, paper) if frozen is not None else None,
                     paper_stopped=self.paper.stopped, actual_stopped=self.actual.stopped if self.actual is not None else None,
                     settlement_read_errors=settlement_read_errors, frozen=frozen or {}, paper=paper, actual=actual, measurement=m)
 
