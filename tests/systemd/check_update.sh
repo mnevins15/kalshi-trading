@@ -450,6 +450,17 @@ check "  the same result line as the independent check after the update" is "$(t
 check "  the same FAIL lines as after the update" is "$(fails_of "$W/check-restart.out")" "$(fails_of "$W/update.out")"
 check "  sudo kt-exec-run status" status_exec
 
+echo "== 4c. THE OFFLINE MODEL SANDBOX on the candidate: sudo kt-offline, under systemd (user kt, no network, keys hidden)"
+# No model is imported on this machine (the private handoff never reaches CI): what runs is the launcher, the
+# one-off unit it asks systemd for, and the engine's model check inside it, which must refuse and write nothing.
+R3=$(records)
+/usr/local/sbin/kt-offline model-check > "$W/offline.out" 2>&1; rc=$?
+check "sudo kt-offline model-check: exit $rc, refused: no approved model" \
+    is "$rc $(grep -c '^MODEL CHECK: FAIL' "$W/offline.out") $(grep -c '^FAIL: no approved model' "$W/offline.out")" "1 1 1" || show "$W/offline.out"
+check "  it ran as a unit of its own, now gone (--collect)" test -z "$(systemctl list-units --all --no-legend 'kt-offline-*' 2>/dev/null)"
+check "  every ledger's records unchanged" is "$(records)" "$R3"
+check "  both STOP switches set; no approval; no witness" at_rest
+
 echo "== 5. one broken fixture per affected path; each restored by hand, then the check passes again"
 check "the layout check itself changed nothing" is "$(changed_paths "$W/cand.snap" <(snap))" ""
 neg() {             # neg WHAT LAYOUT TEXT BREAK RESTORE
