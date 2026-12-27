@@ -144,8 +144,11 @@ right to use the data. The owner records each right they have checked, per sourc
 --basis "..." --by "..."`. There is no wildcard and no blanket override; a later grant replaces the earlier one; `kt
 data-withdraw SOURCE --by "..." --why "..."` withdraws it. `kt status` shows the uses on record per source, never the
 basis. The engine does not verify a right: the grant is the owner's own record, and it opens nothing by itself (the
-release, the model, parity and every authorization still apply). Deribit cannot be granted while its host is blocked
-in this build: a grant never lifts a block.
+release, the model, parity and every authorization still apply). Any grant may end at a time the owner names
+(`--expires 2027-01-05T00:00Z`): from then on it covers nothing, as if withdrawn. While Deribit's host is blocked in
+this build its data can be granted for one use only, the feed check's `diagnostic`, and only with the regions the basis
+covers and an expiry at most seven days away (the options route, below): a grant never lifts the block for observe,
+paper or pilot use.
 
 Where it is checked (`guards.grant_problem`, `guards.grants_hold`, `series.source_check`, `series.data_rights_for`):
 before a run starts (refused before any process, folder, connection, listing, signature or request), at every
@@ -161,11 +164,11 @@ run within a second. Tests: `tests/test_data_rights.py`.
 | `coinbase_candles` | Coinbase Exchange BTC-USD one-minute candles | the run's candle history and `kt backfill` (its own subject, so history can be granted apart from live use) |
 | `kraken` | Kraken BTC/USD trades and book, live | the Kraken stream |
 | `bitstamp` | Bitstamp BTC/USD trades and book, live | the Bitstamp stream |
-| `deribit` | Deribit BTC option trades | the options input; **cannot be granted in this build** |
+| `deribit` | Deribit BTC option trades | the options input. In this build, **only for `diagnostic` use, through the feed check's default-off options route**, with `--region` and `--expires` (below) |
 
 | Phase or command | Use it needs | Sources it needs | Without a grant |
 |---|---|---|---|
-| `kt feed-check` | `diagnostic` | any subset | a source without it is never attached, opened or asked, and is named in the report (`sources_left_out_without_a_grant`); with none granted it is refused. It qualifies nothing either way |
+| `kt feed-check` | `diagnostic` | any subset (the options venue only on its route) | a source without it is never attached, opened or asked, and is named in the report (`sources_left_out_without_a_grant`, and `source_states` with the reason); with none granted it is refused. It qualifies nothing either way |
 | `kt shadow run`, observe phase | `observe` | `kalshi`, `brti`, `coinbase`, `coinbase_candles`, `kraken`, `bitstamp` (and `deribit` once its adapter is enabled) | refused before anything starts, every missing grant listed |
 | `kt shadow run`, paper phase | `paper` | the six above and `deribit` | refused (the disabled options adapter is refused first; `deribit` cannot be granted) |
 | the paper run as the pilot's feed owner, and the pilot's own live run | `paper` and `pilot` | all seven | refused |
@@ -182,8 +185,56 @@ Owner checks before any grant (none is recorded by this engine, and none is assu
   the December 8-28 seal or the 5 pm exclusion, and no grant adopts the Coinbase-only warm-up exception.
 * `kraken`: Kraken's terms for public market data used by a New York resident.
 * `bitstamp`: Bitstamp's terms for an individual's use of its public data.
-* `deribit`: no documented permitted route for a US user; the adapter stays disabled and its host blocked. A
-  permitted route needs a reviewed change (`docs/OPTIONS_ADAPTER_SPEC.md`).
+* `deribit`: no documented permitted route for a US user; the adapter stays disabled and its host blocked. Before
+  any route is used, even the feed check's: written permission that names diagnostic use, from a server in Ohio
+  (US-OH), by a US person. A permitted route for observe, paper or pilot use needs a reviewed change
+  (`docs/OPTIONS_ADAPTER_SPEC.md`).
+
+The owner's feedback (Prompt 24): test the existing feeds where permitted before considering replacements. A
+successful response proves connectivity only. Nothing here infers a grant, overrides a restriction or replaces a
+provider.
+
+### The options route (Prompt 24): a diagnostic of a permitted options source, default off
+
+The one way this build can open the options venue. It is for `kt feed-check` alone, and opens nothing until all of
+these hold:
+1. `[options_diagnostic] enabled = true` in `/etc/kt/local.toml`. The default is false, and a value that is not
+   exactly `true` is refused.
+2. The server's region, declared there as an ISO 3166 code: `server_region = "US-OH"`.
+3. The release acknowledgment.
+4. The owner's grant: `kt data-grant deribit --use diagnostic --region US-OH --expires <at most 7 days on>
+   --basis "..." --by "..."`. Its region must cover the server's, so `US` or `US-OH` covers `US-OH` and `US-NY`
+   does not.
+
+The check (`series.options_route_check`, then `guards.route_holds` and `guards.require_route`) runs before anything is
+built, again at every connection and request, and every second while the feed check runs (`SeriesRun.route_rights`).
+A withdrawal, an expiry or a region that no longer covers the server ends the check within a second, and nothing more
+is asked.
+
+What it does not do:
+* `deribit.ENABLED` stays False and the host stays in `sources.BLOCKED_HOSTS`.
+* An observe, paper or pilot run handed the route is refused (`the options route is the feed check's alone`), and
+  without it they refuse the options input as before.
+* Nothing moves a diagnostic on to observing or trading.
+* The feed check never holds the execution key and earns no qualification.
+
+Tests: `tests/test_options_route.py`, all on fake transports.
+
+From a diagnostic to the pilot, each step separate, none automatic:
+1. The owner's written permission (geography and use).
+2. The diagnostic grant.
+3. `kt feed-check` with the route on.
+4. Owner review of its `source_states`.
+5. A reviewed code change that enables the adapter (`deribit.ENABLED`, the host's block) for the permitted route.
+6. Grants with regions for `observe`, `paper` and `pilot`.
+7. The observe phase with all seven sources, until eight consecutive clean observed markets show the options input
+   current every second.
+8. The paper phase and its own eight.
+9. The pilot's separate arm.
+
+THE MISSING FACT, which only the owner can supply: a documented permission from the options provider, covering
+diagnostic use (and later observe, paper and pilot use) from a server in Ohio by a US person. Everything else up to
+step 5 is built and tested offline.
 
 ## Ohio: what each source must show, and which check shows it (Prompt 23)
 
@@ -207,11 +258,48 @@ Three separate kinds of evidence. None stands in for another:
 | Kraken trades and book | kraken grant | the same | the same | built; untested. Terms for a New York resident not read |
 | Bitstamp trades and book | bitstamp grant | the same, and the venue's reconnect requests | the same | built; untested |
 | Coinbase minutes | coinbase_candles grant; the backfill's own authorization for history | minutes on hand, minutes missing | the seven-day window (6 January) and the 63 days (4 March) | built; untested |
-| Options | **no permitted route**: Deribit's host is blocked and the adapter disabled | never opened | never shown, so the paper phase cannot be armed | **BLOCKED** |
+| Options | **no permitted route**: Deribit's host is blocked and the adapter disabled. The feed check's options route opens it for diagnosis only, after the owner's region-bound, expiring grant | with the route on and its grant: the stream's trades and their fields, the start-up load, open faults | never shown, so the paper phase cannot be armed | **BLOCKED** for observe, paper and pilot; diagnostic route built, default off |
 
 A source counts only once the evaluator has read it. Its receipt, freshness and valid fields alone are not enough:
 the feed check names a source that was received but never reached a decision. A connection that opens is never
 evidence of a right, and a right is never evidence that the data is whole.
+
+**The feed check's verdict per input** (`source_states` in its report, `feed_check.source_states`). Each of the twelve
+inputs it names is in one state:
+
+| state | meaning |
+|---|---|
+| `disabled` | not attachable in this build or configuration (the options venue while its route is off) |
+| `ungranted` | no grant for diagnostic use holds: none, withdrawn, expired, or naming no region that covers the server. Never opened or asked. Also a grant lost while running |
+| `untested` | attached, but no evidence either way (a poll with nothing due, a stream that never came up) |
+| `denied` | the venue refused it: HTTP 401, 403 or 451, or a refused subscription |
+| `transient fault` | it failed to connect or answer, was rate limited or gave up |
+| `incomplete or stale` | data came, but a required field was missing, a silence ran past its limit, Kalshi's numbering broke, or the options record has an open fault or never finished its start-up load. Also a stream that came up and sent nothing |
+| `usable for diagnosis only` | whole and on time for the whole check. It qualifies nothing, and a later run judges its inputs afresh |
+
+`reachability` (was it reached) and `data_quality` (what came) are reported separately, and neither is a right.
+
+The inputs: `kalshi` (KXBTC15M books), `kalshi_index` (BRTI on the same connection), `kalshi_rest` (the 15-minute
+listing), `kalshi_hourly`, `kalshi_hourly_rest` and `kalshi_hourly_candles` (the KXBTCD ladder, its listing and its
+published candles), `coinbase`, `coinbase_candles`, `kraken`, `bitstamp`, `deribit` and `deribit_history`. **Kraken
+futures is not an input**: the rule's flow is the three spot venues' (frozen `e014/features.py`: `SPOT = ("cb", "kr",
+"bs")` makes `c_F_30`, the flow the gate reads), so nothing here attaches it.
+
+**Ohio checklist for the feed check** (after release, per source, with a grant for diagnostic use):
+
+| input | fields the reference reads (a message without one is counted: `feed_check.REQUIRED`) | stamp compared with receipt | gaps and silence | threshold |
+|---|---|---|---|---|
+| `kalshi` | `orderbook_delta`: market_ticker, side, price_dollars, delta_fp; `orderbook_snapshot`: market_ticker; `trade`: market_ticker, count_fp, yes_price_dollars | `sending_ts_ms` | numbering breaks, snapshots, recoveries | silence 5 s (`live.PILOT_SILENCE_MS`) |
+| `kalshi_index` | `cfbenchmarks_value`: data | `sending_ts_ms` | silence | 5 s |
+| `kalshi_hourly`, its listing and candles | as `kalshi` (books only); strikes listed; candles per minute | `sending_ts_ms` | refused tickers, numbering breaks | the ladder comparison: zero differences accepted |
+| `coinbase` | `match`: price, size, side, time; `l2update`: changes; `snapshot`: bids, asks | `time` | silence | 5 s |
+| `kraken` | `trade`: price, qty, side | the book's `timestamp` | silence | 5 s |
+| `bitstamp` | `trade`: price, amount, type; `order_book`: bids, asks, microtimestamp | the book's `microtimestamp` | silence, the venue's reconnect requests | 5 s |
+| `coinbase_candles` | minutes on hand and missing | none | every required minute present | 7 and 63 whole UTC days |
+| `deribit`, `deribit_history` | `trade`: timestamp, iv, index_price, amount, instrument_name, direction, trade_id, trade_seq | `timestamp` | the record's open faults; gaps after a reconnect | the start-up load complete. The units of `iv` are unverified |
+
+The feed check never shows a decision. Evidence that an input reached the evaluator's decisions comes only from the
+observe phase's records (`seconds_the_options_input_was_current`, the per-market health, the ladder comparison).
 
 ## What blocks arming, in order
 

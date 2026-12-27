@@ -23,6 +23,11 @@ enabled = false                             # Stage B: one real order on an unre
 [backfill]
 enabled = false                             # the spot-minute history (kt backfill): one public host, no key, no orders; after release only
 
+[options_diagnostic]
+enabled = false                             # the feed check's options route: diagnosis only, after release, and only while your
+server_region = ""                          # grant naming this server's region holds (kt data-grant deribit --use diagnostic
+                                            # --region US-OH --expires ...). Observe, paper and the pilot never use it.
+
 # ---- Exchange fee schedule. Nothing is assumed for any series: add a row only after reading the official schedule. ----
 [fee_schedule]
 version = "unset"

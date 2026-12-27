@@ -167,4 +167,6 @@ def grant_all(control, uses=None):
     for s in guards.DATA_SUBJECTS:
         if sources.SOURCES.get(s, {}).get("host") in sources.BLOCKED_HOSTS:
             continue
-        guards.grant_data(control, s, uses or guards.DATA_USES, basis="made up, in a test", by="owner")
+        # a route's grant names the regions it holds in (only once a test has unblocked its host, as a hypothetical)
+        guards.grant_data(control, s, uses or guards.DATA_USES, basis="made up, in a test", by="owner",
+                          **({"regions": ["US"]} if s in guards.ROUTE_SUBJECTS else {}))

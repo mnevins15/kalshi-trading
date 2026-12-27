@@ -91,6 +91,7 @@ PROVISIONAL settings: `HEARTBEAT_S`, `POLL_LEAD_MS`, `SETTLE_MS`, `STREAM_LAG_MS
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections import deque
 
@@ -277,6 +278,9 @@ def touches_protected(a: int, b: int) -> bool:
     return int(a) < guards.PROTECTED_END_MS and int(b) >= guards.PROTECTED_START_MS
 
 
+_FAILED_STATUS = re.compile(r"\bHTTP (\d{3})\b")
+
+
 class History:
     """One bounded read of the history, in the poller's thread. `ask(params) -> (status, body)` makes one request;
     `gate()` runs before each and refuses by raising (the release, read afresh: `guards.IsolationError`); `sleep` and
@@ -398,6 +402,7 @@ class OptionFeed:
         self._seen: dict = {}                           # expiry -> its earliest usable screen trade handed over (what the chain lists from)
         self.ready_ms: int | None = None                # the first moment the input's health was good: never set by elapsed time
         self.spent: str | None = None                   # why the warm-up's requests ran out before it was ready
+        self.failed_reads: dict[str, int] = {}          # failed reads by kind ("HTTP 403", "the request failed"): for reports only
         self.warmup = {"requests": 0, "by purpose": {}, "splits": 0, "reads asked again after a failure": 0,
                        "first request answered at": None, "ready at": None, "ceiling": MAX_REQUESTS,
                        "least time for the ceiling s": MIN_WARMUP_S}
@@ -641,6 +646,7 @@ class OptionFeed:
             return
         if d["purpose"] == "instruments":
             if d["failed"]:
+                self._note_failures(d["failed"])
                 self._failed(recv)
             else:
                 self.listed, self.failures = {int(k): v for k, v in d["listed"].items()}, 0
@@ -654,6 +660,7 @@ class OptionFeed:
         for a, b, why in d["failed"]:
             self.record.failed(a, b, why)
         if d["failed"]:
+            self._note_failures(d["failed"])
             self._failed(recv)
         else:
             self.failures = 0
@@ -703,6 +710,14 @@ class OptionFeed:
             return
         self.before[e] = None                           # none back to its creation: the record settles it
         self.counts["expiries read back: none before the record"] += 1
+
+    def _note_failures(self, failed) -> None:
+        """Count each failed read by its kind, for reports alone (the feed check tells a venue's refusal, HTTP 401, 403
+        or 451, from a fault): the HTTP status when the answer had one, else the first words of the reason."""
+        for _a, _b, why in failed:
+            m = _FAILED_STATUS.search(str(why))
+            kind = f"HTTP {m.group(1)}" if m else str(why).split(" (")[0][:60]
+            self.failed_reads[kind] = self.failed_reads.get(kind, 0) + 1
 
     def _failed(self, now: int) -> None:
         self.failures += 1
@@ -764,6 +779,7 @@ class OptionFeed:
         lags = sorted(self.lags_ms)
         pick = (lambda q: lags[min(len(lags) - 1, int(q * len(lags)))]) if lags else (lambda q: None)
         return dict(self.counts, record=dict(self.record.counts), open_faults=[f.why for f in self.record.open_faults()][:5],
+                    failed_reads=dict(self.failed_reads), refused=self.refused,
                     edge=self.record.edge(), bootstrapped=self.bootstrapped, ready_ms=self.ready_ms, warm_up=dict(self.warmup, spent=self.spent),
                     recovery_lag_ms=self.recovery_lag_ms(),
                     read_back=dict(before_the_record={str(k): v for k, v in self.before.items()}, in_doubt={str(k): v for k, v in self.in_doubt.items()}),
@@ -772,11 +788,12 @@ class OptionFeed:
 
 
 def attach(pump, hub, *, opener, ask, ask_instruments, gate, start_ms: int, sleep=time.sleep, now=time.monotonic,
-           interval_ms: int = 1_000) -> OptionFeed:
+           interval_ms: int = 1_000, refuse=None) -> OptionFeed:
     """The adapter on a run's pump: its stream as a reader whose messages go to the adapter alone (not to the frozen
     passes), its history as a poller, its plan before every second. REFUSED while the adapter is disabled: nothing is
-    attached, opened or asked."""
-    refuse_unless_enabled()
+    attached, opened or asked. `refuse` is the feed check's own route check in place of that lock (`series.
+    options_route_check`, given by `series.options_inputs` for a diagnostic run alone); it raises the same way."""
+    (refuse or refuse_unless_enabled)()
     feed = OptionFeed(hub, start_ms=start_ms)
     pump.add_reader("deribit", opener, stream=None, handler=feed.on_stream, stale_after_ms=None, app_ping=None, reconnect_marker=None)
     pump.watch("deribit", feed.on_connection)

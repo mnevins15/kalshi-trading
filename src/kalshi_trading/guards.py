@@ -269,6 +269,19 @@ SOURCE_SUBJECTS = {"kalshi": ("kalshi", "brti"), "kalshi_rest": ("kalshi",), "ka
                    "kraken": ("kraken",), "bitstamp": ("bitstamp",), "deribit": ("deribit",)}
 GRANT_FORM = 1
 GRANT_BASIS_MIN = 12
+# A grant may say until when it holds (`expires_ts`): from that millisecond on it covers nothing, as if withdrawn.
+#
+# THE OPTIONS ROUTE (Prompt 24). The options venue's host is blocked in this build for its geography (www.deribit.com:
+# "does not serve US persons"), so a grant of its data must always say WHERE it holds as well as for what. While its
+# host is blocked (as in this build) the one use it can be granted for is the feed check's diagnostic, on the feed
+# check's own default-off route (`series.options_route_check`), and that grant must end within `ROUTE_GRANT_MAX_MS`;
+# the observe, paper and pilot uses need a reviewed change of the adapter first (`deribit.ENABLED`, the host's block),
+# and then grants of their own, with regions. A region is an ISO 3166 code: a country ("US") or one of its
+# subdivisions ("US-OH"). A grant's region covers the server's declared region when it is the same code, or the
+# country that region is in.
+ROUTE_SUBJECTS = ("deribit",)
+REGION_CODE = re.compile(r"[A-Z]{2}(-[A-Z0-9]{1,3})?")
+ROUTE_GRANT_MAX_MS = 7 * 86_400_000          # PROVISIONAL: a route's diagnostic grant lasts seven days at most
 
 
 class DataNotGranted(IsolationError):
@@ -279,8 +292,19 @@ def _grant_key(subject: str) -> str:
     return f"data_grant:{subject}"
 
 
-def grant_problem(raw, use: str) -> str | None:
-    """Why a stored grant does not cover `use`, or None when it does."""
+def _wall_ms() -> int:
+    import time
+    return int(time.time() * 1000)
+
+
+def _is_ms(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v > 0
+
+
+def grant_problem(raw, use: str, now_ms: int | None = None) -> str | None:
+    """Why a stored grant does not cover `use` at `now_ms` (the wall clock when None), or None when it does. A grant
+    of a route's data (`ROUTE_SUBJECTS`) must also name its regions and its expiry; whether a region covers the
+    server's is the route's own check (`route_problem`)."""
     if not raw:
         return "no grant on record"
     try:
@@ -298,12 +322,55 @@ def grant_problem(raw, use: str) -> str | None:
         return f"the grant on record does not cover {use} use"
     if len(" ".join(str(rec.get("basis") or "").split())) < GRANT_BASIS_MIN or not str(rec.get("by") or "").strip():
         return "the grant on record has no basis or no name"
+    if "expires_ts" in rec and not _is_ms(rec.get("expires_ts")):
+        return "the grant on record has an expiry that cannot be read"
+    if rec.get("subject") in ROUTE_SUBJECTS:
+        regions = rec.get("regions")
+        if not isinstance(regions, list) or not regions or not all(isinstance(r, str) and REGION_CODE.fullmatch(r) for r in regions):
+            return "the grant on record names no region it holds in (a route's grant needs one)"
+        if _route_blocked(rec["subject"]):
+            if use != "diagnostic":
+                return "its host is blocked in this build: the feed check's diagnostic is the one use its route can hold"
+            if "expires_ts" not in rec or not _is_ms(rec.get("ts")) or rec["expires_ts"] - rec["ts"] > ROUTE_GRANT_MAX_MS:
+                return (f"the grant on record has no expiry, or one more than {ROUTE_GRANT_MAX_MS // 86_400_000} days after it was made "
+                        "(a route's diagnostic grant needs one while its host is blocked)")
+    if "expires_ts" in rec and (_wall_ms() if now_ms is None else int(now_ms)) >= rec["expires_ts"]:
+        return "the grant expired"
     return None
 
 
-def grant_data(control_ledger, subject: str, uses, *, basis: str, by: str) -> dict:
-    """Record the owner's grant for one source and the uses they name, with the basis they checked. Replaces any earlier
-    grant of that source. A source whose host is blocked in this build cannot be granted: a grant never lifts a block."""
+def _route_blocked(subject: str) -> bool:
+    from .strategy_a import sources
+    return sources.SOURCES.get(subject, {}).get("host") in sources.BLOCKED_HOSTS
+
+
+def region_covers(granted: str, server: str) -> bool:
+    """A grant's region covers the server's declared region: the same code, or the country it is in."""
+    return bool(REGION_CODE.fullmatch(granted or "")) and bool(REGION_CODE.fullmatch(server or "")) and (
+        server == granted or server.startswith(granted + "-"))
+
+
+def route_problem(raw, use: str, server_region: str, now_ms: int | None = None) -> str | None:
+    """Why a route's stored grant does not cover `use` from a server declared to be in `server_region`, or None."""
+    why = grant_problem(raw, use, now_ms)
+    if why is not None:
+        return why
+    if not REGION_CODE.fullmatch(server_region or ""):
+        return "this server declares no region it runs in (options_diagnostic.server_region), so no regional grant can cover it"
+    regions = json.loads(raw)["regions"]
+    if not any(region_covers(r, server_region) for r in regions):
+        return f"the grant on record holds in {', '.join(regions)}, not in this server's declared region {server_region}"
+    return None
+
+
+def grant_data(control_ledger, subject: str, uses, *, basis: str, by: str, regions=None, expires_ts: int | None = None) -> dict:
+    """Record the owner's grant for one source and the uses they name, with the basis they checked, and, if they give
+    one, the millisecond it ends (`expires_ts`). Replaces any earlier grant of that source. A source whose host is
+    blocked in this build cannot be granted for any use but a route's diagnostic: a grant never lifts a block.
+
+    A route's source (`ROUTE_SUBJECTS`) is granted with the regions the basis covers (`regions`, ISO 3166 codes) and
+    an expiry no more than `ROUTE_GRANT_MAX_MS` away; while its host is blocked, for diagnostic use alone. Any other
+    source takes no region."""
     if subject not in DATA_SUBJECTS:
         raise DataNotGranted(f"unknown source {subject!r}: one of {', '.join(DATA_SUBJECTS)}")
     uses = [uses] if isinstance(uses, str) else list(uses or ())
@@ -311,17 +378,36 @@ def grant_data(control_ledger, subject: str, uses, *, basis: str, by: str) -> di
         raise DataNotGranted(f"name each use, one or more of {', '.join(DATA_USES)} (there is no wildcard)")
     from .strategy_a import sources
     host = sources.SOURCES[subject]["host"] if subject in sources.SOURCES else None
-    if host in sources.BLOCKED_HOSTS:
+    route = subject in ROUTE_SUBJECTS
+    if host in sources.BLOCKED_HOSTS and not (route and set(uses) == {"diagnostic"}):
         raise DataNotGranted(f"{subject}: its host is blocked in this build ({sources.BLOCKED_HOSTS[host][:80]}...); a grant "
-                             "cannot lift it, and a permitted route needs a reviewed change")
+                             "cannot lift it, and a permitted route needs a reviewed change"
+                             + (" (the feed check's diagnostic is the one use its route can be granted for now)" if route else ""))
+    regions = [regions] if isinstance(regions, str) else list(regions or ())
+    now = control_ledger.now()
+    if route and (not regions or not all(isinstance(r, str) and REGION_CODE.fullmatch(r) for r in regions)):
+        raise DataNotGranted(f"{subject}: name each region the basis covers, as an ISO 3166 code (--region US-OH, or --region US)")
+    if not route and regions:
+        raise DataNotGranted(f"{subject}: only a route's grant names regions ({', '.join(ROUTE_SUBJECTS)})")
+    if route and host in sources.BLOCKED_HOSTS and (not _is_ms(expires_ts) or expires_ts > now + ROUTE_GRANT_MAX_MS):
+        raise DataNotGranted(f"{subject}: a route's diagnostic grant needs an expiry no more than {ROUTE_GRANT_MAX_MS // 86_400_000} "
+                             "days away (--expires 2027-01-05T00:00Z)")
+    if expires_ts is not None and (not _is_ms(expires_ts) or expires_ts <= now):
+        raise DataNotGranted(f"{subject}: an expiry must be in the future")
     said = " ".join(str(basis or "").split())
     if len(said) < GRANT_BASIS_MIN:
         raise DataNotGranted("state the basis you checked: which agreement or written answer, its date and what it covers (--basis \"...\")")
     if not str(by or "").strip():
         raise DataNotGranted("a grant needs the owner's name")
-    rec = dict(form=GRANT_FORM, subject=subject, uses=sorted(set(uses), key=DATA_USES.index), basis=said, by=by.strip(), ts=control_ledger.now())
+    rec = dict(form=GRANT_FORM, subject=subject, uses=sorted(set(uses), key=DATA_USES.index), basis=said, by=by.strip(), ts=now)
+    if regions:
+        rec["regions"] = sorted(set(regions))
+    if expires_ts is not None:
+        rec["expires_ts"] = int(expires_ts)
     control_ledger.set_meta(_grant_key(subject), json.dumps(rec))
-    control_ledger.journal("data_grant", {"subject": subject, "uses": rec["uses"], "by": rec["by"]})
+    control_ledger.journal("data_grant", {"subject": subject, "uses": rec["uses"], "by": rec["by"],
+                                          **({"regions": rec["regions"]} if regions else {}),
+                                          **({"expires_ts": rec["expires_ts"]} if expires_ts is not None else {})})
     return rec
 
 
@@ -339,10 +425,11 @@ def withdraw_data(control_ledger, subject: str, *, by: str, why: str) -> None:
 def missing_grants(control_ledger, subjects, uses) -> list[str]:
     """`subject: why` for every subject and use not covered now; empty when every one is."""
     out = []
+    now = control_ledger.now() if control_ledger is not None else None
     for s in dict.fromkeys(subjects):
         raw = control_ledger.get_meta(_grant_key(s)) if control_ledger is not None else None
         for u in ([uses] if isinstance(uses, str) else uses):
-            why = grant_problem(raw, u)
+            why = grant_problem(raw, u, now)
             if why is not None:
                 out.append(f"{s} for {u} use: {why}")
     return out
@@ -370,6 +457,34 @@ def grants_hold(control_path: str, subjects, uses) -> None:
         control.close()
 
 
+def require_route(control_ledger, subject: str, use: str, server_region: str) -> None:
+    """`require_grants` for a route's source: its grant covers `use` now AND names a region that covers the server's
+    declared region (`route_problem`). What a running feed check asks every second (`SeriesRun.tick`)."""
+    if subject not in ROUTE_SUBJECTS:
+        raise DataNotGranted(f"{subject} is not a route's source")
+    raw = control_ledger.get_meta(_grant_key(subject)) if control_ledger is not None else None
+    why = route_problem(raw, use, server_region, control_ledger.now() if control_ledger is not None else None)
+    if why is not None:
+        raise DataNotGranted(f"no data right on record (kt data-grant): {subject} for {use} use: {why}; nothing was opened or asked")
+
+
+def route_holds(control_path: str, subject: str, use: str, server_region: str) -> None:
+    """`grants_hold` for a route's source: the release, then `require_route`, read afresh from the control ledger's
+    FILE at every call (every connection and request of the route)."""
+    if subject not in ROUTE_SUBJECTS:
+        raise DataNotGranted(f"{subject} is not a route's source")
+    from .ledger import Ledger, LedgerError
+    try:
+        control = Ledger(control_path, readonly=True)
+    except LedgerError as e:
+        raise NotReleased(f"BTC modes are sealed: no control ledger to read an acknowledgment from ({e})") from e
+    try:
+        require_release(control)
+        require_route(control, subject, use, server_region)
+    finally:
+        control.close()
+
+
 def grants_state(control_ledger) -> dict:
     """What `status` shows: each source's uses on record (or why none), without the basis text."""
     out = {}
@@ -385,6 +500,8 @@ def grants_state(control_ledger) -> dict:
             out[s] = "unreadable"
         elif rec.get("withdrawn"):
             out[s] = "withdrawn"
+        elif _is_ms(rec.get("expires_ts")) and control_ledger.now() >= rec["expires_ts"]:
+            out[s] = "expired"
         else:
-            out[s] = [u for u in rec.get("uses", []) if grant_problem(raw, u) is None] or "none"
+            out[s] = [u for u in rec.get("uses", []) if grant_problem(raw, u, control_ledger.now()) is None] or "none"
     return out

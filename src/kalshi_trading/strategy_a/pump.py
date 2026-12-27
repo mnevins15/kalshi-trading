@@ -50,6 +50,7 @@ from __future__ import annotations
 import heapq
 import json
 import queue
+import re
 import random
 import threading
 import time
@@ -101,6 +102,16 @@ class Room:
 # (10 channel error, 18 command timeout, 25 buffer overflow, 27 commands sent too fast): a new connection, subscribed
 # afresh, is the remedy. Every other code means asking again would be refused again.
 PASSING_ERRORS = frozenset({10, 18, 25, 27})
+
+
+_REFUSED_STATUS = re.compile(r"\bHTTP (4\d\d)\b")
+
+
+def _failure(e) -> str:
+    """A failed request in a few words: the error's type, and the venue's status when it refused the request (4xx),
+    which says whether asking again can help. Nothing else of its text (a path, a market) is kept."""
+    m = _REFUSED_STATUS.search(str(e))
+    return f"{type(e).__name__} (HTTP {m.group(1)})" if m else type(e).__name__
 
 
 class SteadyClock:
@@ -406,7 +417,7 @@ class Poller(_Source):
                 return
             except (ExchangeError, OSError) as e:
                 failures += 1
-                self._emit("failed", type(e).__name__)
+                self._emit("failed", _failure(e))
                 if failures >= self.max_failures:
                     self._emit("gave_up", f"{failures} failed requests in a row")
                     return

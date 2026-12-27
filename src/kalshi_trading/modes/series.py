@@ -262,6 +262,7 @@ class SeriesRun:
         self.state_dir, self.fees, self.ticks_of, self.sim, self.sink = state_dir, fees, ticks_of, sim, sink
         self.control_ledger, self.parity_verified, self.result_wait_s = control_ledger, parity_verified, result_wait_s
         self.data_rights = None                                  # (subjects, uses), set by `live_run`: checked every second
+        self.route_rights = None                                 # (subject, use, server region) of the feed check's options route: the same
         self.run_id = run_id or (permit.run_id if permit is not None else "series")
         self.label = label
         self.detail = detail                                     # `(ticker, the market run's full result, the run)`: rehearsals compare with it
@@ -323,6 +324,8 @@ class SeriesRun:
             self.permit.require_live(now_ms)                     # the window is over: the run ends here
         if self.data_rights is not None:                         # a grant withdrawn: the run ends here, within a second
             guards.require_grants(self.control_ledger, *self.data_rights)
+        if self.route_rights is not None:                        # the options route's grant withdrawn, expired or out of region: the same
+            guards.require_route(self.control_ledger, *self.route_rights)
         guards.assert_ts_allowed(now_ms, "the clock")
         evs = self.hub.drain()
         for ev in evs:
@@ -602,6 +605,7 @@ class Assembly:
         self.builder = self.store = self.backfill = self.ladder = self.quotes = self.ladder_feed = None
         self.coverage = self.ladder_store = self.backcheck = self.ladder_reader = None
         self.options = None                                      # the options adapter, when one is attached (`live_run`: none while disabled)
+        self.options_route = None                                # the feed check's route: {"attached": ...}, or None when not asked
         self.evaluator = None                                    # the pilot's evaluator, on a feed owner configured with one
         self.five_pm: fivepm.Policy | None = None
         self.status_path: str | None = None
@@ -614,6 +618,8 @@ class Assembly:
                                             ladder_records_not_held=None if self.ladder is None else self.ladder.protected_records)
         if self.options is not None:
             out["options_input"] = self.options.report()
+        if self.options_route is not None:                       # the feed check's route: attached, or why not
+            out["options_route"] = dict(self.options_route)
         if self.evaluator is not None:                           # it holds no key and can send nothing; what it has received
             out["pilot_evaluator"] = dict(self.evaluator.snapshot(), counts=dict(self.evaluator.counts), log=list(self.evaluator.log)[-10:])
         if self.builder is not None:
@@ -1010,8 +1016,33 @@ def options_record_start(now_ms: int) -> int:
     return max(guards.PROTECTED_END_MS, deribit.lookback(int(now_ms) // 1000)["first_ms"])
 
 
-def options_inputs(control_path: str, *, check, now_ms: int, connect=None, get=live.https_get, timeout: float = 10.0) -> dict:
+OPTIONS_ROUTE_OFF = ("the options route is off (options_diagnostic.enabled is false in config): the feed check opens nothing of "
+                     "the options venue")
+
+
+def options_route_check(control_path: str, route):
+    """The feed check's own route to the options venue (Prompt 24), DEFAULT OFF, for its diagnostic alone: a callable
+    that raises (`deribit.AdapterDisabled`, `guards.DataNotGranted`, `guards.NotReleased`) unless, read afresh at that
+    moment, the route is switched on in the configuration (`route["enabled"]` is True: `[options_diagnostic] enabled =
+    true`), the server declares the region it runs in there (`server_region`), and the owner's grant of the venue's
+    data for diagnostic use is on record, unexpired, naming a region that covers the server's (`guards.route_holds`,
+    after the release). It stands in for the adapter's lock in the feed check ONLY: the lock itself
+    (`deribit.ENABLED`, the host's block) is untouched, and an observe, paper or pilot run still refuses the options
+    input. Nothing moves a diagnostic on to observing or trading."""
+    def check():
+        if not isinstance(route, dict) or route.get("enabled") is not True:
+            raise deribit.AdapterDisabled(OPTIONS_ROUTE_OFF)
+        guards.route_holds(control_path, "deribit", "diagnostic", str(route.get("server_region") or ""))
+    return check
+
+
+def options_inputs(control_path: str, *, check, now_ms: int, connect=None, get=live.https_get, timeout: float = 10.0, route=None) -> dict:
     """The keyword arguments of `deribit.attach` for a live run, on this engine's own guarded transports.
+
+    `route` (the `[options_diagnostic]` settings) is the feed check's diagnostic route: its check
+    (`options_route_check`) stands where the adapter's lock stands below, before anything is built and at every
+    connection and request, and it is handed to `deribit.attach` as its refusal. Only `live_run` with
+    `data_use="diagnostic"` passes it.
 
     REFUSED (`deribit.AdapterDisabled`) while the adapter is disabled or its host blocked: here, before anything is
     built, and again at every connection and every request, each of which also passes the gates of every guarded read
@@ -1028,10 +1059,15 @@ def options_inputs(control_path: str, *, check, now_ms: int, connect=None, get=l
     UNVERIFIED until observed on the server (docs/OPTIONS_ADAPTER_SPEC.md; the Ohio check): the stream's path, the
     instrument method's parameters, the IV units, and whether the venue serves that machine at all."""
     from urllib.parse import urlencode
-    deribit.refuse_unless_enabled()
+    if route is None:
+        deribit.refuse_unless_enabled()
+        refuse = deribit.refuse_unless_enabled
+    else:                                                        # the feed check's route: its own check, in the lock's place
+        refuse = options_route_check(control_path, route)
+        refuse()
 
     def gate():
-        deribit.refuse_unless_enabled()
+        refuse()
         live.gates_open(control_path, check)
 
     def open_():
@@ -1051,13 +1087,14 @@ def options_inputs(control_path: str, *, check, now_ms: int, connect=None, get=l
             return get(deribit.HOST, f"/api/v2/{method}?{urlencode(params)}", timeout)
         return ask
     return dict(opener=open_, ask=rest(deribit.HISTORY_METHOD, True), ask_instruments=rest(deribit.INSTRUMENTS_METHOD, False), gate=gate,
-                start_ms=options_record_start(now_ms))
+                start_ms=options_record_start(now_ms), **({} if route is None else {"refuse": refuse}))
 
 
 def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, state_dir: str, api, fees, halt, repo_root: str | None = None,
              clock=None, connect=None, get=live.https_get, core=None, view=None, sim=None, on_ready=None,
              run_class=None, run_kw: dict | None = None, folder: str = "shadow", use: str | None = None, earliest_minute_s: int | None = None,
-             evaluator: dict | None = None, evaluator_core=None, evaluator_view=None, data_use: str | None = None) -> dict:
+             evaluator: dict | None = None, evaluator_core=None, evaluator_view=None, data_use: str | None = None,
+             options_route: dict | None = None) -> dict:
     """The series run on the real sources: READ-ONLY, after release, for the phase the owner's authorization names.
 
     `evaluator` (`{"socket_path", "publish_dir"}`, the `[pilot]` settings) makes this the feed owner of the pilot as
@@ -1084,6 +1121,11 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
     owner, the pilot use as well. A shadow run starts only when every source it attaches is granted; the feed check
     (`data_use="diagnostic"`) attaches only the sources granted for diagnostic use and none other.
 
+    THE OPTIONS ROUTE (`options_route`, the `[options_diagnostic]` settings): the feed check's alone, refused for any
+    other run. With it the options input is attached for the diagnostic when its own check passes
+    (`options_route_check`); when it does not, nothing of the venue is attached and the reason is in the status
+    (`options_route`). It does not touch the adapter's lock, and no run moves on from it to observing or trading.
+
     `connect`, `get`, `core`, `view` and `sim` exist so that a test can stand fakes in their places. Returns the last status
     when `halt` is set; an error of the run (the window over, the strategy process failed) is raised after everything
     has been stopped and closed."""
@@ -1104,6 +1146,9 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
 
     pilot = evaluator is not None or use == REAL_MONEY
     uses = data_uses(phase=phase, data_use=data_use, pilot=pilot)
+    if options_route is not None and (data_use != "diagnostic" or phase != "observe" or evaluator is not None or pilot):
+        control.close()
+        raise guards.IsolationError("the options route is the feed check's alone: an observe, paper or pilot run never takes it")
 
     def check_for(name: str):                                    # every connection and every request of `name` asks this first
         return source_check(permit, clock, control_path, name, uses)
@@ -1111,15 +1156,25 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
     # THE OPTIONS INPUT: the paper phase needs it, and refuses here, before any process is started or anything is
     # connected or asked, while the adapter is disabled (as in this build). The observe phase attaches it only once it
     # is enabled, to record whether it was current every second (`Watch`), which the paper phase's gate reads.
+    route_said = options = None
     try:
-        options = (options_inputs(control_path, check=check_for("deribit"), now_ms=clock(), connect=connect, get=get)
-                   if phase == "paper" or options_enabled() else None)
+        if phase == "paper" or options_enabled() or options_route is not None:
+            try:
+                options = options_inputs(control_path, check=check_for("deribit"), now_ms=clock(), connect=connect, get=get, route=options_route)
+            except (deribit.AdapterDisabled, guards.DataNotGranted) as e:
+                if options_route is None:
+                    raise                                        # a shadow run's options input refused: the run is refused
+                route_said = {"attached": False, "refused": str(e)[:300]}   # the feed check's route: the options left out, nothing else
+            else:
+                route_said = None if options_route is None else {"attached": True}
         with_options = options is not None
         _uses, attach = data_rights_for(control, phase=phase, data_use=data_use, pilot=pilot, options=with_options)
     except BaseException:
         control.close()
         raise
     if "deribit" not in attach:
+        if options is not None and route_said is not None:
+            route_said = {"attached": False, "refused": "; ".join(guards.missing_grants(control, ("deribit",), uses))[:300]}
         options = None                                           # the diagnostic, without a grant of the options for it
     minutes = quotes = None
     try:
@@ -1141,6 +1196,8 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
                                        control_ledger=control, parity_verified=verified, sim=sim,
                                        sink=MarketLog(os.path.join(folder, f"{permit.run_id}.markets.jsonl")), **(run_kw or {}))
         run.data_rights = (sorted({s for n in attach for s in guards.SOURCE_SUBJECTS[n]}), uses)
+        if route_said is not None and route_said.get("attached"):           # the route's region, with its grant, every second too
+            run.route_rights = ("deribit", "diagnostic", str(options_route.get("server_region") or ""))
         minutes = store.MinuteStore(os.path.join(state_dir, "spot-minutes.db"))
         five_pm = fivepm.Policy(shadow.LADDER_SERIES)            # the 5 pm policy: requests built around it, answers filtered by it first
         quotes = ladder.QuoteStore(os.path.join(folder, "ladder.db"), policy=five_pm)
@@ -1178,6 +1235,7 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
         fetchers = {n: f for n, f in fetchers.items() if n in attach}
         a = holder["a"] = assemble(run, clock, options=options, openers=openers, fetchers=fetchers, ladder_series=shadow.LADDER_SERIES, minute_store=minutes,
                                    earliest_minute_s=earliest, status_path=os.path.join(folder, "status.json"), ladder_store=quotes, policy=five_pm)
+        a.options_route = route_said
         a.spot_minutes_handed_over_at_start = handed
         a.warm_up_exception_at_start = lift_id                   # the approval whose minutes were handed over, or None
         if evaluator is not None:

@@ -41,6 +41,12 @@ enabled = false                # `kt timing-diagnostic`: READ-ONLY, data key onl
                                # to start until the execution key is out of the engine user's reach (after `kt-exec-migrate
                                # apply`; docs/EXECUTION_KEY.md section 9).
 
+[options_diagnostic]
+enabled = false                # the feed check's options route (`kt feed-check`): DIAGNOSIS ONLY, after release, and only while
+server_region = ""             # the owner's grant naming this server's region (an ISO 3166 code: "US-OH") holds
+                               # (`kt data-grant deribit --use diagnostic --region US-OH --expires ...`, at most 7 days).
+                               # The adapter's lock is untouched: observe, paper and the pilot never use this route.
+
 [backfill]
 enabled = false                # the spot-minute history (`kt backfill preview` / `arm` / `run`): ONE public host, no key, no orders.
                                # Leave false. Setting it true asks nothing of anyone: the release acknowledgment, a fresh preview

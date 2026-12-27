@@ -26,6 +26,13 @@ Its gates, each refused before the strategy process starts or anything is opened
   the report, never stored, never judged by the engine;
 * the owner's data grants on record for diagnostic use (`guards.grant_data`): only the sources granted for it are
   attached, none other is opened or asked, and the report names the ones left out (`series.data_rights_for`);
+  a grant withdrawn, or one that expires, while it runs ends it within a second (`SeriesRun.tick`), with a report;
+* THE OPTIONS ROUTE (Prompt 24), DEFAULT OFF: with `[options_diagnostic] enabled = true` and the server's region
+  declared there, the options venue is attached for this check alone, and only while the owner's grant of its data
+  for diagnostic use, naming a region that covers the server's and an expiry, holds (`series.options_route_check`,
+  asked before anything is built and at every connection and request). The adapter's own lock (`deribit.ENABLED`,
+  the host's block) is not touched: observe, paper and pilot runs still refuse the options input, and nothing moves
+  this check on to observing or trading;
 * no shadow run holding the feeds: it takes the shadow run's own lock (`<state>/shadow.lock`) for its whole life, so
   neither starts under the other and no second set of venue subscriptions is opened beside a running shadow run;
 * 10 to 900 seconds.
@@ -60,6 +67,16 @@ WHAT = ("FEED CHECK: read-only and bounded. It sends no order, creates no approv
         "no market and names no market, strike, price, key or account.")
 OPTIONS_OFF = ("not opened: the Deribit adapter is disabled (deribit.ENABLED is False and its host blocked), so the paper "
                "phase and the pilot stay blocked on the options input; nothing stands in for it")
+# Every input of the rule, as this check names it: the run's sources, the index inside Kalshi's stream, and the options
+# venue's stream and history. Kraken futures is no input (the rule's flow is the three spot venues': e014/features.py
+# SPOT, c_F_30), and is never attached.
+CHECKED = ("kalshi", "kalshi_index", "kalshi_rest", "kalshi_hourly", "kalshi_hourly_rest", "kalshi_hourly_candles", "coinbase",
+           "coinbase_candles", "kraken", "bitstamp", "deribit", "deribit_history")
+STATES = ("disabled", "ungranted", "untested", "denied", "transient fault", "incomplete or stale", "usable for diagnosis only")
+POLLED = ("kalshi_rest", "kalshi_hourly_rest", "kalshi_hourly_candles", "coinbase_candles", "deribit_history")
+DENIED_STATUS = (401, 403, 451)
+_LOCAL = re.compile(r"^(?:DataNotGranted|NotReleased|SourceBlocked|IsolationError|AdapterDisabled|OfflineError|ShadowBlocked|PermitError)\b")
+_HTTP = re.compile(r"\bHTTP(?:/\d(?:\.\d)?)? (\d{3})\b")
 _TICKER = re.compile(r"\b[A-Z][A-Z0-9]*-[A-Z0-9][A-Z0-9.\-]*")
 _DIGITS = re.compile(r"\d+")
 
@@ -103,8 +120,9 @@ class CheckWindow:
 
 
 def redact(text) -> str:
-    """A reason as the code gives it, with every market or strike name replaced."""
-    return _TICKER.sub("<market>", str(text))[:300]
+    """A reason as the code gives it, with every market or strike name replaced. A region code of the options route's
+    grant (an ISO 3166 code such as US-OH: two letters, then at most three) is no market's name, and is kept."""
+    return _TICKER.sub(lambda m: m.group(0) if guards.REGION_CODE.fullmatch(m.group(0)) else "<market>", str(text))[:300]
 
 
 def _shape(text) -> str:
@@ -123,6 +141,28 @@ def _iso_ms(v):
 
 def _num(v):
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def why_kind(payload) -> str:
+    """What a source's failed, refused or given-up event says, in a few words of this engine's own (no host, address,
+    market or text of the venue): refused here (and by which guard), denied by the venue (its HTTP status), rate
+    limited, another HTTP status, or a fault of the connection."""
+    text = str(payload or "")
+    m = _LOCAL.match(text)
+    if m:
+        return f"refused by this engine ({m.group(0)})"
+    if text.startswith("rate limited") or "(HTTP 429)" in text or re.search(r"\b429\b", text):
+        return "rate limited"
+    h = _HTTP.search(text)
+    if h:
+        code = int(h.group(1))
+        return f"denied by the venue (HTTP {code})" if code in DENIED_STATUS else f"HTTP {code}"
+    if "attempts in a row" in text or "failed requests in a row" in text:
+        return "gave up after repeated failures"
+    if text.startswith("the source's thread failed"):
+        return "a fault of this engine"
+    word = (_TICKER.sub("", text).split(":")[0].split() or ["connection fault"])[0][:40]
+    return f"no answer ({word})"
 
 
 # ------------------------------------------------------------------------------------------------ what it counts
@@ -146,7 +186,7 @@ class Tally:
         if s is None:
             s = self.by[name] = {"messages": 0, "data_messages": 0, "not_json": 0, "events": {}, "first_ms": None, "last_ms": None, "first_after_ms": None,
                                  "longest_silence_ms": 0, "ms_beyond_the_silence_limit": 0, "missing_fields": {},
-                                 "taker_sides": {}, "size_types": {}}
+                                 "taker_sides": {}, "size_types": {}, "why": {}}
         return s
 
     def _lag(self, key: str, wall_ns, sent_ms) -> None:
@@ -176,6 +216,8 @@ class Tally:
         s = self._s(name)
         if kind != "raw":
             self._count(s["events"], kind)
+            if kind in ("failed", "refused", "gave_up"):
+                self._count(s["why"], f"{kind.replace('_', ' ')}: {why_kind(payload)}")
             return
         ms = stamp_ns // 1_000_000
         self._arrived(name, s, ms)
@@ -184,8 +226,8 @@ class Tally:
         except (TypeError, ValueError):
             s["not_json"] += 1
             return
-        if isinstance(payload, str) and sources.is_data(name, payload):
-            s["data_messages"] += 1
+        if isinstance(payload, str) and name != "deribit" and sources.is_data(name, payload):
+            s["data_messages"] += 1                              # the options stream's data is counted by its trades (`_deribit`)
         if not isinstance(d, dict):
             return
         if name in ("kalshi", "kalshi_hourly"):
@@ -271,8 +313,9 @@ class Tally:
 
     def _deribit(self, s: dict, d: dict, wall_ns) -> None:
         p = d.get("params")
-        rows = p.get("data") if isinstance(p, dict) else None
-        if isinstance(rows, list):
+        rows = p.get("data") if isinstance(p, dict) and d.get("method") == "subscription" else None
+        if isinstance(rows, list):                       # a notice of trades; an answer, a heartbeat or a test request is no data
+            s["data_messages"] += 1
             for tr in rows:
                 self._missing(s, ("deribit", "trade"), tr)
                 if isinstance(tr, dict):
@@ -344,9 +387,11 @@ def refusal(*, state_dir: str, artifacts_dir: str, seconds: int, permission: str
 
 # ------------------------------------------------------------------------------------------------ the run
 def run(*, state_dir: str, artifacts_dir: str, connect_api, seconds: int = DEFAULT_SECONDS, permission: str, repo_root: str | None = None,
-        clock=None, halt: threading.Event | None = None, signals: bool = True, **fakes) -> dict:
+        clock=None, halt: threading.Event | None = None, signals: bool = True, options_route: dict | None = None, **fakes) -> dict:
     """Run the feed check and return its report. Every refusal is raised (`FeedCheckBlocked`) before anything is
-    started or opened. `**fakes` goes on to `series.live_run` so that a test can stand fake transports in."""
+    started or opened. `options_route` is the `[options_diagnostic]` settings when they switch the options route on
+    (None, the default, leaves the venue unopened). `**fakes` goes on to `series.live_run` so that a test can stand
+    fake transports in."""
     why = refusal(state_dir=state_dir, artifacts_dir=artifacts_dir, seconds=seconds, permission=permission)
     if why is not None:
         raise FeedCheckBlocked(why)
@@ -363,9 +408,10 @@ def run(*, state_dir: str, artifacts_dir: str, connect_api, seconds: int = DEFAU
         try:
             ack = guards.require_release(control)                # again, under the lock
             _uses, attach = series.data_rights_for(control, phase="observe", data_use="diagnostic", pilot=False, options=series.options_enabled())
+            left_out = [n for n in series.RUN_SOURCES if n not in attach]  # without a grant for diagnostic use: never attached, never counted
+            why_left = {n: [redact(g) for g in guards.missing_grants(control, guards.SOURCE_SUBJECTS[n], ("diagnostic",))] for n in left_out}
         finally:
             control.close()
-        left_out = [n for n in series.RUN_SOURCES if n not in attach]  # without a grant for diagnostic use: never attached, never counted
         tmp = tempfile.mkdtemp(prefix="feed-check-", dir=state_dir)
         record = os.path.join(state_dir, "spot-minutes.db")
         copy = os.path.join(tmp, "spot-minutes.db")
@@ -414,13 +460,20 @@ def run(*, state_dir: str, artifacts_dir: str, connect_api, seconds: int = DEFAU
         try:
             status = series.live_run(permit=window, control_path=control_path, shadow_ledger=None, artifacts_dir=artifacts_dir, state_dir=tmp,
                                      api=shadow.ReadOnlyApi(api), fees=None, halt=halt, repo_root=repo_root, on_ready=on_ready, folder=FOLDER,
-                                     earliest_minute_s=earliest, clock=clock, data_use="diagnostic", **live_kw)
+                                     earliest_minute_s=earliest, clock=clock, data_use="diagnostic", options_route=options_route, **live_kw)
         except shadow.ShadowBlocked as e:
             if held["a"] is None or "feed check's window is over" not in str(e):
                 raise                                            # refused before anything ran, or a fault: the whole answer
             held["ended"] = "its window ended before the pump reached its last second"
             with open(os.path.join(tmp, FOLDER, "status.json")) as fh:
                 status = json.load(fh)                           # what the run wrote as it stopped
+        except guards.DataNotGranted as e:
+            if held["a"] is None:
+                raise                                            # refused before anything ran: the whole answer
+            held["ended"] = f"a data grant was withdrawn or expired while it ran, and it stopped at once ({redact(e)})"
+            held["lost"] = grants_lost(control_path, attach, options_route)
+            with open(os.path.join(tmp, FOLDER, "status.json")) as fh:
+                status = json.load(fh)
         finally:
             for sig, h in old.items():
                 signal.signal(sig, h)
@@ -428,7 +481,7 @@ def run(*, state_dir: str, artifacts_dir: str, connect_api, seconds: int = DEFAU
         markets = series.read_markets(os.path.join(tmp, FOLDER, f"{window.run_id}.markets.jsonl"))
         return report(status, tally, markets, before=before, after=_coverage(copy, clock() // 1000), seconds=seconds,
                       ran_s=held["last_s"] - start_s, ended=held["ended"], permission=permission,
-                      left_out=left_out,
+                      left_out=left_out, why_left=why_left, options_route=options_route, lost=held.get("lost"),
                       paper_blockers=paper_phase_blockers(state_dir, artifacts_dir, clock() // 1000))
     finally:
         if tmp is not None:
@@ -459,13 +512,154 @@ def paper_phase_blockers(state_dir: str, artifacts_dir: str, now_s: int) -> list
         control.close()
 
 
+# ------------------------------------------------------------------------------------------------ each input's state
+def grants_lost(control_path: str, attached, options_route) -> dict:
+    """Each attached source whose grant for diagnostic use stopped holding while the check ran, read afresh, with why
+    (the options venue's with its region, when its route was on)."""
+    control = Ledger(control_path, readonly=True)
+    try:
+        out = {n: [redact(g) for g in guards.missing_grants(control, guards.SOURCE_SUBJECTS[n], ("diagnostic",))]
+               for n in attached if n in guards.SOURCE_SUBJECTS and n != "deribit"}
+        if options_route is not None:
+            try:
+                guards.require_route(control, "deribit", "diagnostic", str(options_route.get("server_region") or ""))
+            except guards.DataNotGranted as e:
+                out["deribit"] = [redact(e)]
+        return {n: w for n, w in out.items() if w}
+    finally:
+        control.close()
+
+
+def _numbering_breaks(status: dict, name: str) -> int:
+    r = (status.get("subscriptions") or {}).get(name) or {}
+    return int(r.get("numbering_breaks_on_this_connection") or 0) + len(r.get("recoveries") or [])
+
+
+def source_states(by_source: dict, status: dict, *, left_out=(), why_left=None, options_route=None, lost=None) -> dict:
+    """Each input (`CHECKED`) in one of `STATES`, with what was REACHED kept apart from what was RECEIVED:
+
+      disabled                    not attachable in this build or configuration (the options venue while its route is
+                                  off and its adapter locked), or stopped by another of this engine's own guards
+      ungranted                   no grant for diagnostic use holds (none, withdrawn, expired, or naming no region that
+                                  covers the server's): never opened or asked; or one lost while it ran
+      untested                    attached, and the check gave no evidence either way (a poll with nothing due, or a
+                                  stream that never came up in the time)
+      denied                      the venue refused it: HTTP 401, 403 or 451, at the handshake or on a request, or a
+                                  refused subscription
+      transient fault             it failed to connect or answer, was rate limited or gave up; with data or without
+      incomplete or stale         data came, with a required field missing, a silence beyond its limit, a break in
+                                  Kalshi's numbering, or an open fault of the options record (or its start-up load not
+                                  complete); or a stream came up and sent nothing
+      usable for diagnosis only   data came whole and on time for the whole check. It qualifies nothing, and a later
+                                  run judges its own inputs afresh
+
+    A successful connection or answer is reachability only: it says nothing of a right to use the data or of its
+    quality, which are reported apart."""
+    why_left, lost, out = dict(why_left or {}), dict(lost or {}), {}
+    route = status.get("options_route")
+    opt = status.get("options_input") if isinstance(status.get("options_input"), dict) else None
+    for name in CHECKED:
+        parent = "kalshi" if name == "kalshi_index" else name
+        if name in ("deribit", "deribit_history") and opt is None:
+            if route is None:
+                state, why = "disabled", OPTIONS_OFF if options_route is None else "the options route is on, and nothing of it was attached"
+            elif route.get("refused", "").startswith("the options route is off"):
+                state, why = "disabled", redact(route["refused"])
+            else:
+                state, why = "ungranted", redact(route.get("refused") or "no grant for diagnostic use holds")
+            out[name] = dict(state=state, reachability="not attempted", data_quality="none", why=[why])
+            continue
+        if parent in left_out:
+            out[name] = dict(state="ungranted", reachability="not attempted", data_quality="none",
+                             why=list(why_left.get(parent) or ["no grant for diagnostic use holds"]))
+            continue
+        s = by_source.get(parent if name == "kalshi_index" else name) or {}
+        events = dict(s.get("events") or {})
+        why = dict(s.get("why") or {})                   # "<event>: <kind>" -> count, from the pump's failed, refused and given-up events
+        if name == "kalshi_index":
+            s = by_source.get(name) or {}
+            data = int(s.get("messages") or 0)
+        elif name == "deribit_history" and opt is not None:
+            data = int(opt.get("history reads") or 0)    # the adapter keeps its reads' failures itself: the poller never sees them
+            for kind, n in (opt.get("failed_reads") or {}).items():
+                key = f"failed: {why_kind(kind)}"
+                why[key] = why.get(key, 0) + int(n)
+        else:
+            data = int(s.get("data_messages") or 0)
+        if name == "deribit" and opt is not None and opt.get("refused"):
+            why["refused: denied by the venue (its subscription was refused)"] = 1
+        denied = sorted(k for k in why if "denied by the venue" in k)
+        grants_lost = sorted(k for k in why if "(DataNotGranted)" in k)
+        guarded = sorted(k for k in why if "refused by this engine" in k and k not in grants_lost)
+        faults = sorted(k for k in why if k not in denied and k not in grants_lost and k not in guarded)
+        problems = []
+        if s.get("missing_fields"):
+            problems.append("fields the rule reads were missing: " + ", ".join(f"{k} x{v}" for k, v in sorted(s["missing_fields"].items())))
+        if int(s.get("ms_beyond_the_silence_limit") or 0) > 0:
+            problems.append(f"silent beyond its limit ({s.get('silence_limit_ms')} ms) for {s['ms_beyond_the_silence_limit']} ms in all")
+        if name in ("kalshi", "kalshi_hourly") and _numbering_breaks(status, name):
+            problems.append(f"Kalshi's numbering broke {_numbering_breaks(status, name)} time(s)")
+        if name in ("deribit", "deribit_history") and opt is not None:
+            if opt.get("open_faults"):
+                problems.append(f"the options record has {len(opt['open_faults'])} open fault(s)")
+            if not opt.get("bootstrapped"):
+                problems.append("the options record's start-up load did not complete")
+        answered = any(_HTTP.search(k) or "rate limited" in k for k in why)   # the venue answered, if only to refuse
+        reached = (data > 0 or answered or int(s.get("messages") or 0) > 0) if name in POLLED else bool(events.get("connected"))
+        if denied:
+            reachability = "reached, and denied by the venue"
+        elif reached:
+            reachability = "reached" + (f", with {sum(why[k] for k in faults)} failure(s)" if faults else "")
+        else:
+            reachability = "never reached" if faults else "not reached in the time"
+        gone = lost.get("deribit" if name == "deribit_history" else parent)
+        if gone:                                         # its grant stopped holding while the check ran: the check stopped
+            grants_lost = grants_lost + [f"its grant stopped holding while the check ran: {g}" for g in gone]
+        if denied:
+            state = "denied"
+        elif grants_lost:
+            state = "ungranted"
+        elif guarded:
+            state = "disabled"
+        elif data == 0 and faults:
+            state = "transient fault"
+        elif data == 0:
+            state = "untested" if name in POLLED or not reached else "incomplete or stale"
+            if state == "incomplete or stale":
+                problems.append("it came up and sent nothing")
+        elif problems:
+            state = "incomplete or stale"
+        elif faults:
+            state = "transient fault"
+        else:
+            state = "usable for diagnosis only"
+        quality = "none" if data == 0 else ("incomplete or stale" if problems else "whole and on time for the check")
+        out[name] = dict(state=state, reachability=reachability, data_quality=quality, data_messages=data,
+                         why=[redact(x) for x in (denied + grants_lost + guarded + faults + problems)][:8])
+    return out
+
+
 # ------------------------------------------------------------------------------------------------ the report
 def _counts_only(d) -> dict:
     return {redact(k): v for k, v in (d or {}).items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
 
 
+def _options_summary(d) -> dict:
+    """The options input's own report (`deribit.OptionFeed.report`), as the feed check shows it: its counts, whether
+    its start-up load completed and its input was ever shown ready, how many of its record's faults stay open (their
+    text is left out), the stream's receipt minus the venue's stamp, and the warm-up's request budget."""
+    d = d or {}
+    out = _counts_only(d)
+    w = d.get("warm_up") or {}
+    out.update(bootstrapped=d.get("bootstrapped") is True, shown_ready=d.get("ready_ms") is not None, open_faults=len(d.get("open_faults") or []),
+               receipt_minus_stamp_ms={k: v for k, v in (d.get("receipt_minus_stamp_ms") or {}).items() if v is None or isinstance(v, (int, float))},
+               warm_up=dict({redact(k): v for k, v in w.items() if isinstance(v, (int, float)) and not isinstance(v, bool)},
+                            spent=None if w.get("spent") is None else redact(w["spent"])))
+    return out
+
+
 def report(status: dict, tally: Tally, markets: list, *, before, after, seconds: int, ran_s: int, ended: str, permission: str,
-           paper_blockers: list[str], left_out=()) -> dict:
+           paper_blockers: list[str], left_out=(), why_left=None, options_route=None, lost=None) -> dict:
     """Counts only (see the module's text). `first_feed_fault`: a source that ended, else one that sent nothing in the
     whole run, else the first unhealthy second after the grace period. `first_blocking_reason` is that, or else the
     first blocker of the paper phase's own gate (`paper_blockers`)."""
@@ -478,7 +672,7 @@ def report(status: dict, tally: Tally, markets: list, *, before, after, seconds:
                              silence_limit_ms=tally.limits.get(name), missing_fields=dict(s["missing_fields"]),
                              taker_sides={redact(k): v for k, v in s["taker_sides"].items()}, size_types=dict(s["size_types"]),
                              reconnections=(p.get("reconnections") or {}).get(name, 0), ended=redact((p.get("ended") or {}).get(name))
-                             if (p.get("ended") or {}).get(name) else None)
+                             if (p.get("ended") or {}).get(name) else None, why=dict(s["why"]))
     subs = {}
     for name, r in (status.get("subscriptions") or {}).items():
         snaps = r.get("book_snapshots") or {}
@@ -516,6 +710,7 @@ def report(status: dict, tally: Tally, markets: list, *, before, after, seconds:
         feed_fault = f"second {tally.first_unhealthy['second_of_the_run']}: {tally.first_unhealthy['reason']}"
     options = status.get("options_input")
     blocking = feed_fault or (paper_blockers[0] if paper_blockers else None)
+    states = source_states(by_source, status, left_out=left_out, why_left=why_left, options_route=options_route, lost=lost)
     return dict(what_this_is=WHAT, seconds_asked=seconds, seconds_run=ran_s, ended=ended, can_send_orders=False, qualifies_nothing=True,
                 data_permission_stated_by_the_owner=" ".join(str(permission).split()),
                 data_permission_note="the owner's statement; not stored, not verified and not judged by this engine",
@@ -535,7 +730,14 @@ def report(status: dict, tally: Tally, markets: list, *, before, after, seconds:
                 spot_history=dict(before=before, after=after, candle_history=_counts_only(status.get("candle_history")),
                                   from_the_stream=_counts_only(status.get("spot_minutes_from_the_stream")),
                                   note="the record was COPIED for this check; the copy, with whatever was fetched into it, is removed"),
-                options_input=OPTIONS_OFF if options is None else _counts_only(options),
+                options_input=(OPTIONS_OFF if options_route is None else states["deribit"]["why"][0]) if options is None else _options_summary(options),
+                options_route=("off (the default): the options venue is not opened" if options_route is None else
+                               dict(server_region=str(options_route.get("server_region") or ""), **(status.get("options_route") or {}),
+                                    note="diagnostic only: the adapter's lock is untouched, and observe, paper and pilot runs still "
+                                         "refuse the options input")),
+                source_states=states,
+                source_states_note=("reachability is whether the source was reached; data_quality is what came; neither is a right "
+                                    "to use the data, and no state here qualifies anything"),
                 health=dict(seconds_counted=tally.seconds, grace_s=GRACE_S, seconds_unhealthy=tally.unhealthy, first_unhealthy=tally.first_unhealthy,
                             reasons=dict(tally.reasons)),
                 markets=seen, first_feed_fault=feed_fault, paper_phase_blockers=list(paper_blockers), first_blocking_reason=blocking)

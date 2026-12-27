@@ -26,7 +26,7 @@ DEFAULT_FIXTURE = os.path.join(os.path.dirname(__file__), "..", "..", "fixtures"
 
 
 _SWITCHES = (("prodcheck", "enabled"), ("production", "read_enabled"), ("pilot", "enabled"), ("pilot", "evaluator"), ("backfill", "enabled"),
-             ("fee_schedule", "membership_confirmed"), ("timing_diagnostic", "enabled"))
+             ("fee_schedule", "membership_confirmed"), ("timing_diagnostic", "enabled"), ("options_diagnostic", "enabled"))
 PILOT_SOCKET = "/run/kt-pilot/pilot.sock"        # the isolated sender listens here (made by `sudo kt-pilot-start`, mode 2750 kt-exec:kt)
 PILOT_PUBLISHED = "/var/lib/kt/state/published"  # the feed owner's evidence for the sender (2750 kt:kt, made by the migration; kt-exec is in group kt)
 
@@ -48,7 +48,7 @@ def _read_cfg(path) -> dict:
     because code that asked only whether the value was "truthy" would have read each of them as on."""
     cfg = {"state_dir": "state", "artifacts_dir": "artifacts", "fees": [], "fee_schedule": {}, "account": {},
            "prodcheck": {"enabled": False}, "production": {"read_enabled": False}, "pilot": {"enabled": False}, "backfill": {"enabled": False},
-           "timing_diagnostic": {"enabled": False}}
+           "timing_diagnostic": {"enabled": False}, "options_diagnostic": {"enabled": False, "server_region": ""}}
     loaded = None
     if path:
         # One open: the settings parsed and the file instance Stage B's switch is bound to (`stage_b_switch`) are the same.
@@ -727,10 +727,22 @@ def cmd_ack_release(a, cfg):
 
 
 def cmd_data_grant(a, cfg):
-    rec = guards.grant_data(_db(cfg, "control.db"), a.source, a.use, basis=a.basis, by=a.by)
-    print(f"data grant recorded: {rec['subject']} for {', '.join(rec['uses'])} use. It is your record of a right you checked; this "
-          "engine does not verify it, and it opens nothing by itself.")
+    from datetime import datetime, timezone
+    expires = None if a.expires is None else guards.parse_utc_ms(a.expires)
+    rec = guards.grant_data(_db(cfg, "control.db"), a.source, a.use, basis=a.basis, by=a.by, regions=a.region, expires_ts=expires)
+    where = f" in {', '.join(rec['regions'])}" if rec.get("regions") else ""
+    until = f" until {datetime.fromtimestamp(rec['expires_ts'] / 1000, tz=timezone.utc):%Y-%m-%d %H:%M} UTC" if rec.get("expires_ts") else ""
+    print(f"data grant recorded: {rec['subject']} for {', '.join(rec['uses'])} use{where}{until}. It is your record of a right you "
+          "checked; this engine does not verify it, and it opens nothing by itself.")
     return 0
+
+
+def _options_route(cfg) -> dict | None:
+    """The feed check's options route (`[options_diagnostic]`), or None while it is off (the default)."""
+    o = cfg.get("options_diagnostic") or {}
+    if o.get("enabled") is not True:
+        return None
+    return {"enabled": True, "server_region": str(o.get("server_region") or "")}
 
 
 def cmd_data_withdraw(a, cfg):
@@ -929,7 +941,7 @@ def cmd_feed_check(a, cfg):
         return 2
     try:
         rep = fc.run(state_dir=cfg["state_dir"], artifacts_dir=cfg["artifacts_dir"], connect_api=lambda: _connect(cfg, "prod"),
-                     seconds=a.seconds, permission=a.permission)
+                     seconds=a.seconds, permission=a.permission, options_route=_options_route(cfg))
     except (fc.FeedCheckBlocked, guards.IsolationError, shadow.ShadowBlocked) as e:
         print(f"REFUSED: {fc.redact(e)}")
         return 2
@@ -2004,6 +2016,9 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--use", action="append", required=True, choices=list(guards.DATA_USES), help="one use; repeat for more (no wildcard)")
     s.add_argument("--basis", required=True, help="the agreement or written answer you checked: which, its date and what it covers")
     s.add_argument("--by", required=True)
+    s.add_argument("--region", action="append", help="a route's grant only (deribit): an ISO 3166 code the basis covers, as US-OH or US; "
+                                                     "repeat for more")
+    s.add_argument("--expires", help="when the grant ends, UTC, as 2027-01-05T00:00Z (a route's grant needs one, 7 days at most)")
     s.set_defaults(fn=cmd_data_grant)
     s = sub.add_parser("data-withdraw", help="withdraw one source's data grant: its next connection or request is refused")
     s.add_argument("source", choices=list(guards.DATA_SUBJECTS))
