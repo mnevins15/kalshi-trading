@@ -1,0 +1,640 @@
+"""ONE continuous offline rehearsal of the BTC path, from the model check to a capped pilot on a stand-in exchange,
+through the production entry points, with the state of each phase carried to the next (Prompt 24, section 2).
+
+PRIVATE: it reads the approved model (`artifacts/`, read only: a disposable copy of its records is used, and the test
+fails if anything under the real folder changes) and is skipped where the handoff is absent; CI has none. It takes
+about twenty minutes of this machine's time for some thirty hours of made-up time.
+
+WHAT RUNS AS IT RUNS ON A HOST
+- Every command the owner types, through `cli.main` with this test's configuration: model-check, ack-release,
+  data-grant, resume, shadow check / preview / arm / report, safety-check (the real safety tests, in a process of
+  their own), approve-model --real-money, pilot gates. `kt pilot preview` (on a terminal of its own) and `kt pilot
+  run` (the isolated sender, given both keys' settings) are processes of their own, as on the host.
+- The feed check (`feed_check.run`), the observe run and the paper run with the pilot's evaluator
+  (`shadow_run.start`, called with the arguments `kt shadow run` gives it from the same configuration), each with the
+  real frozen strategy process. The paper run is a new process after the observe run, as on the host: no input it
+  received carries over, so its look-backs are met again (the reuse of warm-up is deferred, Prompt 24).
+- Both keys' Stage A and Stage B through the engine's own functions (as tests/test_sender_e2e.py runs them; the
+  terminal path of Stage B's commands is tests/test_owner_terminal.py's): one IOC on an unrelated market, filled at
+  the stand-in. Nothing is written in advance: every record a gate reads is made by the step that makes it on a host.
+
+WHAT IS MADE UP, AT ITS BOUNDARY ONLY
+- The venues: tests/btc_world.py (WebSocket messages and REST answers in their documented shapes) for the feed
+  owner, tests/strict_kalshi.py over TLS on 127.0.0.1 for the sender's requests and both keys' checks. Both stand in
+  for one exchange: the pilot's market is the same in each.
+- The clock: tests/vtime.py. Stepped through the feed check, the observe run and the paper run (a stepped run
+  measures no durations); flowing at the machine's rate from two minutes before the pilot's market opens until the
+  sender has ended, so that the preview and the sender, separate processes, read the same clock as the feed owner
+  (`KT_TEST_CLOCK_OFFSET_MS`).
+- The calendar: the release is acknowledged at a made-up 30 December 2026 00:50 UTC (after the scheduled read); the
+  markets are 14-15 June 2027, after the 5 pm block ends (10 March 2027), so that every look-back, the 63 days of spot
+  minutes and the option windows are met from dates nothing protects.
+
+HYPOTHETICAL, TEST-ONLY, LABELLED WHERE IT HAPPENS
+- The options input. This build disables the adapter and blocks its host; no grant can open it (the stock refusals
+  are shown first). The scenario then assumes an expressly permitted route with the same payloads (Prompt 24: none is
+  known today) by enabling the adapter and unblocking its host for this test's process only.
+- The owner's decisions: the release acknowledgment and every grant with made-up bases; lifting the engine's STOP
+  switch for the observe and paper runs (Prompt 23 decision 4) while the sender's stays set; the real-money approval;
+  Stage B's switch; the pilot's settings, the lifting of the sender's STOP and its arm.
+- One market priced low (the pilot's), so that the frozen rule decides orders in it.
+
+The test runs as one user. On the host the sender's folder belongs to kt-exec and the feed owner's commands cannot
+remove its STOP switch; here the feed owner's commands are given the configuration without the sender's folder until
+the pilot's step, which has the same effect on them (`cli._owned_state_dirs`)."""
+from __future__ import annotations
+
+import contextlib
+import glob
+import hashlib
+import io
+import json
+import os
+import re
+import select
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+from decimal import Decimal as D
+
+import pytest
+from btc_world import Q, World, btc15, window_average
+from conftest import stage_b_on
+from local_venue import HOST as VENUE_HOST
+from vtime import NS, Halt, VTime, attach
+
+from kalshi_trading import cli, guards, importer
+from kalshi_trading import ledger as L
+from kalshi_trading.modes import feed_check, pilot_live, prodcheck, prodread, shadow, shadow_run
+from kalshi_trading.strategy_a import deribit, sources
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ART = os.path.join(ROOT, "artifacts")
+HAVE = (bool(glob.glob(os.path.join(ART, "IMPORT_RECORD-*.json"))) and os.path.exists(os.path.join(ART, "PARITY_VERIFIED.json")))
+pytestmark = pytest.mark.skipif(not HAVE, reason="the private handoff or its parity record is not present")
+
+DATA, EXEC = "continuous-data-key", "continuous-exec-key"
+BASIS = "made up for an offline test: no agreement was read"
+GRANTED = ("kalshi", "brti", "coinbase", "coinbase_candles", "kraken", "bitstamp")
+USES = ("diagnostic", "observe", "paper", "pilot", "history")
+UTC = timezone.utc
+CTTY = "import fcntl, os, sys, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); os.execv(sys.executable, [sys.executable] + sys.argv[1:])"
+
+
+def utc(*a) -> int:
+    return int(datetime(*a, tzinfo=UTC).timestamp())
+
+
+# ------------------------------------------------------------------------------------------- the calendar (made up)
+EARLY = utc(2026, 12, 30, 0, 30)            # before the scheduled read (00:40 UTC): nothing BTC may begin
+ACK = utc(2026, 12, 30, 0, 50)              # the owner acknowledges a read completed at 00:48
+CHECK = utc(2027, 6, 14, 18, 30)            # the grants and the feed check (14:30 New York, a Monday)
+OBSERVE = utc(2027, 6, 14, 18, 58)          # the observe run starts; its first whole hour of input ends at 19:58
+PILOT_OPEN = utc(2027, 6, 15, 1, 30)        # the pilot's market: 01:30 to 01:45 UTC (21:30 to 21:45 New York, 14 June)
+PILOT = btc15(PILOT_OPEN + Q)
+LIVE_FROM = PILOT_OPEN - 120                # the timeline flows at the machine's rate from here until the sender has ended
+
+
+def real_tree(top: str) -> dict:
+    """Every file under the real artifacts folder: its size and modification time (the test fails if one changes)."""
+    out = {}
+    for d, dirs, files in os.walk(top, followlinks=True):
+        for f in files:
+            p = os.path.join(d, f)
+            st = os.lstat(p)
+            out[os.path.relpath(p, top)] = (st.st_size, st.st_mtime_ns)
+    return out
+
+
+def disposable_artifacts(dst: str) -> None:
+    """The approved model's records copied, its files linked (read only): what the steps write (the real-money
+    approval) goes here, never into the real folder. The pin's path is relative to the repository: the steps run there."""
+    os.makedirs(dst)
+    for name in sorted(os.listdir(ART)):
+        src = os.path.join(ART, name)
+        if name.startswith("REAL_MONEY_APPROVAL"):
+            continue
+        if os.path.isdir(src):
+            os.symlink(os.path.realpath(src), os.path.join(dst, name))
+        else:
+            shutil.copy2(src, os.path.join(dst, name))
+
+
+def account_of(key_id: str) -> str:
+    """The account name the client gives a key (`kalshi_client.KalshiClient.account`)."""
+    return f"prod-key-{hashlib.sha256(key_id.encode()).hexdigest()[:12]}-sub0"
+
+
+class Scenario:
+    def __init__(self, tmp, mp):
+        self.tmp, self.mp = str(tmp), mp
+        self.state, self.sender_state = os.path.join(self.tmp, "state"), os.path.join(self.tmp, "sender")
+        self.art, self.published = os.path.join(self.tmp, "artifacts"), os.path.join(self.tmp, "state", "published")
+        self.sock = os.path.join(self.tmp, "pilot.sock")
+        self.cfg = os.path.join(self.tmp, "local.toml")
+        for d in (self.state, self.sender_state, os.path.join(self.tmp, "keys"), os.path.join(self.tmp, "tls")):
+            os.makedirs(d, exist_ok=True)
+        disposable_artifacts(self.art)
+        self.real_before = real_tree(ART)
+        self.vt = VTime(EARLY * NS)
+        mp.setattr(time, "time", self.vt.time)
+        mp.chdir(ROOT)
+        mp.delenv("KT_OFFLINE", raising=False)                      # the runs refuse an offline process; every transport here is a fake
+        mp.setattr(shadow_run, "WATCH_EVERY_S", 5)
+        self.world = World(self.vt, cheap={PILOT_OPEN})
+        self.world.account = account_of(DATA)                       # the data key's account, as `kt shadow run` names it
+        mp.setattr(cli, "_connect", lambda cfg, env, *a, **kw: self.world)   # in-process commands only: preview and arm name the account
+        self.procs: list = []
+        self.trace: list = []                                       # (UTC instant, what): the report's timeline
+        with open(os.path.join(self.state, "STOP"), "w") as fh:      # as on the host: both STOP switches set
+            fh.write("set by the owner\n")
+        with open(os.path.join(self.sender_state, "STOP"), "w") as fh:
+            fh.write("set by the owner\n")
+        self.write_config(evaluator=False, pilot=False)
+
+    # ---- the owner's configuration
+    def write_config(self, *, evaluator: bool, pilot: bool) -> None:
+        sender = f'sender_state_dir = "{self.sender_state}"\n' if pilot else ""
+        with open(self.cfg, "w") as fh:
+            fh.write(f"""state_dir = "{self.state}"
+artifacts_dir = "{self.art}"
+[account]
+subaccount = 0
+[production]
+read_enabled = true
+[prodcheck]
+enabled = false
+[pilot]
+enabled = {"true" if pilot else "false"}
+evaluator = {"true" if evaluator else "false"}
+{sender}socket = "{self.sock}"
+publish_dir = "{self.published}"
+[fee_schedule]
+version = "continuous-made-up"
+membership = "direct"
+membership_confirmed = true
+[[fees]]
+series = "KXBTC15M"
+taker_rate = "0.07"
+multiplier = "1"
+source = "made up for this offline test"
+as_of = "2027-06-01"
+verified = true
+[[fees]]
+series = "KXHIGHNY"
+taker_rate = "0.07"
+multiplier = "1"
+source = "made up for this offline test"
+as_of = "2027-06-01"
+verified = true
+""")
+
+    def conf(self) -> dict:
+        return cli._read_cfg(self.cfg)
+
+    # ---- the owner at the keyboard (in this process: the timeline is this process's clock)
+    def kt(self, *args) -> tuple[int, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["--config", self.cfg, *args])
+        return code, out.getvalue() + err.getvalue()
+
+    def kt_process(self, *args, timeout=90) -> subprocess.CompletedProcess:
+        """`kt` as a process of its own, with the sender's settings (as `sudo kt-exec-run` starts it)."""
+        return subprocess.run([sys.executable, "-B", "-m", "kalshi_trading.cli", "--config", self.cfg, *args], env=self.env(),
+                              capture_output=True, text=True, timeout=timeout, cwd=ROOT)
+
+    def at(self, s: int, what: str) -> None:
+        self.vt.set(s * NS)
+        self.note(what)
+
+    def note(self, what: str) -> None:
+        self.trace.append((datetime.fromtimestamp(self.vt.now_ns() / NS, UTC).strftime("%Y-%m-%d %H:%M:%S"), what))
+
+    # ---- the venue for the sender and both keys' checks (TLS on 127.0.0.1) ---------------------------------
+    def make_venue(self) -> None:
+        pytest.importorskip("cryptography")
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+        from local_venue import LocalServer, tls_material
+        from strict_kalshi import StrictKalshi
+        self.venue = StrictKalshi(lambda: self.vt())
+        self.venue.asks[self.venue.ticker] = [(D("0.10"), D("5"))]           # Stage B's unrelated market
+        m = self.world.market(PILOT_OPEN, PILOT_OPEN - 3600)                  # the pilot's market as listed ahead of its open
+        self.btc = {k: m[k] for k in ("ticker", "event_ticker", "open_time", "close_time", "price_ranges")}
+        self.btc.update(status="initialized", title="Bitcoin price up in 15 minutes?")
+        self.venue.add_market(self.btc, {"event_ticker": self.btc["event_ticker"], "series_ticker": "KXBTC15M", "title": "Bitcoin in 15 minutes"},
+                              {"ticker": "KXBTC15M", "category": "Crypto", "fee_type": "quadratic", "fee_multiplier": 1})
+        self.opened = False
+        self.key_file = {}
+        for kid, name, scopes, lock in ((DATA, "kt-data", ("read",), None), (EXEC, "kt-exec", ("read", "write::trade"), 0)):
+            priv = ed25519.Ed25519PrivateKey.generate()
+            path = os.path.join(self.tmp, "keys", f"{kid}.pem")
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(priv.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+            self.key_file[kid] = path
+            self.venue.add_key(kid, name=name, scopes=scopes, public_key=priv.public_key(), **({} if lock is None else {"lock": lock}))
+        self.tls = tls_material(os.path.join(self.tmp, "tls"))
+        self.server = LocalServer(self._serve, tls=self.tls)
+        for k, v in (("KALSHI_PROD_KEY_ID", DATA), ("KALSHI_PROD_PRIVATE_KEY_FILE", self.key_file[DATA]),
+                     ("KALSHI_PROD_EXEC_KEY_ID", EXEC), ("KALSHI_PROD_EXEC_PRIVATE_KEY_FILE", self.key_file[EXEC])):
+            self.mp.setenv(k, v)
+        for v in ("KALSHI_PROD_PRIVATE_KEY_PEM", "KALSHI_PROD_PRIVATE_KEY_CREDENTIAL", "KALSHI_PROD_EXEC_PRIVATE_KEY_CREDENTIAL", "KT_EXEC_ENV_FILE"):
+            self.mp.delenv(v, raising=False)
+
+    def _serve(self, method, path, headers, body, conn_no):
+        h = {k.upper(): v for k, v in headers.items()}
+        if not self.opened and self.vt() >= PILOT_OPEN * 1000:             # the market opens on the exchange's clock
+            self.btc.update(status="active", floor_strike=str(window_average(PILOT_OPEN)))
+            self.venue.asks[PILOT] = [(D("0.30"), D("100")), (D("0.32"), D("40"))]   # the book the feed owner sees (btc_world `cheap`)
+            self.opened = True
+        try:
+            status, data = self.venue(method, VENUE_HOST, path, h, body or None)
+        except TimeoutError:
+            return None
+        return status, data, {}
+
+    def env(self) -> dict:
+        """The settings `kt pilot preview` and `kt pilot run` are started with (as `sudo kt-exec-run` gives them)."""
+        e = {k: v for k, v in os.environ.items() if not k.startswith(("KALSHI_", "KT_", "CREDENTIALS_DIRECTORY"))}
+        off = (self.vt.now_ns() - time.time_ns()) // 1_000_000                  # the timeline, for a process of its own
+        e.update(KT_OFFLINE="1", KT_TEST_CLOCK_OFFSET_MS=str(off), PYTHONPATH=os.path.join(ROOT, "src"), PYTHONDONTWRITEBYTECODE="1",
+                 KALSHI_PROD_KEY_ID=DATA, KALSHI_PROD_PRIVATE_KEY_FILE=self.key_file[DATA], KALSHI_PROD_EXEC_KEY_ID=EXEC,
+                 KALSHI_PROD_EXEC_PRIVATE_KEY_FILE=self.key_file[EXEC], KT_TEST_VENUE=f"127.0.0.1:{self.server.port}", KT_TEST_VENUE_CA=self.tls["ca"])
+        return e
+
+    def close(self) -> None:
+        for p in self.procs:
+            if p.poll() is None:
+                p.kill()
+                p.wait(10)
+        if getattr(self, "server", None) is not None:
+            self.server.close()
+
+    # ==================================================================================================== the steps
+    def model_and_release(self) -> None:
+        """30 December 2026: the approved model checked; the release refused before the scheduled read, then recorded."""
+        self.note("model check")
+        code, out = self.kt("model-check")
+        assert code == 0 and "MODEL CHECK: PASS" in out and "outer=43df7dbed5b592de" in out, out
+        code, out = self.kt("ack-release", "--statement", guards.RELEASE_STATEMENT, "--by", "owner", "--read-completed-at", "2026-12-30T00:29:00Z",
+                            "--evidence", "made up for an offline test: no read was checked")
+        assert code == 2 and "scheduled for 2026-12-30 00:40 UTC" in out, out
+        code, out = self.kt("shadow", "check", "--phase", "observe")
+        assert code == 1 and "release: BTC modes are sealed" in out, out
+        self.at(ACK, "release acknowledged (read completed 00:48, made up)")
+        code, out = self.kt("ack-release", "--statement", guards.RELEASE_STATEMENT, "--by", "owner", "--read-completed-at", "2026-12-30T00:48:00Z",
+                            "--evidence", "made up for an offline test: no read was checked")
+        assert code == 0 and "release acknowledgment recorded" in out, out
+
+    def grants(self) -> dict:
+        """14 June 2027: a grant per source; the options venue's stock refusal; then the HYPOTHETICAL permitted route."""
+        self.at(CHECK, "data grants")
+        for s in GRANTED:
+            code, out = self.kt("data-grant", s, *[x for u in USES for x in ("--use", u)], "--basis", BASIS, "--by", "owner")
+            assert code == 0 and "data grant recorded" in out, (s, out)
+        refused = {}
+        code, out = self.kt("data-grant", "deribit", "--use", "observe", "--basis", BASIS, "--by", "owner", "--region", "US-OH")
+        refused["observe"] = (code, out.strip().splitlines()[-1] if out.strip() else "")
+        assert code != 0 and "its host is blocked in this build" in out and "a grant cannot lift it" in out, out   # stock refusal
+        assert deribit.ENABLED is False and deribit.HOST in sources.BLOCKED_HOSTS
+        return refused
+
+    def feed_check(self) -> dict:
+        """The read-only diagnostic through the real adapters, on the made-up venues, for two minutes: it earns
+        nothing (no observe record, no qualification), with both STOP switches set."""
+        self.note("feed check (diagnostic, both STOP switches set)")
+        assert os.path.exists(os.path.join(self.state, "STOP")) and os.path.exists(os.path.join(self.sender_state, "STOP"))
+        halt = Halt(self.vt)
+        rep = feed_check.run(state_dir=self.state, artifacts_dir=self.art, connect_api=lambda: self.world, seconds=120, permission=BASIS,
+                             clock=self.vt, halt=halt, signals=False, connect=self.world.connect, get=self.world.get,
+                             on_ready_extra=lambda a: attach(self.vt, a))
+        self.vt.threads.clear()
+        self.vt.busy_checks.clear()
+        return rep
+
+    def hypothetical_options_route(self) -> None:
+        """TEST-ONLY HYPOTHESIS: an expressly permitted options route with the documented payloads (none is known)."""
+        self.note("HYPOTHETICAL: options route permitted (adapter enabled and host unblocked in this process only)")
+        self.mp.setattr(deribit, "ENABLED", True)
+        blocked = sources.BLOCKED_HOSTS
+        self.mp.setattr(sources, "BLOCKED_HOSTS", type(blocked)(h for h in blocked if h != deribit.HOST))
+        code, out = self.kt("data-grant", "deribit", *[x for u in ("observe", "paper", "pilot") for x in ("--use", u)], "--basis", BASIS,
+                            "--by", "owner", "--region", "US-OH")
+        assert code == 0 and "data grant recorded: deribit" in out, out
+
+    def shadow_arm(self, phase: str, until: str) -> str:
+        code, out = self.kt("shadow", "preview", "--phase", phase, "--until", until)
+        assert code == 0, out
+        p, _ = json.JSONDecoder().raw_decode(out[out.index("{"):])
+        code, out = self.kt("shadow", "arm", "--run-id", p["run_id"], "--approve", p["approval_phrase"])
+        assert code == 0 and '"can_send_orders": false' in out, out
+        return p["run_id"]
+
+    def run_feed_owner(self, *, until_s: int, ready=None, extra=None) -> dict:
+        """`kt shadow run` on the timeline: `shadow_run.start` with the arguments the command gives it from this
+        configuration, the transports and the clock alone being the test's."""
+        cfg = self.conf()
+        halt, seen = Halt(self.vt), {}
+
+        def on_ready(a):
+            attach(self.vt, a)
+            seen["a"] = a
+
+            def each(second: int) -> None:
+                if second >= until_s or (ready is not None and ready(second)):
+                    halt.set()
+            a.run.after.append(each)
+            if extra is not None:
+                extra(a, halt)
+        st = shadow_run.start(state_dir=cfg["state_dir"], artifacts_dir=cfg["artifacts_dir"], connect_api=lambda: self.world, fees=cli._fees(cfg),
+                              stop_file=cli._stop_file(cfg), notify=None, evaluator=cli._evaluator(cfg), halt=halt, signals=False,
+                              say=lambda line: None, clock=self.vt, connect=self.world.connect, get=self.world.get, on_ready=on_ready)
+        self.vt.threads.clear()
+        self.vt.busy_checks.clear()
+        st["_a"] = seen.get("a")
+        return st
+
+    def observe(self) -> dict:
+        self.at(OBSERVE, "observe preview and arm")
+        run_id = self.shadow_arm("observe", "2027-06-15T00:00")
+        code, out = self.kt("shadow", "run")                              # the engine's STOP switch is still set
+        assert code != 0 and "STOP switch is set" in out, out
+        self.write_config(evaluator=False, pilot=False)
+        code, out = self.kt("resume", "--confirm", "REMOVE-STOP")         # the owner's decision: observing needs the engine's STOP lifted
+        assert code == 0 and not os.path.exists(os.path.join(self.state, "STOP")), out
+        assert os.path.exists(os.path.join(self.sender_state, "STOP"))     # the sender's stays set
+        self.note("observe run starts (engine STOP lifted; the sender's set)")
+        first_ready = {}
+
+        def ready(second: int) -> bool:
+            if second < OBSERVE + 3 * 3600 or second % 30:
+                return False
+            ob = pilot_live.observed_inputs(self.state, second)
+            if all(v[0] for v in ob.values()):
+                first_ready["s"] = second
+                return True
+            return False
+        st = self.run_feed_owner(until_s=OBSERVE + 4 * 3600, ready=ready)
+        assert st["ended"] == "stopped" and st["phase"] == "observe" and st["can_send_orders"] is False, st
+        assert "s" in first_ready, pilot_live.observed_inputs(self.state, self.vt.now_ns() // NS)
+        self.observe_ready_s = first_ready["s"]
+        self.note("observe record shows every input ready")
+        return dict(run_id=run_id, status=st)
+
+    def paper_ready(self) -> dict:
+        code, out = self.kt("shadow", "check", "--phase", "paper")
+        assert code == 0 and "SHADOW (paper phase): ready" in out, out
+        return json.loads(out[out.index("{"):out.rindex("}") + 1])
+
+    def safety_and_approval(self) -> None:
+        self.note("safety check (the real safety tests) and the real-money approval")
+        code, out = self.kt("safety-check")
+        assert code == 0, out
+        pin = json.load(open(os.path.join(self.art, "APPROVED_MODEL.json")))
+        code, out = self.kt("approve-model", "--digest", pin["outer_sha256"], "--reviewed-by", "owner", "--real-money", "--statement",
+                            importer.REAL_MONEY_STATEMENT.format(d16=pin["outer_sha256"][:16]))
+        assert code == 0, out
+        assert os.path.exists(os.path.join(self.art, "REAL_MONEY_APPROVAL.json")) and not os.path.exists(os.path.join(ART, "REAL_MONEY_APPROVAL.json"))
+
+    def stage_a_and_b(self) -> dict:
+        """Both keys' Stage A, then Stage B: one IOC on the unrelated market, filled, reconciled; into the sender's
+        own check ledger (the engine's own code, as tests/test_sender_e2e.py runs it)."""
+        from kalshi_trading import kalshi_client as kc
+        from kalshi_trading import keyscope
+        self.note("Stage A (both keys) and Stage B (one IOC on an unrelated market)")
+        dc = kc.Credentials.from_environment("prod", role=keyscope.DATA)
+        ec = kc.Credentials.from_environment("prod", role=keyscope.EXECUTION)
+        clock = lambda: self.vt() / 1000  # noqa: E731
+        data = kc.KalshiClient("prod", dc.account, dc.key_id, dc.signer(), subaccount=0, key_role=keyscope.DATA, transport=self.venue, clock=clock)
+        ex = kc.KalshiClient("prod", ec.account, ec.key_id, ec.signer(), subaccount=0, key_role=keyscope.EXECUTION, data_key_id=dc.key_id,
+                             transport=self.venue, clock=clock)
+        api = kc.TwoKeyClient(data, ex)
+        fees = cli._fees(self.conf())
+        led = L.Ledger(os.path.join(self.sender_state, "prodcheck.db"), writer=True, clock=lambda: self.vt())
+        try:
+            for client_, role in ((api.data, "data"), (api, "execution")):
+                r = prodread.read_check(client_, led, fees, account=client_.account, ticker=self.venue.ticker, sleep=lambda s: None)
+                assert r["passed"], (role, [c for c in r["checks"] if not c["ok"]])
+            stage_b_on(led, self.tmp)
+            p = prodcheck.preview(api, led, fees, ticker=self.venue.ticker, side="yes", count="1", limit="0.15", account=api.account)
+            r = prodcheck.execute(api, led, fees, run_id=p["run_id"], approval=p["approval_phrase"], account=api.account,
+                                  stop_file=os.path.join(self.sender_state, "stage-b.STOP"))
+            assert r["fill_confirmed"] and prodcheck.stage_b_passed(led)
+            return dict(fill_confirmed=r["fill_confirmed"], passed=prodcheck.stage_b_passed(led))
+        finally:
+            led.close()
+
+    # ---- the paper run, and the pilot inside it ----------------------------------------------------------------
+    def paper_and_pilot(self) -> dict:
+        self.write_config(evaluator=True, pilot=False)                     # the owner turns on the pilot's evaluator for the paper run
+        code, out = self.kt("shadow", "preview", "--phase", "paper", "--until", "2027-06-15T03:00")
+        assert code != 0 and "already authorized" in out, out             # the observe run's authorization first ends
+        self.note("kt disarm: the observe run's authorization revoked, the engine's STOP set again")
+        code, out = self.kt("disarm")
+        assert code == 0 and os.path.exists(os.path.join(self.state, "STOP")) and os.path.exists(os.path.join(self.sender_state, "STOP")), out
+        self.disarm_lines = out.strip().splitlines()
+        self.note("paper preview and arm (with the pilot's evaluator)")
+        run_id = self.shadow_arm("paper", "2027-06-15T03:00")
+        code, out = self.kt("resume", "--confirm", "REMOVE-STOP")         # the engine's STOP lifted again; the sender's stays set
+        assert code == 0 and not os.path.exists(os.path.join(self.state, "STOP")) and os.path.exists(os.path.join(self.sender_state, "STOP")), out
+        r = self.kt_process("pilot", "preview", "--ticker", PILOT)          # as the sender's user would run it: refused, nothing asked
+        assert r.returncode != 0 and "disabled" in (r.stdout + r.stderr).lower(), r.stdout + r.stderr
+        out_of_pilot: dict = {}
+
+        def extra(a, halt):
+            def each(second: int) -> None:
+                if second == LIVE_FROM and "thread" not in out_of_pilot:
+                    self.vt.go_live()                                      # from here the clock flows; the owner acts in another thread
+                    t = threading.Thread(target=self._owner_pilot, args=(out_of_pilot, halt), name="owner", daemon=True)
+                    out_of_pilot["thread"] = t
+                    t.start()
+            a.run.after.append(each)
+        self.note("paper run starts")
+        st = self.run_feed_owner(until_s=PILOT_OPEN + Q + 300, extra=extra)
+        t = out_of_pilot.get("thread")
+        if t is not None:
+            t.join(60)
+        if out_of_pilot.get("error"):
+            raise out_of_pilot["error"]
+        return dict(run_id=run_id, status=st, pilot=out_of_pilot)
+
+    def _owner_pilot(self, out: dict, halt) -> None:
+        """The owner, two minutes before the pilot's market opens: the pilot's settings, the sender's STOP lifted,
+        the preview on its terminal, the sender started with the phrase. Then the market, the cap, the report."""
+        try:
+            self.note("timeline flows at the machine's rate (two minutes before the pilot's market opens)")
+            self.write_config(evaluator=True, pilot=True)
+            env = self.env()
+            r = self.kt_process("pilot", "preview", "--ticker", PILOT)
+            out["preview_with_the_sender_stop_set"] = (r.returncode, (r.stdout + r.stderr).strip().splitlines()[-1:])
+            r = self.kt_process("resume", "--confirm", "REMOVE-STOP")      # the owner lifts the sender's STOP (the engine's is already off)
+            out["resume"] = (r.returncode, not os.path.exists(os.path.join(self.sender_state, "STOP")))
+            r = self.kt_process("pilot", "gates")
+            out["gates"] = (r.returncode, r.stdout.strip().splitlines())
+            self.note("pilot preview on the owner's terminal")
+            p = self.preview_on_terminal(env)
+            out["preview"] = {k: p[k] for k in ("run_id", "ticker") if k in p}
+            self.note("pilot run (the isolated sender) started with the phrase")
+            sender = self.start_sender(env, p["run_id"], p["approval_phrase"])
+            try:
+                sender.wait(600)
+            except subprocess.TimeoutExpired:
+                sender.kill()
+                raise AssertionError("the sender did not end:\n" + open(sender.log).read()[-4000:]) from None
+            out["sender_exit"], out["sender_log"] = sender.returncode, open(sender.log).read()
+            self.note("the sender ended")
+            again = self.kt_process("pilot", "run", "--run-id", p["run_id"], "--approval-file", self.approval_file(p["approval_phrase"], "again"))
+            out["second_start"] = (again.returncode, (again.stdout + again.stderr).strip().splitlines()[-1:])
+            self.vt.go_stepped()                                           # the rest of the market on the stepped timeline
+            self.note("timeline stepped again: the pilot's market runs to its close and result")
+        except BaseException as e:  # noqa: BLE001 - the test's main thread raises it
+            out["error"] = e
+            halt.set()
+
+    def preview_on_terminal(self, env: dict) -> dict:
+        argv = [sys.executable, "-B", "-c", CTTY, "-B", "-m", "kalshi_trading.cli", "--config", self.cfg, "pilot", "preview", "--ticker", PILOT]
+        master, slave = os.openpty()
+        try:
+            p = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=slave, env=env, cwd=ROOT, start_new_session=True, close_fds=True)
+        finally:
+            os.close(slave)
+        shown, deadline = bytearray(), time.monotonic() + 90
+        try:
+            while time.monotonic() < deadline:
+                r, _, _ = select.select([master], [], [], 0.2)
+                if not r:
+                    if p.poll() is not None:
+                        break
+                    continue
+                try:
+                    b = os.read(master, 65536)
+                except OSError:
+                    b = b""
+                if not b:
+                    break
+                shown.extend(b)
+            else:
+                p.kill()
+            code = p.wait(timeout=30)
+        finally:
+            os.close(master)
+        text = shown.decode("utf-8", "replace").replace("\r\n", "\n")
+        assert code == 0, text
+        doc, _ = json.JSONDecoder().raw_decode(text[text.index("{"):])
+        assert "approval_phrase" not in doc and "preview_hash" not in doc
+        phrase = re.findall(r"^    (ARM pilot-[0-9a-f]{16} [0-9a-f]{16})$", text, re.M)
+        assert len(phrase) == 1 and phrase[0].split()[1] == doc["run_id"], text
+        return dict(doc, approval_phrase=phrase[0])
+
+    def approval_file(self, phrase: str, name: str) -> str:
+        path = os.path.join(self.tmp, f"{name}.approval")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(phrase + "\n")
+        return path
+
+    def start_sender(self, env: dict, run_id: str, phrase: str) -> subprocess.Popen:
+        log = open(os.path.join(self.tmp, "sender.log"), "w")
+        p = subprocess.Popen([sys.executable, "-B", "-m", "kalshi_trading.cli", "--config", self.cfg, "pilot", "run", "--run-id", run_id,
+                              "--approval-file", self.approval_file(phrase, "sender")], env=env, stdout=log, stderr=subprocess.STDOUT, cwd=ROOT)
+        p.log = log.name
+        self.procs.append(p)
+        return p
+
+    # ---- what happened ---------------------------------------------------------------------------------------
+    def posts(self) -> list[tuple]:
+        return [(kid, b, s) for kid, m, p, _q, b, s in self.venue.log if m == "POST"]
+
+    def pilot_ledger(self) -> L.Ledger:
+        return L.Ledger(os.path.join(self.sender_state, "pilot.db"), readonly=True)
+
+
+# =============================================================================================================== the test
+def test_one_continuous_run_from_the_model_check_to_a_capped_pilot_order_reconciled_once(tmp_path, monkeypatch):
+    s = Scenario(tmp_path, monkeypatch)
+    try:
+        s.model_and_release()
+        refused = s.grants()
+        diag = s.feed_check()
+        # the diagnostic earns nothing: no observe record, nothing qualifies, the paper phase still refuses
+        assert diag["can_send_orders"] is False and diag["qualifies_nothing"] is True, diag
+        states = {k: v["state"] for k, v in diag["source_states"].items()}
+        assert states.pop("deribit") == states.pop("deribit_history") == "disabled", diag["source_states"]   # the stock build
+        assert set(states.values()) == {"usable for diagnosis only"}, diag["source_states"]               # reachability and data, never a right
+        assert diag["options_input"].startswith("not opened: the Deribit adapter is disabled"), diag["options_input"]
+        assert diag["first_feed_fault"] is None and diag["first_blocking_reason"].startswith("input kalshi: not shown by the shadow runs' records")
+        assert not glob.glob(os.path.join(s.state, "shadow", "*.markets.jsonl"))
+        code, out = s.kt("shadow", "check", "--phase", "paper")
+        assert code == 1, out
+        s.hypothetical_options_route()
+        obs = s.observe()
+        ready = s.paper_ready()
+        s.safety_and_approval()
+        s.make_venue()
+        stage_b = s.stage_a_and_b()
+        paper = s.paper_and_pilot()
+        pilot = paper["pilot"]
+        # ---- the pilot: refused while the sender's STOP was set; previewed; one sender; orders; the cap; reconciled
+        assert pilot["preview_with_the_sender_stop_set"][0] != 0 and "STOP" in " ".join(pilot["preview_with_the_sender_stop_set"][1]), pilot
+        code, lines = pilot["gates"]                                         # the files' gates, as the sender's preview reads them
+        assert code == 0 and lines[0].startswith("PILOT: every gate that can be read from files is met"), lines
+        assert lines[1:] == ["  - account: not reconciled   (judged from the exchange at `kt pilot preview`)"], lines
+        assert pilot["sender_exit"] == 0, pilot["sender_log"][-4000:]
+        log = pilot["sender_log"]
+        assert '"reconciled": true' in log and "It is stopped for good; nothing is armed" in log, log[-3000:]
+        assert log.count("STATUS: RECONCILED") == 1, log[-3000:]                # reconciled once
+        posts = s.posts()
+        stage_b_posts = [b for kid, b, st in posts if b.get("ticker") == s.venue.ticker]
+        pilot_posts = [(kid, b, st) for kid, b, st in posts if b.get("ticker") == PILOT]
+        assert len(stage_b_posts) == 1                                       # Stage B's one IOC, and nothing else before the pilot
+        assert pilot_posts, log[-3000:]
+        for kid, body, st in pilot_posts:
+            assert kid == EXEC and st == 201
+            assert body["side"] == "bid" and body["time_in_force"] == "immediate_or_cancel" and D(body["count"]) == 1
+            assert "post_only" not in body and "expiration_ts" not in body
+        led = s.pilot_ledger()
+        try:
+            rows = [dict(r) for r in led.intents()]
+            fills = [dict(r) for r in led.db.execute("SELECT * FROM fills ORDER BY ts")]
+            timings = [json.loads(b) for (b,) in led.db.execute("SELECT body FROM journal WHERE kind='sender_timing' ORDER BY id")]
+            assert led.unresolved() == [] and led.get_meta("pilot_stopped")
+        finally:
+            led.close()
+        sent = [r for r in rows if r["order_id"]]
+        assert len(sent) == len(pilot_posts), (len(sent), len(pilot_posts))
+        decided = [r["decision_ts"] for r in sent]
+        assert len(set(decided)) == len(decided)                             # at most one order a second
+        assert all(PILOT_OPEN * 1000 < t < (PILOT_OPEN + Q) * 1000 for t in decided)
+        assert all(D(r["count"]) == 1 for r in rows)
+        spent = sum(D(r["actual_cost"] or 0) + D(r["actual_fee"] or 0) for r in rows)
+        assert D(0) < spent <= D("5.00"), spent                              # the cap: cumulative gross purchases including fees
+        assert len({f["fill_id"] for f in fills}) == len(fills)              # each fill once
+        filled = sum(D(r["filled_count"] or 0) for r in rows)
+        assert sum(D(f["count"]) for f in fills) == filled
+        assert pilot["second_start"][0] != 0 and "already been used" in " ".join(pilot["second_start"][1]), pilot["second_start"]
+        # ---- every instruction answered inside the 300 ms ceiling, measured on this machine (loopback venue, no real network)
+        assert timings and all(t["answered_after_ms"] < 300 for t in timings), timings
+        # ---- the feed owner went on after the pilot: its evaluator reported the market once its result was listed
+        st = paper["status"]
+        assert st["ended"] == "stopped" and st["phase"] == "paper" and st["can_send_orders"] is False, st
+        reports = [json.load(open(f)) for f in glob.glob(os.path.join(s.state, "shadow", "evaluator", "*.report.json"))]
+        mine = [r for r in reports if r.get("ticker") == PILOT]
+        assert len(mine) == 1 and mine[0]["result"] in ("yes", "no"), reports
+        actual = mine[0]["measurement"]["actual"]
+        payoff = D(1) if mine[0]["result"] == "yes" else D(0)
+        want = sum(D(r["filled_count"]) * payoff - D(r["actual_cost"]) - D(r["actual_fee"]) for r in rows if r["side"] == "yes" and r["filled_count"])
+        want += sum(D(r["filled_count"]) * (1 - payoff) - D(r["actual_cost"]) - D(r["actual_fee"]) for r in rows if r["side"] == "no" and r["filled_count"])
+        assert D(actual["contracts"]) == filled and D(actual["net_pnl"]) == want, (actual, want)
+        # ---- the real artifacts folder: untouched
+        assert real_tree(ART) == s.real_before
+        print("\n" + json.dumps(dict(trace=s.trace, refused=refused, feed_check={k: v["state"] for k, v in diag["source_states"].items()},
+                                     observe_ready_at=datetime.fromtimestamp(s.observe_ready_s, UTC).isoformat(), paper_ready=ready.get("ready"),
+                                     stage_b=stage_b, pilot_orders=len(pilot_posts), spent=spent, gates=pilot.get("gates"),
+                                     answered_after_ms=sorted(t["answered_after_ms"] for t in timings), report=actual), default=str, indent=1)[:20000])
+    finally:
+        s.close()
