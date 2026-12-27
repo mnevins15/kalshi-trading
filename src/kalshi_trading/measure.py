@@ -5,7 +5,10 @@ is a difference from ALL CAUSES (`frozen_minus_pilot`): the caps, the other bloc
 the two simulations' own conventions (which clock a book is read on, depth taken and given back, the fee). The CAP
 EFFECT is only the part on matched decisions that the pilot's caps blocked (`cap_effect`, from `by_cause`). They are
 never mixed. An order the frozen code could not judge (its book unknown at the arrival: status "unavailable" or
-"closed") has NO figure: it is unknown, never a zero, and is counted apart. Output is operational fact only.
+"closed") has NO figure: it is unknown, never a zero, and is counted apart. So has an order that was SENT and whose
+outcome the ledger does not know yet (status "unresolved": acknowledged or uncertain, not reconciled): it may have
+filled, so it is never a zero, never a missed win or an avoided loss, and while one stands the execution drag and the
+live gap of its market and day are not stated. Output is operational fact only.
 """
 from __future__ import annotations
 
@@ -20,13 +23,15 @@ DISCLAIMER = ("A tiny capped pilot establishes operational facts only. Do not in
 
 
 UNKNOWN_OUTCOME = ("unavailable", "closed")      # the frozen code could not read the book at the arrival: no figure, not a miss
+UNRESOLVED = "unresolved"                        # an engine's order whose outcome is not known yet: it may have filled. No figure
+NO_FIGURE = UNKNOWN_OUTCOME + (UNRESOLVED,)
 CAP_CAUSES = ("blocked: cap", "blocked: pilot_stopped:cap")
 
 
 def opp_pnl(o: dict, result: str | None):
-    """Net settlement P&L of one opportunity held to settlement. None where it is not known: no result yet, or an
-    order whose outcome the frozen code could not judge."""
-    if o.get("status") in UNKNOWN_OUTCOME:
+    """Net settlement P&L of one opportunity held to settlement. None where it is not known: no result yet, an order
+    whose outcome the frozen code could not judge, or an order sent whose outcome the ledger does not know yet."""
+    if o.get("status") in NO_FIGURE:
         return None
     filled = dec(o.get("filled", "0"))
     if result is None or filled == ZERO:
@@ -70,6 +75,8 @@ def compare(frozen: dict, pilot: dict, actual: dict | None, results: dict, *, im
     by_day: dict = {}
     missed_wins = avoided_losses = ZERO
     n_missed_wins = n_avoided_losses = 0
+    unresolved: dict = {}                          # market or day -> the actual ledger's orders there whose outcome is not known yet
+    drag_known = ZERO
     actual_fill_times: dict = {}
     for key in sorted(set(frozen) | set(pilot) | set(actual or {})):
         ticker, ts, side = key
@@ -98,7 +105,10 @@ def compare(frozen: dict, pilot: dict, actual: dict | None, results: dict, *, im
             row["own_orders_may_have_moved_book"] = any(0 <= ts - t <= impact_window_ms for t in prev)
             if dec(a.get("filled", "0")) > ZERO:
                 actual_fill_times.setdefault(ticker, []).append(ts)
-            if dec(a.get("filled", "0")) == ZERO and pp is not None and pp != ZERO:
+            if a.get("status") == UNRESOLVED:       # it may have filled: no miss, no avoided loss, no drag until it is reconciled
+                for k in (ticker, _day(ts)):
+                    unresolved[k] = unresolved.get(k, 0) + 1
+            elif dec(a.get("filled", "0")) == ZERO and pp is not None and pp != ZERO:
                 if pp > ZERO:
                     missed_wins += pp
                     n_missed_wins += 1
@@ -106,21 +116,26 @@ def compare(frozen: dict, pilot: dict, actual: dict | None, results: dict, *, im
                     avoided_losses += -pp
                     n_avoided_losses += 1
         rows.append(row)
+        if row["execution_drag"] is not None:
+            drag_known += row["execution_drag"]
         for name, v in (("frozen", fp), ("pilot", pp), ("actual", ap)):
             if v is not None:
                 tot[name] += v
                 for bucket, k in ((by_market, ticker), (by_day, _day(ts))):
                     bucket.setdefault(k, dict(frozen=ZERO, pilot=ZERO, actual=ZERO))[name] += v
     have_actual = actual is not None
+    n_unresolved = sum(1 for k, o in (actual or {}).items() if k[2] and o.get("status") == UNRESOLVED)
     for bucket in (by_market, by_day):
-        for v in bucket.values():
+        for k, v in bucket.items():
             v["frozen_minus_pilot"] = v["frozen"] - v["pilot"]
-            v["shadow_vs_live_gap"] = (v["pilot"] - v["actual"]) if have_actual else None
+            v["actual_orders_with_an_unknown_outcome"] = unresolved.get(k, 0) if have_actual else None
+            # with an order there whose outcome is not known, the gap is not known either: it is not a number yet
+            v["shadow_vs_live_gap"] = (v["pilot"] - v["actual"]) if have_actual and not unresolved.get(k) else None
 
     def per(kind, src):
         filled = sum((dec(o.get("filled", "0")) for k, o in src.items() if k[2]), ZERO)
         n = sum(1 for k in src if k[2])
-        unknown = sum(1 for k, o in src.items() if k[2] and o.get("status") in UNKNOWN_OUTCOME)
+        unknown = sum(1 for k, o in src.items() if k[2] and o.get("status") in NO_FIGURE)
         known = n - unknown                         # an order with an unknown outcome is in no sum and in no average
         return dict(net_pnl=tot[kind], contracts=filled, opportunities=n, opportunities_with_an_unknown_outcome=unknown,
                     pnl_per_contract=(tot[kind] / filled) if filled else None,
@@ -131,7 +146,10 @@ def compare(frozen: dict, pilot: dict, actual: dict | None, results: dict, *, im
                 actual=per("actual", actual) if have_actual else None,
                 frozen_minus_pilot_total=tot["frozen"] - tot["pilot"],          # all causes; never called the cap effect
                 cap_effect=cap_effect(by_cause(rows)),                          # only the decisions the caps blocked
-                execution_drag_total=(tot["pilot"] - tot["actual"]) if have_actual else None,
+                # not stated while an order of the actual ledger is unresolved: the part that is known is given beside it
+                execution_drag_total=(tot["pilot"] - tot["actual"]) if have_actual and not n_unresolved else None,
+                execution_drag_on_the_orders_with_a_known_outcome=drag_known if have_actual else None,
+                actual_orders_with_an_unknown_outcome=n_unresolved if have_actual else None,
                 missed_wins=dict(n=n_missed_wins, dollars=missed_wins),
                 avoided_losses=dict(n=n_avoided_losses, dollars=avoided_losses),
                 by_market=by_market, by_day=by_day, rows=rows)
@@ -222,7 +240,12 @@ def render(m: dict) -> str:
     unknown = (m.get("frozen") or {}).get("opportunities_with_an_unknown_outcome")
     if unknown:
         out.append(f"  frozen orders with an UNKNOWN outcome (the frozen code could not read the book): {unknown}; they are in no sum above")
-    out.append(f"  execution drag (pilot - actual): {s(m['execution_drag_total'])}")
+    unresolved = m.get("actual_orders_with_an_unknown_outcome")
+    out.append(f"  execution drag (pilot - actual): {'NOT STATED' if unresolved else s(m['execution_drag_total'])}")
+    if unresolved:
+        out.append(f"  orders SENT whose outcome is not known yet: {m['actual_orders_with_an_unknown_outcome']}; they may have filled, they are in "
+                   f"no sum, and the execution drag is not stated until they are reconciled (on the others: "
+                   f"{s(m.get('execution_drag_on_the_orders_with_a_known_outcome'))})")
     out.append(f"  missed wins: {m['missed_wins']['n']} (${s(m['missed_wins']['dollars'])})  "
                f"avoided losses: {m['avoided_losses']['n']} (${s(m['avoided_losses']['dollars'])})")
     for cause, c in (m.get("frozen_minus_pilot_by_cause") or {}).items():
