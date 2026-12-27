@@ -113,7 +113,7 @@ def test_under_the_policy_the_63_days_begin_on_31_december_because_the_minute_be
     assert warmup.NOT_NEEDED_FROM_S == at(2027, 3, 4)
     assert warmup.needed_from(at(2027, 3, 4, 0, 15)) == at(2026, 12, 30, 23, 59)  # held: 31 December is the first whole day
     assert store.protected_minute(warmup.needed_from(at(2027, 3, 3, 23, 59)))      # 29 December 23:59: a day short until 4 March
-    assert (utc(at(2027, 3, 4, 0, 15)), ny(at(2027, 3, 4, 0, 15))) == ("03-04 00:15", "03-03 19:15")
+    assert (utc(at(2027, 3, 4)), ny(at(2027, 3, 4))) == ("03-04 00:00", "03-03 19:00")   # the first second on a whole history
 
 
 def held_study_minutes(a: int, b: int) -> int:

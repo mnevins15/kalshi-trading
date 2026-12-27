@@ -15,15 +15,13 @@ fetched, nothing is adopted (`warmup.ADOPTED` stays False), no protected date mo
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
-import pytest
-from test_january import earliest_pilot, reports
 from test_warmup import at, flat
 
 from kalshi_trading import fivepm, guards
 from kalshi_trading.modes import warmup
 from kalshi_trading.strategy_a import store
 
-DAY, Q = 86_400, 900
+DAY = 86_400
 NY = ZoneInfo("America/New_York")
 
 
@@ -121,17 +119,9 @@ def test_the_study_minutes_inside_the_exceptions_dates_are_1_680_and_leaving_the
     assert warmup.ADOPTED is False
 
 
-@pytest.mark.parametrize("label, gap_day, opening_utc, opening_ny", [
-    ("the policy: the 63 days whole on 4 March", (2027, 3, 3), "2027-03-04T00:15:00Z", "2027-03-03 19:15:00"),
-    ("the exception without the study's minutes: whole on 3 March", (2027, 3, 2), "2027-03-03T00:15:00Z", "2027-03-02 19:15:00"),
-])
-def test_the_first_pilot_opening_after_the_history_is_whole(tmp_path, label, gap_day, opening_utc, opening_ny):
-    """The gate's own reading (tests/test_january.py `earliest_pilot`): eight paper markets after the day's 5 pm gap
-    (closes 21:15 to 22:00 UTC excluded), so 22:00 to 00:00, checked at 00:02:10 (results 60 s, candles 130 s), and the
-    pilot opening the next quarter-hour, armed at least two seconds before it; its preview and arm read the history
-    then, whole from 00:00. Assumed: every other gate met, the options input included, which this build cannot show."""
-    first = at(*gap_day, 22)
-    assert fivepm.market_excluded(first) and not fivepm.market_excluded(first + Q)   # the 22:00 close is the day's last exclusion
-    rows = reports(first, first + 3 * 3600, start_ms=(first - 2 * 3600) * 1000)     # the feed owner running from 20:00 (invented)
-    p = earliest_pilot(tmp_path, rows, first_s=first, last_s=first + 3 * 3600)
-    assert (utc(p), ny(p)) == (opening_utc, opening_ny), label
+# The first pilot opening after the history is whole was asserted here as 00:15 UTC on that day (Prompt 24), from eight
+# PAPER markets of the day BEFORE (22:00 to 00:00), whose reports were written as if their history were whole. Under
+# the launch criteria (Prompt 26, docs/LAUNCH_CRITERIA.md) a market counts only on a whole history at its own open, so
+# no market of the day before counts and that opening cannot be reached. The sequence, with each market's history taken
+# from a record, is in tests/test_launch_calendar.py: 05:30 UTC on 4 March under the policy, 05:30 UTC on 3 March with
+# the hypothetical exception less the study's minutes.

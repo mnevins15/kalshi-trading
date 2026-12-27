@@ -329,12 +329,13 @@ def test_the_5_pm_gap_ends_4_january_s_last_chance_at_20_45_and_the_next_opening
 
 
 # ------------------------------------------------------------------------------------------ the spot history that day
-def test_the_build_as_shipped_closes_4_january_by_the_calendar_and_4_march_00_15_is_its_first_pilot_opening(tmp_path):
+def test_the_build_as_shipped_closes_4_january_by_the_calendar_and_its_history_is_first_whole_on_4_march(tmp_path):
     """The owner's policy: no minute of 7 to 29 December is ever held. On 4 January the frozen clock's seven-day mean
     has no value (its window reaches 28 and 29 December) and the 63-day history the gate asks for is incomplete. The
     seven days are whole from 6 January 00:01:00 (the window then begins 30 December 00:01, with 00:00 before it); the
-    63 days and their preceding minute from a start on 4 March 00:00:00. With the 5 pm gap of 3 March, the first pilot
-    the gate allows under the build as shipped opens at 00:15 on 4 March (eight markets 22:00 to 00:00, checks 00:02:10)."""
+    63 days and their preceding minute from a start on 4 March 00:00:00. The first pilot opening that follows is in
+    tests/test_launch_calendar.py: 05:30 UTC on 4 March. (This test asserted 00:15 until Prompt 26, from eight paper
+    markets of 3 March; under the launch criteria none of them counts, their history being a minute short.)"""
     assert warmup.ADOPTED is False
     w = World(tmp_path / "jan")
     w.policy_parts()
@@ -359,10 +360,6 @@ def test_the_build_as_shipped_closes_4_january_by_the_calendar_and_4_march_00_15
         st.close()
     with pytest.raises(warmup.WarmupBlocked, match="not needed"):
         warmup.interval(at(2027, 3, 4))
-    first = at(2027, 3, 3, 22)                                                    # the first market after the 3 March gap
-    rows = reports(first, at(2027, 3, 4, 1), start_ms=at(2027, 3, 3, 20) * 1000)   # the feed owner running from 20:00 (invented)
-    p = earliest_pilot(tmp_path, rows, first_s=first, last_s=at(2027, 3, 4, 1))
-    assert (hm(p), ny(p)) == ("03-04 00:15", "03-03 19:15")
 
 
 def test_under_the_exception_adopted_here_only_the_spot_history_is_whole_at_15_00_20_and_nothing_else_follows(tmp_path, adopted, online):

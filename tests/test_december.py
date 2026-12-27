@@ -257,7 +257,8 @@ def test_the_5_pm_markets_of_30_and_31_december_are_excluded_and_fall_before_the
 def test_under_the_owner_s_policy_the_spot_history_closes_december_and_the_seven_day_window_is_first_whole_on_6_january(tmp_path):
     """The build as shipped: no minute of 7 to 29 December is ever held. On 31 December the frozen clock's seven-day
     mean has no value; its window is first whole at 6 January 00:01:00 UTC (5 January 19:01 New York); the 63 days the
-    pilot's gate asks for are first whole on 4 March 2027 (first pilot 00:15 UTC, 3 March 19:15 New York)."""
+    pilot's gate asks for are first whole on 4 March 2027 (the first pilot then at 05:30 UTC, 00:30 New York:
+    tests/test_launch_calendar.py)."""
     assert warmup.ADOPTED is False
     st = store.MinuteStore(str(tmp_path / "policy.db"))
     try:
