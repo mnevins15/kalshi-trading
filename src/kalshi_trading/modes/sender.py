@@ -172,6 +172,19 @@ def pin_blocker(stored: dict, evaluator: dict | None) -> str | None:
     return None
 
 
+def avg_price(row) -> str | None:
+    """The average price of an order's fills, from the sender's own ledger, as `measure.opportunity_from_intent`
+    gives it: what the evaluator's account of a market needs once the market's result is listed. None when nothing
+    was filled or the cost is not recorded (then the evaluator's account shows no price, as before)."""
+    if row is None or row["filled_count"] is None or row["actual_cost"] is None:
+        return None
+    try:                                                         # never a reason for the sender to fail after an order
+        filled = Decimal(str(row["filled_count"]))
+        return str(Decimal(str(row["actual_cost"])) / filled) if filled > 0 else None
+    except (InvalidOperation, ValueError):
+        return None
+
+
 class _Control:
     """The feed owner's control ledger, read only (the release acknowledgment, the approvals), with the pilot's
     exposure recorded in the sender's own ledger: the sender writes nothing of the feed owner's."""
@@ -711,7 +724,7 @@ class _Loop:
         self.ep.send({"v": link.VERSION, "type": "outcome", "decision_ts": int(ts), "status": "BLOCKED" if out is None else str(out.status),
                       "reason": None if out is None else (out.reason or None), "intent_id": None if out is None else out.intent_id,
                       "filled": str(row["filled_count"]) if row is not None and row["filled_count"] is not None else "0",
-                      "avg_price": None, "fee": str(row["actual_fee"]) if row is not None and row["actual_fee"] is not None else None,
+                      "avg_price": avg_price(row), "fee": str(row["actual_fee"]) if row is not None and row["actual_fee"] is not None else None,
                       "timing": timing})
         if self.session.stopped:
             return f"the pilot stopped ({self.session.stopped})"

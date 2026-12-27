@@ -296,6 +296,44 @@ def test_one_valid_instruction_is_sent_once_by_the_sender_itself_and_the_market_
     assert not os.path.exists(w.approval)                                       # the one-time approval file is gone each time
 
 
+def test_the_sender_reports_the_fill_price_so_the_evaluator_can_account_for_a_market_whose_result_is_listed(tmp_path, gates):
+    """Found by the continuous rehearsal (tests/test_btc_continuous.py): the sender's outcome carried no price, so the
+    evaluator's account of the pilot's market, once the market's result was listed, failed on the first filled order
+    (`measure.opp_pnl`) and ended the feed owner, after the pilot itself had stopped and been reconciled. The outcome
+    now carries the average price of the order's fills, read from the sender's own ledger."""
+    from kalshi_trading import measure
+    w = World(tmp_path)
+    p = w.preview()
+    peer = Peer(w, hold=True)
+    t, box = start(w, p, peer)
+    at_open(w, 1.0)
+    peer.todo.put(dict(second_s=w.open_s + 1))
+    end = time.monotonic() + 10
+    while not peer.outcomes() and time.monotonic() < end:
+        time.sleep(0.02)
+    peer.todo.put(lambda pr: {"v": link.VERSION, "type": "done", "session": pr.hello["session"], "result": None})
+    box = finish(w, t, box, peer)
+    assert "error" not in box, box.get("error")
+    o = peer.outcomes()[0]
+    led = L.Ledger(os.path.join(w.state, "pilot.db"), readonly=True)
+    try:
+        row = led.intent(o["intent_id"])
+    finally:
+        led.close()
+    filled = D(row["filled_count"])
+    assert o["status"] == L.FILLED and filled == 1 and D(o["filled"]) == filled
+    assert o["avg_price"] is not None and D(o["avg_price"]) == D(row["actual_cost"]) / filled, o
+    # the evaluator's account of the market once its result is listed (what ended the feed owner before)
+    live = evm.LiveSession(peer.ep, peer.hello, mono_of=lambda ts: 0)
+    order = peer.order(second_s=w.open_s + 1)
+    assert o["decision_ts"] == order["decision_ts"]
+    live.sent[order["decision_ts"]] = order
+    live.on_message(o)
+    for result, payoff in (("yes", 1), ("no", 0)):
+        m = measure.compare({}, {}, live.opportunities(), {order["ticker"]: result})
+        assert m["actual"]["net_pnl"] == filled * (payoff - D(o["avg_price"])) - D(o["fee"]), (result, m["actual"])
+
+
 def test_the_sender_s_preview_and_arm_prove_the_binding_and_the_hand_over_needs_the_evaluator_s_acceptance(tmp_path, gates):
     w = World(tmp_path)
     p = w.preview()
@@ -517,6 +555,7 @@ def test_no_health_line_for_two_and_a_half_seconds_ends_the_pilot(tmp_path, gate
     peer = Peer(w, health=False)
     t, box = start(w, p, peer)
     box = finish(w, t, box, peer, within_s=20)
+    assert "error" not in box, repr(box.get("error"))
     assert box["out"]["ended"].startswith("feed: the evaluator's last health line came") and w.ex.create_calls == 0
 
 
