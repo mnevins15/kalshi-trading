@@ -78,6 +78,7 @@ class RouteWorld(World):
     def __init__(self, tmp_path):
         super().__init__(tmp_path)
         self.options_ws, self.options_gets, self.status, self.drop_iv_at = [], [], None, None
+        self.history_delay_s = 0.0                                               # a venue slow to answer the history (made up)
 
     def connect(self, host, path, headers=None):
         if host != deribit.HOST:
@@ -96,6 +97,7 @@ class RouteWorld(World):
         if method == f"/api/v2/{deribit.INSTRUMENTS_METHOD}":
             return 200, json.dumps({"result": [{"instrument_name": f"BTC-{NEAR}-90000-C", "creation_timestamp": 1}]}).encode()
         assert method == f"/api/v2/{deribit.HISTORY_METHOD}", method
+        time.sleep(self.history_delay_s)
         return 200, json.dumps({"result": {"trades": [], "has_more": False}}).encode()
 
 
@@ -127,6 +129,30 @@ def withdraw(w, why="made up: the basis was withdrawn"):
         guards.withdraw_data(led, "deribit", by="owner", why=why)
     finally:
         led.close()
+
+
+def ends_when(done, *, at_least_s=5):
+    """`halt` and `on_ready_extra` for `start`: the check ends once it has run `at_least_s` seconds AND `done(adapter)`
+    holds for the options adapter, or at the `seconds` given to `start`, whichever comes first. The adapter asks one
+    step a second (the instrument list, then the start-up load), so how long its answers take depends on the machine:
+    a fixed wall time stood in for them before and was too short on CI's runner (the requests were sent, their answers
+    not yet handled). `done` is called in the pump's thread, where the answers and the notices are handled, after the
+    second's messages."""
+    halt, first = threading.Event(), []
+
+    def extra(a):
+        def each(second):
+            first[:1] = first[:1] or [second]
+            if second - first[0] >= at_least_s and a.options is not None and done(a.options):
+                halt.set()
+        a.run.after.append(each)
+    return dict(halt=halt, on_ready_extra=extra)
+
+
+def loaded(*, at_least_s=5, batches=10):
+    """Until the start-up load has been answered and handed over (`bootstrapped`) and the stream has delivered
+    `batches` notices."""
+    return ends_when(lambda o: o.bootstrapped and o.counts["stream batches"] >= batches, at_least_s=at_least_s)
 
 
 def nothing_of_the_venue(w):
@@ -188,7 +214,7 @@ def test_a_granted_route_opens_the_venue_for_the_diagnostic_alone_and_counts_it(
     grant(w, regions=("US",))                                                     # a country covers the server's subdivision
     w.drop_iv_at = 3
     before = files(w.state_dir)
-    rep = start(w, seconds=5, options_route=ROUTE)
+    rep = start(w, seconds=30, options_route=ROUTE, **loaded())
     # the stream: one connection with no header, the heartbeat set and the one channel subscribed
     assert [(ws.host, ws.path, ws.headers) for ws in w.options_ws] == [(deribit.HOST, deribit.WS_PATH, {})] and w.options_ws[0].closed
     assert [c["method"] for c in w.options_ws[0].sent][:2] == ["public/set_heartbeat", "public/subscribe"]
@@ -219,10 +245,30 @@ def test_a_granted_route_opens_the_venue_for_the_diagnostic_alone_and_counts_it(
 def test_a_whole_and_timely_options_stream_is_usable_for_diagnosis_only(tmp_path, gates):
     w = RouteWorld(tmp_path)
     grant(w)
-    rep = start(w, seconds=5, options_route=ROUTE)
+    rep = start(w, seconds=30, options_route=ROUTE, **loaded())
     st = rep["source_states"]["deribit"]
     assert rep["options_input"]["bootstrapped"] is True, rep["options_input"]
     assert st["state"] == "usable for diagnosis only" and st["data_quality"] == "whole and on time for the check", st
+    assert rep["qualifies_nothing"] is True and rep["can_send_orders"] is False
+
+
+def test_a_slow_start_up_load_is_waited_for_and_an_unfinished_one_is_never_called_usable(tmp_path, gates):
+    """CI's failure of the two tests above, made on purpose: the venue answers the history 6 s late. A check that ends
+    first reports the load as not done and the input as incomplete, never usable; one that waits for it (`loaded`)
+    sees it handed over. Nothing is assumed from the time alone either way."""
+    w = RouteWorld(tmp_path)
+    grant(w)
+    w.history_delay_s = 6.0
+    rep = start(w, seconds=5, options_route=ROUTE)
+    st = rep["source_states"]["deribit"]
+    assert rep["options_input"]["bootstrapped"] is False and rep["options_input"]["history reads"] == 0
+    assert st["state"] == "incomplete or stale" and "the options record's start-up load did not complete" in st["why"], st
+    w = RouteWorld(tmp_path / "waits")
+    grant(w)
+    w.history_delay_s = 6.0
+    rep = start(w, seconds=30, options_route=ROUTE, **loaded())
+    assert rep["options_input"]["bootstrapped"] is True and rep["options_input"]["history reads"] >= 1
+    assert rep["source_states"]["deribit"]["state"] == "usable for diagnosis only" and rep["seconds_run"] < 30
     assert rep["qualifies_nothing"] is True and rep["can_send_orders"] is False
 
 
@@ -233,7 +279,7 @@ def test_a_refused_or_failing_history_is_told_apart(tmp_path, gates, status, sta
     w = RouteWorld(tmp_path)
     grant(w)
     w.status = status
-    rep = start(w, seconds=4, options_route=ROUTE)
+    rep = start(w, seconds=30, options_route=ROUTE, **ends_when(lambda o: o.counts["history reads failed"] >= 1, at_least_s=4))
     st = rep["source_states"]["deribit_history"]
     assert st["state"] == state and any(word in x for x in st["why"]), st
     assert rep["source_states"]["deribit"]["reachability"] == "reached"           # the stream was reached; reaching is not quality
