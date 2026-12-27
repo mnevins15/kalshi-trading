@@ -7,7 +7,8 @@ It does what the shadow run does for the isolated sender, with stand-in inputs:
 
 A plan can also send what the real evaluator never would: a forged session token, a repeat of an instruction, a
 break in the market's life, or a STOP switch set just before an instruction. It decides nothing about prices: every
-instruction is one YES contract at 0.55 with a fair value of 0.60, at the seconds the plan names.
+instruction is one contract at 0.55 with a fair value of 0.60, at the seconds the plan names, of YES unless the plan
+names the other side for it ("side": "no": the limit and the fair value are then NO's, as the rule gives them).
 
     python -I -B tests/e2e_feed_owner.py <spec.json>          (offline only: KT_OFFLINE=1, a test clock offset)
 """
@@ -139,8 +140,8 @@ def main(path: str) -> int:
             break
         if o.get("stop_first"):
             open(os.path.join(spec["feed_state"], "STOP"), "a").close()
-        d = Decision(ts=at_ms, ticker=hello["ticker"], gates={}, skip=None, side="yes", count=Decimal("1"),
-                     limit=Decimal(o.get("limit", "0.55")), fair_value=Decimal("0.60"))
+        d = Decision(ts=at_ms, ticker=hello["ticker"], gates={}, skip=None, side=o.get("side", "yes"), count=Decimal("1"),
+                     limit=Decimal(o.get("limit", "0.55")), fair_value=Decimal(o.get("fair", "0.60")))
         if o.get("repeat_of") is not None:
             msg = dict(live.sent[(open_s + o["repeat_of"]) * 1000])
             ep.send(msg)

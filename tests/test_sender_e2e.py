@@ -106,6 +106,7 @@ class Rig:
         self.venue.add_market(x, {"event_ticker": x["event_ticker"], "series_ticker": "KXBTC15M", "title": "Bitcoin in 15 minutes"},
                               {"ticker": "KXBTC15M", "category": "Crypto", "fee_type": "quadratic", "fee_multiplier": 1})
         self.opened = False
+        self.open_asks, self.open_bids = [(D("0.50"), D("10"))], []             # the market's book at its open (YES prices)
         from cryptography.hazmat.primitives import serialization
         from cryptography.hazmat.primitives.asymmetric import ed25519
         self.key_file = {}
@@ -143,6 +144,7 @@ class Rig:
             monkeypatch.delenv(v, raising=False)
         self.stage_a_and_b()
         self.mark = len(self.venue.log)                                          # what the processes below ask starts here
+        self.cash_at_mark = sum(self.venue.balances.values(), D(0))              # after Stage B's own order
         self.write_config()
 
     # ---- time and the stand-in ------------------------------------------------------------------------------
@@ -163,7 +165,7 @@ class Rig:
         h = {k.upper(): v for k, v in headers.items()}
         if not self.opened and self.now_ms() >= OPEN_S * 1000:                 # the market opens on the exchange's clock
             self.btc["status"] = "active"
-            self.venue.asks[BTC] = [(D("0.50"), D("10"))]
+            self.venue.asks[BTC], self.venue.bids[BTC] = list(self.open_asks), list(self.open_bids)
             self.opened = True
         for hook in self.hooks:
             hook(method, path, h)
@@ -330,6 +332,14 @@ verified = true
 
     def posts(self) -> list[tuple]:
         return [(kid, b, s) for kid, m, p, _q, b, s in self.venue.log[self.mark:] if m == "POST"]
+
+    def spent(self) -> D:
+        """What the pilot's orders cost at the stand-in: its own balance, not anything the sender wrote down."""
+        return self.cash_at_mark - sum(self.venue.balances.values(), D(0))
+
+    def venue_fills(self) -> list[dict]:
+        """The stand-in's fills on the pilot's market, whether or not a read lists them yet."""
+        return [f for f in self.venue.fills if f["ticker"] == BTC]
 
     def ledger(self) -> L.Ledger:
         return L.Ledger(os.path.join(self.sender_state, "pilot.db"), readonly=True)
@@ -575,6 +585,186 @@ def test_a_lost_acknowledgment_is_one_submission_never_resent_and_reconciled_rea
     lookups = [(who, path) for who, m, path in rig.asked() if m == "GET" and path.startswith("/portfolio/orders")]
     assert lookups and all(who == "data" for who, _ in lookups)
     assert "STATUS: NOT RECONCILED" in log                                       # halted: not cleared without the owner
+
+
+# ------------------------------------------------------------------- both sides, partial fills, reads behind the order
+# The same path as above (the feed owner's process, the isolated sender, TLS, two keys, the sender's own ledger), with
+# the stand-in's book and its reads varied. Three instructions a test, one a second: on a slow machine one may reach
+# the sender past its 300 ms and is then never sent (UNSENT), so each test speaks of the orders that WERE sent.
+NOT_SENT = ("UNSENT", "BLOCKED")
+
+
+def outcomes(got) -> list[dict]:
+    return [m for m in got["got"] if m["type"] == "outcome"]
+
+
+def sent_rows(led) -> list:
+    return [r for r in led.intents() if r["status"] != L.UNSENT]
+
+
+def one_order_a_second_and_nothing_twice(rig, got, led):
+    """Every order the stand-in received is one contract, immediate-or-cancel, under an id of its own, for a decision
+    second of its own; the sender's ledger holds exactly those; every fill the stand-in made is in the ledger once."""
+    posts = rig.posts()
+    assert all(kid == EXEC for kid, _b, _s in posts)
+    bodies = [b for _k, b, _s in posts]
+    assert all(D(b["count"]) == 1 and b["time_in_force"] == "immediate_or_cancel" and "post_only" not in b for b in bodies)
+    assert len({b["client_order_id"] for b in bodies}) == len(bodies)
+    rows = sent_rows(led)
+    assert sorted(r["client_order_id"] for r in rows) == sorted(b["client_order_id"] for b in bodies)
+    assert len({r["decision_ts"] for r in rows}) == len(rows)
+    assert len([o for o in outcomes(got) if o["status"] not in NOT_SENT]) == len(bodies)
+    mine = [f["fill_id"] for f in led.fills()]
+    assert sorted(mine) == sorted(f["fill_id"] for f in rig.venue_fills()) and len(set(mine)) == len(mine)
+    return bodies, rows
+
+
+def test_a_no_buy_is_one_ask_at_the_complement_and_is_charged_the_no_price_the_venue_s_records_show(rig):
+    rig.open_asks, rig.open_bids = [], [(D("0.48"), D("10"))]                   # a YES bid of 0.48: NO is offered at 0.52
+    p, s, log, got = armed(rig, {"orders": [{"at": k, "side": "no"} for k in (1, 2, 3)], "outcomes": 3})
+    assert s.returncode == 0, log
+    led = rig.ledger()
+    try:
+        bodies, rows = one_order_a_second_and_nothing_twice(rig, got, led)
+        assert bodies, log
+        assert all((b["ticker"], b["side"], D(b["price"])) == (BTC, "ask", D("0.45")) for b in bodies)   # a NO limit of 0.55 is a YES ask of 0.45
+        for r in rows:
+            assert (r["status"], r["side"], r["book_side"]) == (L.FILLED, "no", "ask")
+            assert (D(r["filled_count"]), D(r["actual_cost"]), D(r["actual_fee"]), D(r["charged"])) == (D(1), D("0.52"), D("0.02"), D("0.54"))
+            assert D(r["charged"]) <= D(r["reserved"])
+        assert all((f["side"], D(f["price"])) == ("no", D("0.52")) for f in led.fills())                 # the NO price paid, never the YES price
+        assert sum(D(r["charged"]) for r in rows) == rig.spent() == D("0.54") * len(rows)                 # what the venue's balance lost
+        assert led.unresolved() == [] and not led.halted()
+    finally:
+        led.close()
+    for o in [o for o in outcomes(got) if o["status"] not in NOT_SENT]:
+        assert (o["status"], D(o["filled"]), D(o["avg_price"]), D(o["fee"])) == ("FILLED", D(1), D("0.52"), D("0.02"))
+    held = sum(D(f["count_fp"]) * (1 if f["outcome_side"] == "yes" else -1) for f in rig.venue_fills())
+    assert held == -len(rows)                                                    # NO held at the venue: a negative YES position
+    assert '"reconciled": true' in log
+    assert all(m == "GET" for who, m, _p in rig.asked() if who == "data")
+
+
+@pytest.mark.parametrize("side,reads_as", [("yes", "canceled"), ("no", "executed")])
+def test_a_partial_ioc_fill_is_charged_for_what_filled_and_the_rest_is_cancelled_not_sent_again(rig, side, reads_as):
+    """0.60 of a contract is on offer inside the limit, at two prices. The first order sent takes it (two fills) and
+    its rest is cancelled by the exchange: the sender charges what filled, at the prices and fees of the venue's own
+    records, and releases the rest of the reservation. What a partly filled order reads as afterwards is not
+    documented: both readings are run. Later orders are new decisions with ids of their own; they find nothing."""
+    levels = [(D("0.50"), D("0.30")), (D("0.52"), D("0.30"))] if side == "yes" else [(D("0.50"), D("0.30")), (D("0.48"), D("0.30"))]
+    rig.open_asks, rig.open_bids = (levels, []) if side == "yes" else ([], levels)
+    rig.venue.consume_depth, rig.venue.fee_step, rig.venue.partial_status = True, D("0.0001"), reads_as
+    p, s, log, got = armed(rig, {"orders": [{"at": k, "side": side} for k in (1, 2, 3)], "outcomes": 3})
+    assert s.returncode == 0, log
+    led = rig.ledger()
+    try:
+        bodies, rows = one_order_a_second_and_nothing_twice(rig, got, led)
+        assert bodies, log
+        assert [r["status"] for r in rows] == [L.PARTIAL] + [L.ZERO_FILL] * (len(rows) - 1)
+        first = rows[0]
+        assert (D(first["filled_count"]), D(first["actual_cost"]), D(first["actual_fee"])) == (D("0.60"), D("0.306"), D("0.0106"))
+        assert D(first["charged"]) == D("0.3166") < D(first["reserved"])           # the unfilled part's reservation is released
+        fills = [dict(f) for f in led.fills()]
+        assert sorted((D(f["count"]), D(f["price"])) for f in fills) == [(D("0.30"), D("0.50")), (D("0.30"), D("0.52"))]
+        assert {f["side"] for f in fills} == {side} and {f["order_id"] for f in fills} == {first["order_id"]}
+        assert all(D(r["charged"]) == 0 for r in rows[1:])                         # a zero fill costs nothing
+        assert sum(D(r["charged"]) for r in rows) == rig.spent() == D("0.3166")
+        assert led.unresolved() == [] and not led.halted()
+    finally:
+        led.close()
+    told = [o for o in outcomes(got) if o["status"] not in NOT_SENT]
+    assert (told[0]["status"], D(told[0]["filled"]), D(told[0]["avg_price"]), D(told[0]["fee"])) == ("PARTIAL", D("0.60"), D("0.51"), D("0.0106"))
+    at_venue = [o for o in rig.venue.orders if o["ticker"] == BTC]
+    assert [o["status"] for o in at_venue] == [reads_as] + ["canceled"] * (len(at_venue) - 1)
+    assert not [o for o in at_venue if o["status"] == "resting"] and '"reconciled": true' in log
+
+
+def test_a_fill_the_first_reads_do_not_show_is_never_a_zero_fill_and_the_sender_s_closing_read_settles_it(rig):
+    """The order fills, and its own answer says so. The three reads that follow it are behind: they show it terminal
+    with nothing filled and list no fill. Nothing is concluded from them: the order stays acknowledged with its whole
+    reservation, the pilot stops (fault), no later instruction is acted on. The closing reconciliation, read-only by
+    the data key, then finds the fill. The evaluator was told `ACKED`: the sender's ledger is the record."""
+    rig.venue.lag_new_orders = {"order_stale": 3, "fills_hidden": 3}
+    p, s, log, got = armed(rig, {"orders": [{"at": 1}, {"at": 2}, {"at": 3}], "until_stopped": True, "wait_s": 25})
+    posts = rig.posts()
+    assert len(posts) == 1 and posts[0][2] == 201, log
+    statuses = [o["status"] for o in outcomes(got)]
+    assert [x for x in statuses if x not in NOT_SENT] == ["ACKED"], statuses        # told unresolved; never ZERO_FILL
+    told = next(o for o in outcomes(got) if o["status"] == "ACKED")
+    assert D(told["filled"]) == 0 and told["avg_price"] is None                    # no figure was reported for it
+    assert [m["why"] for m in got["got"] if m["type"] == "stopped"] == ["the pilot stopped (fault)"]
+    led = rig.ledger()
+    try:
+        bodies, rows = one_order_a_second_and_nothing_twice(rig, got, led)
+        (row,) = rows
+        assert (row["status"], D(row["filled_count"]), D(row["actual_cost"]), D(row["charged"])) == (L.FILLED, D(1), D("0.50"), D("0.52"))
+        assert led.acknowledged_fill(row["intent_id"]) == 1
+        assert "acknowledged but not reconciled" in led.halted()                   # the halt stays for the owner
+        assert led.unresolved() == [] and rig.spent() == D("0.52")
+    finally:
+        led.close()
+    behind = rig.journal("records_behind_the_acknowledgment")
+    assert len(behind) == 3 and {(b["acknowledged"], b["recorded"]) for b in behind} == {("1.00", "0")}
+    lookups = [(who, path) for who, m, path in rig.asked() if m == "GET" and path.startswith(("/portfolio/orders", "/portfolio/fills"))]
+    assert lookups and all(who == "data" for who, _ in lookups)
+    assert "STATUS: NOT RECONCILED" in log
+
+
+def test_a_fill_no_read_shows_by_the_sender_s_end_stays_unresolved_with_its_reservation_and_nothing_releases_it(rig):
+    """As above, and the reads are still behind when the sender ends. The order is left acknowledged, its whole
+    reservation charged against the pilot's budget, the ledger halted; the report says it is not reconciled. The run
+    cannot be started again, and the owner's "never arrived" resolution refuses an order that was acknowledged.
+    (This build has no later read-only command that settles the pilot's own ledger: see docs/LAUNCH_CRITERIA.md.)"""
+    rig.venue.lag_new_orders = {"order_stale": True, "fills_hidden": True}
+    p, s, log, got = armed(rig, {"orders": [{"at": 1}, {"at": 2}, {"at": 3}], "until_stopped": True, "wait_s": 25})
+    assert len(rig.posts()) == 1, log
+    assert [x for x in (o["status"] for o in outcomes(got)) if x not in NOT_SENT] == ["ACKED"]
+    led = rig.ledger()
+    try:
+        (row,) = sent_rows(led)
+        assert row["status"] == L.ACKED and D(row["charged"]) == D(row["reserved"]) > 0      # held whole; no zero fill concluded
+        assert led.fills() == [] and [r["intent_id"] for r in led.unresolved()] == [row["intent_id"]]
+        assert led.halted() and led.get_meta("pilot_stopped")
+        assert led.charged(f"pilot:{p['run_id']}") == D(row["reserved"]) == led.charged(f"market:{BTC}")   # counted against both caps
+        intent = row["intent_id"]
+    finally:
+        led.close()
+    assert rig.spent() == D("0.52") and len(rig.venue_fills()) == 1                # it did fill at the venue
+    assert "STATUS: NOT RECONCILED" in log and '"reconciled": false' in log
+    n = len(rig.venue.log)
+    again = rig.kt("pilot", "run", "--run-id", p["run_id"], "--approval-file", rig.approval(p["approval_phrase"], "again"))
+    assert again.returncode != 0 and "already been used" in again.stderr and len(rig.venue.log) == n
+    absent = rig.kt("resolve-unknown", "--db", os.path.join(rig.sender_state, "pilot.db"), "--intent", intent, "--by", "owner", "--key", "execution",
+                    "--evidence", "an offline test: the order was acknowledged, so it is not one that never arrived")
+    assert absent.returncode != 0 and "not UNKNOWN" in absent.stdout + absent.stderr
+    led = rig.ledger()
+    try:
+        (row,) = sent_rows(led)
+        assert row["status"] == L.ACKED and D(row["charged"]) == D(row["reserved"])
+    finally:
+        led.close()
+    assert not [a for a in rig.venue.log[n:] if a[1] == "POST"]
+
+
+def test_a_lost_acknowledgment_of_a_partly_filled_no_buy_is_found_by_its_id_and_charged_once(rig):
+    rig.open_asks, rig.open_bids = [], [(D("0.48"), D("0.40"))]                 # 0.40 of a contract of NO on offer at 0.52
+    rig.venue.consume_depth = rig.venue.lose_ack_after_create = True
+    p, s, log, got = armed(rig, {"orders": [{"at": k, "side": "no"} for k in (1, 2, 3)], "until_stopped": True, "wait_s": 15})
+    posts = rig.posts()
+    assert len(posts) == 1 and posts[0][2] == "lost", log                       # one submission; its answer never came
+    assert [x for x in (o["status"] for o in outcomes(got)) if x not in NOT_SENT] == ["UNKNOWN"]
+    led = rig.ledger()
+    try:
+        (row,) = sent_rows(led)
+        assert (row["status"], row["side"], D(row["filled_count"]), D(row["actual_cost"]), D(row["actual_fee"])) == (
+            L.PARTIAL, "no", D("0.40"), D("0.208"), D("0.01"))                   # found read-only by its client order id
+        assert D(row["charged"]) == D("0.218") == rig.spent() and led.acknowledged_fill(row["intent_id"]) is None
+        assert [f["fill_id"] for f in led.fills()] == [f["fill_id"] for f in rig.venue_fills()] and len(led.fills()) == 1
+        assert "ambiguous submit" in led.halted() and "never resend" in led.halted() and led.unresolved() == []
+    finally:
+        led.close()
+    lookups = [(who, path) for who, m, path in rig.asked() if m == "GET" and path.startswith("/portfolio/orders")]
+    assert lookups and all(who == "data" for who, _ in lookups)
 
 
 def test_a_sender_killed_after_the_arm_never_re_arms_and_its_budget_never_resets(rig):
