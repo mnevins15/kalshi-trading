@@ -373,8 +373,12 @@ The strategy is not needed for stages A and B. When you want it on the server:
    firewall for that moment; no app was tested from the build session. Then:
 
    ```sh
-   sudo install -o kt -g kt -m 600 /home/ubuntu/strategy-a-v1.zip /var/lib/kt/incoming/strategy-a-v1.zip && rm /home/ubuntu/strategy-a-v1.zip
+   sudo install -o kt -g kt -m 600 /home/ubuntu/strategy-a-v1.zip /var/lib/kt/incoming/strategy-a-v1.zip
+   sha256sum /home/ubuntu/strategy-a-v1.zip; sudo sha256sum /var/lib/kt/incoming/strategy-a-v1.zip
    ```
+
+   Keep the original: nothing here deletes either copy, and the import only reads the archive. Both lines must
+   show the research session's 64-character digest; stop if either differs.
 
 2. Import, read, approve, compare and rehearse, each with **no network** and with the API key hidden. The
    digest is the research session's `EXPECTED_SHA256` line; the archive is not opened unless it matches.
