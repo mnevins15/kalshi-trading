@@ -179,12 +179,13 @@ def test_real_client_stage_a_then_gate_binding(tmp_path):
     led = L.Ledger(str(tmp_path / "prodcheck.db"), writer=True, clock=clock)
     r = prodread.read_check(c, led, FeeBook([]), account=c.account, ticker=PC, sleep=lambda s: None)
     assert r["passed"], r["checks"]
-    assert calls and all(m == "GET" and h == "external-api.kalshi.com" for m, h, _, _ in calls)
+    # Stage A reads and nothing else, and every read goes to the READ host: the trading host is never asked
+    assert calls and all(m == "GET" and h == "external-api-read.kalshi.com" for m, h, _, _ in calls)
     # the data key read the key list and everything else; the execution key signed one request, its own balance read
-    assert ("GET", "external-api.kalshi.com", "/trade-api/v2/api_keys", "data-kid") in calls
-    assert [x for x in calls if x[3] == "kid"] == [("GET", "external-api.kalshi.com", "/trade-api/v2/portfolio/balance?subaccount=0", "kid")]
-    assert calls.index(("GET", "external-api.kalshi.com", "/trade-api/v2/api_keys", "data-kid")) < calls.index(
-        ("GET", "external-api.kalshi.com", "/trade-api/v2/portfolio/balance?subaccount=0", "kid"))
+    assert ("GET", "external-api-read.kalshi.com", "/trade-api/v2/api_keys", "data-kid") in calls
+    assert [x for x in calls if x[3] == "kid"] == [("GET", "external-api-read.kalshi.com", "/trade-api/v2/portfolio/balance?subaccount=0", "kid")]
+    assert calls.index(("GET", "external-api-read.kalshi.com", "/trade-api/v2/api_keys", "data-kid")) < calls.index(
+        ("GET", "external-api-read.kalshi.com", "/trade-api/v2/portfolio/balance?subaccount=0", "kid"))
     assert r["key_scopes"] == ["read", "write::trade"] and r["key_fingerprint"] == kc.keyscope.fingerprint("kid")
     assert r["key_subaccount_lock"] == 0 and r["execution_read"] is True and r["data_key_lock"] == "absent"
     assert r["info"]["fee_rule_ready"] is False                              # no verified fee rule: Stage B would refuse

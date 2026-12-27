@@ -284,6 +284,10 @@ LOCK_PID=""
 trap 'kill "$VENUE_PID" $LOCK_PID 2>/dev/null; true' EXIT
 for _ in $(seq 1 100); do [ -s "$V/port" ] && break; sleep 0.1; done
 [ -s "$V/port" ] || { show "$W/venue.log"; echo "FAIL the fake exchange did not start"; exit 1; }
+# The builds before the candidate send their reads to the TRADING host, which Kalshi still answers during its
+# transition to the read host (changelog, 24 December 2026). The stand-in does the same only while this file exists;
+# it is removed before the candidate is judged, and from then on a read at the trading host is answered 421.
+touch "$V/transition-reads"
 install -m 0600 -o kt -g kt /root/kt-ci-keys/data.pem /etc/kt/kalshi.key              # as sudo kt-set-key leaves it
 printf 'KALSHI_PROD_KEY_ID=ci-data-key\nKALSHI_PROD_PRIVATE_KEY_FILE=/etc/kt/kalshi.key\nKT_OFFLINE=1\nKT_TEST_VENUE=127.0.0.1:%s\nKT_TEST_VENUE_CA=%s\n' \
     "$(cat "$V/port")" "$V/ca.pem" > /etc/kt/env
@@ -420,9 +424,14 @@ check "the candidate's kt-exec-migrate check" bash "$REPO/deploy/admin/kt-exec-m
 check "sudo kt-exec-run status" status_exec
 check "kt.service active again; the sender's unit not running, never enabled" \
     test "$(active kt.service)" = active -a -z "$(systemctl list-units --no-legend 'kt-exec-sender@*' 2>/dev/null)"
-R1=$(records); n0=$(n_req)
+check "the older builds' reads named the trading host, answered as Kalshi does during its transition" \
+    test "$(venue 's["reads_at_the_trading_host"]')" -gt 0 -a "$(venue 'len(s["misrouted"])')" = 0
+rm -f "$V/transition-reads"                  # the candidate is judged strictly: a read at the trading host is a 421
+R1=$(records); n0=$(n_req); t0=$(venue 's["reads_at_the_trading_host"]')
 review "$W/r-cand.out"; rc=$?
 check "the review through the installed wrapper (exit $rc)" is "$rc" 0
+check "  every read of it named the READ host; none went to the trading host; nothing misrouted" \
+    is "$(venue "(sorted({r['host'] for r in s['routes'][$n0:]}), s['reads_at_the_trading_host'] - $t0, len(s['misrouted']))")" "(['external-api-read.kalshi.com'], 0, 0)"
 check "  the owner's figures: expected fee 0.003400, reservation 0.03, ceiling 0.0800" is "$(terms "$W/r-cand.out")" "$EXPECTED"
 check "  REVIEW ONLY, nothing stored" grep -q '^REVIEW ONLY: IOC bid (YES-perspective) at 0.0500' "$W/r-cand.out"
 check "  eight reads, no order" is "$(venue "(len(s['requests']) - $n0, s['posts'])")" "(8, 0)"

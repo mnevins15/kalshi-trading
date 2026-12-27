@@ -39,7 +39,7 @@ import pytest
 import test_pilot_live as tpl
 import test_series as ts
 from conftest import stage_b_on
-from local_venue import HOST, LocalServer, tls_material
+from local_venue import HOST, READ_HOST, LocalServer, host_of, tls_material
 from strict_kalshi import PREFIX, StrictKalshi
 
 from kalshi_trading import importer as im
@@ -168,7 +168,7 @@ class Rig:
         for hook in self.hooks:
             hook(method, path, h)
         try:
-            status, data = self.venue(method, HOST, path, h, body or None)
+            status, data = self.venue(method, host_of(headers), path, h, body or None)   # the host the request named
         except TimeoutError:                                                     # made, and its answer lost: closed unanswered
             return None
         return status, data, {}

@@ -187,7 +187,7 @@ def test_a_btc_listing_needs_the_acknowledgment_shown_with_the_call_and_a_scan_i
     assert tr.calls == []                                                           # none of the above left the machine
     assert c.markets_text(q, control_ledger=released) == text                       # the exchange's own text, untouched
     method, host, path, body = tr.calls[0]
-    assert (method, host, body) == ("GET", "external-api.kalshi.com", None)
+    assert (method, host, body) == ("GET", "external-api-read.kalshi.com", None)             # a read: the read host
     assert path == f"/trade-api/v2/markets?series_ticker=KXBTC15M&min_close_ts={NOW - 900}&limit=200"
     assert json.loads(c.markets_text({"series_ticker": "KXHIGHNY"}))["markets"] == []     # an unrelated series needs no acknowledgment
     with pytest.raises(RateLimited):

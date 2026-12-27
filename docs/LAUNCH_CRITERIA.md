@@ -137,3 +137,26 @@ changes the frozen rule; these only decide what counts.
 - The observed eight and the paper eight are separate streaks from separate runs; neither carries into the other.
 - The existing protections are unchanged: run identity, the one-quarter-hour hand-over limit, freshness of the
   evidence, input coverage for every look-back, the 5 pm exclusion.
+
+## Stage B's proof and the archive
+
+A known limit of a different gate, written here because it decides whether a pilot's preview and arm can pass. Nothing
+below is a criterion for counting a market.
+
+- What the pilot needs: at its preview and again at its arm, Stage B's proof is checked against the exchange with the
+  data key (`prodcheck.recheck_before_pilot`). For a proof whose market has settled, the check reads the settlement
+  from the live list (`GET /portfolio/settlements`) and compares it with what the record holds.
+- What Kalshi's archive does: a settled position leaves the live endpoints some time after it settles (the lookback is
+  being shortened from 60 to 35 days; `GET /historical/cutoff` gives the current instant). `GET /portfolio/settlements`
+  "does not return archived settlement records", and the archive's own position rows carry no result, payout or
+  settled time (`KALSHI_API_NOTES.md`, "Live and archived records").
+- What the engine does then: the check answers `incomplete` ("not in the settlement list now"), the proof is neither
+  invalidated nor halted, and the pilot's preview and arm are **refused**. Nothing passes on missing evidence. Test:
+  `tests/test_stage_b_proof.py::test_once_the_settled_position_is_archived_the_check_is_incomplete_and_the_pilots_gate_refuses_never_passes`.
+- When it matters: only if Stage B's market settled more than about 35 days before the pilot's preview. It does not
+  arise while that position is still open, or within the lookback after it settles.
+- The remedy is the owner's decision, and none was made: (a) time Stage B so that its market is open or recently
+  settled at the pilot's preview; or (b) accept, for an archived settlement only, the record's own reconciled
+  settlement together with the archive's order and fill records (which are still read and must still agree) as the
+  evidence, with the archive's position row as corroboration. (b) would be a change to the proof's rule, for separate
+  review; this build does not make it.

@@ -19,6 +19,8 @@ from .. import fivepm
 
 KALSHI_WS_HOST = "external-api-ws.kalshi.com"
 KALSHI_WS_PATH = "/trade-api/ws/v2"
+KALSHI_READ_HOST = "external-api-read.kalshi.com"    # every REST GET (`kalshi_client.READ_HOSTS`; a test keeps them equal)
+KALSHI_TRADING_HOST = "external-api.kalshi.com"      # the order alone (`kalshi_client.HOSTS`)
 
 SOURCES = {
     "kalshi": {
@@ -28,7 +30,7 @@ SOURCES = {
         "status": "adapter built, untested against the host; needs release + a read-only production key on the server",
     },
     "kalshi_rest": {
-        "stream": "kalshi_rest", "transport": "rest", "host": "external-api.kalshi.com", "path": "/trade-api/v2/markets", "auth": "Kalshi API key (read scope)",
+        "stream": "kalshi_rest", "transport": "rest", "host": KALSHI_READ_HOST, "path": "/trade-api/v2/markets", "auth": "Kalshi API key (read scope)",
         "carries": "the 15-minute market listing every 15 s (open and close times, floor_strike, result) and the hourly event's strikes",
         "rights": "as above", "status": "adapter built, untested against the host",
     },
@@ -40,7 +42,7 @@ SOURCES = {
                   "equals the candle's close is not verified; shadow must measure it (strategy_a/ladder.py keeps the record and makes the comparison)",
     },
     "kalshi_hourly_candles": {
-        "stream": None, "transport": "rest", "host": "external-api.kalshi.com", "path": "/trade-api/v2/markets/candlesticks", "auth": "Kalshi API key (read scope)",
+        "stream": None, "transport": "rest", "host": KALSHI_READ_HOST, "path": "/trade-api/v2/markets/candlesticks", "auth": "Kalshi API key (read scope)",
         "rule_input": False,
         "carries": "the exchange's PUBLISHED one-minute candles of the hourly strikes the rule read, asked for two minutes after each 15-minute "
                    "market closes and once more an hour later. For comparison with the quotes this engine read from the books; never handed to the rule",
@@ -82,8 +84,9 @@ SOURCES = {
     },
 }
 
-# Hosts a Stage C machine would need, and nothing else. None is allowed anywhere today.
-STAGE_C_HOSTS = sorted({v["host"] for k, v in SOURCES.items() if k != "deribit"} | {"external-api.kalshi.com"})
+# Hosts a Stage C machine would need, and nothing else. None is allowed anywhere today. Kalshi's REST is two of them:
+# the read host (every GET: listings, candles, balance, orders, fills, positions) and the trading host (the order alone).
+STAGE_C_HOSTS = sorted({v["host"] for k, v in SOURCES.items() if k != "deribit"} | {KALSHI_READ_HOST, KALSHI_TRADING_HOST})
 BLOCKED_HOSTS = {"www.deribit.com": SOURCES["deribit"]["rights"]}
 
 

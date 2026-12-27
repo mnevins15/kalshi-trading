@@ -6,7 +6,7 @@ not yet exercised against any Kalshi host. **Re-read before launch** (RUNBOOK se
 
 | Topic | What the docs say | Where it is used |
 |---|---|---|
-| Hosts | prod `external-api.kalshi.com`, demo `external-api.demo.kalshi.co` (older aliases still served); base path `/trade-api/v2`; credentials are not shared between environments | `kalshi_client.HOSTS` |
+| Hosts | TWO REST hosts per environment since 24 December 2026 (section "Two REST hosts" below): every `GET` at the read host (prod `external-api-read.kalshi.com`, demo `external-api-read.demo.kalshi.co`), every write at the trading host (prod `external-api.kalshi.com`, demo `external-api.demo.kalshi.co`); base path `/trade-api/v2`; credentials are not shared between environments | `kalshi_client.READ_HOSTS`, `kalshi_client.HOSTS`, `kalshi_client.host_for` |
 | Create order | `POST /trade-api/v2/portfolio/events/orders`; required `ticker`, `side` (`bid`/`ask`), `count`, `price`, `time_in_force`, `self_trade_prevention_type`; legacy order endpoints return 410 | `kalshi_client.order_body` |
 | Price | always the YES price; `bid` buys YES, `ask` sells YES which equals buying NO at `1 - price` | `money.to_wire` |
 | IOC | `immediate_or_cancel`; `expiration_time` cannot be combined with it; `post_only` only with GTC | neither field is ever sent |
@@ -173,6 +173,112 @@ Not stated on these pages, and assumed or refused here:
 * Stage B (the unrelated one-order check) still reads only the series' figures: an event override or a scheduled
   change is not judged there. At one contract at $0.05 even a 2x override (an expected fee of $0.0068) fits the
   $0.03 reservation; a change to judge them there too is for the owner's review, and was not made.
+
+## Two REST hosts, and what is live or archived (read 27 December 2026, OpenAPI 3.42.0)
+
+Read by a documentation-only helper session from the changelog, getting_started/api_environments, historical_data,
+api_keys, rate_limits and the reference pages of each endpoint named below. Public pages only; no API host was called.
+Quotation marks are the documentation's own words; "not stated" means the pages read do not say.
+
+**The hosts (changelog, 24 December 2026).**
+
+| | Reads (every REST `GET`) | Trading (`POST`, `PUT`, `DELETE`) | WebSocket |
+|---|---|---|---|
+| Production | `https://external-api-read.kalshi.com/trade-api/v2` | `https://external-api.kalshi.com/trade-api/v2` | `wss://external-api-ws.kalshi.com/trade-api/ws/v2` (unchanged) |
+| Demo | `https://external-api-read.demo.kalshi.co/trade-api/v2` | `https://external-api.demo.kalshi.co/trade-api/v2` | not used by this build |
+
+* "Send all REST GET requests to the read host for your environment. This includes market data and private reads such
+  as balances, orders, fills, and positions." "Keep `POST`, `PUT`, and `DELETE` requests on your trading host." No `GET`
+  is excepted.
+* "Change only the hostname." "Request paths, query parameters, and API key signing stay the same." The signed text is
+  still "the timestamp, HTTP method, and full path. Exclude the hostname and query string." "Private reads still require
+  authentication and the same permissions."
+* "If a read returns `429`, use exponential backoff on the read host. Do not retry on the trading host."
+* The trading hosts "still accept GET requests during the transition. We'll deprecate those reads in the coming weeks."
+  No date is given.
+* Not stated: redirects between the hosts; what a 5xx, a timeout or a 404 on the read host means for the trading host;
+  how long a write on the trading host takes to show on the read host; whether the two hosts share rate-limit buckets;
+  an explicit sentence that one key works on both (the api_keys page's own signing examples use the demo read host);
+  anything about subaccount-locked keys per host. The OpenAPI `servers` list on the reference pages still names only
+  the trading hosts.
+
+**What this build does** (`kalshi_client.host_for`, `https_pool.HostPools`; tests: `tests/test_read_host.py`):
+
+* Every `GET` goes to the read host of its environment and the order (the engine's one write, a `POST`) to the trading
+  host, chosen in ONE place (`KalshiClient._call`) from the method alone. The path, the query, the key that signs and
+  the signed text are what they were. The WebSocket route is untouched.
+* A request is never sent to the other host: not after a 429, a 5xx, a 404, a 421, a timeout, a reset or a redirect
+  (a 3xx is an error; nothing follows it). The one-attempt transport itself refuses a `GET` for a trading host and a
+  write for a read host before any connection is opened. The engine's own rule stays stricter than the documentation's
+  backoff: a 429 halts, on a read as on a write, and nothing is retried.
+* The pilot's connection pools are one per host and key: the data key has a pool for the read host only (it cannot
+  reach the trading host at all); the execution key has one for the read host (its own balance read) and one for the
+  trading host (the order alone).
+* CONSEQUENCE, unmeasured: the execution key's balance read no longer warms the order's connection. The first order of
+  a run, and any order more than five seconds after the one before it, opens a new connection to the trading host
+  (TCP and TLS) before it is signed and before its last check. The 300 ms limit still decides: an order whose
+  connection is not ready in time is not sent (`NotSent`), never sent late. How long that connection takes from Ohio is
+  a live-only measurement, and the read-only timing diagnostic cannot make it (it never touches the trading host).
+* The stand-in exchanges of the tests answer a request at the wrong host with 421 and do nothing, so every test that
+  uses them checks the routing; Kalshi's own trading host still answers reads for now, and the engine never relies on
+  it. One labelled exception, in the tests alone: the upgrade rehearsals run OLDER builds (b3e31b9, 8665c1d, 3588cc0),
+  whose reads name the trading host. The stand-in answers those only while the rehearsal has switched its allowance on
+  (`transition-reads`), counts them apart, and the allowance is off again before the commit under test is judged.
+* The owner's key helper (`deploy/admin/kt_exec_key.py`): the key list (`GET /api_keys`) at the read host; creating
+  and deleting a key (`POST`, `DELETE /api_keys`) at the trading host.
+* Network allowlists (the server's, if it has one): `external-api-read.kalshi.com` must be reachable for Stage A,
+  Stage B, the review, recovery, the follow-up and every BTC read; `external-api.kalshi.com` for the order (and, in the
+  helper, key creation and deletion). `sources.STAGE_C_HOSTS` lists both.
+
+**Reads lag writes.** Get Order: "Order reads are updated asynchronously after the matching engine processes a write, so
+an order created, amended, or cancelled moments ago can briefly return `404 not_found` or its previous state. The
+response of the write itself is the only immediate result". No duration is given; for fills nothing is stated. The
+engine therefore never takes "not found" or "no fill listed" right after an order as its outcome: an order whose
+fills are not yet readable stays unresolved, its reservation is kept and the run halts (`engine.py`, "acknowledged but
+not reconciled"); `kt prodcheck recover` and the sender's own reconciliation read again later, with the data key.
+
+**Live and archived records.** `GET /historical/cutoff` (no authentication declared) gives, as RFC 3339 date-times:
+
+| Cutoff field | Live endpoints it bounds | Archive endpoint |
+|---|---|---|
+| `orders_updated_ts` | `GET /portfolio/orders` (resting orders always stay live; the cutoff "sits two weeks before the present") | `GET /historical/orders` (`ticker`, `min_ts`, `max_ts`, `limit`, `cursor`, `subaccount`) |
+| `trades_created_ts` | `GET /portfolio/fills`, `GET /markets/trades` | `GET /historical/fills`, `GET /historical/trades` |
+| `market_settled_ts` | `GET /markets`, `GET /markets/{ticker}`, markets nested in `/events`, candlesticks | `GET /historical/markets`, `/historical/markets/{ticker}` (the same `Market` schema), `/historical/markets/{ticker}/candlesticks` |
+| `market_positions_last_updated_ts` (optional; "the backfill horizon, not a guarantee that every older position has moved") | `GET /portfolio/positions` | `GET /historical/positions` (`ticker`, `event_ticker`, `subaccount`, `limit`, `cursor`) |
+
+* Changelog, 17 December 2026: "The lookback for settled markets, candlesticks, trades, fills and settled positions
+  will gradually shorten from 60 to 35 days. The order lookback is unchanged. Check `GET /historical/cutoff` for current
+  timestamps." "Each data type has its own cutoff and the windows differ".
+* "Markets, trades, fills, and orders are copied to the archive before they are removed from the live endpoints, so a
+  record older than its cutoff can be returned by both for a time. Deduplicate when combining live and historical
+  results."
+* `GET /portfolio/positions`: `settlement_status` is `unsettled` (default), `settled` ("not yet archived") or `all`.
+  "Returns unsettled positions by default, including closed markets awaiting determination or settlement."
+* `GET /portfolio/settlements`: "Returns settlement records still in the live data set. Archived positions are available
+  via `GET /historical/positions`, which has different fields; this endpoint does not return archived settlement
+  records." "there is currently no historical endpoint with the same settlement-record fields."
+* `GET /historical/positions` rows (`MarketPosition`): `ticker`, `position_fp`, `total_traded_dollars`,
+  `market_exposure_dollars`, `realized_pnl_dollars` ("before fees"), `fees_paid_dollars`, `last_updated_ts`,
+  `netting_enabled`. No market result, payout, revenue or settled time.
+* `GET /portfolio/orders/{order_id}` for an archived order, and `GET /markets/{ticker}` for a market settled before its
+  cutoff (other than "will not appear"): not stated.
+
+**How the engine handles the cutoffs** (`modes/stage_b_recovery.py`; tests: `tests/test_stage_b_recovery.py`,
+`tests/test_stage_b_proof.py`, `tests/test_read_host.py`):
+
+* Orders and fills: BOTH tiers are always read (the live list and the archive), whatever the cutoff says; a record seen
+  in both counts once; the cutoff is reported and never relied on. A list that cannot be read whole leaves the result
+  `incomplete`, never "no order" or "no fill".
+* Settlement and position: read from the live endpoints only (`GET /portfolio/settlements`, then
+  `GET /portfolio/positions` at its default). KNOWN LIMIT, fail-closed: once the settled position of Stage B's market
+  has been ARCHIVED (35 to 60 days after it settled), the settlement the record holds is no longer in the live list,
+  the check of Stage B's proof at the BTC pilot's preview and arm answers `incomplete` ("not in the settlement list
+  now"), and the pilot is refused. Nothing passes wrongly; the pilot is blocked. It matters only if Stage B's market
+  settles more than about 35 days before the pilot's preview; it does not arise while that position is still open. The
+  archive cannot give the same comparison (no result, payout or settled time there), so the remedy is a decision, not a
+  parser: see `LAUNCH_CRITERIA.md` ("Stage B's proof and the archive").
+* The pilot's own market is read within minutes of its close, long before any cutoff; no pre-release BTC request was
+  added for any of this.
 
 ## Not verified
 

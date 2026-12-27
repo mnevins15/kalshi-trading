@@ -159,6 +159,34 @@ def test_a_fill_listed_late_or_a_settlement_not_yet_listed_is_incomplete(tmp_pat
     assert led.get_meta(rec.INVALID) is None and ex.create_calls == 1
 
 
+def test_once_the_settled_position_is_archived_the_check_is_incomplete_and_the_pilots_gate_refuses_never_passes(tmp_path):
+    """KNOWN LIMIT, fail closed (Prompt 26; docs/KALSHI_API_NOTES.md, "Two REST hosts, and what is live or archived").
+    Kalshi lists a settlement record only while the position is in the live data set (35 to 60 days after it settled),
+    and the archive's position rows carry no result, payout or settled time, so this build does not read them in its
+    place. Once the settlement Stage B's record holds is no longer listed, the check of the proof says `incomplete`,
+    at the pilot's preview and at its arm alike: the pilot is refused. Nothing passes on what cannot be read, nothing
+    is invalidated or halted, the stored pass is kept, and no order is made to find out."""
+    ex, led, _, _, _ = attempt(tmp_path)
+    ex.settle(PC, "yes")
+    assert check(ex, led)["verdict"] == "valid" and led.settlements()[0]["payout"] == "1"    # settled, and still listed
+    ex.settled.pop(PC)                                                  # archived: no longer in the live settlement list
+    data = DataKey(ex)
+    v = rec.recheck(data, led, by="test")
+    assert v["verdict"] == "incomplete" and "not in the settlement list now" in v["incomplete"][0] and not v["material"]
+    assert data.calls == ["order_records", "order_records", "fill_records", "fill_records", "get_settlement"]   # it ends there: no archive read stands in
+    assert led.get_meta(rec.INVALID) is None and not led.halted() and prodcheck.stage_b_passed(led)
+    led.close()
+    for moment in ("preview", "arm"):
+        with pytest.raises(prodcheck.CheckRefused, match=f"its proof checked again at the {moment} is incomplete"):
+            REAL_RECHECK(SimpleNamespace(data=DataKey(ex)), str(tmp_path), moment=moment)
+    led = L.Ledger(str(tmp_path / "prodcheck.db"), readonly=True)
+    try:
+        assert rec.current_invalidation(led) is None and not led.halted() and prodcheck.stage_b_passed(led)
+    finally:
+        led.close()
+    assert ex.create_calls == 1
+
+
 def test_a_rate_limit_or_a_failed_read_is_incomplete_and_is_never_retried(tmp_path):
     ex, led, _, _, _ = attempt(tmp_path)
     for faults, at in ((["rate_limit"], "order lists"), (["error"], "order lists"), ([None, None, "rate_limit"], "fills")):

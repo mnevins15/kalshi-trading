@@ -56,7 +56,19 @@ import sys
 import time
 import tomllib
 
-HOST = "external-api.kalshi.com"          # the engine's production host (kalshi_client.HOSTS["prod"]; a test keeps them equal)
+HOST = "external-api.kalshi.com"          # the production TRADING host: this helper's writes (create a key, delete a key)
+READ_HOST = "external-api-read.kalshi.com"     # the production READ host: every GET (the key list). Kalshi, 24 December 2026:
+#                                           "Send all REST GET requests to the read host"; "Keep POST, PUT, and DELETE requests on
+#                                           your trading host". (kalshi_client.HOSTS / READ_HOSTS["prod"]; a test keeps them equal)
+
+
+def host_for(method: str) -> str:
+    """The one host a request of `method` goes to. Only the host differs; the path and the signature are the same."""
+    if method == "GET":
+        return READ_HOST
+    if method in ("POST", "DELETE"):
+        return HOST
+    raise ValueError(f"this helper sends no {method} request")
 KEYS_PATH = "/trade-api/v2/api_keys"
 EXEC_SCOPES = ("read", "write::trade")     # exactly these (the engine's keyscope.EXECUTION_SCOPES; a test keeps them equal)
 KEY_ID = re.compile(r"^[0-9A-Za-z-]{8,80}$")
@@ -106,8 +118,8 @@ class World:
             return False
 
     def request(self, method: str, path: str, headers: dict, body: bytes | None):
-        """ONE HTTPS request: no retry, no redirect, no proxy."""
-        conn = http.client.HTTPSConnection(HOST, 443, timeout=15, context=ssl.create_default_context())
+        """ONE HTTPS request: no retry, no redirect, no proxy, and no second host tried in the first one's place."""
+        conn = http.client.HTTPSConnection(host_for(method), 443, timeout=15, context=ssl.create_default_context())
         try:
             conn.request(method, path, body=body, headers=headers)
             r = conn.getresponse()

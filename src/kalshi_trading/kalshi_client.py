@@ -39,6 +39,7 @@ import re
 import socket
 import time
 import urllib.parse
+from collections import deque
 from datetime import datetime
 from decimal import Decimal
 
@@ -48,8 +49,27 @@ from .exchange import (AmbiguousSubmit, ExchangeError, Fill, MarketInfo, NotSent
                        RateLimited, Rejected, hand_over)
 from .money import ONE, ZERO, TickTable, dec, fmt_count, fmt_price
 
-# Recommended hosts per the docs (demo-api.kalshi.co / api.elections.kalshi.com are the older aliases).
-HOSTS = {"demo": "external-api.demo.kalshi.co", "prod": "external-api.kalshi.com"}
+# Kalshi's REST hosts (docs: getting_started/api_environments; changelog of 24 December 2026). EVERY GET, private reads
+# included (balance, orders, fills, positions, the key list), goes to the environment's READ host; the engine's one
+# write, the order (POST), to its TRADING host. Only the hostname differs: the path, the key and the signature
+# (timestamp + method + full path; neither the hostname nor the query is signed) are the same on both. A request for
+# one host is never sent to the other: no fallback either way, and a read refused, rate limited or failed on the read
+# host is not repeated on the trading host. (demo-api.kalshi.co / api.elections.kalshi.com are older aliases; unused.)
+HOSTS = {"demo": "external-api.demo.kalshi.co", "prod": "external-api.kalshi.com"}                   # trading: the order only
+READ_HOSTS = {"demo": "external-api-read.demo.kalshi.co", "prod": "external-api-read.kalshi.com"}    # every GET
+
+
+def host_for(env: str, method: str) -> str:
+    """The one host a request of `method` may go to in `env`: GET the read host, POST the trading host."""
+    if env not in HOSTS:
+        raise PermitError(f"unknown environment {env!r}")
+    if method == "GET":
+        return READ_HOSTS[env]
+    if method == "POST":
+        return HOSTS[env]
+    raise PermitError(f"request not allowed: {method}")
+
+
 API_PREFIX = "/trade-api/v2"
 ORDERS_PATH = API_PREFIX + "/portfolio/events/orders"       # the only write path
 BALANCE_PATH = API_PREFIX + "/portfolio/balance"
@@ -236,9 +256,17 @@ def https_transport(method: str, host: str, path: str, headers: dict, body: byte
     `handoff` (the BTC pilot's orders only, `modes/handoff.py`): the order's LAST check. The connection is opened first
     (TCP and TLS: not one byte of the request), then the check runs, then the request is written. A connection that
     cannot be opened, or a check that refuses, raises `NotSent`: the order provably never left this machine. Anything
-    that fails once writing has begun stays ambiguous, as before."""
+    that fails once writing has begun stays ambiguous, as before.
+
+    The exchange's two hosts are told apart here as well as in the client (`host_for`): a read host is never written
+    an order, and a trading host is never asked a read. Neither refusal leaves this machine."""
+    if host in READ_HOSTS.values() and method != "GET":
+        raise NotSent(f"an order is never written to {host} (a read host); nothing was written", halt=True)
+    if host in HOSTS.values() and method != "POST":
+        raise PermitError(f"{method} is not a request for {host} (the trading host takes the order alone): refused, "
+                          "and no other host is asked in its place")
     try:
-        to, ca = _test_venue()
+        to, ca = _test_venue(host)
     except PermitError as e:
         raise NotSent(f"{e}; nothing was written", halt=True) from e
     if to is None:
@@ -383,7 +411,8 @@ class KalshiClient:
         self.env, self.account, self._key_id, self._sign = env, account, key_id, sign
         self.key_role = key_role                    # which of the two keys this client holds (keyscope.py)
         self.data_key_id = data_key_id              # execution clients: the data key that must share their account
-        self.host = HOSTS[env]
+        self.host = HOSTS[env]                      # the trading host: the order, and nothing else
+        self.read_host = READ_HOSTS[env]            # the read host: every GET
         self._transport, self._clock = transport, clock
         self._permit: WritePermit | None = None
         self.subaccount = int(subaccount)
@@ -440,8 +469,9 @@ class KalshiClient:
             raise PermitError(f"request not allowed: {method} {path}")
         if method == "POST" and path != ORDERS_PATH:
             raise PermitError("the only permitted write is order creation")
-        if self.host != HOSTS[self.env]:
+        if self.host != HOSTS[self.env] or self.read_host != READ_HOSTS[self.env]:
             raise PermitError("host is not on this environment's allowlist")
+        host = host_for(self.env, method)                # a read never goes to the trading host, the order never to the read host
         if self.key_role == keyscope.EXECUTION and (method, path) not in EXECUTION_REQUESTS:
             raise PermitError(f"the execution key signs only its balance read and the order; {method} {path} is the data "
                               "key's to sign")
@@ -466,7 +496,7 @@ class KalshiClient:
             if not getattr(self._transport, "takes_handoff", False):
                 raise NotSent("this transport cannot hold the order for its last check; nothing was sent", halt=True)
             try:
-                status, data = self._transport(method, self.host, full, headers, raw, handoff=handoff)
+                status, data = self._transport(method, host, full, headers, raw, handoff=handoff)
             except NotSent:
                 raise                                    # nothing was written: no request was made
             except BaseException:
@@ -475,7 +505,7 @@ class KalshiClient:
             self.requests_made += 1
         else:
             self.requests_made += 1
-            status, data = self._transport(method, self.host, full, headers, raw)
+            status, data = self._transport(method, host, full, headers, raw)
         for look in self.observers:
             look(self.key_role, method, path, status)
         return status, data
@@ -823,8 +853,10 @@ def _connection_stats(client) -> dict | None:
     new = [r["connect_ms"] for r in stats if not r.get("reused")]
     orders = [{k: r.get(k) for k in ("reused", "connect_ms", "sign_ms", "last_check_ms", "checked_to_write_ms", "request_ms", "status")}
               for r in stats if r.get("method") == "POST"]
+    by_host = getattr(t, "counts_by_host", None)            # `https_pool.HostPools`: the read host's pool and the trading host's, apart
     return dict(role=getattr(client, "key_role", None), counts=dict(counts), new_connection_setup_ms=new[-50:],
-                request_ms_worst=max((r["request_ms"] for r in stats), default=None), requests_logged=len(stats), orders=orders[-50:])
+                request_ms_worst=max((r["request_ms"] for r in stats), default=None), requests_logged=len(stats), orders=orders[-50:],
+                **({"counts_by_host": by_host} if isinstance(by_host, dict) else {}))
 
 
 class TwoKeyClient:
@@ -1012,28 +1044,44 @@ def _signs_nothing(message: bytes) -> str:
 
 
 def pooled_transport(env: str, role: str):
-    """The BTC pilot's transport: bounded persistent connections, one pool per key (`https_pool`). In an offline test
-    alone, `KT_TEST_VENUE` (host:port on this machine) and `KT_TEST_VENUE_CA` (the test's own authority) point it at
-    the local stand-in of the exchange; the certificate is still checked, for the exchange's own host name."""
-    from .https_pool import PooledTransport
-    to, ca = _test_venue()
-    if to is None:
-        return PooledTransport(HOSTS[env], role=role)
-    import ssl
-    return PooledTransport(HOSTS[env], role=role, connect_to=to, context=ssl.create_default_context(cafile=ca))
+    """The BTC pilot's transport: bounded persistent connections, one pool per key AND host (`https_pool.HostPools`).
+    The data key reads and never writes: it gets a pool for the read host alone, and a request of its for the trading
+    host has nowhere to go. The execution key gets one for the read host (its own balance read) and one for the trading
+    host (the order). In an offline test alone, `KT_TEST_VENUE` (host:port on this machine; `KT_TEST_VENUE_READ` for the
+    read host when the test gives it a listener of its own) and `KT_TEST_VENUE_CA` (the test's own authority) point
+    them at the local stand-in of the exchange; the certificate is still checked, for each host's own name."""
+    from .https_pool import HostPools, PooledTransport
+    if role not in keyscope.ROLES:
+        raise PermitError(f"unknown key role {role!r}")
+    stats: deque = deque(maxlen=5000)                    # one record of requests for the key, in the order they ended
+    pools = {}
+    for host, methods in [(READ_HOSTS[env], ("GET",))] + ([(HOSTS[env], ("POST",))] if role == keyscope.EXECUTION else []):
+        to, ca = _test_venue(host)
+        if to is None:
+            pools[host] = PooledTransport(host, role=role, stats=stats, methods=methods)
+        else:
+            import ssl
+            pools[host] = PooledTransport(host, role=role, stats=stats, methods=methods, connect_to=to,
+                                          context=ssl.create_default_context(cafile=ca))
+    return HostPools(pools, stats=stats)
 
 
-def _test_venue():
+def _test_venue(host: str | None = None):
+    """The offline tests' local stand-in of the exchange, for `host`: (address, authority file), or (None, None). One
+    listener may stand in for both hosts (it holds a certificate for both names and tells them apart by the name
+    asked for); `KT_TEST_VENUE_READ` gives the read host a listener of its own."""
     v = os.environ.get("KT_TEST_VENUE")
     if not v:
         return None, None
     if not guards.offline():
         raise PermitError("KT_TEST_VENUE is for the offline tests' local stand-in of the exchange only")
-    host, _, port = v.rpartition(":")
+    if host is not None and host in READ_HOSTS.values():
+        v = os.environ.get("KT_TEST_VENUE_READ") or v
+    addr, _, port = v.rpartition(":")
     ca = os.environ.get("KT_TEST_VENUE_CA")
     if not ca or not port.isdigit():
         raise PermitError("KT_TEST_VENUE is host:port, with KT_TEST_VENUE_CA naming the test's authority")
-    return (host, int(port)), ca
+    return (addr, int(port)), ca
 
 
 def connect(env: str, repo_root: str | None = None, subaccount: int = 0, role: str = keyscope.DATA, *, execution_signs: bool = True,

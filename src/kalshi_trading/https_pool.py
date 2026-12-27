@@ -6,9 +6,18 @@ proof checks. Use separate pools by role and origin, with no stale request crede
 redirect replay or fallback submission. ... If an order transport can still open a connection after the final check,
 fix that gap."
 
-ONE POOL PER KEY AND HOST. A `PooledTransport` serves one client (`kalshi_client.KalshiClient`): one key, so one role,
-and one host, pinned when it is made (a request for another host is refused). The data key's connections and the
-execution key's are never the same connections. A key that changes means a new process and new pools.
+ONE POOL PER KEY AND HOST. A `PooledTransport` serves one key, so one role, and one host, pinned when it is made (a
+request for another host is refused). The data key's connections and the execution key's are never the same
+connections. A key that changes means a new process and new pools.
+
+TWO HOSTS (Kalshi, 24 December 2026): every GET goes to the read host, the order to the trading host. A client
+(`kalshi_client.KalshiClient`) is therefore given `HostPools`: one `PooledTransport` per host its key may use. The data
+key has the read host's alone. The execution key has the read host's (its own balance read) and the trading host's
+(the order). A request goes to the pool of the host it names and to no other: a read that fails on the read host is
+never made on the trading host, and an order has no pool but the trading host's. A consequence, stated because it
+costs time: the execution key's balance read no longer opens the connection its first order uses, so the first order
+of a run (and any order after `post_reuse_idle_s` without one) opens a new connection to the trading host before its
+last check. The check still comes after the connection is open, and an order that is late then is not sent.
 
 NOTHING OF A CREDENTIAL IS KEPT. Kalshi signs each request (timestamp + method + path); a connection carries no
 credential of its own. The pool keeps sockets, never headers: each request is signed when its connection is ready
@@ -94,7 +103,7 @@ class PooledTransport:
     def __init__(self, host: str, *, role: str, port: int = 443, timeout: float = 5.0, max_connections: int = MAX_CONNECTIONS,
                  max_idle_s: float = MAX_IDLE_S, post_reuse_idle_s: float = POST_REUSE_IDLE_S, max_age_s: float = MAX_AGE_S,
                  max_requests: int = MAX_REQUESTS, context: ssl.SSLContext | None = None, connect_to: tuple | None = None,
-                 plain: bool = False, mono=time.monotonic):
+                 plain: bool = False, mono=time.monotonic, stats: deque | None = None, methods: tuple | None = None):
         if (context is not None or connect_to is not None or plain) and not guards.offline():
             raise PermitError("another trust store, another address or plain HTTP is for the offline tests' local stand-in only")
         if connect_to is not None and not _is_loopback(connect_to[0]):
@@ -102,6 +111,9 @@ class PooledTransport:
         if plain and connect_to is None:
             raise PermitError("plain HTTP only towards the tests' local stand-in")
         self.host, self.role, self.port, self.timeout = host, role, port, float(timeout)
+        # The methods this pool carries: ("GET",) for a read host's, ("POST",) for a trading host's (`kalshi_client.
+        # pooled_transport`). None: both, for a pool made by hand in a test.
+        self.methods = None if methods is None else tuple(methods)
         self.max_connections, self.max_idle_s, self.post_reuse_idle_s = int(max_connections), float(max_idle_s), float(post_reuse_idle_s)
         self.max_age_s, self.max_requests = float(max_age_s), int(max_requests)
         self.context = context or ssl.create_default_context()
@@ -113,7 +125,7 @@ class PooledTransport:
         self._cv = threading.Condition()
         self._serial = 0
         self.closed = False
-        self.stats: deque = deque(maxlen=5000)
+        self.stats: deque = deque(maxlen=5000) if stats is None else stats   # `HostPools` gives a key's pools one record
         self.counts = {"requests": 0, "opened": 0, "reused": 0, "retired": 0, "read_retried": 0, "refused_full": 0, "not_sent": 0}
 
     # ---- connections -----------------------------------------------------------------------------
@@ -256,6 +268,10 @@ class PooledTransport:
     def __call__(self, method: str, host: str, path: str, headers, body: bytes | None, timeout: float | None = None, *, handoff=None):
         if host != self.host:
             raise PermitError(f"this pool serves {self.host} only")
+        if self.methods is not None and method not in self.methods:
+            if method == "POST":
+                raise NotSent(f"an order is never written to {self.host} (a read host); nothing was written", halt=True)
+            raise PermitError(f"{method} is not a request for {self.host}: refused, and no other host is asked in its place")
         if method == "POST" and handoff is None:
             raise NotSent("an order goes through this pool only with its last check; nothing was written", halt=True)
         if method not in ("GET", "POST"):
@@ -272,7 +288,7 @@ class PooledTransport:
     def _read(self, method, path, headers, body, timeout):
         t0 = self.mono()
         deadline = t0 + timeout
-        rec = {"method": method, "path": path.split("?", 1)[0], "role": self.role}
+        rec = {"method": method, "path": path.split("?", 1)[0], "role": self.role, "host": self.host}
         for attempt in (1, 2):
             c, reused = self._checkout(order=False, deadline=deadline, fresh=attempt == 2)
             waited = self.mono() - t0
@@ -337,7 +353,7 @@ class PooledTransport:
             keep = not resp.will_close
             self.counts["requests"] += 1
             self.counts["reused"] += reused
-            self.stats.append({"method": "POST", "path": path, "role": self.role, "reused": reused, "waited_ms": 0.0,
+            self.stats.append({"method": "POST", "path": path, "role": self.role, "host": self.host, "reused": reused, "waited_ms": 0.0,
                                "connect_ms": round(connect_s * 1000, 3), "sign_ms": round((t_check - t_sign) * 1000, 3),
                                "last_check_ms": round((t_checked - t_check) * 1000, 3),
                                "checked_to_write_ms": round((t1 - t_checked) * 1000, 3),     # the window a STOP set now cannot close
@@ -349,3 +365,59 @@ class PooledTransport:
             raise
         finally:
             self._checkin(c, keep=keep)
+
+
+class HostPools:
+    """One key's pools, one per host (see the module's text): `transport(method, host, path, headers, body,
+    handoff=None)` as `kalshi_client` asks of a transport. The request goes to the pool of the host it names. A host
+    this key has no pool for is refused before anything is opened or signed; nothing is ever sent to another host in
+    its place. `stats` is the key's one record of requests (each names its host), `counts` the pools' counts added
+    up, `counts_by_host` each pool's own."""
+
+    takes_handoff = True
+    signs_late = True
+
+    def __init__(self, pools: dict, *, stats: deque | None = None):
+        if not pools:
+            raise PermitError("a key needs a pool for at least one host")
+        roles = {p.role for p in pools.values()}
+        if len(roles) != 1:
+            raise PermitError("the pools of one key serve one role")
+        for host, pool in pools.items():
+            if pool.host != host:
+                raise PermitError(f"the pool given for {host} serves {pool.host}")
+            if stats is not None and pool.stats is not stats:
+                raise PermitError("the pools of one key keep one record of requests")
+        if stats is None and len(pools) > 1:
+            raise PermitError("the pools of one key keep one record of requests")
+        self.pools = dict(pools)
+        self.role = next(iter(roles))
+        self.stats = next(iter(self.pools.values())).stats if stats is None else stats
+
+    @property
+    def hosts(self) -> tuple:
+        return tuple(self.pools)
+
+    @property
+    def counts(self) -> dict:
+        out: dict = {}
+        for pool in self.pools.values():
+            for k, v in pool.counts.items():
+                out[k] = out.get(k, 0) + v
+        return out
+
+    @property
+    def counts_by_host(self) -> dict:
+        return {host: dict(pool.counts) for host, pool in self.pools.items()}
+
+    def __call__(self, method: str, host: str, path: str, headers, body: bytes | None, timeout: float | None = None, *, handoff=None):
+        pool = self.pools.get(host)
+        if pool is None:
+            if method == "POST":
+                raise NotSent(f"this key has no connection pool for {host}; nothing was written", halt=True)
+            raise PermitError(f"this key has no connection pool for {host}: the request is refused, and no other host is asked in its place")
+        return pool(method, host, path, headers, body, timeout, handoff=handoff)
+
+    def close(self) -> None:
+        for pool in self.pools.values():
+            pool.close()

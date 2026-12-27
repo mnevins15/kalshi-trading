@@ -13,7 +13,13 @@ request: each request with the key that signed it (by role), its method, path an
 While `FOLDER/hold` exists, an order is made and filled as usual but its answer is held back until the file is
 removed: the test stops the engine meanwhile. While `FOLDER/hold-get` exists and holds part of a path, a read of such a
 path is held, before it is answered, until the file is removed (tests/systemd/stage_b_review.sh interrupts a review
-there). Nothing here reaches beyond this machine."""
+there).
+
+HOSTS. Every read must name the read host and the order the trading host; anything else is answered 421, does nothing
+and is listed under `misrouted` in the state. The one exception is for the upgrade rehearsals, which run OLDER builds
+that send their reads to the trading host: while `FOLDER/transition-reads` exists, a read that names the trading host
+is answered, as Kalshi's trading host still does during its transition, and listed under `reads_at_the_trading_host`.
+A rehearsal removes the file before it judges the commit under test. Nothing here reaches beyond this machine."""
 from __future__ import annotations
 
 import json
@@ -27,7 +33,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, ".."), os.path.join(HERE, "..", "..", "src")]
 
 from cryptography.hazmat.primitives import serialization  # noqa: E402
-from local_venue import HOST, LocalServer, tls_material  # noqa: E402
+from local_venue import HOST, READ_HOST, LocalServer, host_of, tls_material  # noqa: E402
 from strict_kalshi import PREFIX, StrictKalshi  # noqa: E402
 
 ROLES = {"ci-data-key": "data", "ci-exec-key": "execution"}
@@ -49,10 +55,15 @@ def main(folder: str, data_pem: str, exec_pem: str) -> None:
     os.chmod(os.path.join(folder, "ca.pem"), 0o644)
     hold, state, lock = os.path.join(folder, "hold"), os.path.join(folder, "state.json"), threading.Lock()
     hold_get = os.path.join(folder, "hold-get")
+    transition = os.path.join(folder, "transition-reads")
 
     def write_state():
         st = {"requests": [{"key": ROLES.get(k, k), "method": m, "path": p, "status": s} for k, m, p, _q, _b, s in venue.log],
-              "orders": [StrictKalshi._public(o) for o in venue.orders], "fills": venue.fills}
+              "orders": [StrictKalshi._public(o) for o in venue.orders], "fills": venue.fills,
+              # which host each request named: every GET the read host, the order the trading host; `misrouted` stays empty
+              "routes": [{"method": m, "host": h, "path": p} for m, h, p in venue.routes],
+              "misrouted": [{"method": m, "host": h, "path": p} for m, h, p in venue.misrouted],
+              "reads_at_the_trading_host": len(venue.reads_at_the_trading_host)}
         st["posts"] = sum(1 for r in st["requests"] if r["method"] == "POST")
         with open(state + ".tmp", "w") as fh:
             json.dump(st, fh, indent=1)
@@ -70,7 +81,8 @@ def main(folder: str, data_pem: str, exec_pem: str) -> None:
                 time.sleep(0.05)
             print("venue: the read hold was lifted; answering now (the client may be gone)", flush=True)
         with lock:
-            status, data = venue(method, HOST, path, h, body or None)
+            venue.transition_reads = os.path.exists(transition)                       # an older build's rehearsal only
+            status, data = venue(method, host_of(headers), path, h, body or None)     # the host the request named
             write_state()
         if method == "POST" and path.split("?")[0] == PREFIX + "/portfolio/events/orders" and os.path.exists(hold):
             print(f"venue: order made ({status}); its answer is held back while {hold} exists", flush=True)
@@ -85,7 +97,7 @@ def main(folder: str, data_pem: str, exec_pem: str) -> None:
     with open(os.path.join(folder, "port.tmp"), "w") as fh:
         fh.write(f"{server.port}\n")
     os.replace(os.path.join(folder, "port.tmp"), os.path.join(folder, "port"))
-    print(f"venue: serving {HOST} on 127.0.0.1:{server.port}, keys {sorted(venue.keys)}", flush=True)
+    print(f"venue: serving {READ_HOST} (reads) and {HOST} (the order) on 127.0.0.1:{server.port}, keys {sorted(venue.keys)}", flush=True)
     while True:
         time.sleep(3600)
 

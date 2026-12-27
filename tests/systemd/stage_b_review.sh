@@ -57,6 +57,7 @@ check()   { local what=$1; shift; if "$@"; then ok "$what"; else bad "$what"; fi
 not()     { ! "$@"; }
 is()      { [ "$1" = "$2" ] || { echo "           (got: $1; expected: $2)"; return 1; }; }
 venue()   { "$PY" -I -c 'import json, sys; s = json.load(open(sys.argv[1])); print(eval(sys.argv[2], {"s": s}))' "$V/state.json" "$1"; }
+routed()  { is "$(venue "(all(r['host'] == ('external-api-read.kalshi.com' if r['method'] == 'GET' else 'external-api.kalshi.com') for r in s['routes']), len(s['misrouted']), s['reads_at_the_trading_host'])")" "(True, 0, 0)"; }
 n_req()   { venue 'len(s["requests"])'; }
 since()   { venue "[(r['key'], r['method'], r['path']) for r in s['requests'][$1:]]"; }   # since N: what was signed after the first N
 jf()      { "$PY" -I -c 'import json, sys
@@ -196,6 +197,9 @@ VENUE_PID=$!
 trap 'rm -f "$V/hold-get"; kill "$VENUE_PID" 2>/dev/null; true' EXIT
 for _ in $(seq 1 100); do [ -s "$V/port" ] && break; sleep 0.1; done
 [ -s "$V/port" ] || { show "$W/venue.log"; echo "FAIL the fake exchange did not start"; exit 1; }
+# b3e31b9 sends its reads to the TRADING host, which Kalshi still answers during its transition to the read host. The
+# stand-in does the same for the base leg alone; in the candidate's legs a read at the trading host is answered 421.
+if [ "$LEG" = base ]; then touch "$V/transition-reads"; fi
 printf 'KALSHI_PROD_KEY_ID=ci-data-key\nKALSHI_PROD_PRIVATE_KEY_FILE=/etc/kt/kalshi.key\nKT_OFFLINE=1\nKT_TEST_VENUE=127.0.0.1:%s\nKT_TEST_VENUE_CA=%s\n' \
     "$(cat "$V/port")" "$V/ca.pem" > /etc/kt/env
 chown root:kt /etc/kt/env && chmod 0640 /etc/kt/env
@@ -440,6 +444,7 @@ print("user-A")')
     check "  no order, no intent, no witness line" test "$(venue 's["posts"]')" = 0 -a "$(ledger 'len(led.intents())')" = 0 -a ! -e "$NEW/stage-b.witness"
     check "Stage B recorded off (sudo kt-exec-run prodcheck off)" recorded off
     check "Stage B switched off again" switch off
+    check "every read of this leg named the READ host; none went to the trading host; nothing misrouted" routed
     check "both STOP switches set at the end" both_stops
     if [ "$fail" = 0 ]; then echo "PASSED (review, $HEAD_): the review showed the owner's figures, signed eight reads, stored nothing, refused each STOP, a stale or missing Stage A, Stage B on, and every ambiguous wrapper call"; fi
     exit "$fail"
@@ -512,6 +517,7 @@ check "the review (exit $rc): zero approvals armed, so the guard lets it read" i
 check "  its terms equal the preview's" is "$(terms "$W/r-after.out")" "$(terms "$W/p1.out")"
 check "  the same eight reads" is "$(since "$n0")" "$SEQUENCE"
 check "  no new approval, no order" test "$(armed)" = 0 -a "$(venue 's["posts"]')" = 0
+check "every read of this leg named the READ host; none went to the trading host; nothing misrouted" routed
 check "both STOP switches set at the end" both_stops
 if [ "$fail" = 0 ]; then echo "PASSED (preview, $HEAD_): the preview showed the owner's figures and stored one approval; an off/on cycle by direct edits to the same bytes voided it (its execute refused before any request, STOPs removed), disarm revoked it and recorded the switch off, and prodcheck on again did not bring it back; then a review showed the same terms"; fi
 exit "$fail"

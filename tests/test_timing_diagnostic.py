@@ -15,7 +15,7 @@ from kalshi_trading import cli
 from kalshi_trading import https_pool as hp
 from kalshi_trading import kalshi_client as kc
 from kalshi_trading.modes import timing_diagnostic as td
-from local_venue import HOST, LocalServer, allow_loopback
+from local_venue import READ_HOST, LocalServer, allow_loopback
 
 T = "KXRAINNYC-27JAN31-T3"                         # made up: an unrelated, non-crypto market
 ACCOUNT, KEY_ID, BALANCE, KEY_LISTED = "acct-7731", "data-key-0042", "987.65", "listed-key-9911"   # none may be shown
@@ -76,7 +76,7 @@ def venue(monkeypatch):
 
 
 def client(server, *, role="data"):
-    pool = hp.PooledTransport(HOST, role=role, plain=True, connect_to=("127.0.0.1", server.port))
+    pool = hp.PooledTransport(READ_HOST, role=role, plain=True, connect_to=("127.0.0.1", server.port))   # the diagnostic reads: the read host
     return kc.KalshiClient("prod", ACCOUNT, KEY_ID, lambda m: "sig", transport=pool, key_role=role)
 
 

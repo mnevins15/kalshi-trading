@@ -226,7 +226,7 @@ def test_the_real_client_reads_the_key_list_once_with_the_data_key_and_accepts_o
         return status, body
     with pytest.raises(keyscope.KeyScopeError):
         keyscope.verify_execution(real(tr))
-    assert calls == [("GET", "external-api.kalshi.com", "/trade-api/v2/api_keys", None, "data-kid", "sig-data")]
+    assert calls == [("GET", "external-api-read.kalshi.com", "/trade-api/v2/api_keys", None, "data-kid", "sig-data")]   # a read: the read host
 
 
 def test_no_client_can_create_change_or_delete_a_key():

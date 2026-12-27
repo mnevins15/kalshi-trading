@@ -29,7 +29,8 @@ https://docs.kalshi.com/getting_started/demo_env.
    ```
    Never set `KALSHI_PROD_*` in the same shell. In a cloud session, use the environment's secret store
    rather than typing the key anywhere.
-5. **Allow the demo host** for the machine that will run it: `external-api.demo.kalshi.co` only.
+5. **Allow the demo hosts** for the machine that will run it: `external-api-read.demo.kalshi.co` (every read) and
+   `external-api.demo.kalshi.co` (orders), and nothing else.
 6. **Local config** (`config/local.toml`, git-ignored): set `[account] subaccount`, a `[fee_schedule]`
    version, and a `[[fees]]` row for the series of the unrelated demo market you will use.
 7. **Install signing support:** `make install-live`.

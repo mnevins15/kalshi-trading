@@ -13,7 +13,7 @@ from kalshi_trading import https_pool as hp
 from kalshi_trading import kalshi_client as kc
 from kalshi_trading.engine import PermitError
 from kalshi_trading.exchange import AmbiguousSubmit, NotSent, OfflineError
-from local_venue import HOST, LocalServer, allow_loopback, client_context, tls_material
+from local_venue import HOST, READ_HOST, LocalServer, allow_loopback, client_context, tls_material
 
 
 def ok(method, path, headers, body, conn_no):
@@ -29,7 +29,9 @@ def server(monkeypatch):
 
 
 def pool(s, **kw):
-    return hp.PooledTransport(HOST, role=kw.pop("role", "data"), plain=True, connect_to=("127.0.0.1", s.port), **kw)
+    """A pool made by hand for one host (`host`, by default the trading host's name), carrying any method: the pool's
+    own mechanics. What a key's client is really given, one pool per host with its methods, is `host_pools` below."""
+    return hp.PooledTransport(kw.pop("host", HOST), role=kw.pop("role", "data"), plain=True, connect_to=("127.0.0.1", s.port), **kw)
 
 
 def get(p, path="/trade-api/v2/markets/X", headers=None):
@@ -284,7 +286,7 @@ def test_the_client_signs_late_on_a_pool_and_counts_its_requests(server):
     def sign(msg):
         signed_at.append(msg.decode()[:13])
         return "c2ln"
-    c = kc.KalshiClient("prod", "acct", "k-data", sign, transport=pool(server), clock=clock)
+    c = kc.KalshiClient("prod", "acct", "k-data", sign, transport=pool(server, host=READ_HOST), clock=clock)   # a read: the read host's pool
     tr = c._transport
     real_open = tr._open
 
@@ -360,3 +362,107 @@ def test_tls_a_connection_closed_by_the_far_side_while_idle_is_seen_before_an_or
         assert post(p, lambda: None)[0] == 200 and s.connections == 2   # the closed one was retired, a new one opened
     finally:
         s.close()
+
+
+# ------------------------------------------------------------------------------------------- one pool per host
+def host_pools(s, role):
+    """What `kalshi_client.pooled_transport` gives a key: the read host's pool (GET alone) and, for the execution key
+    only, the trading host's (the order alone), with one record of requests. Here both reach the one local server."""
+    stats = hp.deque(maxlen=5000)
+    to = ("127.0.0.1", s.port)
+    pools = {READ_HOST: hp.PooledTransport(READ_HOST, role=role, plain=True, connect_to=to, stats=stats, methods=("GET",))}
+    if role == "execution":
+        pools[HOST] = hp.PooledTransport(HOST, role=role, plain=True, connect_to=to, stats=stats, methods=("POST",))
+    return hp.HostPools(pools, stats=stats)
+
+
+def test_a_keys_reads_go_to_the_read_hosts_pool_and_its_order_to_the_trading_hosts_on_separate_connections(server):
+    p = host_pools(server, "execution")
+    assert p.hosts == (READ_HOST, HOST) and p.takes_handoff and p.signs_late and p.role == "execution"
+    assert p("GET", READ_HOST, "/trade-api/v2/portfolio/balance", {}, None)[0] == 200
+    assert p("POST", HOST, kc.ORDERS_PATH, {}, b"{}", handoff=lambda: None)[0] == 200
+    assert p("GET", READ_HOST, "/trade-api/v2/portfolio/balance", {}, None)[0] == 200
+    # two connections: the read's (reused by the second read) and the order's own, opened for it
+    assert [(m, h) for _c, m, _p, h, _sni in server.asked] == [("GET", READ_HOST), ("POST", HOST), ("GET", READ_HOST)]
+    assert [c for c, *_ in server.asked] == [1, 2, 1] and server.connections == 2
+    assert p.counts_by_host == {READ_HOST: dict(p.pools[READ_HOST].counts), HOST: dict(p.pools[HOST].counts)}
+    assert (p.counts_by_host[READ_HOST]["opened"], p.counts_by_host[READ_HOST]["reused"]) == (1, 1)
+    assert (p.counts_by_host[HOST]["opened"], p.counts_by_host[HOST]["reused"]) == (1, 0)      # the read did not warm the order's connection
+    assert p.counts["requests"] == 3 and p.counts["opened"] == 2
+    assert [(r["method"], r["host"], r["reused"]) for r in p.stats] == [("GET", READ_HOST, False), ("POST", HOST, False), ("GET", READ_HOST, True)]
+    p.close()
+
+
+@pytest.mark.parametrize("role, method, host, error, says", [
+    ("data", "POST", HOST, NotSent, "no connection pool for external-api.kalshi.com"),          # the data key has nowhere to write
+    ("data", "GET", HOST, PermitError, "no connection pool for external-api.kalshi.com"),       # nor to read but the read host
+    ("data", "POST", READ_HOST, NotSent, "never written to external-api-read.kalshi.com"),
+    ("execution", "POST", READ_HOST, NotSent, "never written to external-api-read.kalshi.com"),
+    ("execution", "GET", HOST, PermitError, "GET is not a request for external-api.kalshi.com"),
+    ("execution", "GET", "external-api.demo.kalshi.co", PermitError, "no connection pool for external-api.demo.kalshi.co")])
+def test_a_request_for_a_host_its_key_or_its_method_has_no_pool_for_opens_nothing_and_is_sent_nowhere_else(server, role, method, host, error, says):
+    p = host_pools(server, role)
+    with pytest.raises(error, match=says) as e:
+        p(method, host, kc.ORDERS_PATH if method == "POST" else "/trade-api/v2/portfolio/balance", {}, b"{}" if method == "POST" else None,
+          handoff=(lambda: None) if method == "POST" else None)
+    assert server.connections == 0 and server.requests == [] and p.counts["opened"] == 0
+    if method == "POST":
+        assert e.value.halt and "nothing was written" in str(e.value)
+
+
+def test_a_read_that_fails_on_the_read_host_is_not_made_on_the_trading_host(monkeypatch):
+    """The read host answers 429, then 503, then closes without answering. Each is handed back as it is; the trading
+    host's pool, which the same key holds, is never used for the read (its listener sees no connection)."""
+    allow_loopback(monkeypatch)
+    answers = [(429, b"{}", {}), (503, b"{}", {}), None]
+    read = LocalServer(lambda *a: answers.pop(0))
+    trade = LocalServer(ok)
+    try:
+        stats = hp.deque(maxlen=5000)
+        p = hp.HostPools({READ_HOST: hp.PooledTransport(READ_HOST, role="execution", plain=True, connect_to=("127.0.0.1", read.port), stats=stats,
+                                                       methods=("GET",)),
+                          HOST: hp.PooledTransport(HOST, role="execution", plain=True, connect_to=("127.0.0.1", trade.port), stats=stats,
+                                                   methods=("POST",))}, stats=stats)
+        assert p("GET", READ_HOST, "/trade-api/v2/portfolio/balance", {}, None)[0] == 429
+        assert p("GET", READ_HOST, "/trade-api/v2/portfolio/balance", {}, None)[0] == 503
+        with pytest.raises((OSError, hp.http.client.HTTPException)):
+            p("GET", READ_HOST, "/trade-api/v2/portfolio/balance", {}, None)
+        assert trade.connections == 0 and trade.requests == []
+        assert len(read.requests) >= 3 and {r[1] for r in read.requests} == {"GET"}
+    finally:
+        read.close()
+        trade.close()
+
+
+def test_the_pools_of_one_key_are_one_role_one_record_and_each_for_its_own_host(server):
+    to = ("127.0.0.1", server.port)
+    stats = hp.deque(maxlen=10)
+    a = hp.PooledTransport(READ_HOST, role="data", plain=True, connect_to=to, stats=stats)
+    with pytest.raises(PermitError, match="one role"):
+        hp.HostPools({READ_HOST: a, HOST: hp.PooledTransport(HOST, role="execution", plain=True, connect_to=to, stats=stats)}, stats=stats)
+    with pytest.raises(PermitError, match="serves"):
+        hp.HostPools({HOST: a}, stats=stats)
+    with pytest.raises(PermitError, match="one record"):
+        hp.HostPools({READ_HOST: a, HOST: hp.PooledTransport(HOST, role="data", plain=True, connect_to=to)}, stats=stats)
+    with pytest.raises(PermitError, match="at least one host"):
+        hp.HostPools({})
+
+
+def test_pooled_transport_gives_the_data_key_the_read_host_alone_and_the_execution_key_both(monkeypatch, tmp_path):
+    """`kalshi_client.pooled_transport`, as the pilot's clients are made: which hosts each key can reach at all, and
+    with which method. (Offline and without a stand-in, nothing is opened: only what was built is read here.)"""
+    monkeypatch.delenv("KT_TEST_VENUE", raising=False)
+    data, ex = kc.pooled_transport("prod", "data"), kc.pooled_transport("prod", "execution")
+    assert data.hosts == ("external-api-read.kalshi.com",) and data.pools["external-api-read.kalshi.com"].methods == ("GET",)
+    assert ex.hosts == ("external-api-read.kalshi.com", "external-api.kalshi.com")
+    assert (ex.pools["external-api-read.kalshi.com"].methods, ex.pools["external-api.kalshi.com"].methods) == (("GET",), ("POST",))
+    assert all(p.context.verify_mode == hp.ssl.CERT_REQUIRED and p.context.check_hostname and p.connect_to is None
+               for t in (data, ex) for p in t.pools.values())
+    demo = kc.pooled_transport("demo", "execution")
+    assert demo.hosts == ("external-api-read.demo.kalshi.co", "external-api.demo.kalshi.co")
+    with pytest.raises(PermitError):
+        kc.pooled_transport("prod", "admin")
+    with pytest.raises(NotSent, match="no connection pool"):
+        data("POST", "external-api.kalshi.com", kc.ORDERS_PATH, {}, b"{}", handoff=lambda: None)
+    with pytest.raises(OfflineError):                       # offline, no stand-in: the read host's pool opens nothing either
+        data("GET", "external-api-read.kalshi.com", "/trade-api/v2/exchange/status", {}, None)

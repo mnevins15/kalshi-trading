@@ -67,7 +67,8 @@ iPad ── Lightsail browser terminal (user ubuntu, sudo) ──▶  Lightsail 
      kt-strategy.socket  ->  kt-strategy@.service   one sandboxed process per connection:
                               no network at all, read-only system, cannot see /etc/kt or the ledgers
 
-outbound, by stage:  external-api.kalshi.com                                 Stage A, Stage B
+outbound, by stage:  external-api-read.kalshi.com  (every read)              Stage A, Stage B
+                     external-api.kalshi.com       (an order alone)          Stage B's one order; later the pilot's
 after release only:  + external-api-ws.kalshi.com, ws-feed.exchange.coinbase.com, ws.kraken.com,
                        ws.bitstamp.net, api.exchange.coinbase.com
 never:               anything of kalshi-research; www.deribit.com unless the rights question is settled

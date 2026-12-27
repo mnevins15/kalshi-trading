@@ -45,6 +45,7 @@ refused() { local what=$1; shift; if "$@" >/dev/null 2>&1; then bad "$what: it w
 not()     { ! "$@"; }
 is()      { [ "$1" = "$2" ] || { echo "           (got: $1; expected: $2)"; return 1; }; }
 venue()   { "$PY" -I -c 'import json, sys; s = json.load(open(sys.argv[1])); print(eval(sys.argv[2], {"s": s}))' "$V/state.json" "$1"; }
+routed()  { is "$(venue "(all(r['host'] == ('external-api-read.kalshi.com' if r['method'] == 'GET' else 'external-api.kalshi.com') for r in s['routes']), len(s['misrouted']), s['reads_at_the_trading_host'])")" "(True, 0, 0)"; }
 jf()      { "$PY" -I -c 'import json, sys
 t = open(sys.argv[1]).read()
 d = json.loads(t[t.index("{"):t.rindex("}") + 1])
@@ -428,6 +429,8 @@ since "$n3"
 refused "a review with no invalidated proof to review" sudo kt-exec-run prodcheck review-proof
 check "  both STOP switches still set" test -e "$OLD/STOP" -a -e "$NEW/STOP"
 check "  still one order in all at the exchange" is "$(venue 's["posts"]')" 1
+
+check "every request of this scenario named its host: each read the READ host, an order the TRADING host; nothing misrouted" routed
 
 echo "== 10. the phrases of this scenario: never a process's argument or environment variable"
 touch "$W/until"; wait "$WATCHER"

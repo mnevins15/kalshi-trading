@@ -152,6 +152,13 @@ def test_host_allowlist_and_single_write_path(monkeypatch):
     c.host = "external-api.kalshi.com"          # a demo client pointed at the production host
     with pytest.raises(PermitError):
         c._call("GET", "/trade-api/v2/portfolio/balance")
+    c.host = kc.HOSTS["demo"]
+    for wrong in ("external-api-read.kalshi.com", kc.HOSTS["demo"], "external-api.kalshi.com"):   # its reads pointed anywhere but demo's read host
+        c.read_host = wrong
+        with pytest.raises(PermitError):
+            c._call("GET", "/trade-api/v2/portfolio/balance")
+        with pytest.raises(PermitError):
+            c.create_order(req())               # the order too: a client whose host table was altered sends nothing at all
     assert len(tr.calls) == 1
     assert not hasattr(c, "cancel_order")
 
@@ -170,7 +177,9 @@ def test_write_is_attempted_exactly_once_whatever_happens(monkeypatch, response,
 
 def test_default_transport_is_disabled_offline():
     with pytest.raises(kc.OfflineError):
-        kc.https_transport("GET", "external-api.demo.kalshi.co", "/trade-api/v2/x", {}, None)
+        kc.https_transport("GET", "external-api-read.demo.kalshi.co", "/trade-api/v2/x", {}, None)
+    with pytest.raises(kc.OfflineError):
+        kc.https_transport("POST", "external-api.demo.kalshi.co", kc.ORDERS_PATH, {}, b"{}")
 
 
 def test_credentials_absent_and_key_must_live_outside_repo(tmp_path, monkeypatch):

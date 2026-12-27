@@ -262,6 +262,10 @@ VENUE_PID=$!
 trap 'kill "$VENUE_PID" 2>/dev/null; true' EXIT
 for _ in $(seq 1 100); do [ -s "$V/port" ] && break; sleep 0.1; done
 [ -s "$V/port" ] || { show "$W/venue.log"; echo "FAIL the fake exchange did not start"; exit 1; }
+# The builds before the candidate send their reads to the TRADING host, which Kalshi still answers during its
+# transition to the read host (changelog, 24 December 2026). The stand-in does the same only while this file exists;
+# it is removed while the candidate is judged, and put back for the rolled-back build.
+touch "$V/transition-reads"
 install -m 0600 -o kt -g kt /root/kt-ci-keys/data.pem /etc/kt/kalshi.key              # as sudo kt-set-key leaves it
 printf 'KALSHI_PROD_KEY_ID=ci-data-key\nKALSHI_PROD_PRIVATE_KEY_FILE=/etc/kt/kalshi.key\nKT_OFFLINE=1\nKT_TEST_VENUE=127.0.0.1:%s\nKT_TEST_VENUE_CA=%s\n' \
     "$(cat "$V/port")" "$V/ca.pem" > /etc/kt/env
@@ -347,16 +351,22 @@ check "the candidate's kt-exec-migrate check" bash "$REPO/deploy/admin/kt-exec-m
 check "sudo kt-exec-run status" status_exec
 check "kt.service active again" is "$(active kt.service)" active
 R1=$(records)
-n0=$(n_req)
+check "b3e31b9's reads named the trading host, answered as Kalshi does during its transition" \
+    test "$(venue 's["reads_at_the_trading_host"]')" -gt 0 -a "$(venue 'len(s["misrouted"])')" = 0
+rm -f "$V/transition-reads"                  # the candidate is judged strictly: a read at the trading host is a 421
+n0=$(n_req); t0=$(venue 's["reads_at_the_trading_host"]')
 review "$W/r-cand.out"; rc=$?
 check "sudo kt-exec-run prodcheck review through the installed wrapper (exit $rc)" is "$rc" 0
 check "  the owner's figures: expected fee 0.0034, reservation 0.03, maximum reserved 0.08" is "$(terms "$W/r-cand.out")" "$EXPECTED"
 check "  eight reads, no order" is "$(venue "(len(s['requests']) - $n0, s['posts'])")" "(8, 0)"
+check "  every read of it named the READ host; none went to the trading host; nothing misrouted" \
+    is "$(venue "(sorted({r['host'] for r in s['routes'][$n0:]}), s['reads_at_the_trading_host'] - $t0, len(s['misrouted']))")" "(['external-api-read.kalshi.com'], 0, 0)"
 check "  no approval, the records unchanged" test "$(armed)" = 0 -a "$(records)" = "$R1"
 preview "$W/p-cand.out"; rc=$?
 check "the preview is still refused while Stage B is off (exit $rc), with the same text" test "$rc" = 2 -a "$(tail -n 1 "$W/p-cand.out")" = "$DISABLED"
 
 echo "== 5. the code-only rollback to $BASE, with the installed updater"
+touch "$V/transition-reads"                  # b3e31b9 again: its reads name the trading host
 /usr/local/sbin/kt-update "$BASE" > "$W/rollback.out" 2>&1; rc=$?
 check "sudo kt-update $BASE (exit $rc)" is "$rc" 0
 [ "$rc" = 0 ] || show "$W/rollback.out" 60

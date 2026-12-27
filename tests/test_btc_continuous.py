@@ -63,7 +63,7 @@ from decimal import Decimal as D
 import pytest
 from btc_world import Q, World, btc15, window_average
 from conftest import stage_b_on
-from local_venue import HOST as VENUE_HOST
+from local_venue import host_of
 from vtime import NS, Halt, VTime, attach
 
 from kalshi_trading import cli, guards, importer
@@ -253,7 +253,7 @@ verified = true
             self.venue.asks[PILOT] = [(D("0.30"), D("100")), (D("0.32"), D("40"))]   # the book the feed owner sees (btc_world `cheap`)
             self.opened = True
         try:
-            status, data = self.venue(method, VENUE_HOST, path, h, body or None)
+            status, data = self.venue(method, host_of(headers), path, h, body or None)   # the host the request named
         except TimeoutError:
             return None
         return status, data, {}

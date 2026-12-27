@@ -14,6 +14,10 @@ silent, so that the engine is shown to work without relying on anything undocume
     and a locked key never sees it (undocumented; the strict reading of "subaccount-scoped requests match rows
     created through the API with an explicit subaccount identity").
   - query parameters are checked per endpoint: an unknown one is a 400.
+  - TWO HOSTS, and strict about them: a GET is served at the read host only and the order at the trading host only.
+    Kalshi's trading hosts still answer GETs "during the transition"; this stand-in does not, so that the engine is
+    shown never to rely on it. A request at the wrong host is answered 421, does nothing, and is kept in `misrouted`
+    (which a test asserts is empty); `routes` holds every request's (method, host, path).
 
 Every request is recorded with the key that signed it, so a test can assert which identity made which request.
 Signatures: an HMAC per key stands in for the key pair (no `cryptography` needed); a key registered with a real
@@ -33,7 +37,8 @@ from decimal import Decimal
 from kalshi_trading.exchange import hand_over
 
 PREFIX = "/trade-api/v2"
-HOST = "external-api.kalshi.com"
+HOST = "external-api.kalshi.com"               # the trading host: the order (POST), and nothing else here
+READ_HOST = "external-api-read.kalshi.com"     # the read host: every GET (Kalshi, 24 December 2026)
 ABSENT = object()                    # a key whose list entry has no `subaccount` field at all
 
 
@@ -85,6 +90,13 @@ class StrictKalshi:
         self.event_fee_changes: list[dict] = []      # raw rows of Get Event Fee Changes, served `fee_change_page` a page
         self.fee_change_page = 100
         self.cutoff = "2026-01-01T00:00:00Z"     # GET /historical/cutoff, both fields: nothing here is older (an empty archive)
+        self.routes: list[tuple] = []            # (method, host, path) of every request, in order
+        self.misrouted: list[tuple] = []         # the same, of every request that came to the wrong host (answered 421)
+        # OFF unless a rehearsal of an OLDER build switches it on: Kalshi's trading host "still accept[s] GET requests
+        # during the transition", and the builds before the read host send their reads there. With it on, such a read
+        # is answered and kept in `reads_at_the_trading_host`; a write at the read host is refused as ever.
+        self.transition_reads = False
+        self.reads_at_the_trading_host: list[tuple] = []
         self._n = 0
 
     # ---- the account -------------------------------------------------------------------------------------------
@@ -114,13 +126,19 @@ class StrictKalshi:
     takes_handoff = True              # as `kalshi_client.https_transport`: an order's last check runs before it is written
 
     def __call__(self, method, host, path, headers, body, handoff=None):
-        assert host == HOST, host
+        assert host in (HOST, READ_HOST), host
         if handoff is not None:
             hand_over(handoff)        # NotSent: nothing reaches the exchange, nothing is logged as a request
         url = urllib.parse.urlsplit(path)
         route, query = url.path, dict(urllib.parse.parse_qsl(url.query, keep_blank_values=True))
         kid = headers.get("KALSHI-ACCESS-KEY")
         doc = json.loads(body) if body else None
+        self.routes.append((method, host, route.removeprefix(PREFIX)))
+        if method == "GET" and host == HOST and self.transition_reads:    # an older build's read, during the transition
+            self.reads_at_the_trading_host.append((method, host, route.removeprefix(PREFIX)))
+        elif host != (READ_HOST if method == "GET" else HOST):        # a read at the trading host, a write at the read host
+            self.misrouted.append((method, host, route.removeprefix(PREFIX)))
+            return self._answer(kid, method, route, query, doc, 421, {"error": {"code": "misdirected_request"}})
         for who in (kid, "*"):
             fault = self.faults.get((who, method, route.removeprefix(PREFIX)))
             if isinstance(fault, BaseException):

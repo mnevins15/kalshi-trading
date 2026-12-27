@@ -520,7 +520,7 @@ def test_the_candle_read_is_refused_before_anything_is_sent(tmp_path):
     assert tr.calls == []                                                           # none of the above left the machine
     assert c.candles_text(btc, after, after + 600, control_ledger=led) == '{"markets":[]}'
     method, host, path_asked, body = tr.calls[0]
-    assert (method, host, body) == ("GET", "external-api.kalshi.com", None)
+    assert (method, host, body) == ("GET", "external-api-read.kalshi.com", None)             # a read: the read host
     assert path_asked == f"/trade-api/v2/markets/candlesticks?market_tickers={'%2C'.join(btc)}&start_ts={after}&end_ts={after + 600}&period_interval=1"
     with pytest.raises(RateLimited):
         c.candles_text(btc, after, after + 600, control_ledger=led)

@@ -743,6 +743,11 @@ def test_the_helper_is_apart_from_the_engine_and_agrees_with_it():
         assert "kt_exec_key" not in text and "/kt-admin" not in text, path
         assert path.name == "keyscope.py" or "kt-admin" not in text, path
     assert kx.HOST == kalshi_client.HOSTS["prod"] and set(kx.EXEC_SCOPES) == set(keyscope.EXECUTION_SCOPES)
+    # the helper's key-list read goes to the read host, its create and delete to the trading host (Kalshi, 24 December 2026)
+    assert kx.READ_HOST == kalshi_client.READ_HOSTS["prod"] != kx.HOST
+    assert (kx.host_for("GET"), kx.host_for("POST"), kx.host_for("DELETE")) == (kx.READ_HOST, kx.HOST, kx.HOST)
+    with pytest.raises(ValueError):
+        kx.host_for("PUT")
     assert kx.ADMIN_NAME == keyscope.ADMIN_NAME and kx.EXEC_NAME == keyscope.EXECUTION_NAME
     wrapper = (ROOT / "deploy" / "bin" / "kt-exec-key").read_text()
     assert "/usr/bin/env -i PATH=" in wrapper and "/usr/bin/python3 -I -B /usr/local/lib/kt-admin/kt_exec_key.py" in wrapper
