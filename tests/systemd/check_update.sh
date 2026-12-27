@@ -23,6 +23,10 @@
 #      leaves behind
 #   8. an INTERRUPTED update (8665c1d's updater, the candidate's set-up stopped by SIGTERM while it waits for the
 #      package system): incomplete, disarmed, nothing lost; the recovery by running the set-up again
+#  8b. THE PILOT'S GATES on the candidate (Prompt 26), read by the installed engine as the owner reads them, from files
+#      only: BLOCKED and disarmed, each unmet gate named, the pilot's switch absent from the configuration and read as
+#      off, the Coinbase exception not adopted and the options adapter disabled in the installed build; no request
+#      leaves the machine, no record changes
 #
 # With KT_UPDATE_VIA (a full hash: Prompt 22 runs it with 3588cc0, the Prompt 21 candidate), 8665c1d is updated to that
 # commit first by its own kt-update (step 3b), and steps 4 to 8 start from THERE: the candidate is installed by VIA's
@@ -601,6 +605,33 @@ check "  the same FAIL lines as after the first upgrade" is "$(fails_of "$W/reco
 check "  the machine exactly as after the first upgrade" is "$(changed_paths "$W/cand.snap" <(snap))" ""
 check "  kt-server-check --layout passes" layout_ok migrated
 check "  the services back" is "$(active kt.service)" active
+
+echo "== 8b. THE PILOT'S GATES on the candidate, read by the installed engine as the owner reads them (files only)"
+# `kt pilot gates` opens the engine's control ledger, and makes an empty one where there is none: it is named apart.
+HAD_CONTROL=$([ -e "$OLD/control.db" ] && echo "was there" || echo "is new")
+R8=$(records | grep -v '^control\.db '); n8=$(n_req)
+/usr/local/bin/kt pilot gates > "$W/gates.out" 2>&1; rc=$?
+cut -c1-150 "$W/gates.out" | sed 's/^/           | /'
+check "kt pilot gates: exit $rc, and its first line" is "$rc $(head -n 1 "$W/gates.out")" "1 PILOT: BLOCKED, disarmed"
+for line in "  - release: BTC modes are sealed: no owner acknowledgment" "  - model: Strategy A artifact not imported and approved" \
+            "  - parity: replay equivalence with the reference is not verified" "  - input options: BLOCKED" "  - input warmup: BLOCKED" \
+            "  - shadow: no record of healthy shadow operation" "  - spot history: no spot-minute record exists" \
+            "  - safety: no record of a passing safety-test run for this build" "  - account: not reconciled" \
+            "  - stage B: not judged here" "  - config: pilot.enabled is false"; do
+    check "  $line" grep -q -F -e "$line" "$W/gates.out"
+done
+check "  [pilot] enabled is ABSENT from /etc/kt/local.toml, as on the owner's server: that is what reads as off" \
+    "$PY" -I -c 'import sys, tomllib; sys.exit(0 if "enabled" not in tomllib.load(open("/etc/kt/local.toml", "rb")).get("pilot", {}) else 1)'
+check "  the installed build: the Coinbase exception not adopted, the options adapter disabled, its host blocked" \
+    sudo -u kt -H "$REPO/.venv/bin/python" -I -c 'from kalshi_trading.modes import series, warmup
+from kalshi_trading.strategy_a import deribit
+assert warmup.ADOPTED is False and deribit.ENABLED is False and series.options_enabled() is False
+assert deribit.HOST in series.sources.BLOCKED_HOSTS'
+check "  no request left the machine for it" is "$(n_req)" "$n8"
+check "  every other ledger's records unchanged (the engine's control ledger $HAD_CONTROL)" is "$(records | grep -v '^control\.db ')" "$R8"
+check "  both STOP switches set; Stage B off; no approval; no witness" at_rest
+check "  kt.service still active; the sender's unit not running" \
+    test "$(active kt.service)" = active -a -z "$(systemctl list-units --no-legend 'kt-exec-sender@*' 2>/dev/null)"
 
 echo "== 9. at the end"
 check "both STOP switches set; Stage B off; no approval; no witness" at_rest

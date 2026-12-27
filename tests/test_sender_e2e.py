@@ -39,7 +39,7 @@ import pytest
 import test_pilot_live as tpl
 import test_series as ts
 from conftest import stage_b_on
-from local_venue import HOST, READ_HOST, LocalServer, host_of, tls_material
+from local_venue import LocalServer, host_of, tls_material
 from strict_kalshi import PREFIX, StrictKalshi
 
 from kalshi_trading import importer as im
