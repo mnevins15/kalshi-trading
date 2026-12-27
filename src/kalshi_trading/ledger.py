@@ -57,6 +57,7 @@ RESERVED, SENT, ACKED, UNKNOWN = "RESERVED", "SENT", "ACKED", "UNKNOWN"
 FILLED, PARTIAL, ZERO_FILL, REJECTED, UNSENT = "FILLED", "PARTIAL", "ZERO_FILL", "REJECTED", "UNSENT"
 RESOLVED_ABSENT = "RESOLVED_ABSENT"      # owner-resolved UNKNOWN: documented evidence that no order exists
 NON_TERMINAL = (RESERVED, SENT, ACKED, UNKNOWN)
+ACK_FILL = "ack_fill:"           # meta key + intent id: the filled count the order's own answer reported, if it reported one
 TERMINAL = (FILLED, PARTIAL, ZERO_FILL, REJECTED, UNSENT, RESOLVED_ABSENT)
 
 # What makes an SQLite file one of this engine's ledgers. Other SQLite files live in the same state folder (the
@@ -156,6 +157,16 @@ class Ledger:
     def set_meta(self, k, v):
         with self.tx() as db:
             db.execute("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, str(v)))
+
+    def note_acknowledged_fill(self, intent_id: str, filled) -> None:
+        """The filled count the order's own answer reported (`engine.acknowledged_fill`), stored before the intent is
+        marked ACKED. It never establishes a fill. It only keeps a smaller reading of the exchange's records from being
+        final while those records are behind the answer (`acknowledged_fill`)."""
+        self.set_meta(ACK_FILL + intent_id, filled)
+
+    def acknowledged_fill(self, intent_id: str) -> Decimal | None:
+        v = self.get_meta(ACK_FILL + intent_id)
+        return None if v is None else dec(v)
 
     def set_meta_dropping(self, k, v, drop: tuple[str, ...]):
         """`k` set to `v` and every key of `drop` removed, in one transaction (a new run's record, and the markers

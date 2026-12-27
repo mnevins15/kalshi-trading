@@ -19,6 +19,15 @@ silent, so that the engine is shown to work without relying on anything undocume
     shown never to rely on it. A request at the wrong host is answered 421, does nothing, and is kept in `misrouted`
     (which a test asserts is empty); `routes` holds every request's (method, host, path).
 
+  - the order book: `asks` are what a `bid` (a YES buy) can take, `bids` what an `ask` (a NO buy: it sells YES into
+    them, paying 1 - the bid) can take, best first. An IOC takes what is there at its price or better and the rest is
+    cancelled. NOT documented, and so both are offered: whether a partly filled IOC whose rest was cancelled reads as
+    `executed` or `canceled` (`partial_status`).
+  - the reads can be BEHIND the order (`lag`): Get Order "can briefly return 404 not_found or its previous state", and
+    since 24 December 2026 the reads are served by another host than the order. A test chooses, per order, that it
+    answers 404, that its fills are not listed yet, or that it shows without its fill, for a number of reads or until
+    `caught_up`. The order's own answer (`fill_count`) is never behind.
+
 Every request is recorded with the key that signed it, so a test can assert which identity made which request.
 Signatures: an HMAC per key stands in for the key pair (no `cryptography` needed); a key registered with a real
 Ed25519 public key is verified as Kalshi would verify it.
@@ -76,7 +85,14 @@ class StrictKalshi:
         self.orders: list[dict] = []
         self.fills: list[dict] = []
         self.balances: dict[tuple, Decimal] = {(user, 0): Decimal("25.0000")}
-        self.asks: dict[str, list] = {}          # ticker -> [(yes price, count)] the next IOC buy can take
+        self.asks: dict[str, list] = {}          # ticker -> [(yes price, count)] the next IOC buy of YES can take, lowest first
+        self.bids: dict[str, list] = {}          # ticker -> [(yes price, count)] the next IOC buy of NO can take, highest first
+        self.consume_depth = False               # off: every order is offered the listed levels whole (as before); on: taken once
+        self.fee_step = Decimal("0.01")          # a fill's fee is rounded up to this; 0.0001 is a direct member's balance precision
+        self.partial_status = "executed"         # NOT documented: what a partly filled IOC reads as once its rest is cancelled
+        self.answer_fill = None                  # None: the order's answer reports what was filled; a string: that instead; False: nothing
+        self.lag: dict[str, dict] = {}           # order id -> reads still behind it: order_404, order_stale, fills_hidden (a count, or True)
+        self.lag_new_orders: dict | None = None  # given to every order made while it is set
         self.lose_ack_after_create = False       # the order is made, its answer never arrives
         self.restricted_may_list_keys = False    # undocumented; strict: a locked key is refused the key list
         self.ticker, self.user = ticker, user
@@ -151,6 +167,27 @@ class StrictKalshi:
             self.log.append((kid, method, route.removeprefix(PREFIX), query, doc, "lost"))
             raise TimeoutError("the order was made; its answer was lost")
         return self._answer(kid, method, route, query, doc, status, payload)
+
+    def _behind(self, oid, what, *, use=True) -> bool:
+        """Is this read of the order still behind it (`lag`)? A count is used up by the reads that ask for this order;
+        True stays until `caught_up`."""
+        left = self.lag.get(oid, {}).get(what)
+        if not left:
+            return False
+        if left is not True and use:
+            self.lag[oid][what] = left - 1
+        return True
+
+    def caught_up(self, order_id=None) -> None:
+        """The reads show the order (or every order) as it is."""
+        for oid in ([order_id] if order_id else list(self.lag)):
+            self.lag.pop(oid, None)
+
+    @staticmethod
+    def _as_before_its_fill(o: dict) -> dict:
+        """The order as a read that is behind its fill shows it: terminal, nothing filled."""
+        return dict(o, status="canceled", fill_count_fp="0.00", remaining_count_fp="0.00", taker_fees_dollars="0.0000",
+                    taker_fill_cost_dollars="0.0000")
 
     def _answer(self, kid, method, route, query, doc, status, payload):
         self.log.append((kid, method, route.removeprefix(PREFIX), query, doc, status))
@@ -227,21 +264,35 @@ class StrictKalshi:
                 b = self.balances.get((k.user, 0 if sub == "all" else sub), Decimal(0))
                 return 200, {"balance": int(b * 100), "balance_dollars": f"{b:.4f}"}
             if r == "/portfolio/orders":
-                rows = [o for o in self._orders_for(k, sub) if o["ticker"] == query.get("ticker", o["ticker"])
-                        and o["status"] == query.get("status", o["status"])]
+                # the search of one market's orders (how an order is found by its client id) uses up a count; no other list does
+                search = "ticker" in query and "status" not in query
+                rows = []
+                for o in self._orders_for(k, sub):
+                    if o["ticker"] != query.get("ticker", o["ticker"]) or self._behind(o["order_id"], "order_404", use=search):
+                        continue
+                    shown = self._as_before_its_fill(o) if self._behind(o["order_id"], "order_stale", use=search) else o
+                    if shown["status"] == query.get("status", shown["status"]):
+                        rows.append(shown)
                 return 200, {"orders": [self._public(o) for o in rows], "cursor": ""}
             if r.startswith("/portfolio/orders/"):
                 oid = r.rsplit("/", 1)[1]
                 o = next((o for o in self._orders_for(k, "all" if not k.restricted else k.lock) if o["order_id"] == oid), None)
-                return (200, {"order": self._public(o)}) if o else (404, {"error": {"code": "not_found"}})
+                if o is None or self._behind(oid, "order_404"):
+                    return 404, {"error": {"code": "not_found"}}
+                return 200, {"order": self._public(self._as_before_its_fill(o) if self._behind(oid, "order_stale") else o)}
             if r == "/portfolio/fills":
                 mine = {o["order_id"] for o in self._orders_for(k, sub)}
                 rows = [f for f in self.fills if f["order_id"] in mine and f["order_id"] == query.get("order_id", f["order_id"])
-                        and f["ticker"] == query.get("ticker", f["ticker"])]
+                        and f["ticker"] == query.get("ticker", f["ticker"])
+                        and not self._behind(f["order_id"], "fills_hidden", use=False)]
+                if "order_id" in query:
+                    self._behind(query["order_id"], "fills_hidden")          # this read asked for that order: one of its count
                 return 200, {"fills": rows, "cursor": ""}
             if r == "/portfolio/positions":
                 net = Decimal(0)
                 for f in self.fills:
+                    if self._behind(f["order_id"], "fills_hidden", use=False):   # a fill not listed yet is not in the position yet
+                        continue
                     o = next(o for o in self.orders if o["order_id"] == f["order_id"])
                     if o["user"] == k.user and (o["sub"] if o["sub"] is not None else 0) == sub and f["ticker"] == query.get("ticker"):
                         net += Decimal(f["count_fp"]) * (1 if f["outcome_side"] == "yes" else -1)
@@ -301,23 +352,42 @@ class StrictKalshi:
         if doc["time_in_force"] != "immediate_or_cancel" or doc["side"] not in ("bid", "ask"):
             return 400, {"error": {"code": "invalid_order"}}
         count, limit = Decimal(doc["count"]), Decimal(doc["price"])
+        # A bid buys YES from the asks at its price or lower. An ask sells YES into the bids at its price or higher,
+        # which is buying NO at 1 - the bid. What is not there at the price is cancelled (IOC).
+        buys = "yes" if doc["side"] == "bid" else "no"
+        levels = (self.asks if buys == "yes" else self.bids).get(doc["ticker"], [])
         filled, fills = Decimal(0), []
-        if doc["side"] == "bid":                                  # buys YES at the price or better; asks are YES prices
-            for price, qty in self.asks.get(doc["ticker"], []):
-                if price > limit or filled == count:
-                    break
-                take = min(qty, count - filled)
-                filled += take
-                fee = Decimal(math.ceil(Decimal("0.07") * take * price * (1 - price) * 100)) / 100
-                fills.append((take, price, fee))
-        o = self._order(k.user, sub, doc["ticker"], doc["client_order_id"], "executed" if filled else "canceled", count, filled, limit)
-        o["taker_fees_dollars"] = f"{sum((fee for _, _, fee in fills), Decimal(0)):.4f}"
-        o["taker_fill_cost_dollars"] = f"{sum((take * price for take, price, _ in fills), Decimal(0)):.4f}"
-        for take, price, fee in fills:
+        for i, (price, qty) in enumerate(list(levels)):
+            if (price > limit if buys == "yes" else price < limit) or filled == count:
+                break
+            take = min(qty, count - filled)
+            if take <= 0:
+                continue
+            filled += take
+            paid = price if buys == "yes" else 1 - price
+            fee = Decimal(math.ceil(Decimal("0.07") * take * paid * (1 - paid) / self.fee_step)) * self.fee_step
+            fills.append((take, price, paid, fee))
+            if self.consume_depth:
+                levels[i] = (price, qty - take)
+        status = "executed" if filled == count else (self.partial_status if filled else "canceled")
+        o = self._order(k.user, sub, doc["ticker"], doc["client_order_id"], status, count, filled, limit)
+        o.update(side=buys, outcome_side=buys, book_side=doc["side"])
+        o["taker_fees_dollars"] = f"{sum((fee for *_, fee in fills), Decimal(0)):.4f}"
+        o["taker_fill_cost_dollars"] = f"{sum((take * paid for take, _, paid, _ in fills), Decimal(0)):.4f}"
+        for take, price, paid, fee in fills:
             self.fills.append({"fill_id": f"fill-{len(self.fills) + 1}", "order_id": o["order_id"], "ticker": o["ticker"],
-                               "outcome_side": "yes", "action": "buy", "count_fp": f"{take:.2f}",
+                               "outcome_side": buys, "action": "buy", "count_fp": f"{take:.2f}",
                                "yes_price_dollars": f"{price:.4f}", "no_price_dollars": f"{1 - price:.4f}",
                                "fee_cost": f"{fee:.4f}", "created_time": "2030-01-01T00:00:00Z"})
-            self.balances[(k.user, sub)] = self.balances.get((k.user, sub), Decimal(0)) - take * price - fee
-        return 201, {"order_id": o["order_id"], "client_order_id": o["client_order_id"], "fill_count_fp": o["fill_count_fp"],
-                     "remaining_count_fp": "0.00"}
+            self.balances[(k.user, sub)] = self.balances.get((k.user, sub), Decimal(0)) - take * paid - fee
+        if self.lag_new_orders:
+            self.lag[o["order_id"]] = dict(self.lag_new_orders)
+        # The answer as documented (Create Order V2): `order_id`, `fill_count`, `remaining_count`, `ts_ms`. The two `_fp`
+        # names are what this stand-in answered before the documentation was re-read; they are kept beside them.
+        answer = {"order_id": o["order_id"], "client_order_id": o["client_order_id"], "remaining_count": "0.00", "ts_ms": int(self.clock()),
+                  "fill_count_fp": o["fill_count_fp"], "remaining_count_fp": "0.00"}
+        if self.answer_fill is not False:
+            answer["fill_count"] = o["fill_count_fp"] if self.answer_fill is None else self.answer_fill
+        else:
+            del answer["fill_count_fp"]
+        return 201, answer

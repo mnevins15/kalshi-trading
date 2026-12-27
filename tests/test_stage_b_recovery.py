@@ -1,6 +1,7 @@
 """`kt prodcheck recover` (round 15R): Stage B's uncertain order settled read-only from the exchange's records, with the
 data key only, never resent. Every exchange is the in-process mock (or a fake transport for the live client's paging);
 every key is a made-up id. What each test shows is in its name; the rules are in modes/stage_b_recovery.py."""
+import dataclasses
 import json
 import sqlite3
 from decimal import Decimal as D
@@ -10,7 +11,7 @@ import pytest
 from conftest import Clock, stage_b_on
 from kalshi_trading import cli, keyscope, kalshi_client as kc, ledger as L, stage_b_record as sbr
 from kalshi_trading.engine import PermitError
-from kalshi_trading.exchange import ExchangeError, Fill, MockExchange, RateLimited
+from kalshi_trading.exchange import ExchangeError, Fill, MockExchange, OrderAck, RateLimited
 from kalshi_trading.fees import FeeBook, FeeSchedule
 from kalshi_trading.modes import pilot, prodcheck, prodread, stage_b_recovery as rec
 from test_stage_b_record import Server
@@ -549,6 +550,44 @@ def test_a_temporary_404_after_the_acknowledgement_blocks_and_is_settled_later_w
         assert led.intent(i["intent_id"])["charged"] == i["reserved"] and led.unresolved() and rec.proof(led) is None
     assert x["now"] == L.FILLED and ex.create_calls == 1 and len(notes) == 4
     assert "never taken as proof" in notes[0] and "answers by its id but is in neither list yet" in notes[2]
+
+
+def test_records_that_show_less_than_the_orders_own_answer_reported_settle_nothing(tmp_path):
+    """The reads are served by another host than the order. Here the order filled and its own answer said so; every read
+    after it shows the order terminal with nothing filled and lists no fill. Neither the engine's reads nor recovery
+    settle it as a zero fill: it stays acknowledged, its reservation held, the record halted, until the records show
+    what the answer reported. One write in all. (The answer alone never establishes the fill either.)"""
+    behind = {"on": False}
+
+    def answer_with_its_count(ex):
+        create, get_order, get_fills = ex.create_order, ex.get_order, ex.get_fills
+
+        def created(req, **kw):
+            ack = create(req, **kw)
+            behind["on"] = True
+            return OrderAck(ack.order_id, ack.exchange_ts, {"order_id": ack.order_id, "fill_count": "1.00", "remaining_count": "0.00"})
+
+        def order(order_id):
+            o = get_order(order_id)
+            return dataclasses.replace(o, status="canceled", filled=D(0)) if behind["on"] and o is not None else o
+        ex.create_order, ex.get_order = created, order
+        ex.get_fills = lambda **kw: ([], None) if behind["on"] else get_fills(**kw)
+        ex.record_hook = lambda kind, raw: raw if not behind["on"] else (None if kind == "fill" else dict(
+            raw, status="canceled", fill_count_fp="0.00", taker_fees_dollars="0", taker_fill_cost_dollars="0"))
+    ex, led, _, _, r = attempt(tmp_path, before=answer_with_its_count)
+    i = only(led)
+    assert i["status"] == L.ACKED and "acknowledged but not reconciled" in led.halted()        # not ZERO_FILL
+    assert D(i["charged"]) == D(i["reserved"]) and led.acknowledged_fill(i["intent_id"]) == 1
+    assert not r["fill_confirmed"] and not prodcheck.stage_b_passed(led) and ex.create_calls == 1
+    assert {(x["acknowledged"], x["recorded"]) for x in journal(led, "records_behind_the_acknowledgment")} == {("1.00", "0")}
+    before = sbr.digest(led)
+    x = recover(ex, led)["intents"][0]
+    assert x["now"] == L.ACKED and "the order's own answer reported 1.00 filled and the exchange's records show 0 so far" in x["note"]
+    assert sbr.digest(led) == before and led.fills() == [] and rec.proof(led) is None
+    behind["on"] = False                                               # the records catch up
+    x = recover(ex, led)["intents"][0]
+    i = only(led)
+    assert x["now"] == L.FILLED and D(i["filled_count"]) == 1 and D(i["charged"]) < D(i["reserved"]) and ex.create_calls == 1
 
 
 def test_a_stale_pending_state_changes_nothing_and_adds_no_halt(tmp_path):

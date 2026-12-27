@@ -8,6 +8,10 @@ Invariants enforced here:
     halts all new orders until read-only reconciliation resolves it;
   * a fill is only believed when the order is terminal on the exchange AND the
     authenticated fill records add up to the order's filled quantity;
+  * the order's own answer never establishes a fill, but the filled count it
+    reported is kept: while the exchange's records (read from another host,
+    possibly behind it) show less than that, the order is not final. No zero
+    fill is concluded and nothing is released until they agree;
   * the reservation is released only on confirmed terminal status.
 """
 from __future__ import annotations
@@ -37,6 +41,27 @@ MODE_ENVS = {
 def fee_ceiling_for(fees: FeeBook, market, count, paid_limit, env: str = "mock"):
     """Fee reservation for a market; unknown, unsupported, mismatched or (in prod) unverified rules are refused."""
     return fees.rule_for_market(market, env=env).ceiling(count, paid_limit)
+
+
+def acknowledged_fill(raw, count: Decimal) -> Decimal | None:
+    """The filled count the trading host's answer to an order reported (Create Order V2: top-level `fill_count`), if it
+    reported one this order could have: a finite number from 0 to the order's count. Anything else is not used (None).
+    It never ESTABLISHES a fill: fills come from the exchange's order and fill records. It is only held against them
+    (`Engine._reconcile_intent`): records that show less than the answer did are behind it, and are not final."""
+    if not isinstance(raw, dict):
+        return None
+    for name in ("fill_count", "fill_count_fp"):
+        v = raw.get(name)
+        if v is None:
+            continue
+        if isinstance(v, bool) or not isinstance(v, (str, int, Decimal)):
+            return None
+        try:
+            d = Decimal(v)
+        except Exception:  # noqa: BLE001 - not a number: not used
+            return None
+        return d if d.is_finite() and ZERO <= d <= count else None
+    return None
 
 
 class StorageLost(Exception):
@@ -348,6 +373,9 @@ class Engine:
             return Outcome(L.UNKNOWN, intent_id, str(e))
         self._stage("answered")
         self._written()
+        told = acknowledged_fill(ack.raw, count)
+        if told is not None:                         # stored first: a crash before ACKED leaves it for the recovery's reads
+            self.ledger.note_acknowledged_fill(intent_id, told)
         self.ledger.update_intent(intent_id, status=L.ACKED, ack_ts=self.ledger.now(), order_id=ack.order_id,
                                   exchange_ts=ack.exchange_ts)
         self._handed(intent_id, "acknowledged")
@@ -431,6 +459,13 @@ class Engine:
         filled = sum((dec(f["count"]) for f in fills), ZERO)
         if state.status not in ("executed", "canceled") or filled != state.filled:
             return False  # not terminal yet, or fill records still arriving
+        told = self.ledger.acknowledged_fill(intent_id)
+        if told is not None and filled < told:
+            # The order's own answer reported more filled than the exchange's records show: the records are behind it
+            # (they are read from another host). Not final: no zero fill, and nothing released, until they agree.
+            self.ledger.journal("records_behind_the_acknowledgment", dict(intent_id=intent_id, acknowledged=str(told),
+                                                                         recorded=str(filled), order_status=state.status))
+            return False
         if filled > dec(row["count"]) or any(dec(f["price"]) > dec(row["economic_limit"]) for f in fills):
             self.ledger.halt(f"intent {intent_id}: exchange fills violate order terms")
         cost = sum((dec(f["count"]) * dec(f["price"]) for f in fills), ZERO)

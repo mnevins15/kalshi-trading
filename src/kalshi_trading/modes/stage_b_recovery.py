@@ -424,6 +424,10 @@ def _one(api, ledger: L.Ledger, row, pinned) -> dict:
         raise Incomplete(f"order {o.order_id} is {o.status}, not yet terminal")
     fills = fills_of(api, row["ticker"], o.order_id)
     filled, cost, fee = check_fills(fills, o, row, ledger.fills("order_id=?", (o.order_id,)))
+    told = ledger.acknowledged_fill(row["intent_id"])
+    if told is not None and filled < told:           # the same rule as the engine's own reads (`Engine._reconcile_intent`)
+        raise Incomplete(f"the order's own answer reported {told} filled and the exchange's records show {filled} so far: "
+                         "not yet complete")
     status = _store(ledger, row, o, fills, filled, cost, fee)
     return dict(res, now=status, order_id=o.order_id, tier=o.tier, filled=str(filled), cost=str(cost), fee=str(fee), written=True)
 
