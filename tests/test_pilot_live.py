@@ -999,6 +999,40 @@ def test_an_armed_pilot_whose_process_died_is_stopped_by_the_next_start(tmp_path
 
 
 # ------------------------------------------------------------------------------------------ the commands
+def test_the_gates_read_stage_b_from_the_sender_s_record_once_the_sender_is_configured(tmp_path, capsys, monkeypatch):
+    """Found by the continuous rehearsal (tests/test_btc_continuous.py): `kt pilot gates` read Stage B from the engine
+    user's own record, which the migration supersedes, so it listed a qualifying Stage B as missing while the sender's
+    preview passed. With `[pilot] sender_state_dir` the sender's user reads the sender's record; any other user lists
+    Stage B as judged at the sender's preview, as the account is. Every other gate is stubbed to the account alone."""
+    state, sender_dir = tmp_path / "state", tmp_path / "sender"
+    state.mkdir()
+    sender_dir.mkdir()
+    cfg = tmp_path / "c.toml"
+    plain = f'state_dir = "{state}"\nartifacts_dir = "{tmp_path / "artifacts"}"\n[pilot]\nenabled = true\n'
+    seen = []
+    monkeypatch.setattr(pilot_live, "stage_b_on_record", lambda folder: seen.append(str(folder)) or str(folder) == str(sender_dir))
+    monkeypatch.setattr(pilot, "gates", lambda control, art, *, stage_b_passed=False, **kw: ["account: not reconciled"] + (
+        [] if stage_b_passed else ["stage B: no reconciled real-money production execution test on record"]))
+
+    def gates(text):
+        cfg.write_text(text)
+        code = cli.main(["--config", str(cfg), "pilot", "gates"])
+        return code, capsys.readouterr().out
+    # no sender configured: the engine user's own record, as before (here it holds no proof)
+    code, out = gates(plain)
+    assert code == 1 and "PILOT: BLOCKED" in out and "stage B: no reconciled" in out and seen == [str(state)], out
+    # the sender's user (the owner of its folder): the sender's record decides, and it holds the proof
+    seen.clear()
+    code, out = gates(plain + f'sender_state_dir = "{sender_dir}"\n')
+    assert code == 0 and "stage B:" not in out and seen[-1] == str(sender_dir), out
+    # any other user cannot read that record: Stage B is not judged here, and is not a blocker read from files
+    seen.clear()
+    monkeypatch.setattr(cli, "_sender_side", lambda cfg: False)
+    code, out = gates(plain + f'sender_state_dir = "{sender_dir}"\n')
+    assert code == 0 and cli.STAGE_B_NOT_JUDGED_HERE in out and "stage B: no reconciled" not in out, out
+    assert str(sender_dir) not in seen, seen
+
+
 def test_the_commands_are_disabled_in_configuration_and_the_rehearsal_runs_offline(tmp_path, capsys, monkeypatch):
     state = tmp_path / "state"
     state.mkdir()

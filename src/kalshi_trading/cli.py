@@ -875,12 +875,26 @@ def _proof_state(path) -> dict | str:
                 note="a stored proof cannot see a later fill: `kt prodcheck recheck` reads the exchange (the pilot does at its preview and arm)")
 
 
+STAGE_B_NOT_JUDGED_HERE = ("stage B: not judged here: once the isolated sender is set up, its own record is Stage B's proof, "
+                           "and only its user reads it; it is judged at `sudo kt-exec-run pilot preview`")
+
+
 def _pilot_gates(cfg, control) -> list[str]:
     """Every unmet precondition of the real pilot, from files only. The account is judged from the exchange, at the
-    preview and again at the arm; here it is listed as not judged."""
+    preview and again at the arm; here it is listed as not judged. Once the isolated sender is configured (`[pilot]
+    sender_state_dir`), Stage B's proof is the sender's own record, never the engine user's (superseded by the
+    migration): read there by the sender's user, and listed as not judged by any other user, who cannot read it."""
     from .modes import pilot, pilot_live
     ev = pilot_live.evidence(cfg["state_dir"], control.now() // 1000)
-    out = pilot.gates(control, cfg["artifacts_dir"], **ev["gate_kw"])
+    kw, elsewhere = dict(ev["gate_kw"]), False
+    if cfg["pilot"].get("sender_state_dir"):
+        if _sender_side(cfg):
+            kw["stage_b_passed"] = pilot_live.stage_b_on_record(_check_state(cfg))
+        else:
+            kw["stage_b_passed"], elsewhere = False, True
+    out = pilot.gates(control, cfg["artifacts_dir"], **kw)
+    if elsewhere:
+        out = [STAGE_B_NOT_JUDGED_HERE if b.startswith("stage B:") else b for b in out]
     if not cfg["pilot"].get("enabled"):
         out.append("config: pilot.enabled is false")
     return out
@@ -1879,12 +1893,12 @@ def cmd_pilot(a, cfg):
         for line in problems:
             print("REHEARSAL FAILED: " + line)
         return 1 if problems else 0
-    control = _db(cfg, "control.db")
+    control = _db(cfg, "control.db", clock=_clocks()[0])          # the wall clock (moved only by an offline test's offset)
     try:
         blockers = _pilot_gates(cfg, control)
     finally:
         control.close()
-    files = [b for b in blockers if not b.startswith("account:")]                  # the account is judged from the exchange, at the preview
+    files = [b for b in blockers if not b.startswith("account:") and b != STAGE_B_NOT_JUDGED_HERE]   # judged at the preview
     print("PILOT: BLOCKED, disarmed" if files else "PILOT: every gate that can be read from files is met. Nothing is armed: the account is "
           "judged from the exchange at `kt pilot preview`, and only `kt pilot run` with a fresh preview's exact phrase arms")
     for b in blockers:

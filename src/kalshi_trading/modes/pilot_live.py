@@ -460,16 +460,23 @@ def coverage_blockers(pilot_close_ms: int | None, now_ms: int) -> list[str]:
     return lookback.handover_blockers(close_s - QUARTER_MS // 1000, close_s, -(-int(now_ms) // 1000))
 
 
+def stage_b_on_record(folder: str) -> bool:
+    """Does the Stage B record in `folder` (its prodcheck.db, opened read-only) hold a qualifying proof? A missing or
+    unreadable record holds none."""
+    path = os.path.join(folder, "prodcheck.db")
+    if not (os.path.exists(path) and L.is_ledger(path)):
+        return False
+    led = L.Ledger(path, readonly=True)
+    try:
+        return prodcheck.stage_b_passed(led)
+    finally:
+        led.close()
+
+
 def evidence(state_dir: str, now_s: int) -> dict:
     """Everything the gates read that needs no network: the shadow record and the Stage B record."""
     ev = shadow_evidence(state_dir, now_s)
-    path, stage_b = os.path.join(state_dir, "prodcheck.db"), False
-    if os.path.exists(path) and L.is_ledger(path):
-        led = L.Ledger(path, readonly=True)
-        try:
-            stage_b = prodcheck.stage_b_passed(led)
-        finally:
-            led.close()
+    stage_b = stage_b_on_record(state_dir)
     hist = backfill.history_evidence(state_dir, now_s)
     return dict(shadow=ev, history=hist["history"],
                 gate_kw=dict(feed_status=ev["feed_status"], shadow_blockers=ev["blockers"], stage_b_passed=stage_b, history_blockers=hist["blockers"]))
