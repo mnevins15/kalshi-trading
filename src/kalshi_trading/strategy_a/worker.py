@@ -18,7 +18,9 @@ Requests
   {"op": "ladder_candles", "event": e, "rows": [...], "received_s": s}
   {"op": "simulate", "ws": [[t_ns, wall_ns, connection, raw], ...], "markets": {ticker: [open_ns, close_ns]},
    "orders": {ticker: [[side 0/1, second, limit_px], ...]}, "variant": "one second"}             -> {"fills": {...}}
-        the frozen one-second arrival and fill code on a recorded stream: the uncapped research ledger.
+        the frozen one-second arrival and fill code on a recorded stream: the uncapped research ledger. Beside it:
+        "tape" (the frozen reader's counts), "book" (`book_states`) and "text" (`text_digest` of the messages as they
+        arrived HERE, so that the engine can tell that what the frozen reader read is what the engine received).
   {"op": "contract", "last": n}                                                                  -> {"contract": {...}, "markets": [...]}
         the frozen `KalshiPass.contract_check` and `market_rows` on what was received: the listed strike against the
         average computed from the index, the listed settlement value against it, the result against the rule.
@@ -28,6 +30,7 @@ Requests
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import resource
@@ -42,15 +45,35 @@ def book_states(m, variant, last_second: int) -> dict:
     """What the frozen fill code finds at the arrival of an order decided at each second the rule decides (0 to
     `last_second`), read by the frozen `e014.sim.Market.state` exactly as the frozen `e021.replay.ioc_buy` reads it
     first: "ok" (the book is known), "unavailable" (unknown: no snapshot yet, a loss, a change without the exchange's
-    stamp) or "closed". Counts, and the first second that is not "ok". No order is involved."""
-    tally, first = {"ok": 0, "unavailable": 0, "closed": 0}, None
+    stamp) or "closed". Counts, the first second that is not "ok", and `runs`: the same states as stretches of equal
+    state, [first second, last second, state], in order (a record that covers only part of a market, as the feed
+    check's sample does, is "unavailable" before its first snapshot and after its end by construction: the stretches
+    show what lies between). No order is involved."""
+    tally, first, runs = {"ok": 0, "unavailable": 0, "closed": 0}, None, []
     for sec in range(int(last_second) + 1):
         state = m.state(sec + variant.rows_later, variant.k)
         tally[state] = tally.get(state, 0) + 1
         if state != "ok" and first is None:
             first = {"second": sec, "state": state}
+        if runs and runs[-1][2] == state:
+            runs[-1][1] = sec
+        else:
+            runs.append([sec, sec, state])
     return {"seconds": int(last_second) + 1, "first_second": 0, "last_second": int(last_second), **tally, "first_not_ok": first,
-            "arrival": variant.name}
+            "arrival": variant.name, "runs": runs}
+
+
+def text_digest(texts) -> dict:
+    """How many message texts, and the SHA-256 of them in order, each as its length in bytes (eight bytes, big-endian)
+    and then its bytes, so that no two different sequences of texts give the same input: the same reckoning as
+    `client.text_digest` on the engine's side. Equal digests say the text that reached the frozen reader is, character
+    for character and message for message, the text the engine received; nothing here reads or changes a message."""
+    h, n = hashlib.sha256(), 0
+    for raw in texts:
+        b = raw.encode("utf-8", "surrogatepass")
+        h.update(len(b).to_bytes(8, "big") + b)
+        n += 1
+    return {"messages": n, "sha256": h.hexdigest()}
 
 
 def main() -> int:
@@ -129,7 +152,7 @@ def main() -> int:
                 # (what the frozen fill code would find at the arrival of an order decided at each second the rule
                 # decides, whether or not one was) are evidence for the engine's launch criteria: no order is made
                 # for them, and nothing the rule reads depends on them.
-                send({"fills": jsonable(fills), "tape": counts, "book": books})
+                send({"fills": jsonable(fills), "tape": counts, "book": books, "text": text_digest(raw for _t, _w, _c, raw in req["ws"])})
             elif op == "contract":
                 last = int(req.get("last", 8))
                 send({"contract": jsonable(chain.kalshi.contract_check()), "markets": jsonable(chain.kalshi.market_rows()[-last:] if last > 0 else [])})

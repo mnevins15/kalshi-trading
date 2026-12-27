@@ -90,7 +90,9 @@ class Owner:
         (it asks nothing of any host; conftest still forbids every connection)."""
         with self.mp.context() as m:
             m.delenv("KT_OFFLINE", raising=False)
-            return feed_check.refusal(state_dir=str(self.state), artifacts_dir=ART, seconds=60, permission=BASIS)
+            (self.state / "STOP").touch()                # the feed check runs only with the STOP switch set; it changes none
+            return feed_check.refusal(state_dir=str(self.state), artifacts_dir=ART, seconds=60, permission=BASIS,
+                                      stop_files=[str(self.state / "STOP")])
 
 
 def ack(o, completed: str):

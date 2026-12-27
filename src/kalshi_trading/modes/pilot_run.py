@@ -26,6 +26,7 @@ from ..ledger import Ledger
 from ..live_loop import LiveLoop
 from ..money import TickTable, dec
 from ..strategy_a import live
+from ..strategy_a.client import text_digest
 from . import pilot
 from .pilot_core import PilotSession
 
@@ -62,9 +63,12 @@ class FrozenLedger(dict):
     """`{(ticker, decision ms, side): order}` as before, with the frozen reader's own evidence about the market beside
     it: `book`, what the frozen fill code finds at the arrival of an order decided at each scheduled second
     (`worker.book_states`), and `tape`, the frozen tape's counts of the stream it was given. Both are None when the
-    strategy process gave none (a stand-in, or a wrapper older than `qualify.RULES`)."""
+    strategy process gave none (a stand-in, or a wrapper older than `qualify.RULES`). `text`: how many message texts
+    the engine handed over, and whether the strategy process's digest of what ARRIVED there equals the engine's own
+    of what it received (`client.text_digest`); `same_as_received` is None when the process gave no digest."""
     book: dict | None = None
     tape: dict | None = None
+    text: dict | None = None
 
 
 def frozen_simulation(strategy, record: list, market: dict, orders: list) -> FrozenLedger:
@@ -82,6 +86,10 @@ def frozen_simulation(strategy, record: list, market: dict, orders: list) -> Fro
                                       "markets": {ticker: [market["open_ts"] * NS_PER_MS, market["close_ts"] * NS_PER_MS]}}, timeout=1800)
     out = FrozenLedger()
     out.book, out.tape = (answer.get("book") or {}).get(ticker), answer.get("tape")
+    mine, theirs = text_digest(e[3] for e in record), answer.get("text")
+    out.text = {"messages": mine["messages"],
+                "same_as_received": None if not isinstance(theirs, dict) else
+                (theirs.get("messages") == mine["messages"] and theirs.get("sha256") == mine["sha256"])}
     for d, f in zip(orders, answer["fills"][ticker], strict=True):
         filled = Decimal(f["got_hundredths"]) / 100
         readable = f["status"] == "ok"
@@ -90,7 +98,11 @@ def frozen_simulation(strategy, record: list, market: dict, orders: list) -> Fro
             side=d.side, count=str(d.count),
             limit=str(d.limit), decision_ts=d.ts, filled=str(filled), fee=str(Decimal(f["fee_direct_micro"]) / 1_000_000),
             avg_price=str(Decimal(f["cost_micro"]) / 1_000_000 / filled) if filled else None,
-            arrival_ms=f["arrival_ms"], frozen_status=f["status"], flagged=f["flagged"])
+            arrival_ms=f["arrival_ms"], frozen_status=f["status"], flagged=f["flagged"],
+            # what the frozen book showed at or inside the limit at the arrival, and how much of it the frozen code
+            # counted as already taken by this market's own earlier orders (contracts; None from an older process)
+            shown=None if f.get("shown_hundredths") is None else str(Decimal(f["shown_hundredths"]) / 100),
+            blocked=None if f.get("blocked_hundredths") is None else str(Decimal(f["blocked_hundredths"]) / 100))
     return out
 
 

@@ -371,6 +371,20 @@ def run_clock_study(artifacts_dir: str, out_path: str, *, venue: str, record: st
 
 
 # --------------------------------------------------------------------------- the process
+def text_digest(texts) -> dict:
+    """How many message texts, and the SHA-256 of them in order, each as its length in bytes (eight bytes, big-endian)
+    and then its bytes, so that no two different sequences of texts give the same input: the same reckoning as the
+    strategy process's own (`worker.text_digest`). The engine compares the two after every frozen simulation
+    (`pilot_run.frozen_simulation`): equal digests say that what the frozen reader read is, character for character
+    and message for message, what the engine received."""
+    h, n = hashlib.sha256(), 0
+    for raw in texts:
+        b = raw.encode("utf-8", "surrogatepass")
+        h.update(len(b).to_bytes(8, "big") + b)
+        n += 1
+    return {"messages": n, "sha256": h.hexdigest()}
+
+
 class WorkerFault(RuntimeError):
     pass
 

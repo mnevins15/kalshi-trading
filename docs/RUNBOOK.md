@@ -348,7 +348,7 @@ machinery for 10 to 900 seconds (`series.live_run`, the actual adapters): Kalshi
 ladder with the 5 pm exclusion applied before any request, the three venues, and Coinbase's candle history for the
 last hour at most. The frozen strategy prices each second as a shadow run does. Deribit is opened only once its
 adapter is enabled; in this build it is not, and the report says so (`modes/feed_check.py`,
-`tests/test_feed_check.py`).
+`tests/test_feed_check.py`, `tests/test_feed_reading.py`).
 
 * **It refuses before anything is opened** in these cases:
   * offline;
@@ -356,33 +356,65 @@ adapter is enabled; in this build it is not, and the report says so (`modes/feed
   * no release acknowledged on the control ledger (a date alone opens nothing);
   * no approved model, no `infrastructure-development` scope, or no verified parity;
   * no statement of permission;
+  * a STOP switch that is not set (see below);
   * a shadow run holding the feeds: it takes the same lock, so neither starts under the other.
+* **It runs only while every STOP switch is set, and changes none.** The engine's own switch must be shown set,
+  or it refuses with nothing opened. The sender's switch sits in a folder that user `kt` cannot look into, so the
+  check counts it as set and says so in the report (`stop_switches`: "cannot be examined by this user: counted as
+  set, not verified here"). `sudo kt-server-check` is the independent check that shows both. The switches are read
+  again every second, and the check ends within a second if one is lifted.
 * **It changes nothing a gate reads.** It sends no order, creates no approval, phrase or run, and writes no ledger.
-  It reads neither STOP file nor Stage B's switch, so it works with both STOPs set and Stage B off. Its run lives in
-  a temporary folder that is removed at the end, beside a COPY of the spot record. `<state>/shadow/`, the spot
-  record and every ledger are unchanged; SQLite leaves only its empty side files beside the control ledger. It
-  qualifies no market: the paper phase's gate never reads it.
+  It works with Stage B off. Its run lives in a temporary folder that is removed at the end, beside a COPY of the
+  spot record. `<state>/shadow/`, the spot record and every ledger are unchanged; SQLite leaves only its empty side
+  files beside the control ledger. It qualifies no market: the paper phase's gate never reads it.
 * **What it reports:** counts and durations only, with every market or strike name shown as `<market>`. No price,
-  strike, connection id, key or account is shown. For each source:
+  strike, message, connection id, key or account is shown. For each source:
   * messages, data messages and connection events (connected, closed, failed, refused, gave up);
   * reconnections, and the time to the first message;
   * the longest silence, and the time beyond the 5-second silence limit;
   * the fields the frozen reference reads that a message lacked;
-  * the venues' taker sides and size types;
+  * the venues' taker sides and size types, and trades counted per venue;
   * receipt lag against the stamp the reference reads (it includes this machine's clock offset).
 
-  It also reports the subscriptions (numbering breaks, recoveries, isolated refusals, book snapshots), the ladder
-  (strikes listed, minute ends whole or not), the spot history before and after, the seconds the feed was
-  unhealthy after a 30-second start, the paper phase's own blockers, and `first_blocking_reason`.
+  For Kalshi's 15-minute books it also reports (`kalshi_book`):
+  * messages by type (snapshots, changes, index ticks);
+  * each change's exchange stamp `msg.ts_ms` as valid, absent or invalid. Nothing is ever put in a stamp's place;
+  * numbering breaks, recoveries and reconnections;
+  * `frozen_reader`: what the frozen fill reader itself makes of the text exactly as it was received. After the
+    feeds are closed, a verified strategy process of the check's own is handed the first messages of the stream
+    (memory only, at most 200,000 messages or 32 MB) with no order. The verdict is `readable`, `interrupted`,
+    `not readable`, `too little to judge` or `not checked`, with the frozen tape's own counts.
+
+  It also reports the ladder (strikes listed, minute ends whole or not), the spot history before and after, the
+  seconds the feed was unhealthy after a 30-second start, the paper phase's own blockers, and
+  `first_blocking_reason`.
+* **Enough to judge.** Each input must send a minimum before it is called usable. The minimums are provisional:
+
+  | Input | Minimum counted in the run |
+  |-|-|
+  | Kalshi 15-minute books | 1 snapshot and 20 changes, and 30 seconds the frozen reader should be able to read |
+  | BRTI index | 30 ticks |
+  | Hourly ladder | 1 snapshot |
+  | Coinbase | 20 trades |
+  | Kraken, Bitstamp | 10 trades each |
+  | Options (only when its route is on) | 5 trades |
+
+  An input that sent whole data but too little is `untested`, not failed. The remedy is a longer run, never a
+  lower bar: `--seconds 300` or more is a sensible first run in Ohio. A stream that came up and sent nothing is
+  never healthy.
 * **Exit codes:**
-  * 0: no source ended or stayed silent, and no second after the start was unhealthy;
-  * 3: a feed fault, named in `first_feed_fault`: a source that ended, else one that sent nothing, else the first
-    unhealthy second;
+  * 0: the diagnostic succeeded (`diagnostic_result.success`). Every stream that was attached sent enough whole
+    data, the frozen reader read Kalshi's book as received, no fault was seen, no grant was lost and no STOP was
+    lifted. **This is not eligibility.** It qualifies nothing and opens no gate;
+  * 3: it did not, and `diagnostic_result.why_not` lists each reason;
   * 2: refused, with nothing opened; or the run failed, with its message shown and every market or strike name
     replaced.
 
-  An exit of 0 qualifies nothing: the paper phase still needs eight markets reported by a shadow run, and the
-  options input.
+  `diagnostic_result.not_attached` names any input that was not looked at (the options venue while its route is
+  off), and `covers_every_input_of_the_rule` is then false. The paper phase still needs eight markets reported by
+  a shadow run, and the options input.
+* **Memory.** The kept sample can reach about 32 MB of text, and the engine and the strategy process each hold a
+  copy while it is read: allow roughly 100 MB each at the 900-second maximum.
 * **`--permission` is your statement, not the engine's judgment:** it is shown in the report and never stored. The
   data rights for each source are yours to settle first (`docs/DATA_SOURCES.md`, `docs/DATA_RIGHTS_INQUIRIES.md`).
 

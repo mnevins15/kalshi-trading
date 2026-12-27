@@ -51,10 +51,13 @@ def coverage(market: dict, *, not_decided=(), no_row=(), no_value=(), value_of: 
     return cov
 
 
-def frozen_out(market: dict, *, orders: dict | None = None, unreadable: dict | None = None, book: bool = True, tape: dict | None = None):
+def frozen_out(market: dict, *, orders: dict | None = None, unreadable: dict | None = None, book: bool = True, tape: dict | None = None,
+               text=...):
     """What `pilot_run.frozen_simulation` returns for a market: the ledger of `orders` ({second: (side, what the frozen
     code met: "filled", "partial", "missed", "unavailable" or "closed")}) with the frozen reader's own book states
-    beside it, readable at every scheduled second but those in `unreadable` ({second: "unavailable" or "closed"})."""
+    beside it, readable at every scheduled second but those in `unreadable` ({second: "unavailable" or "closed"}), and
+    the engine's check that the text handed over arrived unchanged (`text`: the default says it did; pass a dict, or
+    None for a strategy process that gave none)."""
     out = pilot_run.FrozenLedger()
     for sec, (side, met) in sorted((orders or {}).items()):
         readable = met in ("filled", "partial", "missed")
@@ -67,20 +70,28 @@ def frozen_out(market: dict, *, orders: dict | None = None, unreadable: dict | N
         expected = qualify.schedule(market)["expected"]
         bad = {s: v for s, v in (unreadable or {}).items() if 0 <= s < expected}
         first = min(bad) if bad else None
+        runs = []
+        for sec in range(expected):
+            state = bad.get(sec, "ok")
+            if runs and runs[-1][2] == state:
+                runs[-1][1] = sec
+            else:
+                runs.append([sec, sec, state])
         out.book = {"seconds": expected, "first_second": 0, "last_second": expected - 1, "ok": expected - len(bad),
                     "unavailable": sum(1 for v in bad.values() if v == "unavailable"), "closed": sum(1 for v in bad.values() if v == "closed"),
-                    "first_not_ok": None if first is None else {"second": first, "state": bad[first]}, "arrival": "one second"}
+                    "first_not_ok": None if first is None else {"second": first, "state": bad[first]}, "arrival": "one second", "runs": runs}
+        out.text = {"messages": 2000, "same_as_received": True} if text is ... else text
         out.tape = {"events": 2000, "changes": 1800, "changes_applied": 1800, "snapshots": 1, "reconnections": 0, "sequence_gaps": 0,
                     "changes_without_a_stamp": 0, "stamps_running_backwards": 0, "markets": 1, "markets_written": 1, "slow_path": 0, **(tape or {})}
     return out
 
 
 def evidence(market: dict, phase: str = "paper", *, orders: dict | None = None, unreadable: dict | None = None, book: bool = True, tape: dict | None = None,
-             frozen=..., **seconds) -> dict:
+             frozen=..., text=..., **seconds) -> dict:
     """The `qualification` block of a market report, as `series.SeriesRun._report` builds it. `frozen` stands in for
     the frozen simulation's answer where it is not a ledger (None: never run; an exception: it failed)."""
     cov = coverage(market, **seconds)
-    out = frozen_out(market, orders=orders, unreadable=unreadable, book=book, tape=tape) if frozen is ... else frozen
+    out = frozen_out(market, orders=orders, unreadable=unreadable, book=book, tape=tape, text=text) if frozen is ... else frozen
     if phase != "paper":
         return qualify.evidence(phase, cov, qualify.frozen_book(out, cov.expected))
     ledger = out if isinstance(out, dict) else None

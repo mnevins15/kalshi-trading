@@ -170,6 +170,14 @@ def test_a_new_acknowledgment_replaces_an_old_early_record(tmp_path):
 
 
 # ------------------------------------------------------------------------------------------ every path that could ask
+def stops(tmp_path) -> list:
+    """Both STOP switches, set (made-up places): the feed check's own gate, which comes before the release's."""
+    out = [str(tmp_path / "STOP"), str(tmp_path / "sender-STOP")]
+    for path in out:
+        open(path, "a").close()
+    return out
+
+
 class Connect:
     def __init__(self):
         self.calls = []
@@ -201,7 +209,7 @@ def test_every_start_up_reconnect_request_diagnostic_and_backfill_path_refuses_a
     assert connect.calls == []
     assert any(b.startswith("release") for b in shadow.readiness(led, str(tmp_path / "art"))["blockers"])   # the shadow run's start
     assert feed_check.refusal(state_dir=str(tmp_path), artifacts_dir=str(tmp_path / "art"), seconds=feed_check.MIN_SECONDS,
-                              permission="made up, in a test").startswith("release: BTC modes are sealed")   # the diagnostic
+                              permission="made up, in a test", stop_files=stops(tmp_path)).startswith("release: BTC modes are sealed")   # the diagnostic
     with pytest.raises(guards.NotReleased):                                   # the candle backfill
         backfill._require(led, True, ACK)
     monkeypatch.setattr(warmup, "ADOPTED", True)
@@ -235,12 +243,12 @@ def test_with_a_good_record_every_path_passes_the_release_and_reaches_its_next_g
     # Since the data grants (Prompt 23 section 3), the next gate of the feed check and the backfill is the owner's grant
     # of the data for that use: none is on record here, so each refuses there, after the release has passed.
     assert feed_check.refusal(state_dir=str(tmp_path), artifacts_dir=str(tmp_path / "art"), seconds=feed_check.MIN_SECONDS,
-                              permission="made up, in a test").startswith("data rights:")
+                              permission="made up, in a test", stop_files=stops(tmp_path)).startswith("data rights:")
     with pytest.raises(guards.DataNotGranted, match="coinbase_candles for history use: no grant on record"):
         backfill._require(led, True, ACK)
     grant_all(led)
     assert feed_check.refusal(state_dir=str(tmp_path), artifacts_dir=str(tmp_path / "art"), seconds=feed_check.MIN_SECONDS,
-                              permission="made up, in a test").startswith("model:")
+                              permission="made up, in a test", stop_files=stops(tmp_path)).startswith("model:")
     assert backfill._require(led, True, ACK)["form"] == guards.RELEASE_FORM
     led.close()
 

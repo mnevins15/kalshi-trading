@@ -1,6 +1,7 @@
 """`kt feed-check` (modes/feed_check.py, Prompt 22): bounded and read-only through the actual adapters, on fake
 transports. Every refusal comes before anything is opened; a run leaves nothing behind, qualifies nothing, names no
-market, strike, key or account, and works with STOP set."""
+market, strike, key or account, and runs only while every STOP switch is set (Prompt 26; test_feed_reading.py has the
+tests of that rule, of the book text's counts and of the frozen reader's reading). `World` sets both switches."""
 from __future__ import annotations
 
 import fcntl
@@ -93,6 +94,11 @@ class World(FakeWorld):
         with open(os.path.join(self.art, "APPROVED_MODEL.json"), "w") as fh:
             json.dump({"version": "strategy-a-v1", "outer_sha256": DIGEST, "path": self.art, "reviewed_by": "owner", "scope": ["infrastructure-development"]}, fh)
         self.calls = 0
+        # both STOP switches, set: the feed owner's in <state>, the order sender's in a folder of its own (made up)
+        self.stops = [os.path.join(self.state_dir, "STOP"), str(tmp_path / "kt-exec" / "STOP")]
+        os.makedirs(os.path.dirname(self.stops[1]))
+        for path in self.stops:
+            open(path, "w").close()
 
     def connect(self, host, path, headers=None):
         ws = ChattyWs(self, host, path, headers or {})
@@ -130,6 +136,7 @@ def gates(monkeypatch):
 
 def start(w, seconds=4, **kw):
     kw.setdefault("permission", PERMISSION)
+    kw.setdefault("stop_files", w.stops)
     return fc.run(state_dir=w.state_dir, artifacts_dir=w.art, connect_api=w.connect_api, seconds=seconds, signals=False,
                   clock=w.clock, connect=w.connect, get=w.get, core=Approved(), **kw)
 
@@ -206,7 +213,8 @@ def test_the_command_refuses_before_the_release_without_loading_a_key(tmp_path, 
     monkeypatch.setattr(cli, "_connect", lambda *a, **kw: pytest.fail("no key may be loaded before the gates pass"))
     w = World(tmp_path)
     os.remove(os.path.join(w.state_dir, "control.db"))
-    cfg = {"production": {"read_enabled": True}, "state_dir": w.state_dir, "artifacts_dir": w.art}
+    cfg = {"production": {"read_enabled": True}, "state_dir": w.state_dir, "artifacts_dir": w.art, "pilot": {"sender_state_dir": os.path.dirname(w.stops[1])}}
+    assert cli._stop_files(cfg) == w.stops                                        # the command names both switches, the feed owner's first
     a = cli.parser().parse_args(["--config", "kt.toml", "feed-check", "--seconds", "60", "--permission", PERMISSION])
     assert cli.cmd_feed_check(a, cfg) == 2
     assert capsys.readouterr().out.startswith("REFUSED: release: no control ledger")
@@ -217,7 +225,7 @@ def test_a_fault_of_the_run_is_shown_with_its_names_replaced(tmp_path, monkeypat
     def fails(**kw):
         raise RuntimeError("KXBTC15M-27JAN051515: the book of KXBTCD-27JAN0516-T97249.99 went wrong")
     monkeypatch.setattr(fc, "run", fails)
-    cfg = {"production": {"read_enabled": True}, "state_dir": str(tmp_path), "artifacts_dir": str(tmp_path)}
+    cfg = {"production": {"read_enabled": True}, "state_dir": str(tmp_path), "artifacts_dir": str(tmp_path), "pilot": {}}
     a = cli.parser().parse_args(["--config", "kt.toml", "feed-check", "--permission", PERMISSION])
     assert cli.cmd_feed_check(a, cfg) == 2
     out = capsys.readouterr().out
@@ -228,12 +236,9 @@ def test_a_fault_of_the_run_is_shown_with_its_names_replaced(tmp_path, monkeypat
 def test_a_run_counts_every_source_and_leaves_nothing_a_gate_reads(tmp_path, gates, monkeypatch):
     monkeypatch.setattr(fc, "MIN_SECONDS", 3)
     monkeypatch.setattr(fc, "GRACE_S", 1)
-    w = World(tmp_path)
-    for name in ("STOP",):                                                        # both STOP switches set: it runs anyway, and changes neither
-        open(os.path.join(w.state_dir, name), "w").close()
+    w = World(tmp_path)                                                           # both STOP switches set (it runs only so), and it changes neither
     exec_stop = tmp_path / "kt-exec" / "STOP"
-    exec_stop.parent.mkdir()
-    exec_stop.write_text("")
+    assert os.path.exists(w.stops[0]) and str(exec_stop) == w.stops[1] and exec_stop.exists()
     rec = store.MinuteStore(os.path.join(w.state_dir, "spot-minutes.db"))      # the real spot record: copied, never written
     rec.put([[t, 96990.0, 97010.0, 97000.0, 97005.0, 2.5] for t in range(jan(14, 0), jan(14, 30), 60)], "rest", jan(14, 31))
     rec.close()
@@ -289,7 +294,7 @@ def test_a_silent_venue_is_the_first_feed_fault_and_its_silence_is_counted(tmp_p
             return super().recv(timeout)
     w.connect = lambda host, path, headers=None: w.sockets.append(Quiet(w, host, path, headers or {})) or w.sockets[-1]
     rep = fc.run(state_dir=w.state_dir, artifacts_dir=w.art, connect_api=w.connect_api, seconds=4, signals=False, permission=PERMISSION,
-                 clock=w.clock, connect=w.connect, get=w.get, core=Approved())
+                 stop_files=w.stops, clock=w.clock, connect=w.connect, get=w.get, core=Approved())
     k = rep["sources"]["kraken"]
     assert k["messages"] == 0 and k["first_message_after_ms"] is None and k["events"]["connected"] >= 1 and k["ended"] is None
     assert k["longest_silence_ms"] >= 4000                                       # from the start to the end: nothing came
@@ -316,7 +321,7 @@ def test_a_dropped_connection_is_counted_with_its_reconnection_and_its_reason_is
         w.sockets.append(ws)
         return ws
     rep = fc.run(state_dir=w.state_dir, artifacts_dir=w.art, connect_api=w.connect_api, seconds=7, signals=False, permission=PERMISSION,
-                 clock=w.clock, connect=connect, get=w.get, core=Approved())
+                 stop_files=w.stops, clock=w.clock, connect=connect, get=w.get, core=Approved())
     c = rep["sources"]["coinbase"]
     assert opened.count("coinbase") >= 2 and c["events"]["closed"] >= 1 and c["events"]["connected"] >= 2 and c["reconnections"] >= 1
     assert c["ended"] is None and c["messages"] >= 10                             # it came back, and went on

@@ -107,6 +107,9 @@ def gates(monkeypatch):
     monkeypatch.setattr(shadow, "parity_blocker", lambda artifacts_dir, pin: None)
     monkeypatch.setattr(fc, "MIN_SECONDS", 3)
     monkeypatch.setattr(fc, "GRACE_S", 1)
+    # TEST ONLY (Prompt 26): these runs last a few seconds of a fake venue, so the PROVISIONAL sample minimums stand at
+    # one of each, never none; the rule itself and the real minimums are tested in test_feed_reading.py
+    monkeypatch.setattr(fc, "ENOUGH", {name: {what: 1 for what in need} for name, need in fc.ENOUGH.items()})
     monkeypatch.setattr(deribit, "MIN_START_GAP_S", 0.0)                         # TEST ONLY: the start-up load's pacing and windows
     monkeypatch.setattr(deribit, "MAX_WINDOW_MS", 2 * DAY)                       # have their own tests (test_deribit); here, one request
     yield
@@ -205,12 +208,9 @@ def test_without_a_grant_that_holds_here_the_route_opens_nothing_of_the_venue_an
 
 # ------------------------------------------------------------------------------------------------ a granted route
 def test_a_granted_route_opens_the_venue_for_the_diagnostic_alone_and_counts_it(tmp_path, gates):
-    w = RouteWorld(tmp_path)
-    for name in ("STOP",):                                                        # both STOPs set: it runs anyway, and changes neither
-        open(os.path.join(w.state_dir, name), "w").close()
+    w = RouteWorld(tmp_path)                                                      # both STOPs set (it runs only so), and it changes neither
     exec_stop = tmp_path / "kt-exec" / "STOP"
-    exec_stop.parent.mkdir()
-    exec_stop.write_text("")
+    assert os.path.exists(w.stops[0]) and str(exec_stop) == w.stops[1] and exec_stop.exists()
     grant(w, regions=("US",))                                                     # a country covers the server's subdivision
     w.drop_iv_at = 3
     before = files(w.state_dir)

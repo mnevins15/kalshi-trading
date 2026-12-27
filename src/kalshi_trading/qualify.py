@@ -38,7 +38,10 @@ under other rules, malformed or inconsistent with itself never counts):
   book       The frozen fill code can read the market's book at the arrival of an order decided at each scheduled
              second (`strategy_a/worker.py: book_states`, the frozen `e014.sim.Market.state` on the frozen tape built
              from the stream as received), whether or not the rule decided an order there. A quiet market with no
-             order at all qualifies on this and the rest. No order is ever made up for it.
+             order at all qualifies on this and the rest. No order is ever made up for it. And the text the frozen
+             reader was handed is shown to be the text this engine received: the strategy process's digest of what
+             arrived there equals the engine's own (`client.text_digest`); without that the reading is of something
+             not shown to be Kalshi's stream, and does not count.
   orders     (paper phase) Of the orders the frozen one-second code was given, none met an unreadable book
              (`UNREADABLE_FROZEN_ORDERS_ACCEPTED`, 0). A readable order that filled nothing is a miss and is fine;
              an unavailable one is unknown, is never scored as a zero, and the market does not count.
@@ -174,9 +177,11 @@ def frozen_book(sim_out, expected: int) -> dict:
     if not isinstance(book, dict):
         return {"unit": "scheduled seconds", "expected": expected,
                 "unavailable_because": "the strategy process gave no book states (a stand-in, or a wrapper older than these criteria)"}
+    text = getattr(sim_out, "text", None)
     return {"unit": "scheduled seconds", "expected": expected, "read_by": "the frozen e014.sim.Market.state on the frozen tape of the stream as received",
             "arrival": book.get("arrival"), "seconds": book.get("seconds"), "readable": book.get("ok"), "unavailable": book.get("unavailable"),
             "closed": book.get("closed"), "first_not_readable": book.get("first_not_ok"),
+            "text": {"messages": text.get("messages"), "same_as_received": text.get("same_as_received")} if isinstance(text, dict) else None,
             "tape": {k: tape.get(k) for k in ("events", "changes", "changes_applied", "snapshots", "reconnections", "sequence_gaps",
                                               "changes_without_a_stamp", "stamps_running_backwards", "slow_path")} if isinstance(tape, dict) else None}
 
@@ -303,6 +308,14 @@ def judge(m: dict, phase: str) -> list[tuple[str, str]]:
         parts = [book.get(k) for k in ("seconds", "readable", "unavailable", "closed")]
         if not all(_int(p) for p in parts) or parts[0] != expected or sum(parts[1:]) != expected:
             return bad("its frozen-book counts are not whole numbers that add up to the scheduled seconds: inconsistent, it does not count")
+        text = book.get("text")
+        if not isinstance(text, dict) or not _int(text.get("messages")) \
+                or not (text.get("same_as_received") is None or isinstance(text.get("same_as_received"), bool)):
+            return bad("its frozen-book evidence does not say what text the frozen reader was handed: it does not count")
+        if text["same_as_received"] is not True:
+            out.append(("book", "the text the frozen reader was handed is not shown to be the text this engine received (" +
+                                ("the strategy process gave no digest of it" if text["same_as_received"] is None else "the digests differ") +
+                                f", {text['messages']} messages): its reading of the book does not count"))
         if parts[1] != expected:
             first = book.get("first_not_readable") or {}
             tape = book.get("tape") or {}

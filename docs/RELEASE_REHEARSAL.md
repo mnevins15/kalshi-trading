@@ -58,7 +58,7 @@ its own:
 | Import, parity, model check | `sudo kt-offline …` | `kt`, by `systemd-run` with no network and every key file inaccessible | none to import; approval to pin | none | none | none | the artifacts folder only | nothing runs on its own |
 | Release acknowledgment | `kt ack-release` (the `kt` wrapper) | `kt` | none | none | none | none | the control ledger | the record stands; it is read afresh at every use |
 | Data grant or withdrawal | `kt data-grant` / `kt data-withdraw` | `kt` | none | none | none | none | the control ledger | read afresh at every connection and request |
-| Feed check | `kt feed-check` | `kt` | observe (infrastructure development) and parity | neither; works with both set and Stage B off | data key | granted sources' market data only, bounded to 10–900 s | a report, and a copy of the spot record | one-shot; nothing resumes |
+| Feed check | `kt feed-check` | `kt` | observe (infrastructure development) and parity | runs ONLY while both are set (the sender's is counted as set where user `kt` cannot see it); changes neither; works with Stage B off | data key | granted sources' market data only, bounded to 10–900 s | a report, and a copy of the spot record | one-shot; nothing resumes |
 | Observe phase | `kt-shadow.service` | `kt`; `/etc/kt/exec` inaccessible | infrastructure development | engine STOP | data key | market data of granted sources; candle history only under the separate backfill authorization | `shadow.db`, the per-market record, the spot record | goes on only if its authorization said it may resume (`shadow.resume`) |
 | Paper phase | `kt-shadow.service` | `kt` | paper trading | engine STOP | data key | as observe | as observe, plus paper orders in memory and on record | as observe; its look-backs start again from its own start |
 | Stage B | `sudo kt-exec-run prodcheck …` | `kt-exec`, by `systemd-run` (sandboxed) | none (no strategy) | both STOPs, its own switch | data key for reads; execution key for its one order | the unrelated market only | the sender's `prodcheck.db` | one attempt ever; a restart never re-arms |
@@ -73,7 +73,11 @@ shadow run each. Moving from observe to paper is a new preview and arm, and the 
 * **No observation authorization.** It needs the release, a `diagnostic` grant for each source it attaches, the
   model approved for observation, and parity (`feed_check.refusal`). Its own `--permission` text must state the
   owner's basis.
-* **STOPs.** It reads neither STOP file nor Stage B's switch, and changes neither.
+* **STOPs.** It runs only while every STOP switch is set, reads them again every second, ends within a second if
+  one is lifted, and changes none. The sender's switch is in a folder user `kt` cannot look into: it is counted
+  as set and reported as not verified here (`sudo kt-server-check` shows both). Stage B's switch is not read.
+* **Its result is not eligibility.** Exit 0 means the diagnostic succeeded: every attached stream sent enough
+  whole data and the frozen reader read Kalshi's book text as received. It still qualifies nothing.
 * **No lock conflict.** It holds the shadow run's own lock (`<state>/shadow.lock`, exclusive, never waited for) for
   its whole life. While a shadow run holds that lock, the check is refused. A shadow run started during a check is
   refused at the same lock.

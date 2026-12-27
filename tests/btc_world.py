@@ -16,6 +16,12 @@ publish afterwards, as it would on a real day where nothing was lost:
 * The 15-minute books stand still at 0.48 / 0.48 (mid 0.50), but for `cheap` markets (0.28 YES bid, 0.70 NO bid: a
   mispriced book the rule buys YES from). A size two cents deeper changes every two seconds so that the book's
   connection is never silent; its best quotes never change.
+* The TEXT of Kalshi's book messages (`World(book_text=...)`, `BOOK_TEXTS`). The frozen fill reader reads the raw
+  text, so the text is part of the fixture. "kalshi" (the default) is the positive shape: compact JSON, the envelope
+  and the message keys in the order of the documentation's examples and of the approved handoff's scenario, every
+  change with the exchange's own stamp `msg.ts_ms` (made up here, like every value of this world: an exchange stamp
+  can only come from the exchange, and the engine never makes one). The others are CONTROLS: the same books in a text
+  the frozen reader treats differently ("spaced", "reordered", "unstamped", "bad-stamp").
 * The hourly ladder (KXBTCD): strikes every 250 dollars, books standing still for the hour at a probability that
   falls with the strike; the published one-minute candles close at the same quotes.
 * Coinbase one-minute candles: the OHLCV of the same once-a-second trades, for any minute, history or live.
@@ -113,8 +119,11 @@ def option_expiry(day_s: int) -> str:
 class World:
     """The venues. `vt` is the timeline; `cheap` the opens (s) of markets whose book is mispriced."""
 
-    def __init__(self, vt: VTime, *, cheap=(), listed_ahead_s: int = 1800, result_after_s: int = 60):
+    def __init__(self, vt: VTime, *, cheap=(), listed_ahead_s: int = 1800, result_after_s: int = 60, book_text: str = "kalshi"):
+        assert book_text in BOOK_TEXTS, book_text
         self.vt, self.cheap = vt, set(cheap)
+        self.book_text = book_text                       # the text of Kalshi's book messages (BOOK_TEXTS)
+        self.book_clock: dict = {}                       # ticker -> the exchange's count of its book changes (`msg.clock`)
         self.listed_ahead_s, self.result_after_s = listed_ahead_s, result_after_s
         self.lock = threading.Lock()
         self.sockets: list = []
@@ -277,12 +286,34 @@ class World:
 
 
 SENT_BEFORE_MS = 40                     # made up: how long before its receipt Kalshi says it sent a message (`sending_ts_ms`)
+CHANGED_BEFORE_MS = 55                  # made up: how long before its receipt the exchange says it recorded a book change (`msg.ts_ms`)
+# The text of a book message. The first is the positive shape; the rest are controls (the module's docstring).
+#   kalshi     compact; envelope type, sid, seq, msg, sending_ts_ms; snapshot msg market_ticker, market_id, clock,
+#              yes_dollars_fp, no_dollars_fp; change msg market_ticker, market_id, clock, price_dollars, delta_fp, side,
+#              ts, ts_ms (the documentation's example order; the approved handoff's scenario has the same order without
+#              market_id and ts)
+#   spaced     the same message with a space after every colon and comma (what `json.dumps` writes by default, and what
+#              this fixture wrote until Prompt 26); the documentation does not promise a compact text
+#   reordered  compact, the envelope's keys in another order
+#   unstamped  compact, a change without `ts` and `ts_ms` (the documentation calls `ts_ms` optional)
+#   bad-stamp  compact, a change whose `ts_ms` is not a number
+#   spaced-unstamped  both at once
+BOOK_TEXTS = ("kalshi", "spaced", "reordered", "unstamped", "bad-stamp", "spaced-unstamped")
 
 
-def _env(kind: str, sid: int, seq: int, msg: dict, sent_ms: int) -> str:
-    """Kalshi's envelope: type, sid and seq first (the order the engine's fast path reads), and the exchange's own
-    sending time, from which the hub reads the clock's offset."""
-    return json.dumps({"type": kind, "sid": sid, "seq": seq, "msg": msg, "sending_ts_ms": sent_ms})
+def _env(kind: str, sid: int, seq: int, msg: dict, sent_ms: int, text: str = "kalshi") -> str:
+    """Kalshi's envelope, as `text` (BOOK_TEXTS) says: type, sid and seq first, and the exchange's own sending time,
+    from which the hub reads the clock's offset."""
+    if text in ("spaced", "spaced-unstamped"):
+        return json.dumps({"type": kind, "sid": sid, "seq": seq, "msg": msg, "sending_ts_ms": sent_ms})
+    if text == "reordered":
+        return json.dumps({"sid": sid, "seq": seq, "sending_ts_ms": sent_ms, "type": kind, "msg": msg}, separators=(",", ":"))
+    return json.dumps({"type": kind, "sid": sid, "seq": seq, "msg": msg, "sending_ts_ms": sent_ms}, separators=(",", ":"))
+
+
+def market_id(ticker: str) -> str:
+    """A made-up `market_id` (the documentation: a required string of a book message, possibly empty)."""
+    return "made-up-" + ticker.lower()
 
 
 class KalshiWs(FakeWs):
@@ -309,9 +340,32 @@ class KalshiWs(FakeWs):
             return {"yes": [(D("0.2600"), D("40.00")), (D("0.2800"), D("100.00"))], "no": [(D("0.6800"), D("40.00")), (D("0.7000"), D("100.00"))]}
         return {"yes": [(D("0.4600"), D("40.00")), (D("0.4800"), D("100.00"))], "no": [(D("0.4600"), D("40.00")), (D("0.4800"), D("100.00"))]}
 
-    def _numbered(self, kind: str, sid: int, msg: dict, at: int):
-        """The message due at `at`, numbered when it is sent."""
-        return lambda: _env(kind, sid, self._next(sid), msg, at // MS - SENT_BEFORE_MS)
+    def _numbered(self, kind: str, sid: int, body: dict, at: int):
+        """The book message due at `at`, numbered when it is sent, in the world's text. `body`: what follows
+        market_ticker, market_id and clock in `msg`. A change advances the market's `clock` and carries the stamp
+        the exchange gives it (`ts`, `ts_ms`), unless the text is a control without one."""
+        w, ticker = self.world, body["market_ticker"]
+
+        def make() -> str:
+            rest = {k: v for k, v in body.items() if k != "market_ticker"}
+            with w.lock:
+                if kind == "orderbook_delta":
+                    w.book_clock[ticker] = w.book_clock.get(ticker, 0) + 1
+                clock = w.book_clock.get(ticker, 0)          # a snapshot: the newest change it includes, 0 if none
+            if kind == "orderbook_delta" and w.book_text not in ("unstamped", "spaced-unstamped"):
+                changed_ms = at // MS - CHANGED_BEFORE_MS
+                rest.update(ts=iso_ms(changed_ms), ts_ms="soon" if w.book_text == "bad-stamp" else changed_ms)
+            msg = {"market_ticker": ticker, "market_id": market_id(ticker), "clock": clock, **rest}
+            return _env(kind, sid, self._next(sid), msg, at // MS - SENT_BEFORE_MS, w.book_text)
+        return make
+
+    def _index(self, sid: int, s: int, at: int):
+        """The index tick of second `s`, numbered when it is sent like every message of a subscription, in the
+        world's text."""
+        def make() -> str:
+            msg = {"data": json.dumps({"type": "value", "id": "BRTI", "value": float(index(s)), "time": s * 1000})}
+            return _env("cfbenchmarks_value", sid, self._next(sid), msg, at // MS - SENT_BEFORE_MS, self.world.book_text)
+        return make
 
     def _snapshot(self, at: int, sid: int, ticker: str):
         b = self.book(ticker)
@@ -350,8 +404,7 @@ class KalshiWs(FakeWs):
             idx_sid = self.sids.get(sources.KALSHI_INDEX_COMMAND["channels"][0]) if self.name == "kalshi" else None
             at = s * NS + 100 * MS
             if idx_sid is not None and a <= at < b:
-                out.append((at, json.dumps({"type": "cfbenchmarks_value", "sid": idx_sid, "sending_ts_ms": at // MS - SENT_BEFORE_MS,
-                                            "msg": {"data": json.dumps({"type": "value", "id": "BRTI", "value": float(index(s)), "time": s * 1000})}})))
+                out.append((at, self._index(idx_sid, s, at)))
             book_sid = self.sids.get("orderbook_delta")
             at = s * NS + 100 * MS
             if book_sid is not None and s % 2 == 0 and a <= at < b:

@@ -194,7 +194,12 @@ class Play:
                     key = (name, sub.gen, sid)
                     seq = self.last_seq.get(key, 0) + 1
                     msg = {"market_ticker": ticker, **{f"{side}_dollars_fp": [[f"{p:.4f}", f"{q:.2f}"] for p, q in sorted(book[side].items())] for side in ("yes", "no")}}
-                    self.put(name, now_ns + 1 + n, json.dumps({"type": "orderbook_snapshot", "sid": sid, "seq": seq, "msg": msg}), gen=sub.gen, answer=True)
+                    # Written compact, in the shape of the scenario's own snapshots: the frozen fill reader reads the
+                    # text and finds a snapshot only in that shape. No `sending_ts_ms` is made up for it (the
+                    # documentation calls it optional); the frozen reader then times the snapshot by the latest
+                    # exchange stamp it has seen (tests/test_book_text_private.py shows the two read the same).
+                    self.put(name, now_ns + 1 + n, json.dumps({"type": "orderbook_snapshot", "sid": sid, "seq": seq, "msg": msg}, separators=(",", ":")),
+                             gen=sub.gen, answer=True)
                     self.shift[key] = self.shift.get(key, 0) + 1         # the scenario's later messages are numbered on from it
                     self.resnapped.append((name, sub.gen, ticker, now_ns + 1 + n))
             return

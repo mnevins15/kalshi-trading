@@ -35,8 +35,27 @@ Its gates, each refused before the strategy process starts or anything is opened
   this check on to observing or trading;
 * no shadow run holding the feeds: it takes the shadow run's own lock (`<state>/shadow.lock`) for its whole life, so
   neither starts under the other and no second set of venue subscriptions is opened beside a running shadow run;
+* EVERY STOP SWITCH SET (Prompt 26: "Keep both STOPs set during the diagnostic"): it starts only while each of the
+  switches it is told of (`stop_files`: the feed owner's and, once configured, the order sender's) is set, looks again
+  every second and ends within one if a switch is lifted. It changes none. A switch this user cannot examine (the
+  sender's, in a folder only the sender's user may enter) counts as set, as it does for an order (`guards.stop_set`),
+  and is REPORTED as not verified here: `sudo kt-server-check` shows both;
 * 10 to 900 seconds.
-It reads neither STOP file nor Stage B's switch and changes neither: it works with both STOPs set and Stage B off."""
+It does not read Stage B's switch and changes nothing: it works with Stage B off.
+
+WHAT IT SAYS OF KALSHI'S BOOK TEXT (Prompt 26). The frozen FILL reader (the handoff's e014 tape) reads Kalshi's book
+messages as text, in one shape: a snapshot is found only where `"market_ticker":"` stands without a space, and a
+change counts only with the exchange's own stamp (`msg.ts_ms`). Kalshi documents neither the spacing nor the stamp as
+guaranteed. So the check counts what came (by type; each change's stamp as valid, absent or invalid; nothing is ever
+put in an absent stamp's place), keeps the first messages of the stream exactly as received, in memory only
+(`SAMPLE_MESSAGES`, `SAMPLE_CHARS`), and when the feeds are closed hands them, with no order, to the frozen reader
+itself in a verified strategy process (`frozen_reading`): whether it read the book in the seconds the sample should
+make readable is its answer, not this engine's guess. A digest shows the text it was handed is the text received.
+
+A DIAGNOSTIC RESULT IS NOT ELIGIBILITY (`diagnostic_result`): "success" says every input that was attached sent
+enough whole data in these seconds (`ENOUGH`, provisional minimums; nothing received is never a healthy stream) and
+the frozen reader read the book. It qualifies no market, opens no gate and grants nothing; the options input, which
+this build cannot attach, is named as not covered."""
 from __future__ import annotations
 
 import fcntl
@@ -61,6 +80,26 @@ MIN_SECONDS, MAX_SECONDS, DEFAULT_SECONDS = 10, 900, 120
 GRACE_S = 30                    # the first seconds of a run, in which every source is still connecting, are not counted against it
 HISTORY_PROBE_S = 3600          # the candle history it may ask for: the last hour at most, never before the release
 LAG_KEEP = 20_000               # receipt-lag values kept per stamp (bounded; the frozen reference samples every 97th)
+SAMPLE_MESSAGES = 200_000       # the first messages of Kalshi's stream kept, as received and in memory only, for the frozen reader
+SAMPLE_CHARS = 32 * 1024 * 1024
+FROZEN_TIMEOUT_S = 300          # the frozen reader's one request
+# What a sample that covers only part of a market can show (`frozen_reading`). The frozen tape prices an order's arrival
+# (a second after its decision) once it has seen changes stamped a second later (replay/causal.py SETTLE_MS), and a
+# book is known from its first snapshot: the seconds near either end are not expected to be readable, and are not asked.
+START_ALLOWANCE_S = 2
+END_ALLOWANCE_S = 4
+ENOUGH_READABLE_S = 30          # PROVISIONAL: with fewer seconds expected readable than this, the sample is too small to judge
+# PROVISIONAL minimums (owner to confirm after the first real diagnostic): an input that looked whole with fewer of
+# these is "untested", too little to judge, never "usable". Each input is judged by itself. They are set low for the
+# slower venues (a quiet two minutes on Kraken or Bitstamp holds few trades, and option trades are sparse) so that the
+# default run can say something; a run that falls short says so, and a longer one (--seconds) is the remedy, never a
+# lower bar chosen after the fact.
+ENOUGH = {"kalshi": {"book_snapshots": 1, "book_changes": 20}, "kalshi_index": {"index_ticks": 30}, "kalshi_hourly": {"book_snapshots": 1},
+          "coinbase": {"trades": 20}, "kraken": {"trades": 10}, "bitstamp": {"trades": 10}, "deribit": {"trades": 5}}
+STREAMS = ("kalshi", "kalshi_index", "kalshi_hourly", "coinbase", "kraken", "bitstamp", "deribit")   # the inputs that are streams
+KALSHI_TYPES = ("orderbook_snapshot", "orderbook_delta", "cfbenchmarks_value", "trade")
+STOP_NAMES = ("the feed owner's", "the order sender's")
+SET, NOT_SET, UNSEEN = "set", "not set", "cannot be examined by this user: counted as set, not verified here"
 REASONS_KEPT = 20
 FOLDER = "feed-check"
 WHAT = ("FEED CHECK: read-only and bounded. It sends no order, creates no approval, writes nothing a gate reads, qualifies "
@@ -143,6 +182,43 @@ def _num(v):
     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
 
+def stamp_kind(v) -> str:
+    """A millisecond stamp as Kalshi documents one, a whole number: "valid", "absent" (no key, or null) or "invalid"
+    (anything else: text, a fraction, a truth value, zero or less). Nothing is ever put in an absent stamp's place."""
+    if v is None:
+        return "absent"
+    return "valid" if isinstance(v, int) and not isinstance(v, bool) and v > 0 else "invalid"
+
+
+def stop_states(stop_files, stat=None) -> list[dict]:
+    """Each STOP switch as this process can see it NOW: set, not set (only a clean "no such file"), or not examinable.
+    It reads; it never creates, removes or touches one. (`stat`: a test's stand-in for `os.stat`.)"""
+    out = []
+    for i, path in enumerate(stop_files or ()):
+        try:
+            (stat or os.stat)(path)
+            state = SET
+        except FileNotFoundError:
+            state = NOT_SET
+        except OSError:
+            state = UNSEEN
+        out.append({"switch": STOP_NAMES[i] if i < len(STOP_NAMES) else f"switch {i + 1}", "state": state})
+    return out
+
+
+def stops_refusal(states: list[dict]) -> str | None:
+    """Why the check may not run (or go on) with the STOP switches as they are; None when it may."""
+    if not states:
+        return "no STOP switch was named: the feed check runs only while every STOP switch is set"
+    for s in states:
+        if s["state"] == NOT_SET:
+            return (f"{s['switch']} STOP switch is not set: the feed check runs only while every STOP switch is set (it sends no "
+                    "order and changes no switch)")
+    if states[0]["state"] != SET:
+        return f"{states[0]['switch']} STOP switch cannot be examined by this user, so it is not shown to be set"
+    return None
+
+
 def why_kind(payload) -> str:
     """What a source's failed, refused or given-up event says, in a few words of this engine's own (no host, address,
     market or text of the venue): refused here (and by which guard), denied by the venue (its HTTP status), rate
@@ -180,14 +256,39 @@ class Tally:
         self.seconds = self.unhealthy = 0
         self.first_unhealthy = None
         self.reasons: dict[str, int] = {}
+        # Kalshi's 15-minute stream, its first messages exactly as received, for the frozen reader (`frozen_reading`).
+        # `books` and `markets` are keyed by market and never leave this process.
+        self.kalshi_connections = 0
+        self.sample = {"rows": [], "chars": 0, "closed": False, "not_kept": 0, "last_ns": 0, "books": {}, "latest_change_ms": None}
+        self.markets: dict[str, tuple[int, int]] = {}    # the markets the run followed: ticker -> (open ms, close ms)
 
     def _s(self, name: str) -> dict:
         s = self.by.get(name)
         if s is None:
             s = self.by[name] = {"messages": 0, "data_messages": 0, "not_json": 0, "events": {}, "first_ms": None, "last_ms": None, "first_after_ms": None,
                                  "longest_silence_ms": 0, "ms_beyond_the_silence_limit": 0, "missing_fields": {},
-                                 "taker_sides": {}, "size_types": {}, "why": {}}
+                                 "taker_sides": {}, "size_types": {}, "why": {}, "types": {}, "trades": 0,
+                                 "change_stamp": {"valid": 0, "absent": 0, "invalid": 0},
+                                 "snapshot_sent_stamp": {"valid": 0, "absent": 0, "invalid": 0}}
         return s
+
+    def _keep(self, text, stamp_ns: int, wall_ns) -> bool:
+        """Keep one message of Kalshi's stream for the frozen reader, exactly as received, while the sample is open: a
+        whole beginning of the stream and never a selection (the frozen reader needs every message, in order)."""
+        k = self.sample
+        if k["closed"] or not isinstance(text, str):
+            k["closed"] = True
+            k["not_kept"] += 1
+            return False
+        if len(k["rows"]) >= SAMPLE_MESSAGES or k["chars"] + len(text) > SAMPLE_CHARS:
+            k["closed"] = True
+            k["not_kept"] += 1
+            return False
+        stamp = max(int(stamp_ns), k["last_ns"] + 1)             # as the run's own record stamps them (live.RawHub.on_raw)
+        k["last_ns"] = stamp
+        k["rows"].append([stamp, stamp if wall_ns is None else int(wall_ns), max(1, self.kalshi_connections), text])
+        k["chars"] += len(text)
+        return True
 
     def _lag(self, key: str, wall_ns, sent_ms) -> None:
         if sent_ms is None or wall_ns is None:
@@ -216,11 +317,14 @@ class Tally:
         s = self._s(name)
         if kind != "raw":
             self._count(s["events"], kind)
+            if kind == "connected" and name == "kalshi":
+                self.kalshi_connections += 1
             if kind in ("failed", "refused", "gave_up"):
                 self._count(s["why"], f"{kind.replace('_', ' ')}: {why_kind(payload)}")
             return
         ms = stamp_ns // 1_000_000
         self._arrived(name, s, ms)
+        kept = name == "kalshi" and self._keep(payload, stamp_ns, wall_ns)
         try:
             d = json.loads(payload)
         except (TypeError, ValueError):
@@ -231,7 +335,7 @@ class Tally:
         if not isinstance(d, dict):
             return
         if name in ("kalshi", "kalshi_hourly"):
-            self._kalshi(name, s, d, wall_ns, ms)
+            self._kalshi(name, s, d, wall_ns, ms, kept)
         elif name == "coinbase":
             self._coinbase(s, d, wall_ns)
         elif name == "kraken":
@@ -255,11 +359,33 @@ class Tally:
         if limit is not None and gap_ms > limit:
             s["ms_beyond_the_silence_limit"] += gap_ms - limit
 
-    def _kalshi(self, name: str, s: dict, d: dict, wall_ns, ms: int) -> None:
+    def _kalshi(self, name: str, s: dict, d: dict, wall_ns, ms: int, kept: bool = False) -> None:
         kind, m = d.get("type"), d.get("msg")
         self._lag(name, wall_ns, _num(d.get("sending_ts_ms")))
+        self._count(s["types"], kind if kind in KALSHI_TYPES else "other")
         if kind in ("orderbook_delta", "orderbook_snapshot") or (name == "kalshi" and kind in ("trade", "cfbenchmarks_value")):
             self._missing(s, ("kalshi", kind), m)
+        if kind == "orderbook_snapshot":                         # the frozen reader times a snapshot by this stamp when it is there
+            s["snapshot_sent_stamp"][stamp_kind(d.get("sending_ts_ms"))] += 1
+        if kind == "orderbook_delta":                            # the exchange's own stamp of the change: the frozen reader needs it
+            stamp = m.get("ts_ms") if isinstance(m, dict) else None
+            what = stamp_kind(stamp)
+            s["change_stamp"][what] += 1
+            if what == "valid" and name == "kalshi":
+                self._lag("kalshi_book_change", wall_ns, stamp)
+        if kept and kind in ("orderbook_delta", "orderbook_snapshot") and isinstance(m, dict):
+            k = self.sample
+            b = k["books"].setdefault(str(m.get("market_ticker")), {"snapshots": 0, "changes": 0, "first_snapshot_ms": None, "unstamped": 0})
+            if kind == "orderbook_snapshot":
+                b["snapshots"] += 1
+                if b["first_snapshot_ms"] is None:
+                    b["first_snapshot_ms"] = ms
+            else:
+                b["changes"] += 1
+                if stamp_kind(m.get("ts_ms")) == "valid":
+                    k["latest_change_ms"] = max(k["latest_change_ms"] or 0, m["ts_ms"])
+                else:
+                    b["unstamped"] += 1
         if kind == "trade" and isinstance(m, dict):
             self._count(s["taker_sides"], m.get("taker_outcome_side") or m.get("taker_side"))
             self._count(s["size_types"], type(m.get("count_fp")).__name__)
@@ -281,6 +407,7 @@ class Tally:
         if kind in ("match", "l2update", "snapshot"):
             self._missing(s, ("coinbase", kind), d)
         if kind == "match":
+            s["trades"] += 1
             self._lag("coinbase", wall_ns, _iso_ms(d.get("time")))
             self._count(s["taker_sides"], {"sell": "buy (side: sell)", "buy": "sell (side: buy)"}.get(d.get("side"), d.get("side")))
             self._count(s["size_types"], type(d.get("size")).__name__)
@@ -289,6 +416,7 @@ class Tally:
         channel, rows = d.get("channel"), d.get("data")
         if channel == "trade" and d.get("type") != "snapshot" and isinstance(rows, list):
             for tr in rows:
+                s["trades"] += 1
                 self._missing(s, ("kraken", "trade"), tr)
                 if isinstance(tr, dict):
                     self._count(s["taker_sides"], tr.get("side"))
@@ -306,6 +434,7 @@ class Tally:
             except (TypeError, ValueError):
                 self._count(s["missing_fields"], "order_book.microtimestamp: not a number")
         elif event == "trade":
+            s["trades"] += 1
             self._missing(s, ("bitstamp", "trade"), data)
             if isinstance(data, dict):
                 self._count(s["taker_sides"], {0: "buy (type: 0)", 1: "sell (type: 1)"}.get(data.get("type"), data.get("type")))
@@ -317,6 +446,7 @@ class Tally:
         if isinstance(rows, list):                       # a notice of trades; an answer, a heartbeat or a test request is no data
             s["data_messages"] += 1
             for tr in rows:
+                s["trades"] += 1
                 self._missing(s, ("deribit", "trade"), tr)
                 if isinstance(tr, dict):
                     self._lag("deribit", wall_ns, _num(tr.get("timestamp")))
@@ -351,10 +481,13 @@ class Tally:
 
 
 # ------------------------------------------------------------------------------------------------ the gates
-def refusal(*, state_dir: str, artifacts_dir: str, seconds: int, permission: str) -> str | None:
+def refusal(*, state_dir: str, artifacts_dir: str, seconds: int, permission: str, stop_files) -> str | None:
     """Why the feed check may not run now; None when it may. Files and the environment only: no request."""
     if not isinstance(seconds, int) or not MIN_SECONDS <= seconds <= MAX_SECONDS:
         return f"--seconds must be a whole number from {MIN_SECONDS} to {MAX_SECONDS}"
+    why = stops_refusal(stop_states(stop_files))
+    if why is not None:
+        return f"STOP: {why}; nothing was opened"
     if len(" ".join(str(permission or "").split())) < 12:
         return ("state the basis on which this use of the sources' market data is permitted (--permission \"...\"): it is shown "
                 "in the report, never stored, and the engine does not judge it")
@@ -386,15 +519,140 @@ def refusal(*, state_dir: str, artifacts_dir: str, seconds: int, permission: str
 
 
 # ------------------------------------------------------------------------------------------------ the run
-def run(*, state_dir: str, artifacts_dir: str, connect_api, seconds: int = DEFAULT_SECONDS, permission: str, repo_root: str | None = None,
-        clock=None, halt: threading.Event | None = None, signals: bool = True, options_route: dict | None = None, **fakes) -> dict:
+def frozen_reader(artifacts_dir: str, repo_root: str | None):
+    """The frozen fill reader itself: a verified strategy process of this check's own, started when it is asked and
+    closed after its one answer. It is handed the sample and the markets' times, and no order."""
+    def read(rows: list, markets: dict) -> dict:
+        from ..strategy_a import client
+        worker, _hello = client.start_verified(artifacts_dir, repo_root=repo_root, use=shadow.PHASES["observe"])
+        try:
+            return worker.request({"op": "simulate", "ws": rows, "orders": {t: [] for t in markets},
+                                   "markets": {t: [o * 1_000_000, c * 1_000_000] for t, (o, c) in markets.items()}}, timeout=FROZEN_TIMEOUT_S)
+        finally:
+            worker.close()
+    return read
+
+
+def frozen_reading(tally: Tally, frozen) -> dict:
+    """What the frozen fill reader makes of Kalshi's book text exactly as this check received it (`Tally.sample`).
+
+    `frozen(rows, markets)` is the strategy process's `simulate` answer for the sample with no order (`frozen_reader`):
+    its tape's own counts, its state at the arrival of an order decided at each scheduled second of each market
+    (`worker.book_states`, as stretches), and its digest of the text it was handed.
+
+    The sample covers part of a market, so only the seconds it should make readable are asked: from
+    `START_ALLOWANCE_S` after the market's first snapshot was received to `END_ALLOWANCE_S` before the latest
+    exchange stamp of any change in the sample. Verdicts:
+      readable             every such second was readable, every change carried a valid exchange stamp, and the text
+                           the reader was handed is the text received
+      interrupted          some were not, after a break in the numbering or a reconnection in the sample (the frozen
+                           reader has no book from such a loss until the next snapshot)
+      not readable         some were not for another reason: a snapshot it did not find (the text's spacing), a
+                           change without the exchange's stamp, a failure of the reader, a text that differs
+      too little to judge  fewer than `ENOUGH_READABLE_S` such seconds in the sample
+      not checked          nothing to hand over, or no approved strategy process (a test's stand-in)
+    No market is named: they are numbered in the order of their opening."""
+    from ..strategy_a import client
+    k = tally.sample
+    rows, books = k["rows"], k["books"]
+    unstamped = sum(b["unstamped"] for b in books.values())
+    out = dict(what_this_is=("the frozen fill reader (the handoff's e014 tape and book states, in a verified strategy process started after "
+                             "the feeds were closed) on Kalshi's text exactly as received, with no order"),
+               sample=dict(messages=len(rows), characters=k["chars"], messages_not_kept=k["not_kept"], connections=tally.kalshi_connections,
+                           book_snapshots=sum(b["snapshots"] for b in books.values()), book_changes=sum(b["changes"] for b in books.values()),
+                           book_changes_without_a_valid_stamp=unstamped, markets_with_a_book_message=len(books),
+                           kept="in memory only, for this one reading; never written, shown or sent anywhere else"),
+               asked_of=dict(from_s_after_the_first_snapshot=START_ALLOWANCE_S, to_s_before_the_latest_change_stamp=END_ALLOWANCE_S,
+                             enough_seconds=ENOUGH_READABLE_S, enough_is="provisional"),
+               note="a reading of what came in these seconds; it qualifies nothing, and every market of a later run is read afresh")
+
+    def done(verdict: str, why: str, **more) -> dict:
+        return dict(out, verdict=verdict, why=why, **more)
+
+    if not rows:
+        return done("not checked", "nothing was received on Kalshi's stream")
+    followed = {t: tally.markets[t] for t in books if t in tally.markets}
+    if not followed:
+        return done("not checked", "no book message of a market this run followed was in the sample")
+    if frozen is None:
+        return done("not checked", "no approved strategy process was at hand for it (a stand-in stood in for the run's own)")
+    try:
+        answer = frozen(rows, followed)
+        if not isinstance(answer, dict) or not isinstance(answer.get("book"), dict):
+            raise ValueError("the strategy process gave no book states")
+    except Exception as e:  # noqa: BLE001 - whatever the reader could not do with the text is the finding
+        return done("not readable", f"the frozen reader failed on the text as it was received ({type(e).__name__}: {redact(e)})")
+    tape = answer.get("tape") if isinstance(answer.get("tape"), dict) else {}
+    mine, theirs = client.text_digest(r[3] for r in rows), answer.get("text")
+    same = isinstance(theirs, dict) and theirs.get("messages") == mine["messages"] and theirs.get("sha256") == mine["sha256"]
+    latest, per, expected_all, readable_all, first_bad = k["latest_change_ms"], [], 0, 0, None
+    for i, (t, (open_ms, _close_ms)) in enumerate(sorted(followed.items(), key=lambda kv: kv[1]), 1):
+        b, got = books[t], answer["book"].get(t) or {}
+        runs = [r for r in (got.get("runs") or []) if isinstance(r, list) and len(r) == 3]
+        lo = hi = None
+        if b["first_snapshot_ms"] is not None and latest is not None and isinstance(got.get("last_second"), int):
+            lo = max(0, (b["first_snapshot_ms"] - open_ms) // 1000 + START_ALLOWANCE_S)
+            hi = min(got["last_second"], (latest - open_ms) // 1000 - END_ALLOWANCE_S)
+        expected = max(0, hi - lo + 1) if lo is not None else 0
+        readable = bad = 0
+        for a, z, state in runs:
+            inside = max(0, min(z, hi) - max(a, lo) + 1) if expected else 0
+            if state == "ok":
+                readable += inside
+            elif inside:
+                bad += inside
+                if first_bad is None:
+                    first_bad = {"market": i, "second": max(a, lo), "state": str(state)[:20]}
+        if expected and readable + bad != expected:              # stretches that do not cover what was asked: nothing is assumed
+            first_bad = first_bad or {"market": i, "second": lo, "state": "no state given"}
+        expected_all, readable_all = expected_all + expected, readable_all + readable
+        ok_runs = [r for r in runs if r[2] == "ok"]
+        per.append(dict(market=i, book_snapshots_received=b["snapshots"], book_changes_received=b["changes"],
+                        changes_without_a_valid_stamp=b["unstamped"], scheduled_seconds=got.get("seconds"),
+                        readable_seconds_in_all=got.get("ok"), first_readable_second=ok_runs[0][0] if ok_runs else None,
+                        last_readable_second=ok_runs[-1][1] if ok_runs else None,
+                        seconds_expected_readable=expected, of_them_readable=readable))
+    counts = {c: tape.get(c) for c in ("events", "changes", "changes_applied", "snapshots", "reconnections", "sequence_gaps",
+                                       "changes_without_a_stamp", "stamps_running_backwards", "slow_path")}
+    more = dict(text_handed_to_the_reader_is_the_text_received=same, frozen_tape=counts, markets=per,
+                seconds_expected_readable=expected_all, of_them_readable=readable_all, first_expected_second_not_readable=first_bad)
+    lost_stamp = int(tape.get("changes_without_a_stamp") or 0)
+    breaks = int(tape.get("sequence_gaps") or 0) + int(tape.get("reconnections") or 0)
+    if not same:
+        return done("not readable", "the text the frozen reader was handed is not shown to be the text received (the digests differ)", **more)
+    if unstamped or lost_stamp:
+        return done("not readable", (f"{max(unstamped, lost_stamp)} book change(s) in the sample carried no valid exchange stamp (msg.ts_ms): the "
+                                     "frozen reader has no book for a market from such a change until its next snapshot, and no stamp is "
+                                     "ever put in its place"), **more)
+    if expected_all < ENOUGH_READABLE_S:
+        return done("too little to judge", (f"the sample should make {expected_all} second(s) readable, and {ENOUGH_READABLE_S} are asked "
+                                            "(provisional) before anything is said"), **more)
+    if readable_all == expected_all and first_bad is None:
+        return done("readable", f"all {expected_all} seconds the sample should make readable were readable by the frozen reader", **more)
+    if breaks and readable_all:
+        return done("interrupted", (f"{expected_all - readable_all} of the {expected_all} seconds the sample should make readable were not, "
+                                    f"with {tape.get('sequence_gaps')} break(s) in the numbering and {tape.get('reconnections')} "
+                                    "reconnection(s) in the sample"), **more)
+    return done("not readable", (f"{expected_all - readable_all} of the {expected_all} seconds the sample should make readable were not; the "
+                                 f"frozen tape found {tape.get('snapshots')} of the {out['sample']['book_snapshots']} snapshot(s) received "
+                                 "(it finds one only in the text shape it reads) and took "
+                                 f"{tape.get('slow_path')} change(s) the slow way"), **more)
+
+
+def run(*, state_dir: str, artifacts_dir: str, connect_api, stop_files, seconds: int = DEFAULT_SECONDS, permission: str,
+        repo_root: str | None = None, clock=None, halt: threading.Event | None = None, signals: bool = True, options_route: dict | None = None,
+        frozen=None, **fakes) -> dict:
     """Run the feed check and return its report. Every refusal is raised (`FeedCheckBlocked`) before anything is
-    started or opened. `options_route` is the `[options_diagnostic]` settings when they switch the options route on
-    (None, the default, leaves the venue unopened). `**fakes` goes on to `series.live_run` so that a test can stand
-    fake transports in."""
-    why = refusal(state_dir=state_dir, artifacts_dir=artifacts_dir, seconds=seconds, permission=permission)
+    started or opened. `stop_files`: every STOP switch (the feed owner's first), each of which must be set, and stay
+    set. `options_route` is the `[options_diagnostic]` settings when they switch the options route on (None, the
+    default, leaves the venue unopened). `frozen` is the frozen reader to ask (`frozen_reading`); None starts the
+    approved one (`frozen_reader`), unless a test stood a stand-in in for the run's strategy process (`core`), in
+    which case the reading is "not checked". `**fakes` goes on to `series.live_run` so that a test can stand fake
+    transports in."""
+    why = refusal(state_dir=state_dir, artifacts_dir=artifacts_dir, seconds=seconds, permission=permission, stop_files=stop_files)
     if why is not None:
         raise FeedCheckBlocked(why)
+    stops_at_start = stop_states(stop_files)
     lock = open(os.path.join(state_dir, "shadow.lock"), "a+")
     tmp = None
     try:
@@ -436,6 +694,12 @@ def run(*, state_dir: str, artifacts_dir: str, connect_api, seconds: int = DEFAU
             def each(second: int) -> None:
                 held["last_s"] = second
                 tally.on_second(second, a.run.last_health)
+                for ticker, e in a.run.live.items():             # the markets followed, for the frozen reading (never shown)
+                    tally.markets.setdefault(ticker, (int(e["market"]["open_ts"]), int(e["market"]["close_ts"])))
+                lifted = stops_refusal(stop_states(stop_files))
+                if lifted is not None and not held.get("stop_lifted"):
+                    held["stop_lifted"], held["ended"] = True, f"a STOP switch was lifted while it ran, and it stopped at once ({lifted})"
+                    halt.set()
                 if second >= start_s + seconds:
                     halt.set()
             a.run.after.append(each)
@@ -479,10 +743,14 @@ def run(*, state_dir: str, artifacts_dir: str, connect_api, seconds: int = DEFAU
                 signal.signal(sig, h)
         tally.finish(clock())
         markets = series.read_markets(os.path.join(tmp, FOLDER, f"{window.run_id}.markets.jsonl"))
+        # The feeds are closed. Now, and only now, the frozen reader is asked what it makes of the text as received.
+        reader = frozen if frozen is not None else (None if "core" in fakes else frozen_reader(artifacts_dir, repo_root))
+        reading = frozen_reading(tally, reader) if "kalshi" in attach else None
         return report(status, tally, markets, before=before, after=_coverage(copy, clock() // 1000), seconds=seconds,
                       ran_s=held["last_s"] - start_s, ended=held["ended"], permission=permission,
                       left_out=left_out, why_left=why_left, options_route=options_route, lost=held.get("lost"),
-                      paper_blockers=paper_phase_blockers(state_dir, artifacts_dir, clock() // 1000))
+                      paper_blockers=paper_phase_blockers(state_dir, artifacts_dir, clock() // 1000), reading=reading,
+                      stops=dict(at_start=stops_at_start, at_end=stop_states(stop_files), lifted_while_it_ran=bool(held.get("stop_lifted"))))
     finally:
         if tmp is not None:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -535,7 +803,21 @@ def _numbering_breaks(status: dict, name: str) -> int:
     return int(r.get("numbering_breaks_on_this_connection") or 0) + len(r.get("recoveries") or [])
 
 
-def source_states(by_source: dict, status: dict, *, left_out=(), why_left=None, options_route=None, lost=None) -> dict:
+def samples_seen(name: str, by_source: dict) -> dict | None:
+    """What was counted of `name` against the PROVISIONAL minimums (`ENOUGH`), each input by itself; None for an input
+    with no minimum (the polled ones: an answer is their evidence)."""
+    need = ENOUGH.get(name)
+    if need is None:
+        return None
+    s = by_source.get("kalshi" if name == "kalshi_index" else name) or {}
+    types = s.get("types") or {}
+    seen = {"book_snapshots": int(types.get("orderbook_snapshot") or 0), "book_changes": int(types.get("orderbook_delta") or 0),
+            "index_ticks": int((by_source.get("kalshi_index") or {}).get("messages") or 0), "trades": int(s.get("trades") or 0)}
+    counted = {k: seen[k] for k in need}
+    return {"counted": counted, "needed": dict(need), "sufficient": all(counted[k] >= v for k, v in need.items()), "minimums_are": "provisional"}
+
+
+def source_states(by_source: dict, status: dict, *, left_out=(), why_left=None, options_route=None, lost=None, reading=None) -> dict:
     """Each input (`CHECKED`) in one of `STATES`, with what was REACHED kept apart from what was RECEIVED:
 
       disabled                    not attachable in this build or configuration (the options venue while its route is
@@ -543,15 +825,18 @@ def source_states(by_source: dict, status: dict, *, left_out=(), why_left=None, 
       ungranted                   no grant for diagnostic use holds (none, withdrawn, expired, or naming no region that
                                   covers the server's): never opened or asked; or one lost while it ran
       untested                    attached, and the check gave no evidence either way (a poll with nothing due, or a
-                                  stream that never came up in the time)
+                                  stream that never came up in the time); or data came whole, too little of it to
+                                  judge (`ENOUGH`), or (Kalshi's book) the frozen reader's reading was not established
       denied                      the venue refused it: HTTP 401, 403 or 451, at the handshake or on a request, or a
                                   refused subscription
       transient fault             it failed to connect or answer, was rate limited or gave up; with data or without
       incomplete or stale         data came, with a required field missing, a silence beyond its limit, a break in
-                                  Kalshi's numbering, or an open fault of the options record (or its start-up load not
+                                  Kalshi's numbering, a book the frozen fill reader could not read as it was received
+                                  (`reading`), or an open fault of the options record (or its start-up load not
                                   complete); or a stream came up and sent nothing
-      usable for diagnosis only   data came whole and on time for the whole check. It qualifies nothing, and a later
-                                  run judges its own inputs afresh
+      usable for diagnosis only   data came whole and on time for the whole check, enough of it to judge, and (Kalshi's
+                                  book) the frozen reader read it. It qualifies nothing, and a later run judges its
+                                  own inputs afresh
 
     A successful connection or answer is reachability only: it says nothing of a right to use the data or of its
     quality, which are reported apart."""
@@ -604,6 +889,14 @@ def source_states(by_source: dict, status: dict, *, left_out=(), why_left=None, 
                 problems.append(f"the options record has {len(opt['open_faults'])} open fault(s)")
             if not opt.get("bootstrapped"):
                 problems.append("the options record's start-up load did not complete")
+        if name == "kalshi" and reading is not None and reading.get("verdict") in ("not readable", "interrupted"):
+            problems.append(f"the frozen fill reader could not read the book as it was received: {reading.get('why')}")
+        enough, short = samples_seen(name, by_source), []        # too little to judge is no fault and no pass
+        if enough is not None and not enough["sufficient"]:
+            short.append("too few samples to judge (provisional minimums): " + ", ".join(
+                f"{k.replace('_', ' ')} {enough['counted'][k]} of the {v} asked" for k, v in enough["needed"].items() if enough["counted"][k] < v))
+        if name == "kalshi" and reading is not None and reading.get("verdict") in ("not checked", "too little to judge"):
+            short.append(f"the frozen fill reader's reading of the book was not established: {reading.get('why')}")
         answered = any(_HTTP.search(k) or "rate limited" in k for k in why)   # the venue answered, if only to refuse
         reached = (data > 0 or answered or int(s.get("messages") or 0) > 0) if name in POLLED else bool(events.get("connected"))
         if denied:
@@ -632,10 +925,12 @@ def source_states(by_source: dict, status: dict, *, left_out=(), why_left=None, 
         elif faults:
             state = "transient fault"
         else:
-            state = "usable for diagnosis only"
-        quality = "none" if data == 0 else ("incomplete or stale" if problems else "whole and on time for the check")
+            state = "untested" if short else "usable for diagnosis only"
+        quality = "none" if data == 0 else ("incomplete or stale" if problems else ("too little to judge" if short else "whole and on time for the check"))
         out[name] = dict(state=state, reachability=reachability, data_quality=quality, data_messages=data,
-                         why=[redact(x) for x in (denied + grants_lost + guarded + faults + problems)][:8])
+                         why=[redact(x) for x in (denied + grants_lost + guarded + faults + problems + short)][:8])
+        if enough is not None:
+            out[name]["samples"] = enough
     return out
 
 
@@ -658,11 +953,50 @@ def _options_summary(d) -> dict:
     return out
 
 
+def diagnostic_result(states: dict, *, feed_fault, reading, stops, lost) -> dict:
+    """The diagnostic's own result, which is NOT eligibility. "success": every stream that was attached sent enough
+    whole data for these seconds, the frozen reader read Kalshi's book as it was received, no fault was seen, no grant
+    was lost and no STOP switch lifted. Nothing received is never a success. A polled input with nothing due in the
+    time is named as not judged and does not decide it. Whatever it says, it qualifies nothing."""
+    attached = [n for n in CHECKED if states[n]["state"] not in ("disabled", "ungranted")]
+    not_attached = [n for n in CHECKED if n not in attached]
+    streams = [n for n in attached if n in STREAMS]
+    why = []
+    if (stops or {}).get("lifted_while_it_ran"):
+        why.append("a STOP switch was lifted while it ran")
+    if lost:
+        why.append("a data grant stopped holding while it ran")
+    if feed_fault:
+        why.append(str(feed_fault))
+    if not streams:
+        why.append("no stream was attached: nothing was received, and nothing received is never a healthy stream")
+    for n in streams:
+        st = states[n]
+        if st["state"] != "usable for diagnosis only":
+            why.append(f"{n}: {st['state']}" + (f" ({st['why'][0]})" if st.get("why") else ""))
+    if "kalshi" in streams and reading is not None and reading.get("verdict") != "readable":
+        why.append(f"kalshi: the frozen fill reader's reading of the book is {reading.get('verdict')!r} ({reading.get('why')})")
+    seen, why_not = set(), []
+    for w in why:
+        if w not in seen:
+            seen.add(w)
+            why_not.append(redact(w))
+    return dict(success=not why_not, why_not=why_not,
+                usable=[n for n in attached if states[n]["state"] == "usable for diagnosis only"],
+                not_judged=[n for n in attached if states[n]["state"] == "untested"],
+                with_a_fault=[n for n in attached if states[n]["state"] in ("denied", "transient fault", "incomplete or stale")],
+                not_attached=not_attached, covers_every_input_of_the_rule=not not_attached,
+                is_not=("eligibility. A success here qualifies no market, source or run, opens no gate and grants nothing: the paper "
+                        "phase's gate reads the shadow runs' own records (paper_phase_blockers), and a later run judges its own inputs "
+                        "afresh. An input that was not attached was not diagnosed at all"))
+
+
 def report(status: dict, tally: Tally, markets: list, *, before, after, seconds: int, ran_s: int, ended: str, permission: str,
-           paper_blockers: list[str], left_out=(), why_left=None, options_route=None, lost=None) -> dict:
+           paper_blockers: list[str], left_out=(), why_left=None, options_route=None, lost=None, reading=None, stops=None) -> dict:
     """Counts only (see the module's text). `first_feed_fault`: a source that ended, else one that sent nothing in the
-    whole run, else the first unhealthy second after the grace period. `first_blocking_reason` is that, or else the
-    first blocker of the paper phase's own gate (`paper_blockers`)."""
+    whole run, else the first unhealthy second after the grace period, else a book the frozen fill reader could not
+    read as it was received. `first_blocking_reason` is that, or else the first blocker of the paper phase's own gate
+    (`paper_blockers`). `diagnostic_result` is the check's own result, apart from any eligibility."""
     p = status.get("pump") or {}
     by_source = {}
     for name, s in sorted(tally.by.items()):
@@ -672,7 +1006,9 @@ def report(status: dict, tally: Tally, markets: list, *, before, after, seconds:
                              silence_limit_ms=tally.limits.get(name), missing_fields=dict(s["missing_fields"]),
                              taker_sides={redact(k): v for k, v in s["taker_sides"].items()}, size_types=dict(s["size_types"]),
                              reconnections=(p.get("reconnections") or {}).get(name, 0), ended=redact((p.get("ended") or {}).get(name))
-                             if (p.get("ended") or {}).get(name) else None, why=dict(s["why"]))
+                             if (p.get("ended") or {}).get(name) else None, why=dict(s["why"]), trades=s["trades"])
+        if name in ("kalshi", "kalshi_hourly"):
+            by_source[name].update(types=dict(s["types"]), change_stamp=dict(s["change_stamp"]), snapshot_sent_stamp=dict(s["snapshot_sent_stamp"]))
     subs = {}
     for name, r in (status.get("subscriptions") or {}).items():
         snaps = r.get("book_snapshots") or {}
@@ -708,10 +1044,28 @@ def report(status: dict, tally: Tally, markets: list, *, before, after, seconds:
                 break
     if feed_fault is None and tally.first_unhealthy is not None:
         feed_fault = f"second {tally.first_unhealthy['second_of_the_run']}: {tally.first_unhealthy['reason']}"
+    if feed_fault is None and reading is not None and reading.get("verdict") in ("not readable", "interrupted"):
+        feed_fault = f"kalshi: the frozen fill reader could not read the book as it was received ({reading.get('why')})"
     options = status.get("options_input")
     blocking = feed_fault or (paper_blockers[0] if paper_blockers else None)
-    states = source_states(by_source, status, left_out=left_out, why_left=why_left, options_route=options_route, lost=lost)
+    states = source_states(by_source, status, left_out=left_out, why_left=why_left, options_route=options_route, lost=lost, reading=reading)
+    kb, ksub = by_source.get("kalshi"), subs.get("kalshi") or {}
+    kalshi_book = None if kb is None else dict(
+        received=dict(book_snapshots=kb["types"].get("orderbook_snapshot", 0), book_changes=kb["types"].get("orderbook_delta", 0),
+                      index_ticks=kb["types"].get("cfbenchmarks_value", 0), trades=kb["types"].get("trade", 0), other=kb["types"].get("other", 0),
+                      unit="messages of Kalshi's 15-minute stream, by type"),
+        change_stamp=dict(kb["change_stamp"], field="msg.ts_ms",
+                          note=("the exchange's own stamp of each book change. Absent or invalid, the frozen fill reader has no book for "
+                                "that market until its next snapshot; nothing (not sending_ts_ms, not the receipt time) is put in its place")),
+        snapshot_sent_stamp=dict(kb["snapshot_sent_stamp"], field="sending_ts_ms"),
+        numbering_breaks=ksub.get("numbering_breaks"), recoveries=ksub.get("recoveries"), reconnections=kb["reconnections"],
+        frozen_reader=reading)
     return dict(what_this_is=WHAT, seconds_asked=seconds, seconds_run=ran_s, ended=ended, can_send_orders=False, qualifies_nothing=True,
+                diagnostic_result=diagnostic_result(states, feed_fault=feed_fault, reading=reading, stops=stops, lost=lost),
+                stop_switches=dict(stops or {}, note=("the check starts only with every switch set, looks every second and ends if one is "
+                                                      "lifted; it changes none. A switch this user cannot examine counts as set and is "
+                                                      "not verified here: sudo kt-server-check shows both")),
+                kalshi_book=kalshi_book,
                 data_permission_stated_by_the_owner=" ".join(str(permission).split()),
                 data_permission_note="the owner's statement; not stored, not verified and not judged by this engine",
                 sources_left_out_without_a_grant=list(left_out),
@@ -721,7 +1075,9 @@ def report(status: dict, tally: Tally, markets: list, *, before, after, seconds:
                 sources=by_source, receipt_lag_ms=tally.lag_summary(),
                 receipt_lag_note=("the receipt wall clock minus the sender's own stamp, from the fields the frozen reference reads for its "
                                   "lag (Kalshi sending_ts_ms and the index tick's time, Coinbase match time, Kraken book timestamp, "
-                                  "Bitstamp book microtimestamp, Deribit trade timestamp); it includes any offset of this machine's clock"),
+                                  "Bitstamp book microtimestamp, Deribit trade timestamp); it includes any offset of this machine's clock. "
+                                  "kalshi_book_change is the receipt minus the exchange's stamp of each book change (msg.ts_ms): the "
+                                  "frozen fill code places a change at that stamp, the paper pilot at its receipt"),
                 pump=dict(messages=p.get("messages"), seconds=p.get("seconds"), late_seconds=p.get("late_seconds"), late_handoffs=p.get("late_handoffs"),
                           worst_handoff_ms=p.get("worst_handoff_ms"), numbering_breaks=p.get("numbering_breaks"),
                           messages_lost_to_a_full_inbox=dict(p.get("messages_lost_to_a_full_inbox") or {}),

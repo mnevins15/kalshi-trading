@@ -311,6 +311,7 @@ verified = true
         assert os.path.exists(os.path.join(self.state, "STOP")) and os.path.exists(os.path.join(self.sender_state, "STOP"))
         halt = Halt(self.vt)
         rep = feed_check.run(state_dir=self.state, artifacts_dir=self.art, connect_api=lambda: self.world, seconds=120, permission=BASIS,
+                             stop_files=[os.path.join(self.state, "STOP"), os.path.join(self.sender_state, "STOP")],
                              clock=self.vt, halt=halt, signals=False, connect=self.world.connect, get=self.world.get,
                              on_ready_extra=lambda a: attach(self.vt, a))
         self.vt.threads.clear()

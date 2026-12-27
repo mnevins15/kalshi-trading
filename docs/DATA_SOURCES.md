@@ -271,13 +271,29 @@ inputs it names is in one state:
 |---|---|
 | `disabled` | not attachable in this build or configuration (the options venue while its route is off) |
 | `ungranted` | no grant for diagnostic use holds: none, withdrawn, expired, or naming no region that covers the server. Never opened or asked. Also a grant lost while running |
-| `untested` | attached, but no evidence either way (a poll with nothing due, a stream that never came up) |
+| `untested` | attached, but no evidence either way: a poll with nothing due, a stream that never came up, whole data but too little of it to judge (the provisional minimums below), or (Kalshi's book) the frozen reader's reading was not established |
 | `denied` | the venue refused it: HTTP 401, 403 or 451, or a refused subscription |
 | `transient fault` | it failed to connect or answer, was rate limited or gave up |
-| `incomplete or stale` | data came, but a required field was missing, a silence ran past its limit, Kalshi's numbering broke, or the options record has an open fault or never finished its start-up load. Also a stream that came up and sent nothing |
-| `usable for diagnosis only` | whole and on time for the whole check. It qualifies nothing, and a later run judges its inputs afresh |
+| `incomplete or stale` | data came, but a required field was missing, a silence ran past its limit, Kalshi's numbering broke, the frozen fill reader could not read Kalshi's book text as it was received, or the options record has an open fault or never finished its start-up load. Also a stream that came up and sent nothing |
+| `usable for diagnosis only` | whole and on time for the whole check, enough of it to judge, and (Kalshi's book) read by the frozen fill reader as received. It qualifies nothing, and a later run judges its inputs afresh |
 
 `reachability` (was it reached) and `data_quality` (what came) are reported separately, and neither is a right.
+
+**Enough to judge (provisional minimums, `feed_check.ENOUGH`).** Counted in the run, each input by itself: Kalshi's
+15-minute books 1 snapshot and 20 changes; the index 30 ticks; the hourly ladder 1 snapshot; Coinbase 20 trades;
+Kraken and Bitstamp 10 trades each; the options stream 5 trades. An input below its minimum is `untested`, never
+passed and never failed. The remedy is a longer run (`--seconds`), not a lower bar. Zero messages never make a
+healthy stream.
+
+**Kalshi's book text and the frozen reader (`kalshi_book` in the report).** The check counts each book change's
+exchange stamp `msg.ts_ms` as valid, absent or invalid, and each snapshot's `sending_ts_ms`. After the feeds are
+closed it hands the first messages of the stream, exactly as received, to the frozen fill reader with no order,
+and reports whether the seconds that sample should make readable were readable. `docs/LAUNCH_CRITERIA.md`,
+"What reaches the frozen book reader", says which text shapes the frozen reader can read.
+
+**The check's own result (`diagnostic_result`).** `success` means every attached stream was `usable for diagnosis
+only` and the frozen reader's verdict was `readable`. It is not eligibility. `not_attached` names the inputs it
+never looked at.
 
 The inputs: `kalshi` (KXBTC15M books), `kalshi_index` (BRTI on the same connection), `kalshi_rest` (the 15-minute
 listing), `kalshi_hourly`, `kalshi_hourly_rest` and `kalshi_hourly_candles` (the KXBTCD ladder, its listing and its
@@ -289,7 +305,7 @@ futures is not an input**: the rule's flow is the three spot venues' (frozen `e0
 
 | input | fields the reference reads (a message without one is counted: `feed_check.REQUIRED`) | stamp compared with receipt | gaps and silence | threshold |
 |---|---|---|---|---|
-| `kalshi` | `orderbook_delta`: market_ticker, side, price_dollars, delta_fp; `orderbook_snapshot`: market_ticker; `trade`: market_ticker, count_fp, yes_price_dollars | `sending_ts_ms` | numbering breaks, snapshots, recoveries | silence 5 s (`live.PILOT_SILENCE_MS`) |
+| `kalshi` | `orderbook_delta`: market_ticker, side, price_dollars, delta_fp; `orderbook_snapshot`: market_ticker; `trade`: market_ticker, count_fp, yes_price_dollars | `sending_ts_ms`; and each change's own `msg.ts_ms`, counted valid, absent or invalid | numbering breaks, snapshots, recoveries; the frozen reader's reading of the text | silence 5 s (`live.PILOT_SILENCE_MS`); the frozen reader's verdict `readable` |
 | `kalshi_index` | `cfbenchmarks_value`: data | `sending_ts_ms` | silence | 5 s |
 | `kalshi_hourly`, its listing and candles | as `kalshi` (books only); strikes listed; candles per minute | `sending_ts_ms` | refused tickers, numbering breaks | the ladder comparison: zero differences accepted |
 | `coinbase` | `match`: price, size, side, time; `l2update`: changes; `snapshot`: bids, asks | `time` | silence | 5 s |

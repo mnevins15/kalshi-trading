@@ -290,6 +290,24 @@ def test_the_frozen_fill_code_must_be_able_to_read_the_book_at_every_scheduled_s
     assert dict(qualify.judge(report(frozen=None), "paper"))["orders"] == "no frozen ledger: there is no frozen ledger for this market"
 
 
+def test_the_frozen_readers_word_counts_only_when_the_text_it_was_handed_is_shown_to_be_the_text_received():
+    """Every scheduled second readable is not enough: the strategy process's digest of the text that ARRIVED there
+    must equal the engine's digest of what it received (`client.text_digest`, compared in `frozen_simulation`)."""
+    for phase in ("observe", "paper"):
+        assert report(phase)["qualification"]["frozen_book"]["text"] == {"messages": 2000, "same_as_received": True}
+        assert qualify.faults(report(phase), phase) == []
+        differs = report(phase, text={"messages": 2000, "same_as_received": False})
+        assert parts(differs, phase) == ["book"]
+        assert qualify.faults(differs, phase) == ["the text the frozen reader was handed is not shown to be the text this engine received (the digests "
+                                                  "differ, 2000 messages): its reading of the book does not count"]
+        silent = report(phase, text={"messages": 2000, "same_as_received": None})            # a strategy process that gave no digest
+        assert parts(silent, phase) == ["book"] and "the strategy process gave no digest of it" in qualify.faults(silent, phase)[0]
+        # no account of the text at all, or one that is not an account: a fault of the evidence, never a pass
+        for text in (None, {}, {"messages": "2000", "same_as_received": True}, {"messages": 2000, "same_as_received": "yes"},
+                     {"messages": 2000, "same_as_received": 1}):
+            assert parts(report(phase, text=text), phase) == ["evidence"], text
+
+
 # ------------------------------------------------------------------------------------------ the frozen orders (paper)
 def test_no_frozen_order_may_have_met_an_unreadable_book_and_a_readable_order_that_filled_nothing_is_a_miss():
     one = report(orders={60: ("yes", "filled"), 61: ("yes", "unavailable"), 62: ("yes", "missed")})
@@ -345,6 +363,8 @@ NOT_EVIDENCE = {
     "book seconds that do not add up": (("frozen_book", "readable"), 800),
     "book seconds not those scheduled": (("frozen_book", "seconds"), 10),
     "a book count missing": (("frozen_book", "closed"), ...),
+    "the account of the text handed to the frozen reader missing": (("frozen_book", "text"), ...),
+    "the count of texts handed over given as text": (("frozen_book", "text", "messages"), "2000"),
     "the frozen-order tally missing": (("frozen_orders",), ...),
     "the decisions missing": (("decisions",), ...),
     "orders that do not add up to those attempted": (("frozen_orders", "attempted"), 5),
