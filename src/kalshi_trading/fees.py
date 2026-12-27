@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_CEILING, Decimal
 from zoneinfo import ZoneInfo
 
@@ -34,7 +34,9 @@ SIX_DP = Decimal("0.000001")
 MIN_FILL = Decimal("0.01")                       # smallest contract increment
 PRECISION = {"direct": Decimal("0.0001"), "non_direct": Decimal("0.01")}
 SUPPORTED_FEE_TYPES = ("quadratic", "quadratic_with_maker_fees", "quadratic_with_combo_maker_fees")
+FEE_TYPES = SUPPORTED_FEE_TYPES + ("flat",)  # the documented FeeType values (Get Series, the fee change records)
 NEW_YORK = ZoneInfo("America/New_York")      # the schedule's dates are calendar days; which zone they are read in is not stated
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 class FeeScheduleMissing(Exception):
@@ -205,27 +207,41 @@ class FeeBook:
 
         The rule is the one IN FORCE: on `on_date`, or at the instant `now_ms` (`in_force`), so that a scheduled change
         applies by its dates; in production the instant defaults to now. The rule and the membership must be the
-        owner's verified ones in production. `strict` is the BTC pilot's (its previews and its engine), in production: both of the
-        exchange's own fee figures for the series must be reported, since nothing to check the rule against is missing
-        evidence, and a series rule must name the series the exchange puts the market in. Stage B's check is as it was."""
-        if market.fee_type and market.fee_type not in SUPPORTED_FEE_TYPES:
-            raise FeeScheduleMissing(f"exchange reports fee model {market.fee_type!r}, which is not implemented")
+        owner's verified ones in production. `strict` is the BTC pilot's (its previews, its arm and its engine), in
+        production: the exchange's terms for the market are its event's override when Get Event shows one, else its
+        series' (`exchange_terms`; half an override is refused), both figures must be shown, since nothing to check the
+        rule against is missing evidence, the rule must name the fee type they show, a series rule must name the
+        series the exchange puts the market in, and no fee waiver may be in force (Get Market's only fee field: how a
+        waiver applies to a fill is not documented, so nothing is guessed). Stage B's check is as it was: the
+        series' figures only."""
         strict = strict and env == "prod"                                        # the BTC pilot in production only
-        if strict and (not market.fee_type or market.fee_multiplier in ("", None)):
+        ftype, fmult, where = exchange_terms(market) if strict else (market.fee_type, market.fee_multiplier, "series")
+        said = "" if where == "series" else " (its event's override)"
+        if ftype and ftype not in SUPPORTED_FEE_TYPES:
+            raise FeeScheduleMissing(f"exchange reports fee model {ftype!r}{said}, which is not implemented")
+        if strict and (not ftype or fmult in ("", None)):
             raise FeeScheduleMissing(f"the exchange does not report the fee type and multiplier of {market.ticker}'s series: "
                                      "nothing to check the rule against")
         if env == "prod" and on_date is None and now_ms is None:
             now_ms = int(time.time() * 1000)
+        if strict and getattr(market, "fee_waiver_expiration", None) is not None:
+            until = iso_ms(market.fee_waiver_expiration)
+            if until is None or now_ms is None or until > now_ms:
+                raise FeeScheduleMissing(f"the exchange shows a fee waiver for {market.ticker} until {market.fee_waiver_expiration!r}: how a "
+                                         "waiver applies to a fill is not documented, so the pilot does not trade while one may be in force")
         rule = self.for_ticker(market.ticker, on_date=on_date) if on_date is not None or now_ms is None else self.in_force(market.ticker, now_ms)
         if strict and rule.scope == "series" and market.series and rule.series != market.series:
             raise FeeScheduleMissing(f"the fee rule names series {rule.series}, but the exchange puts {market.ticker} in series {market.series}")
-        if market.fee_multiplier not in ("", None):
+        if strict and rule.fee_type != ftype:
+            raise FeeScheduleMissing(f"the fee rule for {rule.series} names fee type {rule.fee_type!r}, but the exchange shows {ftype!r}{said} "
+                                     f"for {market.ticker}")
+        if fmult not in ("", None):
             try:
-                reported = dec(str(market.fee_multiplier))
+                reported = dec(str(fmult))
             except Exception as e:  # noqa: BLE001
-                raise FeeScheduleMissing(f"unreadable exchange fee multiplier {market.fee_multiplier!r}") from e
+                raise FeeScheduleMissing(f"unreadable exchange fee multiplier {fmult!r}{said}") from e
             if reported != rule.multiplier:
-                raise FeeScheduleMissing(f"exchange reports fee multiplier {reported} but schedule {self.version!r} "
+                raise FeeScheduleMissing(f"exchange reports fee multiplier {reported}{said} but schedule {self.version!r} "
                                          f"has {rule.multiplier} for {rule.series}")
         if env == "prod":
             if not rule.verified:
@@ -233,3 +249,110 @@ class FeeBook:
             if not self.membership_confirmed:
                 raise FeeScheduleMissing("account membership type (direct / non-direct) is not confirmed")
         return rule
+
+
+# ------------------------------------------------------------------------------------------------ the exchange's terms
+def iso_ms(v) -> int | None:
+    """A documented date-time (`type: string, format: date-time`) as epoch milliseconds, exactly; None when it is not
+    one, a date-time without its zone included."""
+    if not isinstance(v, str) or not v.strip():
+        return None
+    try:
+        t = datetime.fromisoformat(v.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if t.tzinfo is None:
+        return None
+    return (t - _EPOCH) // timedelta(milliseconds=1)
+
+
+def exchange_terms(market) -> tuple[str, str, str]:
+    """The fee type and multiplier the exchange shows for `market`'s fills, and where they come from: its event's
+    override when Get Event shows one ("When present, takes precedence over the series-level fee for this event's
+    markets"), else its series' (Get Series). Get Market carries neither, and none is read from it. Half an override,
+    one of the documented pair without the other, is refused: which terms apply is then not known. An override that
+    is omitted, or null on both fields, is none (the documented "cleared" state)."""
+    t, m = market.fee_type_override, market.fee_multiplier_override
+    if t in (None, "") and m is None:
+        return market.fee_type, market.fee_multiplier, "series"
+    if t in (None, "") or m in (None, ""):
+        raise FeeScheduleMissing(f"the exchange shows half of an event fee override for {market.ticker} (type {t!r}, multiplier {m!r}): "
+                                 "the two are documented as a pair, so the terms in force are not known")
+    return str(t), str(m), "event override"
+
+
+def _number(v) -> Decimal | None:
+    """A documented `number (double)` as parsed (`parse_float=Decimal`): an int or a Decimal, never a bool or text."""
+    if isinstance(v, bool) or not isinstance(v, (int, Decimal)):
+        return None
+    d = Decimal(v)
+    return d if d.is_finite() else None
+
+
+def scheduled_changes(changes: dict, *, series: str, event: str, now_ms: int, close_ms: int | None) -> tuple[list[str], list[dict]]:
+    """What the scheduled fee changes the exchange lists (`KalshiClient.fee_changes`: Get Series Fee Changes and Get
+    Event Fee Changes) mean for one market of `series` and `event` that closes at `close_ms`, judged at `now_ms`, the
+    BTC pilot's preview or its arm. Returns (reasons to refuse, the changes shown after the close).
+
+      refused  a change that takes effect at or before the close, inclusive (the market's terms would change while it
+               can be traded, and the pilot never trades across a change), a change whose time has come although it is
+               listed as not yet in effect (which terms apply now is then not known), a row that cannot be read or that
+               names another series or event, an event change with half of its pair, two rows that disagree (one id
+               listed twice with different terms, or two changes of one scope at one time), and a market whose close is
+               not known
+      shown    every other change: after the close, so with no bearing on this market
+
+    A change of the event to null on both fields clears its override (documented) and is a change like any other."""
+    refused: list[str] = []
+    if close_ms is None:
+        return ["the market's close is not known, so no scheduled fee change can be placed before or after it"], []
+    rows: dict[tuple, dict] = {}
+    for scope, key in (("series", "series"), ("event", "event")):
+        raw = (changes or {}).get(key)
+        if not isinstance(raw, list):
+            refused.append(f"the {scope} fee changes were not read")
+            continue
+        for r in raw:
+            if not isinstance(r, dict) or not isinstance(r.get("id"), str) or not r["id"]:
+                refused.append(f"a {scope} fee change cannot be read (no id)")
+                continue
+            ts = iso_ms(r.get("scheduled_ts"))
+            if ts is None:
+                refused.append(f"the {scope} fee change {r['id']} has no readable scheduled_ts")
+                continue
+            if r.get("series_ticker") != series or (scope == "event" and r.get("event_ticker") != event):
+                refused.append(f"the {scope} fee change {r['id']} names another {'series' if r.get('series_ticker') != series else 'event'}")
+                continue
+            if scope == "series":
+                ftype, mult = r.get("fee_type"), _number(r.get("fee_multiplier"))
+                if ftype not in FEE_TYPES or mult is None:
+                    refused.append(f"the series fee change {r['id']} has no documented fee type and multiplier")
+                    continue
+            else:
+                ftype, raw_mult = r.get("fee_type_override"), r.get("fee_multiplier_override")
+                mult = None if raw_mult is None else _number(raw_mult)
+                if (ftype is None) != (raw_mult is None) or (ftype is not None and (ftype not in FEE_TYPES or mult is None)):
+                    refused.append(f"the event fee change {r['id']} has half of its pair, or values not documented")
+                    continue
+            got = dict(scope=scope, id=r["id"], scheduled_ms=ts, fee_type=ftype, fee_multiplier=None if mult is None else str(mult),
+                       clears_override=scope == "event" and ftype is None)
+            terms = (ts, ftype, mult)
+            seen = rows.get((scope, r["id"]))
+            if seen is not None and seen["_terms"] != terms:
+                refused.append(f"the {scope} fee change {r['id']} is listed twice with different terms")
+            rows[(scope, r["id"])] = dict(got, _terms=terms)
+    by_time: dict[tuple, set] = {}
+    for (scope, _id), g in rows.items():
+        by_time.setdefault((scope, g["scheduled_ms"]), set()).add(g["_terms"][1:])
+    refused += [f"two {scope} fee changes are listed for the same time with different terms" for (scope, _t), t in sorted(by_time.items()) if len(t) > 1]
+    later = []
+    for g in sorted(rows.values(), key=lambda g: (g["scheduled_ms"], g["scope"], g["id"])):
+        g = {k: v for k, v in g.items() if k != "_terms"}
+        if g["scheduled_ms"] <= now_ms:
+            refused.append(f"the {g['scope']} fee change {g['id']} is listed as not yet in effect, but its time has come: which terms apply now is not known")
+        elif g["scheduled_ms"] <= close_ms:
+            refused.append(f"a {g['scope']} fee change ({g['id']}) is scheduled before this market closes: its terms would change while it can be traded")
+        else:
+            later.append(g)
+    return refused, later
+

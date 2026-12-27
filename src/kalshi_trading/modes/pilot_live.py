@@ -69,7 +69,7 @@ from decimal import Decimal
 
 from .. import fivepm, guards, keyscope, measure, reconcile
 from .. import ledger as L
-from ..fees import FeeScheduleMissing
+from ..fees import FeeScheduleMissing, exchange_terms
 from ..importer import REAL_MONEY
 from ..strategy_a import ladder, lookback, sources, wsclient
 from . import backfill, handoff, pilot, pilot_keys, pilot_run, prodcheck, series, shadow, shadow_run
@@ -640,7 +640,7 @@ def preview(*, state_dir: str, artifacts_dir: str, connect_api, fees, ticker: st
             the_process="takes the lock of the shadow run (stop the shadow run first), reads the same sources itself and ends when the "
                         "market is reported",
             fee_rule=f"{rule.series} taker {rule.taker_rate} x{rule.multiplier} ({rule.source})",
-            fee_schedule_version=fees.version, exchange_fee_model=f"{m.fee_type or 'not reported'} x{m.fee_multiplier or '?'}",
+            fee_schedule_version=fees.version, exchange_fee_model="{} x{} ({})".format(*exchange_terms(m)),
             spot_history=None if ev["history"] is None else
             f"{ev['history']['days_on_hand']} of the {ev['history']['days_the_clock_reads']} whole days the frozen clock reads are on hand "
             f"({ev['history']['first_day']} to {ev['history']['last_day']}); minutes the venue has no candle for: {ev['history']['minutes_the_venue_has_no_candle_for']}",
@@ -648,7 +648,7 @@ def preview(*, state_dir: str, artifacts_dir: str, connect_api, fees, ticker: st
             # the measured comparison, for the owner to judge; any difference beyond LADDER_DIFFERENCES_ACCEPTED (none) is also a blocker
             hourly_ladder_against_published_candles=ev["shadow"].get("hourly_ladder_against_published_candles"))
         p = pilot.preview(api, control, led, artifacts_dir, ticker=ticker, account=api.account, end_ts=m.close_ts, account_reconciled=True,
-                          extra=extra, **ev["gate_kw"])
+                          extra=extra, fees=fees, **ev["gate_kw"])
         return p
     finally:
         for x in (led, control):
@@ -766,7 +766,7 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
                     led.journal("key_binding_refused", {"run_id": run_id, "moment": "arm", "why": str(e)[:300]})
                 raise pilot.PilotBlocked(f"key binding: {e}".replace("key binding: key binding: ", "key binding: ")) from e
             permit, _ = pilot.arm(api, control, led, artifacts_dir, run_id=run_id, approval=approval, account=api.account,
-                                  account_reconciled=True, **ev["gate_kw"])
+                                  account_reconciled=True, fees=fees, **ev["gate_kw"])
             state["permit"], state["local"] = permit, again
             api.bind_permit(permit)
             api.open_write_gate(again["execution"], led.now())   # the execution key's own passing Stage A, within 24 hours

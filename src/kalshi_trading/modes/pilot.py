@@ -22,9 +22,12 @@ import json
 import uuid
 from decimal import Decimal
 
+from .. import fees as fee_rules
 from .. import fivepm, guards, pilot_record, safety
 from .. import ledger as L
 from ..engine import Engine, WritePermit
+from ..exchange import ExchangeError
+from ..fees import FeeScheduleMissing
 from ..importer import REAL_MONEY
 from ..money import ZERO
 from ..strategy import approval_scope, approved_pin
@@ -102,7 +105,31 @@ def refuse_excluded_name(ticker: str) -> None:
         raise PilotBlocked(FIVE_PM_REFUSAL)
 
 
-def _check_market(api, pilot_ledger: L.Ledger, ticker: str, *, not_yet_open: bool = False):
+def fee_terms(fees, api, m, now_ms: int) -> dict:
+    """The fee evidence of one market, at the pilot's preview and its arm (never at a decision; the engine checks the
+    terms it reads before each order itself): the owner's verified rule must match the terms the exchange shows for
+    it now, strictly (`FeeBook.rule_for_market`: the event's override when shown, else the series'; no fee waiver in
+    force), and in production no fee change may be scheduled for its series or its event before its close (Get Series
+    Fee Changes and Get Event Fee Changes, read with the data key: `fees.scheduled_changes`). Raises `PilotBlocked`."""
+    try:
+        rule = fees.rule_for_market(m, env=api.env, now_ms=now_ms, strict=True)
+    except FeeScheduleMissing as e:
+        raise PilotBlocked(f"fee rule: {e}") from e
+    if api.env != "prod":
+        return dict(rule=rule.series, scheduled_changes="not read: this is not production")
+    ftype, fmult, where = fee_rules.exchange_terms(m)
+    try:
+        changes = api.fee_changes(m.series, m.event)
+    except ExchangeError as e:
+        raise PilotBlocked(f"fee changes: the scheduled fee changes could not be read ({e}); nothing is armed without them") from e
+    refused, later = fee_rules.scheduled_changes(changes, series=m.series, event=m.event, now_ms=now_ms, close_ms=m.close_ts)
+    if refused:
+        raise PilotBlocked(("fee changes: " + "; ".join(refused))[:900])
+    return dict(rule=rule.series, terms=dict(fee_type=ftype, fee_multiplier=fmult, source=where), fee_waiver="none shown",
+                scheduled_changes=dict(before_close="none", after_close=[dict(g, scheduled_ms=int(g["scheduled_ms"])) for g in later]))
+
+
+def _check_market(api, pilot_ledger: L.Ledger, ticker: str, *, not_yet_open: bool = False, fees=None):
     if pilot_ledger.intents() or pilot_ledger.get_meta("pilot_stopped") or pilot_ledger.get_meta("pilot_armed"):
         raise PilotBlocked("this pilot ledger has already been used; budgets never reset")
     used = pilot_record.blockers(pilot_ledger)               # the pilot's own record beside it (P2): a ledger deleted or restored
@@ -118,15 +145,18 @@ def _check_market(api, pilot_ledger: L.Ledger, ticker: str, *, not_yet_open: boo
                            "market seen from its open, so the pilot is armed before it")
     if not not_yet_open and m.status != "active":
         raise PilotBlocked("market is not an open, future market")
+    evidence = None if fees is None else fee_terms(fees, api, m, pilot_ledger.now())
     if api.get_position(ticker) != ZERO or api.resting_orders(ticker):
         raise PilotBlocked("starting position must be flat with no resting orders")
-    return m
+    return m if fees is None else (m, evidence)
 
 
 def preview(api, control_ledger, pilot_ledger: L.Ledger, artifacts_dir: str, *, ticker: str, account: str,
             end_ts: int, market_count: int = 1, feed_status=None, account_reconciled=False,
             stage_b_passed=False, rehearsal: bool = False, model_pin=None, shadow_blockers: list | None = None,
-            history_blockers: list | None = None, extra: dict | None = None) -> dict:
+            history_blockers: list | None = None, extra: dict | None = None, fees=None) -> dict:
+    """`fees` (the owner's fee book), when given, adds the market's fee evidence (`fee_terms`) to the checks and to
+    the preview: the production paths give it."""
     if market_count != 1:
         raise PilotBlocked("multi-market pilots are not enabled in this build")
     if rehearsal:
@@ -143,9 +173,10 @@ def preview(api, control_ledger, pilot_ledger: L.Ledger, artifacts_dir: str, *, 
                          stage_b_passed=stage_b_passed, shadow_blockers=shadow_blockers, history_blockers=history_blockers)
         if blockers:
             raise PilotBlocked("pilot blocked:\n  - " + "\n  - ".join(blockers))
-    m = _check_market(api, pilot_ledger, ticker, not_yet_open=not rehearsal)
+    got = _check_market(api, pilot_ledger, ticker, not_yet_open=not rehearsal, fees=fees)
+    m, evidence = got if fees is not None else (got, None)
     run_id = ("rehearsal-" if rehearsal else "pilot-") + uuid.uuid4().hex[:16]
-    p = dict(extra or {}, run_id=run_id, env=api.env, account=account, ticker=ticker, market_count=1, rehearsal=bool(rehearsal),
+    p = dict(extra or {}, **({} if evidence is None else {"fee_evidence": evidence}), run_id=run_id, env=api.env, account=account, ticker=ticker, market_count=1, rehearsal=bool(rehearsal),
              max_contracts_per_second="1", per_market_cap=str(PER_MARKET_CAP), pilot_total_cap=str(PILOT_TOTAL_CAP),
              caps_basis="cumulative gross purchases including fees, both sides; never replenished",
              stop_conditions="first cap, expiry, fault (a restart included) or market close", auto_roll=False,
@@ -161,9 +192,10 @@ def preview(api, control_ledger, pilot_ledger: L.Ledger, artifacts_dir: str, *, 
 
 def arm(api, control_ledger, pilot_ledger: L.Ledger, artifacts_dir: str, *, run_id: str, approval: str, account: str,
         feed_status=None, account_reconciled=False, stage_b_passed=False, shadow_blockers: list | None = None,
-        history_blockers: list | None = None) -> tuple[WritePermit, dict]:
-    """Consume the single-use authorization for exactly the previewed market. Every gate is checked again. Returns
-    the write permit and the stored preview; the permit dies with the process (a restart never re-arms)."""
+        history_blockers: list | None = None, fees=None) -> tuple[WritePermit, dict]:
+    """Consume the single-use authorization for exactly the previewed market. Every gate is checked again, the
+    market's fee evidence too when `fees` is given (read afresh: the preview's is never relied on). Returns the write
+    permit and the stored preview; the permit dies with the process (a restart never re-arms)."""
     row = pilot_ledger.db.execute("SELECT * FROM authorizations WHERE run_id=?", (run_id,)).fetchone()
     if row is None or row["kind"] != KIND:
         raise PilotBlocked("unknown pilot run id")
@@ -182,7 +214,7 @@ def arm(api, control_ledger, pilot_ledger: L.Ledger, artifacts_dir: str, *, run_
         if blockers:
             raise PilotBlocked("pilot blocked:\n  - " + "\n  - ".join(blockers))
     guards.assert_ticker_allowed(stored["ticker"])
-    _check_market(api, pilot_ledger, stored["ticker"], not_yet_open=not stored["rehearsal"])
+    _check_market(api, pilot_ledger, stored["ticker"], not_yet_open=not stored["rehearsal"], fees=fees)
     try:
         pilot_ledger.consume_authorization(run_id=run_id, kind=KIND, preview_hash=row["preview_hash"], account=account,
                                            env=api.env)

@@ -17,7 +17,8 @@ from kalshi_trading.kalshi_client import RateLimited, TwoKeyClient
 
 DATA_CALLS = frozenset({"ws_headers", "markets_text", "candles_text", "get_market", "get_order", "find_order_by_client_id",
                         "resting_orders", "get_fills", "get_position", "get_balance", "get_settlement", "list_api_keys",
-                        "account_identity", "get_limits", "ping_market", "order_records", "fill_records", "historical_cutoff"})
+                        "account_identity", "get_limits", "ping_market", "order_records", "fill_records", "historical_cutoff",
+                        "fee_changes"})
 EXECUTION_CALLS = frozenset({"get_balance", "create_order", "bind_permit", "open_write_gate"})   # its own read, the order
 LOCAL = frozenset({"ws_headers", "bind_permit", "open_write_gate"})            # sign or bind; no request is made
 
@@ -70,6 +71,9 @@ class Side:
 
     def get_market(self, ticker):
         return self._call("get_market", self.ex.get_market, ticker)
+
+    def fee_changes(self, series_ticker, event_ticker):
+        return self._call("fee_changes", self.ex.fee_changes, series_ticker, event_ticker)
 
     def get_order(self, order_id):
         return self._call("get_order", self.ex.get_order, order_id)

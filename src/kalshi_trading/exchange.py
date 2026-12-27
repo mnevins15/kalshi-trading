@@ -7,7 +7,7 @@ Anything proven only against it must be labeled SIMULATED.
 from __future__ import annotations
 
 import itertools
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 
 from .fees import OrderFeeTracker
@@ -114,8 +114,12 @@ class MarketInfo:
     ticks: TickTable
     close_ts: int | None = None
     result: str | None = None   # 'yes' | 'no' once settled
-    fee_type: str = ""          # exchange-reported series fee model, when known
+    fee_type: str = ""          # exchange-reported series fee model, when known (Get Series)
     fee_multiplier: str = ""
+    event: str = ""             # its event's ticker (Get Market's `event_ticker`)
+    fee_type_override: str | None = None        # its event's fee override as Get Event shows it; None when omitted or null
+    fee_multiplier_override: str | None = None  # "Paired with fee_type_override" (the documentation)
+    fee_waiver_expiration: str | None = None    # Get Market's `fee_waiver_expiration_time` as shown; None when omitted or null
 
 
 @dataclass
@@ -131,6 +135,8 @@ class MockExchange:
                  precision=CENT, user_id="mock-user"):
         self.precision, self.user_id = precision, user_id     # balance precision: 0.01 non-direct, 0.0001 direct
         self.markets: dict[str, MarketInfo] = {}
+        self.series_fee_changes: list[dict] = []   # raw rows as Get Series Fee Changes lists them (none, unless a test adds one)
+        self.event_fee_changes: list[dict] = []    # raw rows as Get Event Fee Changes lists them
         self.books: dict[str, _Book] = {}
         self.orders: dict[str, OrderState] = {}
         self.by_client: dict[str, str] = {}
@@ -175,7 +181,8 @@ class MockExchange:
         """`fee_type`, `fee_multiplier`: what the exchange reports for the market's series (GET /series), when the test
         has it report them; empty, as before, when not."""
         self.markets[ticker] = MarketInfo(ticker, status, category, series or ticker.split("-")[0], title,
-                                          ticks or TickTable.linear_cent(), close_ts, None, fee_type, str(fee_multiplier))
+                                          ticks or TickTable.linear_cent(), close_ts, None, fee_type, str(fee_multiplier),
+                                          event=ticker.rsplit("-", 1)[0] if "-" in ticker else ticker)
         self.books[ticker] = _Book()
         self.pos[ticker] = {"yes": ZERO, "no": ZERO}
 
@@ -183,9 +190,7 @@ class MockExchange:
         self.books[ticker] = _Book(sorted(yes_asks), sorted(no_asks))
 
     def set_status(self, ticker, status):
-        m = self.markets[ticker]
-        self.markets[ticker] = MarketInfo(m.ticker, status, m.category, m.series, m.title, m.ticks, m.close_ts, m.result,
-                                          m.fee_type, m.fee_multiplier)
+        self.markets[ticker] = replace(self.markets[ticker], status=status)
 
     # ---- write -----------------------------------------------------------------
     def create_order(self, req: OrderRequest, handoff=None) -> OrderAck:
@@ -267,15 +272,18 @@ class MockExchange:
         self.settled[ticker] = {"ticker": ticker, "result": result, "payout": payout, "ts": self._clock(),
                                 "raw": {"ticker": ticker, "market_result": result, "revenue_dollars": str(payout)}}
         self.pos[ticker] = {"yes": ZERO, "no": ZERO}
-        m = self.markets[ticker]
-        self.markets[ticker] = MarketInfo(m.ticker, "settled", m.category, m.series, m.title, m.ticks, m.close_ts, result,
-                                          m.fee_type, m.fee_multiplier)
+        self.markets[ticker] = replace(self.markets[ticker], status="settled", result=result)
 
     # ---- read ------------------------------------------------------------------
     def get_market(self, ticker) -> MarketInfo:
         if ticker not in self.markets:
             raise ExchangeError(f"unknown market {ticker}")
         return self.markets[ticker]
+
+    def fee_changes(self, series_ticker: str, event_ticker: str) -> dict:
+        """As `KalshiClient.fee_changes`: the rows listed for this series and this event, raw."""
+        return {"series": [dict(c) for c in self.series_fee_changes if c.get("series_ticker") == series_ticker],
+                "event": [dict(c) for c in self.event_fee_changes if c.get("event_ticker") == event_ticker]}
 
     def get_order(self, order_id) -> OrderState | None:
         if self.hide_orders_for > 0:

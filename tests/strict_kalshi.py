@@ -60,7 +60,8 @@ class StrictKalshi:
              "/portfolio/positions": {"ticker", "subaccount", "cursor", "limit"},
              "/portfolio/settlements": {"ticker", "subaccount", "cursor", "limit"},
              "/historical/cutoff": set(), "/historical/orders": {"ticker", "cursor", "limit", "subaccount"},
-             "/historical/fills": {"ticker", "cursor", "limit", "subaccount"}}
+             "/historical/fills": {"ticker", "cursor", "limit", "subaccount"},
+             "/series/fee_changes": {"series_ticker", "show_historical"}, "/events/fee_changes": {"event_ticker", "limit", "cursor"}}
 
     def __init__(self, clock, *, ticker="KXHIGHNY-27JAN01-T50", user="user-A"):
         self.clock = clock                       # milliseconds, the tests' Clock
@@ -80,6 +81,9 @@ class StrictKalshi:
         self.event = {"event_ticker": "KXHIGHNY-27JAN01", "series_ticker": "KXHIGHNY", "title": "NYC high temperature"}
         self.series = {"ticker": "KXHIGHNY", "category": "Climate and Weather", "fee_type": "quadratic", "fee_multiplier": 1}
         self.more: dict[str, dict] = {}          # route -> payload: other markets, their events and series (`add_market`)
+        self.series_fee_changes: list[dict] = []     # raw rows of Get Series Fee Changes (none scheduled, by default)
+        self.event_fee_changes: list[dict] = []      # raw rows of Get Event Fee Changes, served `fee_change_page` a page
+        self.fee_change_page = 100
         self.cutoff = "2026-01-01T00:00:00Z"     # GET /historical/cutoff, both fields: nothing here is older (an empty archive)
         self._n = 0
 
@@ -180,6 +184,15 @@ class StrictKalshi:
             return 200, {"event": self.event}
         if r == f"/series/{self.series['ticker']}":
             return 200, {"series": self.series}
+        if r == "/series/fee_changes":                   # documented: no cursor, only changes not yet in effect by default
+            want = query.get("series_ticker")
+            return 200, {"series_fee_change_arr": [c for c in self.series_fee_changes if want in (None, c.get("series_ticker"))]}
+        if r == "/events/fee_changes":
+            want = query.get("event_ticker")
+            rows = [c for c in self.event_fee_changes if want in (None, c.get("event_ticker"))]
+            at = int(query.get("cursor") or 0)
+            page = rows[at:at + self.fee_change_page]
+            return 200, {"event_fee_changes": page, "cursor": str(at + len(page)) if at + len(page) < len(rows) else ""}
         if r in self.more:
             return 200, self.more[r]
         if r == "/historical/cutoff":

@@ -123,6 +123,57 @@ the OpenAPI file they link. No API host was called. No page shows a last-updated
   `X-RateLimit-Limit`, `-Remaining`, `-Reset` and `-Cost`, no `Retry-After`, and no penalty or cooldown; other 429s may
   omit the headers. This build halts on any 429 and retries nothing.
 
+## Fee fields and scheduled fee changes (read 27 December 2026, OpenAPI 3.42.0)
+
+Read by a documentation-only helper session from get-series, get-event, get-market, get-event-fee-changes and
+get-series-fee-changes (the per-page Markdown and the OpenAPI file). No API host was called. The pages give no example
+JSON and no last-updated date, so every value in this build's tests is invented (tests/test_fee_evidence.py).
+
+* **`FeeType`**: `quadratic`, `quadratic_with_maker_fees`, `quadratic_with_combo_maker_fees` (a 0.5 maker multiplier
+  instead of 0.25) and `flat` ("Specific Trading Fees Table"). This build computes the three quadratic ones; `flat` is
+  refused wherever it would be the terms in force.
+* **Get Series** (`GET /series/{series_ticker}`, `{"series": Series}`): `fee_type` (FeeType) and `fee_multiplier`
+  (double, "a floating point multiplier applied to the fee calculations"), both required.
+* **Get Event** (`GET /events/{event_ticker}`, `{"event": EventData, ...}`): `fee_type_override` (a plain string, no
+  enum) and `fee_multiplier_override` (double), both optional, nullable and omitted when empty. The override "when
+  present, takes precedence over the series-level fee for this event's markets"; the multiplier is "paired with"
+  the type.
+* **Get Market** (`GET /markets/{ticker}`): no fee type and no multiplier. Its only fee field is
+  `fee_waiver_expiration_time` (date-time, optional, nullable), "Time when this market's fee waiver expires".
+* **Get Event Fee Changes** (`GET /events/fee_changes?event_ticker=&limit=&cursor=`): "scheduled changes to event fee
+  overrides that have not yet taken effect", latest first, paginated (`cursor` empty when there are no more). Each
+  `EventFeeChange` has `id`, `event_ticker`, `series_ticker`, `fee_type_override` (FeeType, nullable),
+  `fee_multiplier_override` (double, nullable) and `scheduled_ts`, all required; null on both clears the override.
+* **Get Series Fee Changes** (`GET /series/fee_changes?series_ticker=&show_historical=`): no pagination; by default
+  only changes not yet in effect. Each `SeriesFeeChange` has `id`, `series_ticker`, `fee_type`, `fee_multiplier`
+  and `scheduled_ts`, all required.
+
+What this build does with them (the BTC pilot only; Stage B's check is unchanged):
+
+* The terms of a market are its event's override when Get Event shows one, else its series' (`fees.exchange_terms`);
+  half an override is refused. The owner's verified rule must name the same fee type and multiplier
+  (`FeeBook.rule_for_market`, strict). A fee waiver shown and not yet expired, or unreadable, refuses the market.
+* The scheduled changes are read with the data key at the pilot's preview and at its arm, never at a decision
+  (`pilot.fee_terms`; two requests, `request_budget.FEE_CHANGES`). Refused: any change at or before the market's close
+  (inclusive), a change whose time has come although it is listed as pending, a row that cannot be read or names
+  another series or event, half an event pair, and rows that disagree. A change after the close is shown in the preview.
+  A read that is not a whole, documented answer (a 404, a 429, a 5xx, a missing list, a repeated cursor) refuses.
+* Before each order the engine reads the market's terms again and checks them strictly, so a change that took effect
+  after the arm stops that order.
+
+Not stated on these pages, and assumed or refused here:
+
+* How a fee waiver applies to a fill: refused while one may be in force (nothing is guessed).
+* Whether a scheduled change can be canceled, and how a canceled one would be shown: the lists carry no status, so
+  every listed change is taken as scheduled.
+* What happens to an active event override when the series' fee changes: the override is taken to keep precedence,
+  as Get Event says; a series change before the close refuses the market regardless.
+* How `fee_multiplier` maps onto the published rate: the owner's rule states its own multiplier, which must equal the
+  exchange's figure exactly.
+* Stage B (the unrelated one-order check) still reads only the series' figures: an event override or a scheduled
+  change is not judged there. At one contract at $0.05 even a 2x override (an expected fee of $0.0068) fits the
+  $0.03 reservation; a change to judge them there too is for the owner's review, and was not made.
+
 ## Not verified
 
 * **Fee schedule.** `kalshi.com/fee-schedule` returned a bot checkpoint, so the taker rate and
@@ -130,7 +181,8 @@ the OpenAPI file they link. No API host was called. No page shows a last-updated
   0.07 x contracts x P x (1 - P) and say some series carry non-standard multipliers; none
   confirms the KXBTC15M terms. No rate is built in: each traded series needs an owner-entered,
   owner-verified `[[fees]]` row, the multiplier must equal what the exchange reports for the
-  series, and non-quadratic fee models are refused.
+  series (for the BTC pilot: the event's override when one is shown, and the scheduled changes are read), and
+  non-quadratic fee models are refused.
 * Whether `fee_cost` on a fill is the net fee after rounding fee and rebate is not stated.
 * How `fee_multiplier` maps onto the published rate is not stated.
 * Nothing here has round-tripped against the demo host.

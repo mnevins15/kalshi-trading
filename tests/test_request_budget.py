@@ -54,6 +54,8 @@ def _http(calls):
     for role, name in calls:
         if name == "get_market":
             out += [(role, "GET", r) for _k, _m, r in rb.TERMS]
+        elif name == "fee_changes":                                       # the series' list, then the event's (one page)
+            out += [(role, "GET", r) for _k, _m, r in rb.FEE_CHANGES]
         elif name in ("ws_headers", "bind_permit", "open_write_gate", "markets_text"):
             continue
         else:
@@ -73,15 +75,15 @@ def test_the_pilots_requests_from_its_preview_to_its_end_are_the_listed_ones(tmp
              ("data", "resting_orders"): ("data", "GET", "/portfolio/orders"), ("execution", "create_order"): ("execution", "POST", "/portfolio/events/orders"),
              ("data", "get_order"): ("data", "GET", "/portfolio/orders/{id}"), ("data", "get_fills"): ("data", "GET", "/portfolio/fills")}
     as_routes = lambda seq: [x if len(x) == 3 else named[x] for x in seq]   # noqa: E731
-    assert as_routes(preview) == rb.PREVIEW and len(rb.PREVIEW) == 12
+    assert as_routes(preview) == rb.PREVIEW and len(rb.PREVIEW) == 14
     first = rb.BEFORE_EVERY_ORDER + rb.FIRST_ORDER_PROOF + rb.ORDER + rb.AFTER_EVERY_ORDER
     later = rb.BEFORE_EVERY_ORDER + rb.ORDER + rb.AFTER_EVERY_ORDER
     assert out["orders_sent"] == 2
     assert as_routes(run) == rb.ARM + rb.ENGINE_START + first + later + rb.AT_THE_END[1:]   # the market had not ended: no settlement read
-    assert (len(rb.ARM), len(rb.BEFORE_EVERY_ORDER), len(rb.FIRST_ORDER_PROOF), len(rb.AFTER_EVERY_ORDER)) == (9, 6, 2, 2)
+    assert (len(rb.ARM), len(rb.BEFORE_EVERY_ORDER), len(rb.FIRST_ORDER_PROOF), len(rb.AFTER_EVERY_ORDER)) == (11, 6, 2, 2)
     # The sender's (the production path): Stage B's proof checked again first, at its preview and at its arm, never at
     # a decision (tests/test_stage_b_proof.py, request by request)
-    assert (len(rb.STAGE_B_RECHECK), len(rb.SENDER_PREVIEW), len(rb.SENDER_ARM), rb.STAGE_B_RECHECK_AT_MOST) == (6, 18, 15, 11)
+    assert (len(rb.STAGE_B_RECHECK), len(rb.SENDER_PREVIEW), len(rb.SENDER_ARM), rb.STAGE_B_RECHECK_AT_MOST) == (6, 20, 17, 11)
     assert all(k == "data" and m == "GET" for k, m, _r in rb.STAGE_B_RECHECK)
     # The two listings asked once each at the start (every 15 s and 60 s after): the market data, signed by the data key.
     assert [c for c in w.calls[mark:] if c[1] == "markets_text"] == [("data", "markets_text")] * 2

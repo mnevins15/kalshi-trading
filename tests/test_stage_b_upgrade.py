@@ -101,6 +101,8 @@ from decimal import Decimal as D
 import test_stage_b_recovery as R
 from kalshi_trading import ledger as L, stage_b_record as sbr
 from kalshi_trading.modes import prodcheck, prodread, stage_b_recovery as rec
+import dataclasses
+from kalshi_trading.exchange import MarketInfo, MockExchange
 
 
 def keep(name, ex, led, r):
@@ -112,7 +114,8 @@ def keep(name, ex, led, r):
              witness=len(sbr.witness_entries(str(out / name))),
              execute={k: (v if isinstance(v, (bool, int, str, type(None))) else str(v)) for k, v in (r or {}).items()
                       if k in ("submitted", "fill_confirmed", "status", "engine_status", "position_reconciled")},
-             client_ids=[i["client_order_id"] for i in rows])
+             client_ids=[i["client_order_id"] for i in rows],
+             mock_attrs=sorted(vars(MockExchange())), market_fields=[f.name for f in dataclasses.fields(MarketInfo)])   # BASE's own
     s["reads"] = reads(ex, R.PC, s["client_ids"])                    # BASE's own answers, before the pickle
     led.close()
     with warnings.catch_warnings():
@@ -198,14 +201,40 @@ def test_the_outcomes_were_made_by_the_base_commit_s_own_code(made):
         assert "/base/src/kalshi_trading/" in s["code"] and "/base/" not in prodcheck.__file__
 
 
+# What this commit's mock exchange and market record add since BASE, for the fee evidence the BTC pilot reads (Prompt
+# 24): the scheduled fee changes a test can list, and a market's event with its fee override and waiver. Stage B reads
+# none of them (it reads the series figures alone). A state BASE left has none of them; each must read as "nothing
+# shown": no scheduled change, no event override, no waiver. The test computes the additions from BASE's own lists
+# (recorded by the BASE process) and requires them to be exactly these, so a later addition is looked at, not let by.
+ADDED_MOCK_ATTRS = {"series_fee_changes", "event_fee_changes"}
+ADDED_MARKET_FIELDS = {"event", "fee_type_override", "fee_multiplier_override", "fee_waiver_expiration"}
+
+
+def as_base_saw(answers: dict, added: set) -> dict:
+    """This commit's plain answers with the market fields added since BASE taken out, each first required to read as
+    its default, "nothing shown" (a value there is a changed answer, and fails)."""
+    fields = {f.name: f for f in dataclasses.fields(MarketInfo)}
+    out = {}
+    for k, v in answers.items():
+        if isinstance(v, dict) and set(v) == set(fields):
+            shown = {f: v[f] for f in added}
+            assert shown == {f: plain(fields[f].default) for f in added}, (k, shown)
+            v = {f: x for f, x in v.items() if f not in added}
+        out[k] = v
+    return out
+
+
 def test_the_mock_exchange_left_by_the_base_commit_answers_every_read_the_same_after_the_update(made):
     """The mock exchange is pickled across the two commits. Its file may change: since 3588cc0 a test can have it report
     a series' fee figures (`add_market(fee_type=, fee_multiplier=)`, kept by `set_status` and `settle`; `MarketInfo`
-    had both fields already). What may not change is what the state BASE left answers:
-    - every attribute this commit's mock is made with is in it;
-    - every market record has every field this commit's `MarketInfo` declares;
+    had both fields already), and since Prompt 24 its scheduled fee changes and a market's event fee terms
+    (`ADDED_MOCK_ATTRS`, `ADDED_MARKET_FIELDS`). What may not change is what the state BASE left answers:
+    - every attribute BASE's mock is made with is in it, and what this commit's mock is made with besides is exactly
+      `ADDED_MOCK_ATTRS` (absent from the old state: no read the cases make uses them, as the read comparison shows);
+    - every market record has every field BASE's `MarketInfo` declares, and this commit's adds exactly
+      `ADDED_MARKET_FIELDS`, each read from an old record as its default (nothing shown);
     - each read the cases can make, answered by BASE's own code before the pickle and by this commit's code after it,
-      is the same value.
+      is the same value, but for the added market fields, which must read as nothing shown (`as_base_saw`).
     The Stage B files that differ from BASE are listed for the report; the cases below read whatever this commit has."""
     differ = [f for f in STAGE_B_FILES
               if subprocess.run(["git", "-C", str(ROOT), "diff", "--quiet", BASE, "--", f], capture_output=True).returncode != 0]
@@ -214,19 +243,29 @@ def test_the_mock_exchange_left_by_the_base_commit_answers_every_read_the_same_a
     fields = {f.name for f in dataclasses.fields(MarketInfo)}
     for name, folder in sorted(made.items()):
         ex, s = _open(folder)
-        assert made_with <= set(vars(ex)), (name, sorted(made_with - set(vars(ex))))
+        base_with, base_fields = set(s["mock_attrs"]), set(s["market_fields"])
+        assert base_with <= set(vars(ex)), (name, sorted(base_with - set(vars(ex))))
+        assert made_with - base_with == ADDED_MOCK_ATTRS and made_with - set(vars(ex)) == ADDED_MOCK_ATTRS, (name, sorted(made_with - set(vars(ex))))
+        assert base_fields <= fields and fields - base_fields == ADDED_MARKET_FIELDS, (name, sorted(fields - base_fields))
         for m in ex.markets.values():
-            assert fields <= set(vars(m)), (name, sorted(fields - set(vars(m))))
+            assert base_fields <= set(vars(m)), (name, sorted(base_fields - set(vars(m))))
+            assert not (ADDED_MARKET_FIELDS & set(vars(m))), name
+            assert m.fee_type_override is None and m.fee_multiplier_override is None and m.fee_waiver_expiration is None and m.event == ""
         assert len(s["reads"]) >= 11, name
-        assert reads(ex, R.PC, s["client_ids"]) == s["reads"], name
+        assert as_base_saw(reads(ex, R.PC, s["client_ids"]), ADDED_MARKET_FIELDS) == s["reads"], name
 
 
 def test_the_read_comparison_sees_a_changed_answer(made, monkeypatch):
-    """The comparison above is not empty: this commit's mock answering one read differently is caught."""
+    """The comparison above is not empty: this commit's mock answering one read differently is caught, and so is an
+    added market field that shows anything at all."""
     ex, s = _open(made["full"])
-    assert reads(ex, R.PC, s["client_ids"]) == s["reads"]
-    monkeypatch.setattr(MockExchange, "get_position", lambda self, ticker: D("999"))
-    assert reads(ex, R.PC, s["client_ids"]) != s["reads"]
+    assert as_base_saw(reads(ex, R.PC, s["client_ids"]), ADDED_MARKET_FIELDS) == s["reads"]
+    with monkeypatch.context() as m:
+        m.setattr(MockExchange, "get_position", lambda self, ticker: D("999"))
+        assert as_base_saw(reads(ex, R.PC, s["client_ids"]), ADDED_MARKET_FIELDS) != s["reads"]
+    ex.markets[R.PC] = dataclasses.replace(ex.markets[R.PC], fee_type_override="quadratic")      # (a frozen record: a changed copy)
+    with pytest.raises(AssertionError, match="fee_type_override"):
+        as_base_saw(reads(ex, R.PC, s["client_ids"]), ADDED_MARKET_FIELDS)
 
 
 @pytest.mark.parametrize("case, qualifies, status", [

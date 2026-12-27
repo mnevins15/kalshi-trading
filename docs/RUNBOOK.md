@@ -609,7 +609,8 @@ for no series.
 
 **Before the release (no market request).**
 1. Read the official schedule (kalshi.com/fee-schedule, and the document it links) for series KXBTC15M. Note:
-   * the fee type, the taker rate and the multiplier;
+   * the fee type, in the exchange's own words (`quadratic`, `quadratic_with_maker_fees`,
+     `quadratic_with_combo_maker_fees` or `flat`), the taker rate and the multiplier;
    * any series or event exception;
    * any scheduled change, with its date, and the time zone if the schedule states one;
    * any waiver or promotion for crypto series;
@@ -619,8 +620,8 @@ for no series.
    nothing should be marked verified.
 2. Confirm the membership: "direct" means an account opened with Kalshi itself, with a balance precision of $0.0001.
    Set `membership_confirmed = true` only once you have confirmed it.
-3. Write one `[[fees]]` row for series KXBTC15M, with `source` and `as_of` set to the day you read the schedule. Add
-   an event row for each event exception. For a scheduled change, write one row up to the change (`effective_to`)
+3. Write one `[[fees]]` row for series KXBTC15M, with `fee_type` as the schedule names it, and `source` and `as_of`
+   set to the day you read the schedule. Add an event row for each event exception. For a scheduled change, write one row up to the change (`effective_to`)
    and one from it (`effective_from`). Leave `verified = false` until step 1 is complete.
 4. Check the arithmetic offline. This asks nothing of anyone:
 
@@ -638,17 +639,25 @@ for no series.
      resized or repriced.
 
 **After the release (read-only).** The exchange's own figures are first read by the pilot's preview
-(`GET /markets`, `/events`, `/series`, data key). It shows `exchange_fee_model`, and before any approval is stored it
+(`GET /markets`, `/events`, `/series`, then `/series/fee_changes` and `/events/fee_changes`, all with the data key;
+`docs/KALSHI_API_NOTES.md`, "Fee fields and scheduled fee changes"). Get Market carries no fee type or multiplier:
+the terms are the event's override when Get Event shows one, else the series'. The preview shows them
+(`exchange_fee_model`, `fee_evidence`) and any change scheduled after the close, and before any approval is stored it
 refuses:
-* a missing fee type or multiplier;
-* a multiplier that differs from the rule;
+* a missing fee type or multiplier, or half of an event override;
+* a multiplier or a fee type that differs from the rule (`fee_type` in the row must be the exchange's);
+* a fee waiver shown for the market and not yet expired (how one applies to a fill is not documented);
+* any scheduled fee change for the series or the event at or before the market's close, one whose time has come
+  although it is listed as pending, a list that could not be read whole, and rows that disagree;
 * a fee model this engine does not implement;
 * a series rule naming another series than the exchange's;
 * two equally specific rules that disagree;
 * an instant whose New York and UTC days fall on two sides of a scheduled change;
 * an unverified rule or an unconfirmed membership.
 
-Every order checks the same rule again, at its own instant. No separate read-only fee look-up exists for KXBTC15M:
+The arm reads the scheduled changes again (a change listed after the preview refuses it, and nothing is armed). Every
+order checks the same rule again, against the terms read for it, at its own instant. No separate read-only fee
+look-up exists for KXBTC15M:
 Stage A refuses crypto tickers. So a mismatch is first seen at the pilot's preview, which delays the pilot but
 never lets an order through.
 

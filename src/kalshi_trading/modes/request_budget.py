@@ -57,8 +57,10 @@ FLAT = [("data", "GET", "/portfolio/positions"), ("data", "GET", "/portfolio/ord
         ("data", "GET", "/portfolio/orders")]                                                 # and every subaccount's
 BINDING = [("data", "GET", "/api_keys"), ("execution", "GET", "/portfolio/balance")]
 IDENTITY = [("data", "GET", "/portfolio/orders")]                                             # the newest order, account-wide
-PREVIEW = TERMS + BINDING + IDENTITY + TERMS + FLAT                  # 12: `pilot_live.preview`, then `pilot.preview`
-ARM = BINDING + IDENTITY + TERMS + FLAT                              # 9: the proof at the arm, then `pilot.arm`
+FEE_CHANGES = [("data", "GET", "/series/fee_changes"), ("data", "GET", "/events/fee_changes")]   # the market's scheduled fee
+# changes (`pilot.fee_terms`): at the preview and the arm only, never at a decision; one page each when they fit one
+PREVIEW = TERMS + BINDING + IDENTITY + TERMS + FEE_CHANGES + FLAT    # 14: `pilot_live.preview`, then `pilot.preview`
+ARM = BINDING + IDENTITY + TERMS + FEE_CHANGES + FLAT                # 11: the proof at the arm, then `pilot.arm`
 # Stage B's proof checked against the exchange's records, at the sender's preview and again at its arm, never at a
 # decision (`prodcheck.recheck_before_pilot`, `stage_b_recovery.recheck`): the order's lists, live and archived, its
 # fills, live and archived, the settlement, and while there is none the position. Six when each list fits one page and
@@ -67,8 +69,8 @@ ARM = BINDING + IDENTITY + TERMS + FLAT                              # 9: the pr
 STAGE_B_RECHECK = [("data", "GET", "/portfolio/orders"), ("data", "GET", "/historical/orders"), ("data", "GET", "/portfolio/fills"),
                    ("data", "GET", "/historical/fills"), ("data", "GET", "/portfolio/settlements"), ("data", "GET", "/portfolio/positions")]
 STAGE_B_RECHECK_AT_MOST = 11
-SENDER_PREVIEW = STAGE_B_RECHECK + PREVIEW                           # 18: the production path (`sender.preview`)
-SENDER_ARM = STAGE_B_RECHECK + ARM                                   # 15: the production path (`sender.run`, at its arm)
+SENDER_PREVIEW = STAGE_B_RECHECK + PREVIEW                           # 20: the production path (`sender.preview`)
+SENDER_ARM = STAGE_B_RECHECK + ARM                                   # 17: the production path (`sender.run`, at its arm)
 ENGINE_START = IDENTITY                                              # 1: the order engine pins the identity when made
 BEFORE_EVERY_ORDER = TERMS + FLAT                                    # 6: the terms, the position, the resting orders
 FIRST_ORDER_PROOF = BINDING                                          # 2: before the market's first order only

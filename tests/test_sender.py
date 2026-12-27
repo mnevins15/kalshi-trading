@@ -315,6 +315,42 @@ def test_the_sender_s_preview_and_arm_prove_the_binding_and_the_hand_over_needs_
         w.run(p)
 
 
+def test_a_fee_change_listed_after_the_preview_refuses_the_arm_and_nothing_is_armed(tmp_path, gates):
+    """The market's scheduled fee changes are read at the preview and again at the arm, with the data key
+    (`pilot.fee_terms`; tests/test_fee_evidence.py from the documented JSON). One after the close is shown and allowed;
+    one listed after the preview, inside the market's life, refuses the arm: nothing armed, nothing sent, the
+    authorization revoked."""
+    import datetime as dt
+
+    def iso(s):
+        return dt.datetime.fromtimestamp(s, tz=dt.timezone.utc).isoformat().replace("+00:00", "Z")
+    w = World(tmp_path)
+    event = w.ex.get_market(BTC).event
+    later = {"id": "s-after", "series_ticker": "KXBTC15M", "fee_type": "quadratic", "fee_multiplier": 2, "scheduled_ts": iso(w.close_s + 3600)}
+    w.ex.series_fee_changes.append(later)
+    p = w.preview()
+    ev = p["fee_evidence"]
+    assert ev["terms"] == {"fee_type": "quadratic", "fee_multiplier": "1", "source": "series"} and ev["fee_waiver"] == "none shown"
+    assert ev["scheduled_changes"]["before_close"] == "none" and [g["id"] for g in ev["scheduled_changes"]["after_close"]] == ["s-after"]
+    assert [c for c in w.calls if c[1] == "fee_changes"] == [("data", "fee_changes")]          # the data key, once at the preview
+    w.ex.event_fee_changes.append({"id": "e-inside", "event_ticker": event, "series_ticker": "KXBTC15M", "fee_type_override": "quadratic",
+                                   "fee_multiplier_override": D("0.5"), "scheduled_ts": iso(w.close_s - 60)})
+    peer = Peer(w)
+    t, box = start(w, p, peer)
+    box = finish(w, t, box, peer)
+    err = box.get("error")
+    assert isinstance(err, pilot.PilotBlocked) and "arm refused: fee changes: a event fee change (e-inside) is scheduled before this market closes" in str(err)
+    assert w.ex.create_calls == 0 and [c for c in w.calls if c[1] == "fee_changes"] == [("data", "fee_changes")] * 2
+    assert any("fee changes" in j["why"] for j in journal(w, "arm_refused"))
+    led = L.Ledger(os.path.join(w.state, "pilot.db"), readonly=True)
+    try:
+        assert led.get_meta("pilot_armed") is None and led.intents() == []
+        row = led.db.execute("SELECT * FROM authorizations WHERE run_id=?", (p["run_id"],)).fetchone()
+        assert row["revoked_ts"] is not None and row["consumed_ts"] is None
+    finally:
+        led.close()
+
+
 # ------------------------------------------------------------------------------------------ refusals before anything connects
 def test_nothing_connects_while_the_published_evidence_or_the_evaluator_s_coverage_is_missing(tmp_path, gates):
     w = World(tmp_path)

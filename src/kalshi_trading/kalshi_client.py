@@ -757,8 +757,41 @@ class KalshiClient:
         category = " / ".join([str(ser.get("category", ""))] + [str(c) for c in ser.get("categories") or []]).strip(" /")
         title = " ".join(str(x) for x in (ev.get("title", ""), ev.get("sub_title", ""), ser.get("title", ""),
                                           m.get("title", ""), m.get("rules_primary", "")) if x)
+        # The fee terms (docs/KALSHI_API_NOTES.md, "Fee fields and scheduled fee changes"): the series' type and
+        # multiplier (Get Series), its event's override when one is shown (Get Event: "takes precedence over the
+        # series-level fee for this event's markets"), and the market's fee waiver, its only fee field (Get Market
+        # carries no fee type or multiplier, and none is read from it). Each as shown; `fees` judges them.
+        ft_o, fm_o, waiver = ev.get("fee_type_override"), ev.get("fee_multiplier_override"), m.get("fee_waiver_expiration_time")
         return MarketInfo(m["ticker"], m.get("status", ""), category, series, title, ticks, _ts(m.get("close_time")),
-                          m.get("result") or None, str(ser.get("fee_type", "")), str(ser.get("fee_multiplier", "")))
+                          m.get("result") or None, str(ser.get("fee_type", "")), str(ser.get("fee_multiplier", "")),
+                          event=str(m.get("event_ticker") or ""), fee_type_override=None if ft_o is None else str(ft_o),
+                          fee_multiplier_override=None if fm_o is None else str(fm_o),
+                          fee_waiver_expiration=None if waiver is None else str(waiver))
+
+    def fee_changes(self, series_ticker: str, event_ticker: str, *, pages: int = 20) -> dict:
+        """The fee changes scheduled for one market's series and its event, raw (`fees.scheduled_changes` judges
+        them): `GET /series/fee_changes` for the series, with `show_historical` at its default (false: only changes
+        not yet in effect), and `GET /events/fee_changes` for the event, every page. The BTC pilot reads them at its
+        preview and its arm, never at a decision. Strictly: HTTP 200 with the documented list, and nothing else is
+        an answer (a 404 is never "no change")."""
+        if not series_ticker or not event_ticker:
+            raise ExchangeError("the market's series or event is not known, so its scheduled fee changes cannot be read")
+        try:
+            status, data = self._call("GET", API_PREFIX + "/series/fee_changes", {"series_ticker": series_ticker})
+        except (OSError, http.client.HTTPException) as e:
+            raise ExchangeError(f"read failed: {type(e).__name__}") from e
+        if status == 429:
+            raise RateLimited("rate limited on read")
+        if status != 200:
+            raise ExchangeError(f"read /series/fee_changes returned HTTP {status}")
+        try:
+            d = json.loads(data, parse_float=Decimal)
+        except ValueError:
+            raise ExchangeError("read /series/fee_changes: the answer is not JSON") from None
+        rows = d.get("series_fee_change_arr") if isinstance(d, dict) else None
+        if not isinstance(rows, list):
+            raise ExchangeError("read /series/fee_changes: the answer has no series_fee_change_arr list")
+        return {"series": rows, "event": self._every("/events/fee_changes", {"event_ticker": event_ticker}, "event_fee_changes", pages=pages)}
 
     def get_position(self, ticker: str) -> Decimal:
         d = self._get("/portfolio/positions", {"ticker": ticker, "subaccount": self.subaccount})
@@ -884,6 +917,9 @@ class TwoKeyClient:
 
     def get_market(self, ticker: str) -> MarketInfo:
         return self.data.get_market(ticker)
+
+    def fee_changes(self, series_ticker: str, event_ticker: str) -> dict:
+        return self.data.fee_changes(series_ticker, event_ticker)
 
     def get_order(self, order_id: str) -> OrderState | None:
         return self.data.get_order(order_id)

@@ -63,7 +63,7 @@ from decimal import Decimal, InvalidOperation
 from .. import fivepm, guards
 from .. import ledger as L
 from ..engine import Health, NotYet
-from ..fees import FeeScheduleMissing
+from ..fees import FeeScheduleMissing, exchange_terms
 from ..kalshi_client import BalanceSpacing
 from ..strategy import Decision
 from ..strategy_a import lookback
@@ -374,11 +374,11 @@ def preview(*, state_dir: str, feed_state_dir: str, published_dir: str, artifact
             feed_owner_evidence=dict(published_ms=ev["published_ms"], owner=ev["owner"]),
             inputs_it_reads=sorted(pilot_live.shadow.INPUTS),
             fee_rule=f"{rule.series} taker {rule.taker_rate} x{rule.multiplier} ({rule.source})",
-            fee_schedule_version=fees.version, exchange_fee_model=f"{m.fee_type or 'not reported'} x{m.fee_multiplier or '?'}",
+            fee_schedule_version=fees.version, exchange_fee_model="{} x{} ({})".format(*exchange_terms(m)),
             key_binding=pilot_keys.shown(local),
             shadow_evidence=f"{ev['shadow'].get('markets_read')} markets of {ev['shadow'].get('run_id')}, to {ev['shadow'].get('last_market')}")
         p = pilot.preview(api, ro, led, artifacts_dir, ticker=ticker, account=api.account, end_ts=m.close_ts, account_reconciled=True,
-                          extra=extra, **ev["gate_kw"])
+                          extra=extra, fees=fees, **ev["gate_kw"])
         return p
     finally:
         for x in (led, ro):
@@ -500,7 +500,7 @@ def run(*, state_dir: str, feed_state_dir: str, published_dir: str, artifacts_di
             pilot_live._same_as_previewed(stored, again)
             proof = pilot_keys.prove(api, again, moment="arm")
             permit, _ = pilot.arm(api, _Control(ro, led), led, artifacts_dir, run_id=run_id, approval=approval, account=api.account,
-                                  account_reconciled=True, **ev["gate_kw"])
+                                  account_reconciled=True, fees=fees, **ev["gate_kw"])
         except (pilot.PilotBlocked, pilot_keys.BindingRefused, NotYet) as e:
             led.revoke_authorizations()
             with led.tx():
