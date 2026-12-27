@@ -238,13 +238,24 @@ def arm(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, run_id: 
     permit = ShadowPermit(run_id, env, account, stored["series"], now, stored["window_end_ts"], stored["model_pin"],
                           stored["resume_after_restart"], stored.get("phase", "paper"), stored["five_pm_exclusion"]["policy"],
                           bool((stored.get("pilot_evaluator") or {}).get("configured")))
-    shadow_ledger.set_meta("shadow_run", json.dumps(asdict(permit), sort_keys=True))
+    previous, ended = shadow_ledger.get_meta("shadow_run"), shadow_ledger.get_meta("shadow_ended")
+    # The markers of the run this ledger held before belong to that run (RUN_MARKERS): the new one starts without
+    # them, or a ledger whose run was ended (`kt disarm`, a restart it could not survive) could never hold another,
+    # and the new run's first process would count as a restart of the old one. Nothing old comes back: the new permit
+    # is the one consumed just now from a fresh preview (an ending revokes every outstanding authorization), it
+    # replaces the old record in the same transaction, and a process of the old run ends at its next look at the
+    # record (it shows another run id).
+    shadow_ledger.set_meta_dropping("shadow_run", json.dumps(asdict(permit), sort_keys=True), RUN_MARKERS)
     if stored.get("candle_history_from_s") is not None:
         shadow_ledger.set_meta("candle_history_from_s", int(stored["candle_history_from_s"]))
-    shadow_ledger.journal("shadow_armed", {"run_id": run_id, "end_ts": permit.end_ts, "phase": permit.phase})
+    shadow_ledger.journal("shadow_armed", {"run_id": run_id, "end_ts": permit.end_ts, "phase": permit.phase,
+                                           "previous_run": json.loads(previous)["run_id"] if previous else None, "previous_ended": ended})
     control_ledger.record_exposure(now, permit.end_ts, SERIES,
                                    f"shadow interval ({permit.phase} phase): observed read-only; exposed; exclude from any future untouched test window")
     return permit
+
+
+RUN_MARKERS = ("shadow_ended", "shadow_started")   # written for one run (`end`; a process's first start): dropped when the next is armed
 
 
 def active(shadow_ledger: L.Ledger) -> ShadowPermit | None:

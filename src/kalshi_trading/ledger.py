@@ -157,6 +157,14 @@ class Ledger:
         with self.tx() as db:
             db.execute("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, str(v)))
 
+    def set_meta_dropping(self, k, v, drop: tuple[str, ...]):
+        """`k` set to `v` and every key of `drop` removed, in one transaction (a new run's record, and the markers
+        that belonged to the run before it)."""
+        with self.tx() as db:
+            db.execute("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, str(v)))
+            for d in drop:
+                db.execute("DELETE FROM meta WHERE k=?", (d,))
+
     def journal(self, kind: str, body: dict):
         self.db.execute("INSERT INTO journal(ts,kind,body) VALUES(?,?,?)",
                         (self.now(), kind, json.dumps(body, sort_keys=True, default=str)))

@@ -369,6 +369,38 @@ def test_resuming_after_a_restart_is_the_owners_choice_for_each_authorization(tm
     assert shadow.end(w.led, "disarm") is True and shadow.end(w.led, "disarm") is False
 
 
+def test_a_ledger_whose_run_was_ended_holds_the_owners_next_run_and_revives_nothing(tmp_path):
+    """Found by the continuous rehearsal (tests/test_btc_continuous.py): observe, `kt disarm`, then the paper phase on
+    the same state folder. An ended run's markers (`shadow_ended`, `shadow_started`) belong to that run: the next run,
+    armed from a fresh preview made after the ending, is active, and its first process is not a restart of the old one.
+    Nothing old comes back: the old run id stays ended and its consumed authorization cannot be used again."""
+    w = World(tmp_path)
+    p1 = w.preview()
+    first = w.arm(p1)
+    w.led.set_meta("shadow_started", w.clock.t)                            # its process began (`shadow_run.start` writes this)
+    assert shadow.end(w.led, "disarm") and shadow.active(w.led) is None     # `kt disarm`
+    w.clock.t += 60_000
+    second = w.arm(w.preview())                                             # the owner's next run, from a fresh preview
+    assert second.run_id != first.run_id
+    assert shadow.active(w.led) == second                                   # a run that can start
+    assert w.led.get_meta("shadow_started") is None and w.led.get_meta("shadow_ended") is None   # its first process is no restart
+    with pytest.raises(shadow.ShadowBlocked, match="already"):             # the old authorization was single-use
+        w.arm(p1)
+    with pytest.raises(shadow.ShadowBlocked, match="already authorized"):  # and one run at a time, as before
+        w.preview()
+    armed = [json.loads(r["body"]) for r in w.led.db.execute("SELECT body FROM journal WHERE kind='shadow_armed' ORDER BY rowid")]
+    assert armed[-1]["previous_run"] == first.run_id and armed[-1]["previous_ended"] == "disarm"
+    # a restart the second run was not allowed to survive ends it; the third is the owner's again, and resumes nothing
+    w.led.set_meta("shadow_started", w.clock.t)
+    with pytest.raises(shadow.ShadowBlocked, match="did not allow resuming"):
+        shadow.resume(w.control, w.led, w.art, w.feeds)
+    third = w.arm(w.preview())
+    assert shadow.active(w.led) == third and w.led.get_meta("shadow_started") is None
+    assert shadow.end(w.led, "disarm")
+    with pytest.raises(shadow.ShadowBlocked, match="no shadow run"):       # an ended run never resumes
+        shadow.resume(w.control, w.led, w.art, w.feeds)
+
+
 def _cfg(tmp_path):
     state = tmp_path / "state"
     state.mkdir(exist_ok=True)
