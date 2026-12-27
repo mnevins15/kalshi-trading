@@ -18,6 +18,7 @@ from kalshi_trading import cli, fivepm
 from kalshi_trading import ledger as L
 from kalshi_trading.modes import pilot_live, shadow, shadow_run
 from kalshi_trading.strategy_a import deribit, sources, store
+import qkit
 from test_pilot_live import covered, ladder_record
 from test_shadow_auth import World
 from test_shadow_run import cfg_file
@@ -34,7 +35,10 @@ def seen(i: int, close_s: int, *, run_id: str = "obs-1", phase: str = "observe",
     inputs.update(over.pop("inputs", {}))
     m = {"run_id": run_id, "ticker": f"KXBTC15M-27JAN10-{i:02d}", "phase": phase, "open_ts": (close_s - 900) * 1000, "close_ts": close_s * 1000,
          "result_known": True, "result": "yes", "first_listed_after_its_open": False, "note": None, "inputs": inputs}
+    lacking = over.pop("evidence", {})               # the launch criteria's evidence, by the real builder (tests/qkit.py)
     m.update(over)
+    if "qualification" not in over:
+        qkit.qualified(m, **lacking)
     return m
 
 

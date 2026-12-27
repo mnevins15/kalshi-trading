@@ -16,6 +16,8 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import pytest
+
+import qkit
 from conftest import grant_all
 from test_deribit import MIN, Rig, Venue, trade
 from test_january import COMPARED_S, Q, reports, unclean_markets
@@ -187,7 +189,7 @@ def observed(rows: list) -> list:
         m = json.loads(json.dumps(m))
         m.update(phase="observe", run_id="obs-1")
         m["inputs"].update(seconds_with_a_row=900, seconds_the_ladder_read_was_judged=840, seconds_the_ladder_read_was_whole=840)
-        out.append(m)
+        out.append(qkit.qualified(m))                # the launch criteria's evidence, for the observe phase (tests/qkit.py)
     return out
 
 

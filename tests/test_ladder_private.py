@@ -21,7 +21,7 @@ from decimal import Decimal
 import pytest
 from kit import MS, NS
 
-from kalshi_trading import cli
+from kalshi_trading import cli, qualify
 from kalshi_trading.modes import pilot_live, pilot_run
 from kalshi_trading.modes import series_rehearsal as sr
 from kalshi_trading.money import TickTable
@@ -287,10 +287,48 @@ def test_books_read_at_each_minutes_end_reach_the_handoffs_own_decisions_and_led
         assert pilot_live.ladder_evidence(str(state), out["markets"])[0] == []
     LOOK_BACK = "decision second(s) from its first eligible decision"
     fa, fb = pilot_live._market_faults(a), pilot_live._market_faults(b)
-    assert [f for f in fa if LOOK_BACK not in f] == ["the hourly ladder was not read whole in 60 second(s)"] and [f for f in fb if LOOK_BACK not in f] == []
+    ca, cb = qualify.faults(a, "paper"), qualify.faults(b, "paper")              # the launch criteria's own faults, asserted apart (below)
+    assert [f for f in fa if LOOK_BACK not in f and f not in ca] == ["the hourly ladder was not read whole in 60 second(s)"]
+    assert [f for f in fb if LOOK_BACK not in f and f not in cb] == []
     # the stricter qualification (Prompt 17): the rehearsal starts 139 s before the first market; neither of its two markets
     # had the index's hour received unbroken, so neither counts toward the eight (their records are diagnostic)
     assert any(LOOK_BACK in f for f in fa) and any(LOOK_BACK in f for f in fb)
+
+    # ---- the launch criteria (qualify.py, Prompt 26) on the same two markets, from the REAL strategy process's own rows
+    # and the frozen fill code's own states. The handoff's scenario carries about eleven days of spot minutes, not the
+    # sixty-three whole UTC days and the minute before them: the frozen code gives a finite value on that history (the
+    # registered method allows it), and the launch criteria count no second of it. Neither market counts.
+    qa, qb = a["qualification"], b["qualification"]
+    day = t0 // 86400 * 86400
+    need_a = 63 * 1440 + 1 + (t0 - day) // 60                 # sixty-three whole days, the minute before them, the day's own so far
+    assert need_a == 91351
+    for q, need, held in ((qa, need_a, 16470), (qb, need_a + 15, 16485)):
+        assert (q["rules"], q["phase"]) == (qualify.RULES, "paper")
+        assert q["schedule"]["expected"] == 898 and q["schedule"]["left_out"] == {"seconds 898 to 899: after the frozen rule's last decision second (897)": 2}
+        m = q["model"]
+        assert (m["expected"], m["decided_by_this_run"], m["with_a_row"], m["on_time"], m["on_a_whole_history"], m["covered"]) == (898, 898, 898, 898, 0, 0)
+        h = q["history"]["at_open"]                             # the wrapper's own count of the minutes the frozen clock read there
+        assert (h["minutes_needed"], h["minutes_held"]) == (need, held)
+        assert h["first_minute_missing_s"] == day - 63 * 86400 - 60 and q["history"]["scheduled_seconds_on_a_whole_history"] == 0
+        assert q["options"]["current"] == 898 and q["options"]["first_not_current"] is None
+        # the frozen fill code itself read the book at every scheduled second, whatever the number of orders: the
+        # handoff's stream is in the exchange's own text (no change went the slow way, none lacked the exchange's stamp)
+        fb_ = q["frozen_book"]
+        assert (fb_["expected"], fb_["readable"], fb_["unavailable"], fb_["closed"], fb_["first_not_readable"]) == (898, 898, 0, 0, None)
+        assert (fb_["tape"]["snapshots"], fb_["tape"]["changes_without_a_stamp"], fb_["tape"]["slow_path"], fb_["tape"]["sequence_gaps"]) == (2, 0, 0, 0)
+    assert qa["model"]["with_a_finite_value"] == 898 and qa["model"]["not_covered"] == {"the spot history the value was computed on was not whole": 898}
+    # B's strike is A's settlement, known ten seconds into B: no value in those seconds by the frozen rule's own design
+    # (LAUNCH_CRITERIA.md, "where the criteria are stricter than the frozen rule")
+    assert qb["model"]["with_a_finite_value"] == 888 and qb["model"]["not_covered"] == {
+        "no finite value in [0, 1]": 10, "the spot history the value was computed on was not whole": 888}
+    assert qa["frozen_orders"] == {"unit": "orders given to the frozen one-second code", "attempted": 192, "readable": 192, "filled": 154, "partial": 4,
+                                   "readable_no_fill": 34, "unavailable": 0, "closed": 0, "accepted_unavailable": 0}
+    assert qb["frozen_orders"] == {"unit": "orders given to the frozen one-second code", "attempted": 134, "readable": 134, "filled": 129, "partial": 0,
+                                   "readable_no_fill": 5, "unavailable": 0, "closed": 0, "accepted_unavailable": 0}
+    assert (qa["decisions"]["with_a_side"], qa["decisions"]["abstained"], qb["decisions"]["with_a_side"], qb["decisions"]["abstained"]) == (192, 706, 134, 764)
+    assert [part for part, _ in qualify.judge(a, "paper")] == ["model", "history"] == [part for part, _ in qualify.judge(b, "paper")]
+    assert len(ca) == 2 == len(cb) and "on a whole history 0" in ca[0] and "16470 of the 91351 minutes" in ca[1] and "16485 of the 91366 minutes" in cb[1]
+    assert set(ca) <= set(fa) and set(cb) <= set(fb)                              # and the pilot's gate gives the judge's reasons for both
 
     # ---- and re-priced by the frozen code in the strategy environment: the rows handed against the candles published
     store.close()

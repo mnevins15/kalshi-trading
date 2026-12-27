@@ -419,7 +419,8 @@ def publish(folder: str, *, now_ms: int, owner: dict, evaluator: dict | None, sh
     os.makedirs(folder, exist_ok=True)
     control = snapshot_control(control_path, folder) if control_path else None
     doc = dict(written_ms=int(now_ms), owner=owner, evaluator=evaluator, control_snapshot=control,
-               shadow={k: shadow_ev.get(k) for k in ("healthy", "blockers", "feed_status", "run_id", "markets_read", "last_market", "last_close_ts")},
+               shadow={k: shadow_ev.get(k) for k in ("healthy", "blockers", "feed_status", "run_id", "markets_read", "last_market", "last_close_ts",
+                                                     "rules")},      # `rules`: the launch criteria the eight were judged under (`qualify.RULES`)
                history={k: history.get(k) for k in ("blockers", "history")})
     path = os.path.join(folder, EVIDENCE)
     tmp = path + ".tmp"

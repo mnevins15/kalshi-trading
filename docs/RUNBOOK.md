@@ -322,9 +322,11 @@ see "The spot history" below.
 
 **Each paper market is its own micro-pilot replica**: the live caps ($5 a market), one contract a
 second, nothing carried to the next market. A paper pilot stops for good at its market's first
-fault; the frozen ledger of the same market is still computed, so cap effects stay separate from
-faults. A market without a verified fee rule or a listed price grid gets no paper pilot and the
-report says why.
+fault; the frozen ledger of the same market is still computed, so the cap effect (the decisions
+the caps blocked) stays separate from faults and from the all-cause difference. An order the frozen
+code met with a book it could not read has an UNKNOWN outcome: it is counted, it carries no dollars
+and the market does not count toward the eight (`LAUNCH_CRITERIA.md`). A market without a verified
+fee rule or a listed price grid gets no paper pilot and the report says why.
 
 **Limits of this build, stated plainly.** No part of this has met a host: the sockets, the
 subscription commands, the listing and candle requests are written from public documentation and

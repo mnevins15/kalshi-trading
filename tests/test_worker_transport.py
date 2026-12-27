@@ -198,4 +198,5 @@ def test_private_the_real_strategy_behind_a_socket_as_another_user_with_no_netwo
     assert out["orders_decided_by_the_rule"] == 192 and out["orders_sent_to_the_mock_exchange"] == 8
     assert out["actual_stopped"] == "cap" and out["paper_stopped"] == "cap" and out["unresolved"] == []
     assert out["reconciliation"]["reconciled"] is True and out["frozen_ledger"] == "192 orders through the frozen one-second code"
-    assert out["paper_vs_frozen_on_the_same_orders"] == {"orders_given_to_both": 8, "identical_fill_and_price": 8, "first_difference": None}
+    assert out["paper_vs_frozen_on_the_same_orders"] == {"orders_given_to_both": 8, "identical_fill_and_price": 8, "first_difference": None,
+                                                             "orders_the_frozen_code_could_not_read": 0}

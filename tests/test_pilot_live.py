@@ -13,6 +13,7 @@ from decimal import Decimal as D
 
 import pytest
 
+import qkit
 import test_series as ts
 import twokeys
 from kalshi_trading import cli, fivepm, guards, keyscope, safety
@@ -48,7 +49,12 @@ def clean(i: int, close_s: int, **over) -> dict:
          "frozen_ledger": "3 orders through the frozen one-second code", "orders_decided_by_the_rule": 3, "safeguard_blocks": 0,
          "inputs": {"seconds": 900, "eligible_seconds": 700, "seconds_the_feed_was_unhealthy": 0, "seen_from_open": True,
                     "look_backs": covered(close_s - 900)}}
+    # the launch criteria's evidence (`qualify.py`), made by the real builder from 900 invented seconds with nothing
+    # lacking and three orders the frozen code filled; `evidence` = {...} says what was lacking instead
+    lacking = over.pop("evidence", {})
     m.update(over)
+    if "qualification" not in over:
+        qkit.qualified(m, **{"orders": {60: ("yes", "filled"), 61: ("yes", "filled"), 62: ("yes", "filled")}, **lacking})
     return m
 
 
@@ -117,9 +123,7 @@ def shadow_record(state: str, rows: list, *, with_ladder: bool = True, **ladder_
 
 
 def eight(now_s: int, **last) -> list:
-    rows = [clean(i, now_s - 900 * (7 - i)) for i in range(8)]
-    rows[-1].update(last)
-    return rows
+    return [clean(i, now_s - 900 * (7 - i), **(last if i == 7 else {})) for i in range(8)]
 
 
 def test_the_shadow_runs_own_record_is_what_opens_the_input_and_shadow_gates(tmp_path):
@@ -135,12 +139,14 @@ def test_the_shadow_runs_own_record_is_what_opens_the_input_and_shadow_gates(tmp
     for change, why in (({"inputs": {"eligible_seconds": 700, "seconds_the_feed_was_unhealthy": 2, "seen_from_open": True}}, "2 second(s) on an unhealthy feed"),
                         ({"inputs": {"eligible_seconds": 0, "seconds_the_feed_was_unhealthy": 0, "seen_from_open": True}}, "no eligible second"),
                         ({"result_known": False}, "no result was seen"), ({"first_listed_after_its_open": True}, "not seen from its open"),
-                        ({"paper_stopped": "fault"}, "its paper pilot stopped: fault"), ({"frozen_ledger": "unavailable: lost"}, "no frozen ledger"),
+                        ({"paper_stopped": "fault"}, "its paper pilot stopped: fault"),
+                        # the frozen simulation failed: read from the structured evidence the run writes, not from the sentence
+                        ({"evidence": {"frozen": RuntimeError("lost")}}, "no frozen ledger"),
                         ({"note": "no paper pilot: ValueError: no price grid"}, "no paper pilot")):
         shadow_record(state, eight(now, **change))
         ev = pilot_live.shadow_evidence(state, now)
         assert not ev["healthy"] and ev["feed_status"] is None and why in ev["blockers"][0], change
-    shadow_record(state, [dict(m, phase="observe") for m in eight(now)])                              # observing is not paper trading
+    shadow_record(state, [qkit.qualified(dict(m, phase="observe")) for m in eight(now)])              # observing is not paper trading
     assert pilot_live.shadow_evidence(state, now)["blockers"] is None
 
 
@@ -1087,3 +1093,32 @@ def test_while_the_options_adapter_is_disabled_the_pilot_refuses_before_it_arms_
         assert row is not None and row["consumed_ts"] is None and row["revoked_ts"] is None
     finally:
         led.close()
+
+
+# ------------------------------------------------------------------------------------------ the launch criteria at the preview and at the arm
+def test_the_pilots_preview_its_arm_and_the_displayed_gates_refuse_on_the_judges_reason(tmp_path, gates_open):
+    w = PilotWorld(tmp_path)
+    now = w.clock() // 1000
+    # the gates as `kt status` and `kt pilot gates` show them, and the preview: a record whose eighth market had no model value
+    shadow_record(w.state, eight(now - 60, evidence=dict(no_value=range(900))))
+    control = L.Ledger(w.control, clock=w.clock)
+    try:
+        shown = cli._pilot_gates({"state_dir": w.state, "artifacts_dir": w.art, "pilot": {"enabled": True}}, control)
+    finally:
+        control.close()
+    why = "the model gave a valid, finite, on-time value on a whole history in 0 of the 898 seconds the frozen rule schedules"
+    assert [b for b in shown if b.startswith("shadow:")] == [f"shadow: KXBTC15M-T07: {why} (decided 898, with a row 898, with a finite value 0, "
+                                                              "on time 898, on a whole history 898); first at second 0: no finite value in [0, 1]"]
+    with pytest.raises(pilot.PilotBlocked, match="in 0 of the 898 seconds the frozen rule schedules"):
+        w.preview()
+    assert w.connected == 0 and w.ex.create_calls == 0                        # refused from files: nothing connected, no key bound
+    # a record with nothing lacking is previewed ...
+    shadow_record(w.state, eight(now - 60))
+    p = w.preview()
+    # ... and between the preview and the arm the run reports a market whose frozen orders met a book the frozen code could not read
+    shadow_record(w.state, eight(now - 60, evidence=dict(orders={60: ("yes", "unavailable")})))
+    with pytest.raises(pilot.PilotBlocked, match="1 of the 1 orders given to the frozen one-second code met a book it could not read"):
+        w.start(p, lambda a: True)
+    led = w.ledger()
+    assert led.get_meta("pilot_armed") is None and w.ex.create_calls == 0 and w.sockets == []          # nothing armed, sent or opened
+    led.close()

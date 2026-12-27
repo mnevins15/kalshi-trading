@@ -67,7 +67,7 @@ import uuid
 from dataclasses import dataclass
 from decimal import Decimal
 
-from .. import fivepm, guards, keyscope, measure, reconcile
+from .. import fivepm, guards, keyscope, measure, qualify, reconcile
 from .. import ledger as L
 from ..fees import FeeScheduleMissing, exchange_terms
 from ..importer import REAL_MONEY
@@ -177,8 +177,11 @@ def _market_faults(m: dict) -> list[str]:
         out.append(str(m["note"]))
     if m.get("paper_stopped") not in (None, "cap", "expiry"):
         out.append(f"its paper pilot stopped: {m['paper_stopped']}")
-    if str(m.get("frozen_ledger", "unavailable")).startswith("unavailable"):
-        out.append("no frozen ledger")
+    # The launch criteria (owner, Prompt 26; `qualify.py`), from the structured evidence the run wrote: a value in every
+    # second the frozen rule schedules, on time, on a whole 63-day history; the options input current; the book readable
+    # by the frozen fill code at every scheduled second; no frozen order with an unknown outcome. No sentence is read:
+    # a report without that evidence, or with evidence at odds with itself, does not count.
+    out += qualify.faults(m, "paper")
     lb = inputs.get("look_backs")                  # the stricter qualification (owner, Prompt 17): no evidence, no count
     if not isinstance(lb, dict):
         out.append("its look-backs were not judged: a market counts toward the eight only with every look-back the rule reads "
@@ -247,10 +250,11 @@ def shadow_evidence(state_dir: str, now_s: int) -> dict:
     try:
         rep = shadow_run.report(state_dir, markets=True)
     except Exception as e:  # noqa: BLE001 - a record that cannot be read is not a record of health
-        return dict(healthy=False, blockers=[f"the shadow run's record could not be read ({type(e).__name__})"], feed_status=None, run_id=None, markets_read=0)
+        return dict(healthy=False, blockers=[f"the shadow run's record could not be read ({type(e).__name__})"], feed_status=None, run_id=None, markets_read=0,
+                    rules=qualify.RULES)
     rows = [m for m in rep.get("each_market") or [] if m.get("phase") == "paper"]
     if not rows:
-        return dict(healthy=False, blockers=None, feed_status=None, run_id=rep.get("run_id"), markets_read=0)
+        return dict(healthy=False, blockers=None, feed_status=None, run_id=rep.get("run_id"), markets_read=0, rules=qualify.RULES)
     rows.sort(key=lambda m: m["close_ts"])
     last, why = rows[-HEALTHY_MARKETS:], []
     if len(last) < HEALTHY_MARKETS:
@@ -274,7 +278,9 @@ def shadow_evidence(state_dir: str, now_s: int) -> dict:
         detail = f"current through the last {HEALTHY_MARKETS} markets of the paper-phase shadow run {rep['run_id']}"
         feed = {name: (True, detail) for name in shadow.INPUTS}
     return dict(healthy=not why, blockers=why, feed_status=feed, run_id=rep["run_id"], markets_read=len(last), last_market=last[-1]["ticker"],
-                last_close_ts=last[-1]["close_ts"], hourly_ladder_against_published_candles=ladder_rep)
+                last_close_ts=last[-1]["close_ts"], hourly_ladder_against_published_candles=ladder_rep, rules=qualify.RULES,
+                launch_criteria=[{"market": i + 1, "close_ts": m["close_ts"], "counts": not qualify.faults(m, "paper"),
+                                  "evidence": qualify.summary(m.get("qualification"))} for i, m in enumerate(last)])
 
 
 OPTIONS_NOT_OBSERVED = ("no observed record of the options input: the Deribit adapter is disabled in this build (deribit.ENABLED is "
@@ -295,7 +301,7 @@ def _options_faults(m: dict) -> list[str]:
     if judged != seconds or current != judged:
         why = sorted((inputs.get("why_the_options_input_was_not_current") or {}).items(), key=lambda kv: -kv[1])[:1]
         return [f"the options input was current in {current} of {seconds} second(s)" + (f" ({why[0][0]})" if why else "")]
-    return []
+    return qualify.faults(m, "observe", only=("options",))    # and in every second the frozen rule schedules (the launch criteria)
 
 
 def _observed_faults(m: dict) -> list[str]:
@@ -320,6 +326,10 @@ def _observed_faults(m: dict) -> list[str]:
         out.append("its look-backs were not judged")
     elif lb.get("decision_seconds") and lb.get("with_every_look_back_received") != lb.get("decision_seconds"):
         out.append(f"{lb['decision_seconds'] - (lb.get('with_every_look_back_received') or 0)} second(s) lacked a look-back received unbroken")
+    # The launch criteria (`qualify.py`), from the run's structured evidence, with what an observed market can show: the
+    # model's value in every scheduled second on a whole history, and the book readable by the frozen fill code. No
+    # order, fill ledger or signal is asked of it. The options input is shown apart (`_options_faults`).
+    out += qualify.faults(m, "observe", without=("options",))
     return out
 
 
@@ -976,8 +986,8 @@ def rehearse_standin(state_dir: str, *, n_markets: int = 2, hook=None, script: d
         problems = []
         if state["rep"] is None or res is None:
             problems.append("the pilot's market was not reported")
-        elif str(res["frozen_ledger"]).startswith("unavailable"):
-            problems.append("the frozen ledger is unavailable, so two of the three ledgers were not compared with it")
+        else:                                        # from the structured record; the sentence in `frozen_ledger` is for a person
+            problems += qualify.frozen_ledger_problems(res.get("frozen_available"), (res.get("qualification_evidence") or {}).get("orders"))
         if not recon["reconciled"]:
             problems.append("the account did not reconcile")
         if unresolved:

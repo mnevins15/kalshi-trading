@@ -947,7 +947,8 @@ def test_private_strategy_a_through_the_pump_matches_the_handoff_ledger(tmp_path
         out = r.finish()
         assert out["orders_decided_by_the_rule"] == 192 and out["frozen_ledger"] == "192 orders through the frozen one-second code"
         assert out["orders_sent_to_the_mock_exchange"] == 8 and out["actual_stopped"] == "cap" == out["paper_stopped"]
-        assert out["paper_vs_frozen_on_the_same_orders"] == {"orders_given_to_both": 8, "identical_fill_and_price": 8, "first_difference": None}
+        assert out["paper_vs_frozen_on_the_same_orders"] == {"orders_given_to_both": 8, "identical_fill_and_price": 8, "first_difference": None,
+                                                             "orders_the_frozen_code_could_not_read": 0}
         assert out["feed_faults"] == [] and out["numbering_breaks"] == [] and out["safeguard_blocks"] == []
         assert out["unresolved"] == [] and out["reconciliation"]["reconciled"]
         with open(os.path.join(art, "strategy-a-43df7dbed5b592de", "fixtures", "scenario", "expected.json")) as fh:

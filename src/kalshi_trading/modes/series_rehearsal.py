@@ -22,7 +22,7 @@ import time
 import uuid
 from decimal import Decimal
 
-from .. import guards
+from .. import guards, qualify
 from ..money import TickTable
 from ..strategy_a import live, pump, roll, sources
 from . import pilot_run
@@ -403,8 +403,9 @@ def rehearsal_problems(out: dict, *, phase: str) -> list[str]:
         if phase == "paper":
             if m.get("note"):
                 problems.append(f"{m['ticker']}: {m['note']}")
-            elif str(m.get("frozen_ledger", "")).startswith("unavailable"):
-                problems.append(f"{m['ticker']}: the frozen ledger is {m['frozen_ledger']}")
+            else:                                    # from the structured record; the sentence in `frozen_ledger` is for a person
+                for why in qualify.frozen_ledger_problems(m.get("frozen_available"), (m.get("qualification") or {}).get("frozen_orders")):
+                    problems.append(f"{m['ticker']}: {why}" + (f" ({m['frozen_ledger']})" if m.get("frozen_available") is not True else ""))
     for ticker, c in (out.get("against_the_handoff") or {}).items():
         if c["result"] != "PASS":
             problems.append(f"{ticker}: differs from the handoff's expected output: decision {c['earliest_different_decision']}, order {c['earliest_different_order']}")
@@ -494,7 +495,10 @@ def render(out: dict) -> str:
             lines.append(f"  {m['ticker']}: result {m['result']}; {m['seconds_decided']} seconds; {m['orders_decided_by_the_rule']} orders by the rule; "
                          f"frozen ledger: {m['frozen_ledger']}; paper pilot stopped: {m['paper_stopped']}; paper against frozen on the same orders: "
                          f"{same.get('identical_fill_and_price')} of {same.get('orders_given_to_both')} identical; "
-                         f"frozen {m['frozen_pnl']}, pilot {m['pilot_pnl']}, cap effect {m['cap_effect']}")
+                         f"frozen {m['frozen_pnl']}, pilot {m['pilot_pnl']}, frozen minus pilot from all causes {m['frozen_minus_pilot_all_causes']}, "
+                         f"of which the caps {(m['cap_effect'] or {}).get('dollars')}; frozen orders with an unknown outcome "
+                         f"{m['frozen_orders_with_an_unknown_outcome']}")
+            lines.append(f"    launch criteria ({qualify.RULES}; no permission to trade): {qualify.summary(m.get('qualification'))}")
         else:
             lines.append(f"  {m['ticker']}: result {m['result']}; seconds {i['seconds']}, with a row {i['seconds_with_a_row']}, eligible {i['eligible_seconds']}, "
                          f"with a value {i['seconds_with_a_value']}, with a ladder value {i['seconds_with_a_ladder_value']}, with flow {i['seconds_with_flow']}, "
@@ -505,7 +509,8 @@ def render(out: dict) -> str:
     if out["phase"] == "paper":
         t = out["paper"]
         lines.append(f"sums (made-up input; not a market result): orders by the rule {t['orders_decided_by_the_rule']}; frozen {t['frozen_pnl']}; "
-                     f"pilot {t['pilot_pnl']}; cap effect {t['cap_effect']}")
+                     f"pilot {t['pilot_pnl']}; frozen minus pilot from all causes {t['frozen_minus_pilot_all_causes']}; frozen orders with an "
+                     f"unknown outcome {t['frozen_orders_with_an_unknown_outcome']} (in no sum)")
     else:
         lines.append(out["what_this_is"])
     lines.append(f"connections {p['connections']}; reconnections {p['reconnections']}; late seconds {p['late_seconds']}; late hand-offs {p['late_handoffs']}; "

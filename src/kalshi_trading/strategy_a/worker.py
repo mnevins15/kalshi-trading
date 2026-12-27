@@ -38,6 +38,21 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 
 
+def book_states(m, variant, last_second: int) -> dict:
+    """What the frozen fill code finds at the arrival of an order decided at each second the rule decides (0 to
+    `last_second`), read by the frozen `e014.sim.Market.state` exactly as the frozen `e021.replay.ioc_buy` reads it
+    first: "ok" (the book is known), "unavailable" (unknown: no snapshot yet, a loss, a change without the exchange's
+    stamp) or "closed". Counts, and the first second that is not "ok". No order is involved."""
+    tally, first = {"ok": 0, "unavailable": 0, "closed": 0}, None
+    for sec in range(int(last_second) + 1):
+        state = m.state(sec + variant.rows_later, variant.k)
+        tally[state] = tally.get(state, 0) + 1
+        if state != "ok" and first is None:
+            first = {"second": sec, "state": state}
+    return {"seconds": int(last_second) + 1, "first_second": 0, "last_second": int(last_second), **tally, "first_not_ok": first,
+            "arrival": variant.name}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--artifact", required=True)
@@ -103,13 +118,18 @@ def main() -> int:
                 sims += 1
                 markets = {t: (int(o), int(c)) for t, (o, c) in req["markets"].items()}
                 root_dir = ctx.scratch(f"sim_{sims}")
-                execution.build_tapes(ctx.tape, [(t, w, c, 1, raw) for t, w, c, raw in req["ws"]], markets, root_dir)
+                counts = execution.build_tapes(ctx.tape, [(t, w, c, 1, raw) for t, w, c, raw in req["ws"]], markets, root_dir)
                 variant = ctx.replay.VARIANTS[req.get("variant", "one second")]
-                fills = {}
+                fills, books = {}, {}
                 for ticker, orders in req["orders"].items():
                     m = ctx.sim.Market(root_dir / f"{ticker}.npz")
                     fills[ticker] = execution.run_orders(ctx.replay, ctx.sim, ctx.tape, m, [tuple(o) for o in orders], variant)
-                send({"fills": jsonable(fills)})
+                    books[ticker] = book_states(m, variant, ctx.pol.CONFIG.last_second)
+                # `fills` is what it always was. `tape` (the frozen reader's own counts of what it was given) and `book`
+                # (what the frozen fill code would find at the arrival of an order decided at each second the rule
+                # decides, whether or not one was) are evidence for the engine's launch criteria: no order is made
+                # for them, and nothing the rule reads depends on them.
+                send({"fills": jsonable(fills), "tape": counts, "book": books})
             elif op == "contract":
                 last = int(req.get("last", 8))
                 send({"contract": jsonable(chain.kalshi.contract_check()), "markets": jsonable(chain.kalshi.market_rows()[-last:] if last > 0 else [])})

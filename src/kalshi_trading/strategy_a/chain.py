@@ -71,6 +71,7 @@ VENUE_KEEP_S = 120
 OPTION_KEEP_MS = 25 * 3_600_000     # the widest fit window is 24 h
 CANDLE_KEEP_S = 300                 # R6: e021.ladder.features reads the minute that ended last, and no earlier one
 MINUTES_KEEP_DAYS = 70              # R9: the variance clock reaches back 63 days; a week is kept beyond that
+HISTORY_DAYS = 63                   # the whole UTC days before today the variance clock reads (the engine's `store.CLOCK_DAYS`), and one minute more
 DAY_S = 86_400
 NAN = float("nan")
 
@@ -164,6 +165,7 @@ class LiveChain:
         self.minutes: dict[int, tuple] = {}             # minute start (s) -> (low, high, open, close, received_s)
         self._minutes_version = 0
         self._clock_key, self._clock = None, None
+        self._history = (0, 0, None)                                # evidence only: (minutes needed, held, first missing), `_history_held`
         self.option_rows: list[tuple] = []              # (received_s, the ten columns of e018.options.COLS)
         self._option_first: dict[int, tuple] = {}       # expiry -> its first usable screen trade (kept when others age out)
         self._iv_key, self._iv = None, None
@@ -301,6 +303,7 @@ class LiveChain:
             return self._clock
         self._clock_key, self._clock = key, None
         known = sorted(c for c, v in self.minutes.items() if c < cur and v[4] <= t)
+        self._history = self._history_held(cur, known)
         if not known:
             return None
         first = known[0]
@@ -325,6 +328,24 @@ class LiveChain:
         days, table = clock.profiles(m, "b")
         self._clock = {"m": m, "s": b["s"], "means": b["means"], "days": days, "table": table, "t0": int(first)}
         return self._clock
+
+    @staticmethod
+    def _history_held(cur: int, known: list) -> tuple[int, int, int | None]:
+        """EVIDENCE ONLY, for the engine's launch criteria (`kalshi_trading/qualify.py`); nothing the rule reads, and
+        no number of the rule depends on it. The history the variance clock reads at the minute beginning at `cur`,
+        minute by minute: the 63 whole UTC days before today (`HISTORY_DAYS`), the one minute before them (it gives the
+        oldest day its first return) and today's minutes up to the one that closed last. `known` are the minutes held
+        that were received by this second. Returns (minutes needed, of those held, the first one not held or None).
+        The frozen clock itself gives a number from whatever it holds (a seasonal profile made of fewer days, a factor
+        of one with fewer than seven): a value alone does not show that its history was whole."""
+        first = cur // DAY_S * DAY_S - HISTORY_DAYS * DAY_S - 60
+        need = (cur - first) // 60
+        k = np.asarray(known, dtype=np.int64)
+        k = k[(k >= first) & (k < cur) & ((k - first) % 60 == 0)]           # a minute older than the history, or off its grid, fills no place in it
+        have = np.zeros(need, dtype=bool)
+        have[(k - first) // 60] = True
+        held = int(have.sum())
+        return int(need), held, (None if held == need else int(first + 60 * int(np.argmin(have))))
 
     # ------------------------------------------------------------------ the option layer (R2, R3)
     def _trades_frame(self, t: int):
@@ -595,6 +616,8 @@ class LiveChain:
                  "p_rv": NAN, "p_rviv": NAN, "S3": NAN, "S3_took_the_realized_value": True, "value_blocker": None}
         rec.update(blank)
         clk = self._clock_at(t)
+        need, held, first_missing = self._history                # evidence only (`_history_held`): the rule reads none of it
+        rec.update({"history_minutes_needed": need, "history_minutes_held": held, "history_first_minute_missing_s": first_missing})
         if clk is None:
             rec["value_blocker"] = "no spot minutes received"
             return

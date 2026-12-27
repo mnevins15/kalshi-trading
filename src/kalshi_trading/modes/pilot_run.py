@@ -18,7 +18,7 @@ import os
 import uuid
 from decimal import Decimal
 
-from .. import guards, measure, reconcile
+from .. import guards, measure, qualify, reconcile
 from ..engine import Engine, Health, WritePermit
 from ..exchange import MockExchange
 from ..fees import FeeBook, FeeSchedule
@@ -58,30 +58,57 @@ def paper_session(state_dir: str, run_id: str, market: dict, *, clock, fees: Fee
     return s
 
 
-def frozen_simulation(strategy, record: list, market: dict, orders: list) -> dict:
+class FrozenLedger(dict):
+    """`{(ticker, decision ms, side): order}` as before, with the frozen reader's own evidence about the market beside
+    it: `book`, what the frozen fill code finds at the arrival of an order decided at each scheduled second
+    (`worker.book_states`), and `tape`, the frozen tape's counts of the stream it was given. Both are None when the
+    strategy process gave none (a stand-in, or a wrapper older than `qualify.RULES`)."""
+    book: dict | None = None
+    tape: dict | None = None
+
+
+def frozen_simulation(strategy, record: list, market: dict, orders: list) -> FrozenLedger:
     """The uncapped research ledger of one market: the frozen one-second arrival-and-fill code, run by the isolated
-    strategy process on the stream as it was received. Keys (ticker, decision ms, side)."""
+    strategy process on the stream as it was received. Keys (ticker, decision ms, side).
+
+    The stream goes through the frozen tape whether or not the rule decided an order: how the frozen reader read the
+    book at the scheduled seconds is evidence of its own (`qualify.frozen_book`), and no order is made up for it.
+
+    An order the frozen code could not judge because the book was unknown at its arrival has the status "unavailable"
+    (or "closed"): its outcome is UNKNOWN. It is never a miss and never a zero (`measure.opp_pnl` gives it no figure)."""
     ticker = market["ticker"]
-    if not orders:
-        return {}
     req = [[0 if d.side == "yes" else 1, (d.ts - market["open_ts"]) // 1000, int(d.limit / PRICE_UNIT)] for d in orders]
-    got = strategy.worker.request({"op": "simulate", "ws": record, "orders": {ticker: req},
-                                   "markets": {ticker: [market["open_ts"] * NS_PER_MS, market["close_ts"] * NS_PER_MS]}}, timeout=1800)["fills"][ticker]
-    out = {}
-    for d, f in zip(orders, got, strict=True):
+    answer = strategy.worker.request({"op": "simulate", "ws": record, "orders": {ticker: req},
+                                      "markets": {ticker: [market["open_ts"] * NS_PER_MS, market["close_ts"] * NS_PER_MS]}}, timeout=1800)
+    out = FrozenLedger()
+    out.book, out.tape = (answer.get("book") or {}).get(ticker), answer.get("tape")
+    for d, f in zip(orders, answer["fills"][ticker], strict=True):
         filled = Decimal(f["got_hundredths"]) / 100
+        readable = f["status"] == "ok"
         out[(ticker, d.ts, d.side)] = dict(
-            status="filled" if filled == d.count else ("partial" if filled > 0 else "missed"), side=d.side, count=str(d.count),
+            status=("filled" if filled == d.count else ("partial" if filled > 0 else "missed")) if readable else str(f["status"]),
+            side=d.side, count=str(d.count),
             limit=str(d.limit), decision_ts=d.ts, filled=str(filled), fee=str(Decimal(f["fee_direct_micro"]) / 1_000_000),
             avg_price=str(Decimal(f["cost_micro"]) / 1_000_000 / filled) if filled else None,
             arrival_ms=f["arrival_ms"], frozen_status=f["status"], flagged=f["flagged"])
     return out
 
 
+def _ledger_sentence(n: int, tally: dict) -> str:
+    """The frozen ledger in a sentence, for a person. Orders whose outcome the frozen code could not judge are said so:
+    a ledger of orders that all met an unreadable book is not an ordinary ledger of misses."""
+    unknown = sum(int(tally.get(k) or 0) for k in ("unavailable", "closed", "unknown"))
+    return f"{n} orders through the frozen one-second code" + (
+        f"; {unknown} of them met a book it could not read: outcome UNKNOWN, not a miss" if unknown else "")
+
+
 def same_orders(frozen: dict, paper: dict) -> dict:
-    """Where the paper exchange and the frozen simulation were given the SAME order: do fill and price agree? A
-    difference here is the paper exchange's approximation of the book at arrival, not a cap effect."""
+    """Where the paper exchange and the frozen simulation were given the SAME order and the frozen code could read the
+    book: do fill and price agree? A difference here is the paper exchange's approximation of the book at arrival, not
+    a cap effect. An order the frozen code met with an unreadable book cannot be compared and is counted apart."""
     both = [k for k in sorted(frozen) if k in paper and paper[k]["status"] in ("filled", "partial", "missed")]
+    unknown = [k for k in both if frozen[k].get("frozen_status", "ok") != "ok"]
+    both = [k for k in both if frozen[k].get("frozen_status", "ok") == "ok"]
     differ = [k for k in both if dec(frozen[k]["filled"]) != dec(paper[k]["filled"])
               or (frozen[k]["avg_price"] is not None and paper[k]["avg_price"] is not None and dec(frozen[k]["avg_price"]) != dec(paper[k]["avg_price"]))]
     first = None
@@ -89,7 +116,8 @@ def same_orders(frozen: dict, paper: dict) -> dict:
         k = differ[0]
         first = dict(ticker=k[0], decision_ts=k[1], side=k[2], frozen=(frozen[k]["filled"], frozen[k]["avg_price"]),
                      paper=(paper[k]["filled"], paper[k]["avg_price"]))
-    return dict(orders_given_to_both=len(both), identical_fill_and_price=len(both) - len(differ), first_difference=first)
+    return dict(orders_given_to_both=len(both), identical_fill_and_price=len(both) - len(differ), first_difference=first,
+                orders_the_frozen_code_could_not_read=len(unknown))
 
 
 class MarketRun:
@@ -264,11 +292,20 @@ class MarketRun:
         # Why the frozen ledger and the pilot differ, cause by cause: the safeguards apart from the caps.
         m["frozen_minus_pilot_by_cause"] = measure.by_cause(m["rows"], {(b["ticker"], b["ts"], b["side"]): b["kind"] for b in self.safeguard_blocks},
                                                             has_frozen=frozen is not None)
-        if frozen is None:                         # no frozen ledger: a cap effect cannot be stated
-            m["cap_effect_total"] = None
+        m["cap_effect"] = measure.cap_effect(m["frozen_minus_pilot_by_cause"]) if frozen is not None else None
+        if frozen is None:                         # no frozen ledger: no difference from it can be stated
+            m["frozen_minus_pilot_total"] = None
             for bucket in (m["by_market"], m["by_day"]):
                 for v in bucket.values():
-                    v["cap_effect"] = None
+                    v["frozen_minus_pilot"] = None
+        in_schedule = [d for d, _ in self.loop.record if 0 <= (d.ts - self.market["open_ts"]) // 1000 <= qualify.LAST_SECOND]
+        evidence = dict(
+            orders=qualify.frozen_orders(frozen, len(self.orders)),
+            decisions={"unit": "seconds decided by the paper run", "decided": len(self.loop.record), "on_scheduled_seconds": len(in_schedule),
+                       "abstained": sum(1 for d in in_schedule if d.skip is not None), "with_a_side": sum(1 for d in in_schedule if d.skip is None),
+                       "orders_given_to_the_frozen_code": len(self.orders),
+                       "not_given_because_research_would_have_had_no_row": sum(1 for d, _ in self.loop.record if d.skip is None) - len(self.orders)},
+            frozen_out=frozen if frozen is not None else (RuntimeError(frozen_note) if frozen_note else None))
         skips: dict = {}
         for d, _ in self.loop.record:
             if d.skip is not None:
@@ -280,7 +317,8 @@ class MarketRun:
                     connection_break_in_market=self.break_seen,
                     handoff=self.handoff.summary() if self.handoff is not None else None,
                     live=self.live.summary() if self.live is not None else None,
-                    frozen_ledger=frozen_note or f"{len(frozen)} orders through the frozen one-second code",
+                    frozen_ledger=frozen_note or _ledger_sentence(len(frozen), evidence["orders"]),   # for a person; no gate reads it
+                    frozen_available=frozen is not None, qualification_evidence=evidence,
                     paper_vs_frozen_on_the_same_orders=same_orders(frozen, paper) if frozen is not None else None,
                     paper_stopped=self.paper.stopped, actual_stopped=self.actual.stopped if self.actual is not None else None,
                     settlement_read_errors=settlement_read_errors, frozen=frozen or {}, paper=paper, actual=actual, measurement=m)

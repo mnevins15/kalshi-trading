@@ -17,7 +17,7 @@ import os
 import re
 import sys
 
-from . import guards, importer, owner_terminal, reconcile, stage_b_record, stage_b_switch
+from . import guards, importer, owner_terminal, qualify, reconcile, stage_b_record, stage_b_switch
 from .engine import PermitError
 from .fees import FeeBook
 from .ledger import Ledger, LedgerError, SingleWriterError, is_ledger
@@ -1888,8 +1888,8 @@ def cmd_pilot(a, cfg):
         print(reconcile.render(r["reconciliation"]))
         print(measure.render(r["measurement"]))
         problems = ([] if r["reconciliation"]["reconciled"] else ["the account did not reconcile"]) + (["unresolved orders"] if r["unresolved"] else [])
-        if str(r["frozen_ledger"]).startswith("unavailable"):      # a live run goes on without it; a rehearsal exists to compare all three
-            problems.append("the frozen ledger is unavailable, so two of the three ledgers were not compared with it")
+        # a live run goes on without the frozen ledger; a rehearsal exists to compare all three (from the structured record)
+        problems += qualify.frozen_ledger_problems(r.get("frozen_available"), (r.get("qualification_evidence") or {}).get("orders"))
         for line in problems:
             print("REHEARSAL FAILED: " + line)
         return 1 if problems else 0

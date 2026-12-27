@@ -83,7 +83,8 @@ def test_clean_run_three_ledgers_agree_and_netting_never_returns_budget(make):
     assert out["orders_decided_by_the_rule"] == 6 == out["orders_sent_to_the_mock_exchange"]
     for which in ("frozen", "paper", "actual"):
         assert statuses(out, which) == {k: "filled" for k in ALL_SIX}, which
-    assert out["paper_vs_frozen_on_the_same_orders"] == {"orders_given_to_both": 6, "identical_fill_and_price": 6, "first_difference": None}
+    assert out["paper_vs_frozen_on_the_same_orders"] == {"orders_given_to_both": 6, "identical_fill_and_price": 6, "first_difference": None,
+                                                         "orders_the_frozen_code_could_not_read": 0}
     assert out["unresolved"] == [] and out["reconciliation"]["reconciled"] and r.ledger.halted() is None
     assert out["actual_stopped"] is None and out["feed_faults"] == [] and out["safeguard_blocks"] == [] and out["numbering_breaks"] == []
     # Three YES and three NO net out on the exchange and pay a dollar a pair; the budget is charged the gross purchases all the same.
@@ -93,7 +94,8 @@ def test_clean_run_three_ledgers_agree_and_netting_never_returns_budget(make):
     assert budgets(out) == 3 * YES_COST + 3 * NO_COST == D("3.1647")
     m = out["measurement"]
     assert m["frozen"]["net_pnl"] == m["pilot"]["net_pnl"] == m["actual"]["net_pnl"] == D("-0.1647")      # made-up prices: a plumbing figure
-    assert m["cap_effect_total"] == 0 == m["execution_drag_total"] and "MOCK" in m["actual_label"]
+    assert m["frozen_minus_pilot_total"] == 0 == m["execution_drag_total"] and "MOCK" in m["actual_label"]
+    assert m["cap_effect"]["decisions_blocked_by_the_caps"] == 0 == m["cap_effect"]["dollars"] and "cap_effect_total" not in m
     rows = {(x["decision_ts"] // 1000 - T0): x for x in m["rows"]}
     assert rows[60]["decision_to_send_ms"] == 40 and rows[61]["own_orders_may_have_moved_book"] is True and rows[200]["own_orders_may_have_moved_book"] is False
     # every decision of every second is on record, skips included
@@ -145,7 +147,8 @@ def test_a_restart_inside_the_market_ends_the_pilot_and_never_resets_a_budget(ma
         r.step(t)
     out = r.finish()
     assert r.ex.create_calls == 2 and out["restarts"] == 1 and out["actual_stopped"] == "restart" == out["paper_stopped"]
-    assert out["frozen_ledger"].startswith("unavailable: the process restarted") and out["measurement"]["cap_effect_total"] is None
+    assert out["frozen_ledger"].startswith("unavailable: the process restarted") and out["frozen_available"] is False
+    assert out["measurement"]["frozen_minus_pilot_total"] is None and out["measurement"]["cap_effect"] is None      # no frozen ledger: no figure, not a zero
     s = statuses(out)
     assert s[(60, "yes")] == s[(61, "yes")] == "filled"
     # every later signal is on record as blocked: the new process did not see the market from its open
@@ -434,7 +437,7 @@ def test_a_partial_fill_is_booked_at_its_actual_cost_and_the_rest_is_never_chase
     assert mk["netting_payout"] == D("2.5") and mk["open_yes"] == 0 and mk["open_no"] == D("0.5") and mk["settlement_payout"] == 0
     assert out["unresolved"] == [] and out["reconciliation"]["reconciled"] and out["actual_stopped"] is None
     m = out["measurement"]                                   # paper filled the whole contract: the difference is execution, not a cap
-    assert m["cap_effect_total"] == 0 and m["execution_drag_total"] == (D("0.46") - D("0.0174")) - (D("0.23") - D("0.0087"))
+    assert m["frozen_minus_pilot_total"] == 0 == m["cap_effect"]["dollars"] and m["execution_drag_total"] == (D("0.46") - D("0.0174")) - (D("0.23") - D("0.0087"))
 
 
 def test_a_rejected_order_releases_its_reservation_and_the_run_goes_on(make):
@@ -573,7 +576,9 @@ def test_a_decision_made_late_is_blocked_and_recorded_and_is_not_a_fault(make):
     late = causes["safeguard: decided too long after its second"]
     assert late["decisions"] == 1 == late["in_the_frozen_ledger"] and late["pilot_pnl"] == 0 and late["frozen_minus_pilot"] == late["frozen_pnl"]
     assert causes["sent by the pilot"]["decisions"] == 5 and set(causes) == {"safeguard: decided too long after its second", "sent by the pilot"}
-    assert sum(c["frozen_minus_pilot"] for c in causes.values()) == out["measurement"]["cap_effect_total"]
+    assert sum(c["frozen_minus_pilot"] for c in causes.values()) == out["measurement"]["frozen_minus_pilot_total"] == late["frozen_pnl"]
+    # a safeguard's block is not the caps': the all-cause difference is the safeguard's, and the cap effect is nothing
+    assert out["measurement"]["cap_effect"]["decisions_blocked_by_the_caps"] == 0 == out["measurement"]["cap_effect"]["dollars"]
     assert r.ex.create_calls == 5 and out["actual_stopped"] is None and r.ledger.halted() is None
     detail = [b["detail"] for b in r.ledger.blocked() if b["reason"] == "safeguard"]
     assert detail == ["decided 900 ms after its second"]
@@ -601,7 +606,9 @@ def test_the_five_dollar_cap_ends_the_pilot_and_the_frozen_ledger_is_not_capped(
     assert r.ex.create_calls == 8 and out["actual_stopped"] == "cap" == out["paper_stopped"]
     assert budgets(out) == 8 * YES_COST == D("4.4592")       # the ninth would reserve 0.59 more: 5.0492 > 5.00
     assert statuses(out, "frozen") == {(k, "yes"): "filled" for k in range(60, 72)}
-    assert out["measurement"]["cap_effect_total"] == 4 * (D("0.46") - D("0.0174")) and out["measurement"]["execution_drag_total"] == 0
+    cap = out["measurement"]["cap_effect"]                   # the four decisions the cap blocked, at the frozen ledger's fills and fees
+    assert cap["decisions_blocked_by_the_caps"] == 4 and cap["of_those_with_an_unknown_frozen_outcome"] == 0 and cap["covers"] == "every decision the caps blocked"
+    assert out["measurement"]["frozen_minus_pilot_total"] == cap["dollars"] == 4 * (D("0.46") - D("0.0174")) and out["measurement"]["execution_drag_total"] == 0
 
 
 def test_the_margin_is_judged_on_the_expected_fee_of_the_account_not_on_the_reservation(make):
@@ -664,7 +671,8 @@ def test_private_strategy_a_end_to_end_on_the_mock_exchange(tmp_path):
         sent = sorted(k for k, o in out["actual"].items() if o["status"] == "filled")
         assert [(k[1] - t0) // 1000 for k in sent] == list(range(70, 78)) and out["orders_sent_to_the_mock_exchange"] == 8
         assert out["actual_stopped"] == "cap" == out["paper_stopped"] and budgets(out) == D("4.4592")
-        assert out["paper_vs_frozen_on_the_same_orders"] == {"orders_given_to_both": 8, "identical_fill_and_price": 8, "first_difference": None}
+        assert out["paper_vs_frozen_on_the_same_orders"] == {"orders_given_to_both": 8, "identical_fill_and_price": 8, "first_difference": None,
+                                                             "orders_the_frozen_code_could_not_read": 0}
         blocked = [o for o in out["actual"].values() if o["status"] == "blocked"]
         assert len(blocked) == 184 and {o["reason"] for o in blocked} == {"cap", "pilot_stopped:cap"}
         assert out["feed_faults"] == [] and out["numbering_breaks"] == [] and out["safeguard_blocks"] == []

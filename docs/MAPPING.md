@@ -480,7 +480,7 @@ how much the ladder's delivery time can matter on made-up input. Shadow mode has
 | Order latency | 1 second, never measured | measured per order; the registered delay is used only for the replay ledger |
 | Fee | 0.07·p·(1 − p), rounded up per order at $0.0001 (direct member) | reference ledger: `client.reference_order_fee`; actual: `fees.py` from the exchange's records. Kept apart |
 | Margin | 2 cents after the modelled fee | preserved; the engine's reservation slack never enters the edge |
-| Size | 1 contract, uncapped count | pilot caps of $5 per market and $5 total; cap effects reported separately |
+| Size | 1 contract, uncapped count | pilot caps of $5 per market and $5 total; the cap effect (the decisions the caps blocked) is reported apart from the all-cause difference |
 | Blocks added by the engine (recorded, never altering a signal) | | section 6a: unhealthy feed (which includes an options input that is not current), decision more than 300 ms after its second, market not seen from its open, a hole in Kalshi's stream, hourly ladder not read whole, hourly ladder holding a strike in its first minute; plus every existing engine gate |
 | Silence | a venue silent for 5,000 ms leaves the flow; the rule goes on with two fresh venues | pilot: **any** stream silent for 5 s is a fault and ends the run (`live.PILOT_SILENCE_MS`). Stricter than the rule; an execution safeguard the owner can change, not part of the strategy. The index channel inside Kalshi's stream has its own 5 s clock, because books can go on arriving while the index has stopped or was never granted (research: such a second is only ineligible) |
 | An error message from the exchange | not a concept in research (the collector logs it) | a command was refused, so the connection is not what was asked for: feed unhealthy for as long as that connection is the current one (`RawHub.errors`); on the hourly ladder's connection its quotes are discarded (`pump.LadderFeed`) |
@@ -517,8 +517,12 @@ Every block is recorded with its kind (`live.SAFEGUARD_KINDS`), and its effect i
 each market's report, the shadow report's sums and the pilot's report carry `safeguard_blocks_by_kind` and
 `frozen_minus_pilot_by_cause`, which splits the difference between the uncapped frozen ledger and the capped pilot
 into "safeguard: <kind>", "blocked: <engine gate>", "sent by the pilot" and "not in the pilot's ledger", each with
-the number of decisions, how many of them the frozen ledger filled, and the frozen and pilot P&L. The causes add up
-to the cap effect exactly (`measure.by_cause`, tested in `tests/test_ladder.py` and `tests/test_ladder_hour.py`).
+the number of decisions, how many of them the frozen ledger filled, how many have an UNKNOWN frozen outcome (the
+frozen code could not read the book: no figure, in no sum), and the frozen and pilot P&L. The causes add up exactly
+to the difference between the two ledgers from ALL causes (`frozen_minus_pilot_all_causes`; `measure.by_cause`,
+tested in `tests/test_ladder.py` and `tests/test_ladder_hour.py`). The CAP EFFECT is only the part of it on the
+decisions the caps blocked (`measure.cap_effect`: "blocked: cap" and "blocked: pilot_stopped:cap"), stated apart;
+the earlier wording here called the whole difference the cap effect, which it is not (`LAUNCH_CRITERIA.md`).
 Seconds are counted too, whether or not an order was decided in them: seconds the ladder read was judged, was
 whole, held a strike in its first minute, and seconds with a ladder value from a read that was not whole.
 

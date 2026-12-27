@@ -17,7 +17,7 @@ import pytest
 from conftest import grant_all
 from kit import MS, NS, T0, iso, listing
 
-from kalshi_trading import fivepm, guards
+from kalshi_trading import fivepm, guards, qualify
 from kalshi_trading import ledger as L
 from kalshi_trading.modes import series, shadow, standin
 from kalshi_trading.modes import series_rehearsal as sr
@@ -31,7 +31,7 @@ HAVE = (bool(glob.glob(os.path.join(ROOT, "artifacts", "IMPORT_RECORD-*.json")))
         and os.path.exists(os.path.join(ROOT, "artifacts", "PARITY_VERIFIED.json"))
         and os.path.exists(os.path.join(ROOT, ".venv-strategy", "bin", "python")))
 private = pytest.mark.skipif(not HAVE, reason="the private handoff, its approval or the strategy environment is not present")
-SAME = {"orders_given_to_both": 6, "identical_fill_and_price": 6, "first_difference": None}
+SAME = {"orders_given_to_both": 6, "identical_fill_and_price": 6, "first_difference": None, "orders_the_frozen_code_could_not_read": 0}
 LATE_SCRIPT = {60: ("yes", "0.55", "0.60"), 61: ("yes", "0.55", "0.60"), 62: ("yes", "0.56", "0.61"),
                400: ("yes", "0.55", "0.60"), 401: ("yes", "0.55", "0.60"), 402: ("yes", "0.55", "0.60")}
 
@@ -60,7 +60,9 @@ def test_markets_follow_one_another_on_one_strategy_process_each_with_its_own_pa
         assert m["seconds_decided"] == 900 == m["inputs"]["seconds"] == m["inputs"]["eligible_seconds"] and m["inputs"]["seen_from_open"] is True
         assert m["orders_decided_by_the_rule"] == 6 and m["frozen_ledger"] == "6 orders through the frozen one-second code"
         assert m["paper_vs_frozen_on_the_same_orders"] == SAME and m["paper_stopped"] is None and m["feed_faults"] == [] and m["safeguard_blocks"] == 0
-        assert D(m["frozen_pnl"]) == D(m["pilot_pnl"]) == D("-0.1647") and D(m["cap_effect"]) == 0          # three contracts won, three lost, fees paid
+        assert D(m["frozen_pnl"]) == D(m["pilot_pnl"]) == D("-0.1647") and D(m["frozen_minus_pilot_all_causes"]) == 0   # three contracts won, three lost, fees paid
+        assert m["cap_effect"]["decisions_blocked_by_the_caps"] == 0 == D(m["cap_effect"]["dollars"]) and m["frozen_available"] is True
+        assert m["frozen_orders_with_an_unknown_outcome"] == 0
         assert m["result_known"] and m["result_seen_s_after_close"] == 30 and m["first_listed_after_its_open"] is False
         assert m["listed"] == {"floor_strike": "50000.5", "expiration_value": "50001.25", "status": "finalized"} and os.path.exists(m["paper_ledger"])
     c = out["counts"]
@@ -73,7 +75,8 @@ def test_markets_follow_one_another_on_one_strategy_process_each_with_its_own_pa
     assert r.run.record == [] and 600 < longest[0] < 1500 < len(sc["kalshi_ws"])
     # Each market is its own paper pilot: its own ledger file, its own caps. The run's sums are the markets' sums.
     assert len(glob.glob(str(tmp_path / "state" / "paper" / "*-paper.db"))) == 3
-    assert D(out["paper"]["frozen_pnl"]) == D(out["paper"]["pilot_pnl"]) == D("-0.4941") and D(out["paper"]["cap_effect"]) == 0
+    assert D(out["paper"]["frozen_pnl"]) == D(out["paper"]["pilot_pnl"]) == D("-0.4941") and D(out["paper"]["frozen_minus_pilot_all_causes"]) == 0
+    assert out["paper"]["frozen_orders_with_an_unknown_outcome"] == 0 == out["paper"]["markets_with_a_frozen_order_of_unknown_outcome"]
     assert out["paper"]["orders_decided_by_the_rule"] == 18 == out["paper"]["frozen_orders"] and out["paper"]["markets_with_a_frozen_ledger"] == 3
     assert list(out["paper"]["by_day"]) == ["2026-11-18"] and "annualize" in out["paper"]["disclaimer"]
     # The connection opened naming the market listed by then; the two listed later were added on the same connection.
@@ -109,7 +112,8 @@ def test_the_reports_are_kept_one_line_a_market_and_summed_by_day(tmp_path):
     assert s["totals"]["markets"] == 3 == s["totals"]["with_a_result"] and s["totals"]["seconds"] == 2700 == s["totals"]["eligible_seconds"]
     p = s["paper"]
     assert p["orders_decided_by_the_rule"] == 18 and p["markets_with_a_frozen_ledger"] == 3 and p["paper_pilots_stopped"] == {}
-    assert D(p["frozen_pnl"]) == D(p["pilot_pnl"]) == D("-0.4941") and D(p["cap_effect"]) == 0 and "annualize" in s["disclaimer"]
+    assert D(p["frozen_pnl"]) == D(p["pilot_pnl"]) == D("-0.4941") and D(p["frozen_minus_pilot_all_causes"]) == 0 and "annualize" in s["disclaimer"]
+    assert D(p["cap_effect"]["dollars"]) == 0 == p["cap_effect"]["decisions_blocked_by_the_caps"] and p["cap_effect"]["markets_where_it_is_stated"] == 3
     assert s["by_day"] == {"2026-11-18": {"markets": 3, "with_a_result": 3, "eligible_seconds": 2700, "seconds_the_feed_was_unhealthy": 0,
                                           "frozen_pnl": "-0.4941", "pilot_pnl": "-0.494100", "orders_decided_by_the_rule": 18}}
     assert series.summarize([]) == {"markets": 0} and series.read_markets(str(tmp_path / "absent.jsonl")) == []
@@ -122,6 +126,7 @@ def test_a_market_whose_result_never_comes_is_reported_unsettled_and_never_guess
     assert (a["ticker"], a["result"], D(a["pilot_pnl"])) == (A, "yes", D("-0.1647"))
     assert (b["ticker"], b["result"], b["result_known"], b["result_seen_s_after_close"]) == (B, None, False, None)
     assert b["frozen_pnl"] is None and b["pilot_pnl"] is None and b["cap_effect"] is None          # no result: no profit or loss is stated
+    assert b["frozen_minus_pilot_all_causes"] is None
     assert b["orders_decided_by_the_rule"] == 6 and b["paper_vs_frozen_on_the_same_orders"] == SAME and b["listed"]["status"] == "active"
     c = out["counts"]
     assert (c["markets_settled"], c["markets_without_a_result"]) == (1, 1) and out["last_second"] == T0 + 1800 + 40      # waited for, then given up
@@ -142,9 +147,17 @@ def test_the_observe_phase_keeps_counts_about_the_inputs_and_nothing_else(tmp_pa
     assert sr.rehearsal_problems(out, phase="observe") == [] and out["phase"] == "observe" and out["what_this_is"] == series.OBSERVE_NOTE
     assert "paper" not in out and out["can_send_orders"] is False and not os.path.exists(tmp_path / "state")      # no paper pilot, no ledger, no folder
     keys = {"run_id", "ticker", "phase", "open_ts", "close_ts", "first_listed_s", "first_listed_after_its_open", "note", "result", "result_known",
-            "result_seen_s_after_close", "listed", "inputs", "label", "what_this_is"}
+            "result_seen_s_after_close", "listed", "inputs", "label", "what_this_is", "qualification"}
     for m in out["markets"]:
         assert set(m) == keys and m["what_this_is"] == series.OBSERVE_NOTE          # no side, limit, order count, fill or profit and loss
+        # the launch criteria's evidence (counts of seconds; no order): an observe report holds no frozen-order tally and no decisions
+        q = m["qualification"]
+        assert set(q) == {"rules", "phase", "what_this_is", "schedule", "model", "history", "options", "frozen_book"} and q["phase"] == "observe"
+        assert q["model"]["expected"] == 898 == q["model"]["decided_by_this_run"] == q["model"]["with_a_finite_value"] == q["model"]["on_time"]
+        # a scripted stand-in has no spot history and no frozen reader: its markets are observed and never count
+        assert q["model"]["covered"] == 0 == q["model"]["on_a_whole_history"] and q["frozen_book"]["unavailable_because"].startswith("the frozen reader was not run")
+        assert q["options"]["current"] == 0 and q["options"]["first_not_current"] == {"second": 0, "why": "options input: not attached to this run"}
+        assert [part for part, _ in qualify.judge(m, "observe")] == ["model", "history", "options", "book"]
         assert m["inputs"]["seconds"] == 900 == m["inputs"]["seconds_with_a_value"] and m["inputs"]["seconds_the_feed_was_unhealthy"] == 0
     assert [m["ticker"] for m in out["markets"]] == [A, B, C] and [m["result"] for m in out["markets"]] == ["yes", "no", "yes"]
     assert core.steps == out["counts"]["seconds"] and kept[0] == 0             # the strategy process is fed and prices every second; no stream is recorded
@@ -177,7 +190,10 @@ def test_without_the_options_input_every_paper_pilot_stops_and_nothing_falls_bac
         assert m["feed_faults"][0]["ts"] == m["open_ts"] + 40 and m["unhealthy_seconds_in_market"] == 900 == m["inputs"]["seconds_the_feed_was_unhealthy"]
         assert m["orders_decided_by_the_rule"] == 6 and m["frozen_ledger"].startswith("6 orders")      # the rule's own decisions are still on record,
         assert m["pilot"]["contracts"] == "0" and D(m["pilot_pnl"]) == 0                             # and the paper pilot took none of them
-        assert D(m["frozen_pnl"]) == D("-0.1647") == D(m["cap_effect"])
+        # the whole difference is the fault's stop, not a cap's: all causes -0.1647, of which the caps nothing
+        assert D(m["frozen_pnl"]) == D("-0.1647") == D(m["frozen_minus_pilot_all_causes"])
+        assert m["cap_effect"]["decisions_blocked_by_the_caps"] == 0 == D(m["cap_effect"]["dollars"])
+        assert m["frozen_minus_pilot_by_cause"]["blocked: pilot_stopped:fault"]["decisions"] == 6
 
 
 def test_a_market_without_a_fee_rule_gets_no_paper_pilot_and_the_run_goes_on(tmp_path):
@@ -326,6 +342,7 @@ def test_a_restart_inside_a_market_stops_that_markets_paper_pilot_and_the_next_m
     assert b["ticker"] == B and b["paper_stopped"] == "restart" and b["first_listed_after_its_open"] is True
     assert b["frozen_ledger"] == "unavailable: RuntimeError: the process restarted inside this market and the recorded stream was lost"
     assert b["frozen_pnl"] is None and b["cap_effect"] is None and b["paper_vs_frozen_on_the_same_orders"] is None
+    assert b["frozen_available"] is False and b["frozen_minus_pilot_all_causes"] is None
     # What the first process had bought on paper is still there and is settled: three YES contracts at 0.54, and NO won.
     assert b["pilot"]["contracts"] == "3" and D(b["pilot_pnl"]) == -(3 * D("0.54") + 3 * D("0.0174"))
     assert b["safeguard_blocks"] == 3 and b["orders_decided_by_the_rule"] == 3     # seconds 200-202, decided by a process that had not seen the open

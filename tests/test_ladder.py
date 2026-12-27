@@ -787,10 +787,11 @@ def test_the_difference_between_the_frozen_ledger_and_the_pilot_is_split_by_caus
         "safeguard: hourly ladder not read whole", "safeguard: decided too long after its second", "safeguard: kind not recorded", "blocked: cap",
         "blocked: reason not recorded", "sent by the pilot", "not in the pilot's ledger"}
     lad = got["safeguard: hourly ladder not read whole"]                            # one win kept from the pilot and one loss kept from it
-    assert lad == {"decisions": 2, "in_the_frozen_ledger": 2, "filled_in_the_frozen_ledger": 2, "frozen_pnl": D("-0.15"), "pilot_pnl": D("0"),
-                   "frozen_minus_pilot": D("-0.15")}
+    assert lad == {"decisions": 2, "in_the_frozen_ledger": 2, "filled_in_the_frozen_ledger": 2, "unknown_in_the_frozen_ledger": 0,
+                   "frozen_pnl": D("-0.15"), "pilot_pnl": D("0"), "frozen_minus_pilot": D("-0.15")}
     assert got["safeguard: decided too long after its second"]["filled_in_the_frozen_ledger"] == 0
-    assert got["blocked: reason not recorded"] == {"decisions": 1, "in_the_frozen_ledger": 0, "filled_in_the_frozen_ledger": 0, "frozen_pnl": D("0"), "pilot_pnl": D("0"),
+    assert got["blocked: reason not recorded"] == {"decisions": 1, "in_the_frozen_ledger": 0, "filled_in_the_frozen_ledger": 0,
+                                                    "unknown_in_the_frozen_ledger": 0, "frozen_pnl": D("0"), "pilot_pnl": D("0"),
                                                     "frozen_minus_pilot": D("0")}
     assert got["sent by the pilot"]["frozen_minus_pilot"] == 0 and got["not in the pilot's ledger"]["frozen_minus_pilot"] == D("0.25")
     frozen, pilot = sum(r["frozen_pnl"] or 0 for r in rows), sum(r["pilot_pnl"] or 0 for r in rows)
@@ -802,7 +803,20 @@ def test_the_difference_between_the_frozen_ledger_and_the_pilot_is_split_by_caus
     # market after market: the tables add up, as Decimals or as the text a report holds; a missing frozen figure stays out of the sum
     as_text = {k: {n: (str(v) if isinstance(v, D) else v) for n, v in c.items()} for k, c in got.items()}
     total = measure.add_causes(measure.add_causes(measure.add_causes({}, got), as_text), bare)
-    assert total["safeguard: hourly ladder not read whole"] == {"decisions": 6, "in_the_frozen_ledger": 6, "filled_in_the_frozen_ledger": 6, "frozen_pnl": D("-0.30"),
+    assert total["safeguard: hourly ladder not read whole"] == {"decisions": 6, "in_the_frozen_ledger": 6, "filled_in_the_frozen_ledger": 6,
+                                                                "unknown_in_the_frozen_ledger": 0, "frozen_pnl": D("-0.30"),
                                                                 "pilot_pnl": D("0"), "frozen_minus_pilot": D("-0.30")}
+    # an order whose frozen outcome is unknown (the frozen code could not read the book) is counted under its cause and
+    # carries no dollars: it is in neither sum, so the causes still add up to the difference between the known figures
+    more = rows + [line(9000, "blocked", "cap", frozen_status="unavailable", frozen_pnl=None), line(9500, "filled", frozen_status="closed", frozen_pnl=None,
+                                                                                                  pilot_pnl="0.20")]
+    again = measure.by_cause(more, kinds)
+    assert again["blocked: cap"] == {"decisions": 2, "in_the_frozen_ledger": 2, "filled_in_the_frozen_ledger": 1, "unknown_in_the_frozen_ledger": 1,
+                                     "frozen_pnl": D("0.10"), "pilot_pnl": D("0"), "frozen_minus_pilot": D("0.10")}
+    assert again["sent by the pilot"]["unknown_in_the_frozen_ledger"] == 1 and again["sent by the pilot"]["frozen_minus_pilot"] == D("0.40") - D("0.60")
+    cap = measure.cap_effect(again)
+    assert (cap["decisions_blocked_by_the_caps"], cap["of_those_with_an_unknown_frozen_outcome"], cap["dollars"]) == (2, 1, D("0.10"))
+    assert cap["covers"] == "only the blocked decisions whose frozen outcome is known"
+    assert measure.add_causes({}, again)["blocked: cap"]["unknown_in_the_frozen_ledger"] == 1
     assert total["sent by the pilot"]["pilot_pnl"] == D("1.20") and total["sent by the pilot"]["frozen_pnl"] == D("0.80")
     assert measure.add_causes({}, None) == {}

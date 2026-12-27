@@ -35,7 +35,7 @@ import threading
 from collections import deque
 from decimal import Decimal
 
-from .. import fivepm, guards, measure
+from .. import fivepm, guards, measure, qualify
 from ..engine import Health
 from ..fees import FeeScheduleMissing
 from ..money import TickTable
@@ -148,17 +148,24 @@ class Watch:
         self.hole = False
         self.look_backs: dict = {}                               # second -> None (every look-back received unbroken) or why not
         self.first_eligible_s = self.last_eligible_s = None
+        # The launch criteria's own count (`qualify.Coverage`): the seconds the frozen rule schedules, fixed here, from
+        # the market's times alone, before any second of it is decided. Evidence only: nothing the rule or the paper
+        # pilot does reads it.
+        self.coverage = qualify.Coverage(market)
 
     def on_second(self, row: dict | None, health, ladder_read: dict | None = None, look_backs: list | None = None,
-                  second_s: int | None = None, options=None) -> None:
+                  second_s: int | None = None, options=None, late_ms: int | None = None) -> None:
         """`ladder_read` is `ladder.Coverage`'s verdict on the minute this second's row read, where there is one.
         `look_backs` is the run's `lookback.InputCoverage.short` for this second (empty when every look-back the rule
         reads was received unbroken up to it), where the run judges them; it changes nothing the rule or the paper
         pilot does, and is read only by the pilot's gate (`pilot_live._market_faults`). `options` is the hub's own
         verdict on the options input this second (`RawHub.options_judged`, whatever the phase asks of it): evidence
-        only, read by the paper phase's gate (`pilot_live.observed_inputs`); it changes nothing the rule does."""
+        only, read by the paper phase's gate (`pilot_live.observed_inputs`); it changes nothing the rule does.
+        `late_ms` is how long after the second its row was in hand (`SeriesRun.tick`): evidence for the launch criteria."""
         c = self.c
         c["seconds"] += 1
+        if second_s is not None:
+            self.coverage.on_second(second_s, row, late_ms, options)
         if options is not None:
             c["seconds_the_options_input_was_judged"] += 1
             if options.ok:
@@ -258,6 +265,10 @@ class SeriesRun:
                 raise shadow.ShadowBlocked("reference parity is not verified for the pinned model")
         if phase == "paper" and (state_dir is None or fees is None or ticks_of is None or sim is None):
             raise ValueError("the paper phase needs a state folder, a fee book, the markets' price grids and a simulator")
+        said = (getattr(getattr(core, "worker", None), "hello", None) or {}).get("last_second")
+        if said is not None and int(said) != qualify.LAST_SECOND:
+            raise ValueError(f"the strategy process's last decision second is {said}; the launch criteria count the seconds 0 to "
+                             f"{qualify.LAST_SECOND} (qualify.LAST_SECOND): a reviewed change, not a run")
         self.core, self.view, self.hub, self.clock, self.series, self.phase, self.permit = core, view, hub, clock, series, phase, permit
         self.state_dir, self.fees, self.ticks_of, self.sim, self.sink = state_dir, fees, ticks_of, sim, sink
         self.control_ledger, self.parity_verified, self.result_wait_s = control_ledger, parity_verified, result_wait_s
@@ -276,7 +287,8 @@ class SeriesRun:
                        "markets_listed_after_their_close": 0, "markets_first_listed_after_their_open": 0, "markets_without_a_paper_pilot": 0,
                        "listings_unused_because_they_name_the_protected_window": 0, "seconds_without_a_market": 0, "seconds_the_feed_was_unhealthy": 0}
         self.totals = {"frozen": Decimal(0), "pilot": Decimal(0), "frozen_orders": 0, "pilot_orders": 0, "orders_decided_by_the_rule": 0,
-                       "safeguard_blocks": 0, "safeguard_blocks_by_kind": {}, "markets_with_a_frozen_ledger": 0}
+                       "safeguard_blocks": 0, "safeguard_blocks_by_kind": {}, "markets_with_a_frozen_ledger": 0,
+                       "frozen_orders_with_an_unknown_outcome": 0, "markets_with_a_frozen_order_of_unknown_outcome": 0}
         self.by_day: dict = {}
         self.contract: dict | None = None                        # the frozen contract check, as of the last market reported
         self.last_health = None
@@ -304,7 +316,7 @@ class SeriesRun:
         if stream == "kalshi":
             e = self.hub.queue[-1]
             self.mirror.hold(e["recv_ns"], e["conn"], raw)
-            if self.phase == "paper" and self.live:              # with no market begun there is nothing to simulate: nothing is kept
+            if self.sim is not None and self.live:               # with no market begun there is nothing to read: nothing is kept
                 self.record.append([e["recv_ns"], e["wall_ns"], e["conn"], raw])
 
     def on_listing(self, raw: str, stamp: int, number: int = 0) -> None:
@@ -337,6 +349,7 @@ class SeriesRun:
         rows = self.core.step(second)                            # every market priced once; each market reads its own row
         if rows is None:
             raise SeriesFault(f"the strategy process failed: {self.core.fault}")
+        late_ms = max(int(now_ms), int(self.clock())) - second   # how long after the second its rows were in hand: evidence only
         health = self.last_health = self.hub.status(now_ms)
         self.ladder_reads = {} if self.ladder is None else {t: v for t, v in ((t, self.ladder.on_row(r)) for t, r in rows.items()) if v is not None}
         self.mirror.advance(second * MS)
@@ -352,7 +365,7 @@ class SeriesRun:
             if e.get("closing") or not m["open_ts"] <= second < m["close_ts"]:
                 continue
             in_life += 1
-            e["watch"].on_second(rows.get(m["ticker"]), health, self.ladder_reads.get(m["ticker"]), short, s, options)
+            e["watch"].on_second(rows.get(m["ticker"]), health, self.ladder_reads.get(m["ticker"]), short, s, options, late_ms)
             if e["run"] is not None:
                 e["run"].tick(now_ms)                            # the rule's last second is 897 and its paper order arrives at 898
         self.counts["seconds_without_a_market"] += not in_life
@@ -443,10 +456,13 @@ class SeriesRun:
             e["closing"], e["result"], e["settled_s"] = True, result, s
             e["listed"] = {k: (str(listed[k]) if listed.get(k) is not None else None) for k in ("floor_strike", "expiration_value", "status")}
             run = e["run"]
-            if run is None:
-                self._report(ticker, e, None)
-            elif e.get("restarted"):
+            if e.get("restarted"):
                 self._report(ticker, e, RuntimeError("the process restarted inside this market and the recorded stream was lost"))
+            elif self.sim is None:
+                self._report(ticker, e, None)
+            elif run is None:                                    # no paper pilot (the observe phase, or none could be made): the frozen
+                #                                                  reader is still given the stream, with no order, for its view of the book
+                self.sim.submit(ticker, self.record[max(0, e["i0"] - self.base):], e["market"], [])
             else:
                 run.record = self.record[max(0, e["i0"] - self.base):]
                 self.sim.submit(ticker, run.record, e["market"], list(run.orders))
@@ -466,10 +482,11 @@ class SeriesRun:
                "listed": e["listed"], "inputs": e["watch"].report()}
         if self.label:
             rep["label"] = self.label
-        run = e["run"]
+        run, cov = e["run"], e["watch"].coverage
         if run is None:
             if self.phase == "observe":
                 rep["what_this_is"] = OBSERVE_NOTE
+            rep["qualification"] = qualify.evidence(self.phase, cov, qualify.frozen_book(frozen, cov.expected))
         else:
             note = None
             if isinstance(frozen, Exception):
@@ -482,8 +499,13 @@ class SeriesRun:
                 run.paper.ledger.close()
             if self.detail is not None:
                 self.detail(ticker, r, run)
+            ev = r["qualification_evidence"]
+            rep["qualification"] = qualify.evidence(self.phase, cov, qualify.frozen_book(ev["frozen_out"], cov.expected),
+                                                    orders=ev["orders"], decisions=ev["decisions"])
+            unknown = ev["orders"].get("unavailable", 0) + ev["orders"].get("closed", 0) + ev["orders"].get("unknown", 0)
+            known = note is None and not unknown                 # the frozen figure is stated only when every order's outcome is known
             zero = Decimal(0)                                    # a market without an order has no row in the measurement: its sums are zero
-            mk = r["measurement"]["by_market"].get(ticker) or {"frozen": zero, "pilot": zero, "cap_effect": zero}
+            mk = r["measurement"]["by_market"].get(ticker) or {"frozen": zero, "pilot": zero, "frozen_minus_pilot": zero}
             rep.update(model_pin=r["model_pin"], seconds_decided=r["seconds_decided"], orders_decided_by_the_rule=r["orders_decided_by_the_rule"],
                        skips_by_reason=r["skips_by_reason"], safeguard_blocks=len(r["safeguard_blocks"]),
                        safeguard_blocks_by_reason=_tally(b["why"] for b in r["safeguard_blocks"]),
@@ -493,9 +515,12 @@ class SeriesRun:
                        unhealthy_seconds_in_market=r["unhealthy_seconds_in_market"], frozen_ledger=r["frozen_ledger"],
                        paper_vs_frozen_on_the_same_orders=r["paper_vs_frozen_on_the_same_orders"], paper_stopped=r["paper_stopped"],
                        frozen=_per(r["measurement"]["frozen"]), pilot=_per(r["measurement"]["pilot"]),
-                       frozen_pnl=_s(mk.get("frozen")) if result is not None and note is None else None,
+                       frozen_available=note is None, frozen_orders_with_an_unknown_outcome=unknown,
+                       frozen_pnl=_s(mk.get("frozen")) if result is not None and known else None,
+                       frozen_pnl_of_the_orders_with_a_known_outcome=_s(mk.get("frozen")) if result is not None and note is None else None,
                        pilot_pnl=_s(mk.get("pilot")) if result is not None else None,
-                       cap_effect=_s(mk.get("cap_effect")) if result is not None and note is None else None,
+                       frozen_minus_pilot_all_causes=_s(mk.get("frozen_minus_pilot")) if result is not None and known else None,
+                       cap_effect=_per(r["measurement"]["cap_effect"]) if result is not None and known and r["measurement"]["cap_effect"] else None,
                        paper_ledger=run.paper.ledger.path, disclaimer=measure.DISCLAIMER)
             self._add(rep, r, note is None)
         got = self.core.ask({"op": "contract", "last": 0}) if hasattr(self.core, "ask") else None
@@ -523,6 +548,8 @@ class SeriesRun:
         if has_frozen:
             t["markets_with_a_frozen_ledger"] += 1
             t["frozen_orders"] += r["measurement"]["frozen"]["opportunities"]
+            t["frozen_orders_with_an_unknown_outcome"] += rep["frozen_orders_with_an_unknown_outcome"]
+            t["markets_with_a_frozen_order_of_unknown_outcome"] += bool(rep["frozen_orders_with_an_unknown_outcome"])
         if rep["result"] is None:
             return
         day = measure._day(rep["close_ts"] - 1)
@@ -565,7 +592,10 @@ class SeriesRun:
             out["paper"] = dict(orders_decided_by_the_rule=t["orders_decided_by_the_rule"], safeguard_blocks=t["safeguard_blocks"],
                                 safeguard_blocks_by_kind=dict(t["safeguard_blocks_by_kind"]),
                                 frozen_orders=t["frozen_orders"], pilot_orders=t["pilot_orders"], markets_with_a_frozen_ledger=t["markets_with_a_frozen_ledger"],
-                                frozen_pnl=str(t["frozen"]), pilot_pnl=str(t["pilot"]), cap_effect=str(t["frozen"] - t["pilot"]),
+                                frozen_orders_with_an_unknown_outcome=t["frozen_orders_with_an_unknown_outcome"],
+                                markets_with_a_frozen_order_of_unknown_outcome=t["markets_with_a_frozen_order_of_unknown_outcome"],
+                                frozen_pnl=str(t["frozen"]), pilot_pnl=str(t["pilot"]), frozen_minus_pilot_all_causes=str(t["frozen"] - t["pilot"]),
+                                sums_cover="the markets with a result; a market with a frozen order of unknown outcome adds no frozen figure",
                                 by_day={d: {k: str(v) for k, v in row.items()} for d, row in sorted(self.by_day.items())},
                                 disclaimer=measure.DISCLAIMER)
         return out
@@ -896,9 +926,10 @@ REFUSAL_COUNTS = ("seconds_blocked_while_a_wanted_market_was_refused", "of_which
 
 def summarize(markets: list[dict]) -> dict:
     """Totals of a list of market reports, by UTC day of each market's close. Observation reports give counts about
-    the inputs; paper reports give the frozen ledger, the capped paper pilot and the difference between them (the cap
-    effect), in dollars. Markets without a result, or without a frozen ledger, are counted and left out of the sums
-    they cannot be part of."""
+    the inputs; paper reports give the frozen ledger, the capped paper pilot and the difference between them from all
+    causes, in dollars, and apart from it the cap effect (the decisions the caps blocked, `measure.cap_effect`). Markets
+    without a result, without a frozen ledger, or with a frozen order whose outcome is unknown (the frozen code could
+    not read the book) are counted and left out of the sums they cannot be part of: an unknown is never a zero."""
     if not markets:
         return {"markets": 0}
     phase = markets[-1].get("phase")
@@ -907,8 +938,12 @@ def summarize(markets: list[dict]) -> dict:
            "seconds_with_flow": 0, "seconds_the_feed_was_unhealthy": 0, "first_listed_after_their_open": 0, **{k: 0 for k in LADDER_COUNTS},
            **{k: 0 for k in REFUSAL_COUNTS}}
     paper = {"orders_decided_by_the_rule": 0, "safeguard_blocks": 0, "safeguard_blocks_by_kind": {}, "markets_with_a_frozen_ledger": 0,
+             "markets_with_a_frozen_order_of_unknown_outcome": 0, "frozen_orders_with_an_unknown_outcome": 0,
+             "markets_reported_without_qualification_evidence": 0,
              "frozen_pnl": Decimal(0), "pilot_pnl": Decimal(0), "pilot_pnl_where_there_is_a_frozen_ledger": Decimal(0), "paper_pilots_stopped": {}}
     causes: dict = {}
+    cap = {"unit": "dollars, at the frozen ledger's fills and fees", "decisions_blocked_by_the_caps": 0, "of_those_with_an_unknown_frozen_outcome": 0,
+           "dollars": Decimal(0), "markets_where_it_is_stated": 0, "markets_where_it_is_not": 0}
     for m in markets:
         day = measure._day(m["close_ts"] - 1)
         d = days.setdefault(day, {"markets": 0, "with_a_result": 0, "eligible_seconds": 0, "seconds_the_feed_was_unhealthy": 0,
@@ -930,6 +965,17 @@ def summarize(markets: list[dict]) -> dict:
         for kind, n in (m.get("safeguard_blocks_by_kind") or {}).items():
             paper["safeguard_blocks_by_kind"][kind] = paper["safeguard_blocks_by_kind"].get(kind, 0) + n
         measure.add_causes(causes, m.get("frozen_minus_pilot_by_cause"))
+        unknown = m.get("frozen_orders_with_an_unknown_outcome") or 0
+        paper["frozen_orders_with_an_unknown_outcome"] += unknown
+        paper["markets_with_a_frozen_order_of_unknown_outcome"] += bool(unknown)
+        paper["markets_reported_without_qualification_evidence"] += not isinstance(m.get("qualification"), dict)
+        if isinstance(m.get("cap_effect"), dict):                # stated only where every frozen order's outcome is known
+            cap["markets_where_it_is_stated"] += 1
+            cap["decisions_blocked_by_the_caps"] += m["cap_effect"].get("decisions_blocked_by_the_caps", 0)
+            cap["of_those_with_an_unknown_frozen_outcome"] += m["cap_effect"].get("of_those_with_an_unknown_frozen_outcome", 0)
+            cap["dollars"] += Decimal(m["cap_effect"].get("dollars", "0"))
+        else:
+            cap["markets_where_it_is_not"] += 1
         if m.get("paper_stopped"):
             paper["paper_pilots_stopped"][m["paper_stopped"]] = paper["paper_pilots_stopped"].get(m["paper_stopped"], 0) + 1
         if m.get("pilot_pnl") is not None:
@@ -946,7 +992,8 @@ def summarize(markets: list[dict]) -> dict:
                can_send_orders=False)
     if phase == "paper":
         out["paper"] = {k: (str(v) if isinstance(v, Decimal) else v) for k, v in paper.items()}
-        out["paper"]["cap_effect"] = str(paper["frozen_pnl"] - paper["pilot_pnl_where_there_is_a_frozen_ledger"])
+        out["paper"]["frozen_minus_pilot_all_causes"] = str(paper["frozen_pnl"] - paper["pilot_pnl_where_there_is_a_frozen_ledger"])
+        out["paper"]["cap_effect"] = _per(cap)
         # The same difference by cause, over every market reported: the preliminary safeguards apart from the caps. A
         # market without a frozen ledger adds its decisions and its pilot figure and no frozen figure.
         out["paper"]["frozen_minus_pilot_by_cause"] = {cause: _per(row) for cause, row in sorted(causes.items())}
@@ -1126,6 +1173,11 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
     (`options_route_check`); when it does not, nothing of the venue is attached and the reason is in the status
     (`options_route`). It does not touch the adapter's lock, and no run moves on from it to observing or trading.
 
+    THE FROZEN READER (`sim`): a second strategy process that is handed each finished market's Kalshi stream as it was
+    received. In the paper phase it gives the frozen ledger; in both phases it says, second by second, whether the
+    frozen fill code could read the market's book (`worker.book_states`), which a market needs to count
+    (`qualify.faults`). The observe phase hands it no order and records no side, limit or profit and loss.
+
     `connect`, `get`, `core`, `view` and `sim` exist so that a test can stand fakes in their places. Returns the last status
     when `halt` is set; an error of the run (the window over, the strategy process failed) is raised after everything
     has been stopped and closed."""
@@ -1141,7 +1193,12 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
     ack = guards.require_release(control)                        # raises NotReleased while the window is sealed
     permit.require_live(clock())
     verified = shadow.parity_blocker(artifacts_dir, approved_pin(artifacts_dir)) is None
-    own_core, own_sim = core is None, sim is None and phase == "paper"
+    # The frozen reader of the recorded stream, in a strategy process of its own: the paper phase's frozen ledger, and in
+    # both phases the launch criteria's evidence of what the frozen fill code can read of each market's book
+    # (`qualify.frozen_book`). The observe phase is given one too, with no order ever handed to it; the feed check is not
+    # (it has its own, bounded look: `feed_check`), and neither is a run whose strategy process a test stands in for.
+    own_core = core is None
+    own_sim = sim is None and (phase == "paper" or (own_core and data_use != "diagnostic"))
     own_ecore = evaluator is not None and evaluator_core is None
 
     pilot = evaluator is not None or use == REAL_MONEY

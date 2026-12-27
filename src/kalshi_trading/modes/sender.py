@@ -60,7 +60,7 @@ import threading
 import time
 from decimal import Decimal, InvalidOperation
 
-from .. import fivepm, guards
+from .. import fivepm, guards, qualify
 from .. import ledger as L
 from ..engine import Health, NotYet
 from ..fees import FeeScheduleMissing, exchange_terms
@@ -125,6 +125,14 @@ def evidence(state_dir: str, published_dir: str, now_ms: int) -> dict:
     fs = shadow_ev.get("feed_status")
     if isinstance(fs, dict):
         fs = {k: tuple(v) if isinstance(v, list) else v for k, v in fs.items()}
+    if shadow_ev.get("rules") != qualify.RULES:
+        # The eight markets were judged by the feed owner. If it judged them under other launch criteria than this
+        # sender's (an older build still running beside a newer one), its verdict is not this build's: refused, whole.
+        said = str(shadow_ev.get("rules"))[:40]
+        line = (f"the feed owner judged its markets under other launch criteria ({said!r}) than this sender's ({qualify.RULES!r}): "
+                "both must run the same build; nothing of that verdict is used")
+        shadow_ev.update(healthy=False, blockers=[line] + list(shadow_ev.get("blockers") or []))
+        fs = None
     shadow_ev["feed_status"] = fs
     hist = doc.get("history") or {}
     return dict(shadow=shadow_ev, history=hist.get("history"), evaluator=doc.get("evaluator"), owner=doc.get("owner"),

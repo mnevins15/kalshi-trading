@@ -1,8 +1,11 @@
 """Three-ledger measurement: frozen uncapped simulation vs simulated pilot vs actual execution.
 
-Rows are matched by (market, decision time, side). The frozen-vs-pilot gap is
-the CAP EFFECT; the pilot-vs-actual gap is EXECUTION DRAG. They are never
-mixed. Output is operational fact only.
+Rows are matched by (market, decision time, side). The pilot-vs-actual gap is EXECUTION DRAG. The frozen-vs-pilot gap
+is a difference from ALL CAUSES (`frozen_minus_pilot`): the caps, the other blocks, and, on orders both were given,
+the two simulations' own conventions (which clock a book is read on, depth taken and given back, the fee). The CAP
+EFFECT is only the part on matched decisions that the pilot's caps blocked (`cap_effect`, from `by_cause`). They are
+never mixed. An order the frozen code could not judge (its book unknown at the arrival: status "unavailable" or
+"closed") has NO figure: it is unknown, never a zero, and is counted apart. Output is operational fact only.
 """
 from __future__ import annotations
 
@@ -16,8 +19,15 @@ DISCLAIMER = ("A tiny capped pilot establishes operational facts only. Do not in
               "tune, or increase size from these numbers. Pilot results never feed a registered test.")
 
 
+UNKNOWN_OUTCOME = ("unavailable", "closed")      # the frozen code could not read the book at the arrival: no figure, not a miss
+CAP_CAUSES = ("blocked: cap", "blocked: pilot_stopped:cap")
+
+
 def opp_pnl(o: dict, result: str | None):
-    """Net settlement P&L of one opportunity held to settlement."""
+    """Net settlement P&L of one opportunity held to settlement. None where it is not known: no result yet, or an
+    order whose outcome the frozen code could not judge."""
+    if o.get("status") in UNKNOWN_OUTCOME:
+        return None
     filled = dec(o.get("filled", "0"))
     if result is None or filled == ZERO:
         return ZERO if filled == ZERO else None
@@ -74,7 +84,7 @@ def compare(frozen: dict, pilot: dict, actual: dict | None, results: dict, *, im
                    frozen_status=f and f["status"], pilot_status=p and p["status"], actual_status=a and a["status"],
                    pilot_reason=p.get("reason") if p else None,
                    frozen_pnl=fp, pilot_pnl=pp, actual_pnl=ap,
-                   cap_effect=(fp - pp) if fp is not None and pp is not None else None,
+                   frozen_minus_pilot=(fp - pp) if fp is not None and pp is not None else None,
                    execution_drag=(pp - ap) if pp is not None and ap is not None else None)
         if a:
             if a.get("send_ts") is not None:
@@ -104,20 +114,23 @@ def compare(frozen: dict, pilot: dict, actual: dict | None, results: dict, *, im
     have_actual = actual is not None
     for bucket in (by_market, by_day):
         for v in bucket.values():
-            v["cap_effect"] = v["frozen"] - v["pilot"]
+            v["frozen_minus_pilot"] = v["frozen"] - v["pilot"]
             v["shadow_vs_live_gap"] = (v["pilot"] - v["actual"]) if have_actual else None
 
     def per(kind, src):
         filled = sum((dec(o.get("filled", "0")) for k, o in src.items() if k[2]), ZERO)
         n = sum(1 for k in src if k[2])
-        return dict(net_pnl=tot[kind], contracts=filled, opportunities=n,
+        unknown = sum(1 for k, o in src.items() if k[2] and o.get("status") in UNKNOWN_OUTCOME)
+        known = n - unknown                         # an order with an unknown outcome is in no sum and in no average
+        return dict(net_pnl=tot[kind], contracts=filled, opportunities=n, opportunities_with_an_unknown_outcome=unknown,
                     pnl_per_contract=(tot[kind] / filled) if filled else None,
-                    pnl_per_opportunity=(tot[kind] / n) if n else None)
+                    pnl_per_opportunity=(tot[kind] / known) if known else None)
 
     return dict(disclaimer=DISCLAIMER, actual_label=actual_label if have_actual else "none",
                 frozen=per("frozen", frozen), pilot=per("pilot", pilot),
                 actual=per("actual", actual) if have_actual else None,
-                cap_effect_total=tot["frozen"] - tot["pilot"],
+                frozen_minus_pilot_total=tot["frozen"] - tot["pilot"],          # all causes; never called the cap effect
+                cap_effect=cap_effect(by_cause(rows)),                          # only the decisions the caps blocked
                 execution_drag_total=(tot["pilot"] - tot["actual"]) if have_actual else None,
                 missed_wins=dict(n=n_missed_wins, dollars=missed_wins),
                 avoided_losses=dict(n=n_avoided_losses, dollars=avoided_losses),
@@ -127,7 +140,7 @@ def compare(frozen: dict, pilot: dict, actual: dict | None, results: dict, *, im
 def by_cause(rows: list[dict], safeguard_kinds: dict | None = None, *, has_frozen: bool = True) -> dict:
     """The frozen ledger beside the capped pilot, decision by decision, by WHY the two differ. Every row of `compare`
     falls under exactly one cause, and the causes' dollars add up to the frozen total, the pilot total and so to the
-    difference between them (which `compare` calls the cap effect):
+    difference between them from all causes (`compare`'s `frozen_minus_pilot_total`):
 
       safeguard: <kind>              blocked by an additional execution safeguard (a preliminary engineering setting);
                                      `safeguard_kinds` maps (ticker, decision ms, side) to the kind that was recorded
@@ -145,10 +158,12 @@ def by_cause(rows: list[dict], safeguard_kinds: dict | None = None, *, has_froze
                      else f"blocked: {reason}")
         else:
             cause = "not in the pilot's ledger" if r["pilot_status"] is None else "sent by the pilot"
-        c = out.setdefault(cause, {"decisions": 0, "in_the_frozen_ledger": 0, "filled_in_the_frozen_ledger": 0, "frozen_pnl": ZERO, "pilot_pnl": ZERO})
+        c = out.setdefault(cause, {"decisions": 0, "in_the_frozen_ledger": 0, "filled_in_the_frozen_ledger": 0,
+                                   "unknown_in_the_frozen_ledger": 0, "frozen_pnl": ZERO, "pilot_pnl": ZERO})
         c["decisions"] += 1
         c["in_the_frozen_ledger"] += r["frozen_status"] is not None
         c["filled_in_the_frozen_ledger"] += r["frozen_status"] in ("filled", "partial")
+        c["unknown_in_the_frozen_ledger"] += r["frozen_status"] in UNKNOWN_OUTCOME      # no figure: in neither sum
         for name in ("frozen_pnl", "pilot_pnl"):
             if r[name] is not None:
                 c[name] += r[name]
@@ -159,13 +174,30 @@ def by_cause(rows: list[dict], safeguard_kinds: dict | None = None, *, has_froze
     return dict(sorted(out.items()))
 
 
+def cap_effect(causes: dict | None) -> dict | None:
+    """The cap effect, and only it: on the decisions the pilot's caps blocked (`CAP_CAUSES`: the same decision, the
+    same second, the same side and limit in both ledgers), what the frozen one-second simulation gives the orders the
+    pilot did not send. Every other assumption is the frozen ledger's own on both sides of the subtraction, since the
+    pilot's figure for a blocked decision is zero. Decisions among them whose frozen outcome is unknown are counted and
+    carry no dollars; with any of those the figure covers only the rest and says so. None without a frozen ledger."""
+    if causes is None:
+        return None
+    rows = [c for cause, c in causes.items() if cause in CAP_CAUSES]
+    if any(c.get("frozen_pnl") is None for c in rows):
+        return None
+    unknown = sum(c.get("unknown_in_the_frozen_ledger", 0) for c in rows)
+    return {"unit": "dollars, at the frozen ledger's fills and fees", "decisions_blocked_by_the_caps": sum(c["decisions"] for c in rows),
+            "of_those_with_an_unknown_frozen_outcome": unknown, "dollars": sum((dec(c["frozen_pnl"]) for c in rows), ZERO),
+            "covers": "every decision the caps blocked" if not unknown else "only the blocked decisions whose frozen outcome is known"}
+
+
 def add_causes(total: dict, causes: dict | None) -> dict:
     """Sum `by_cause` tables (their numbers as Decimals or as text) into `total`. A missing frozen figure stays out of the sum."""
     for cause, row in (causes or {}).items():
-        t = total.setdefault(cause, {"decisions": 0, "in_the_frozen_ledger": 0, "filled_in_the_frozen_ledger": 0, "frozen_pnl": ZERO, "pilot_pnl": ZERO,
-                                     "frozen_minus_pilot": ZERO})
-        for k in ("decisions", "in_the_frozen_ledger", "filled_in_the_frozen_ledger"):
-            t[k] += row[k]
+        t = total.setdefault(cause, {"decisions": 0, "in_the_frozen_ledger": 0, "filled_in_the_frozen_ledger": 0, "unknown_in_the_frozen_ledger": 0,
+                                     "frozen_pnl": ZERO, "pilot_pnl": ZERO, "frozen_minus_pilot": ZERO})
+        for k in ("decisions", "in_the_frozen_ledger", "filled_in_the_frozen_ledger", "unknown_in_the_frozen_ledger"):
+            t[k] += row.get(k, 0)
         for k in ("frozen_pnl", "pilot_pnl", "frozen_minus_pilot"):
             if row.get(k) is not None:
                 t[k] += dec(row[k])
@@ -181,16 +213,25 @@ def render(m: dict) -> str:
             label = {"frozen": "frozen uncapped 1s sim", "pilot": "simulated capped pilot", "actual": m["actual_label"]}[k]
             out.append(f"  {label}: pnl={s(v['net_pnl'])} contracts={s(v['contracts'])} opps={v['opportunities']} "
                        f"per_contract={s(v['pnl_per_contract'])} per_opp={s(v['pnl_per_opportunity'])}")
-    out.append(f"  cap effect (frozen - pilot): {s(m['cap_effect_total'])}")
+    out.append(f"  frozen - pilot, all causes: {s(m['frozen_minus_pilot_total'])}")
+    cap = m.get("cap_effect")
+    if cap is not None:
+        out.append(f"  cap effect (the {cap['decisions_blocked_by_the_caps']} decision(s) the caps blocked, at the frozen ledger's fills and fees): "
+                   f"{s(cap['dollars'])}" + (f"; {cap['of_those_with_an_unknown_frozen_outcome']} of them have an unknown frozen outcome and no figure"
+                                             if cap["of_those_with_an_unknown_frozen_outcome"] else ""))
+    unknown = (m.get("frozen") or {}).get("opportunities_with_an_unknown_outcome")
+    if unknown:
+        out.append(f"  frozen orders with an UNKNOWN outcome (the frozen code could not read the book): {unknown}; they are in no sum above")
     out.append(f"  execution drag (pilot - actual): {s(m['execution_drag_total'])}")
     out.append(f"  missed wins: {m['missed_wins']['n']} (${s(m['missed_wins']['dollars'])})  "
                f"avoided losses: {m['avoided_losses']['n']} (${s(m['avoided_losses']['dollars'])})")
     for cause, c in (m.get("frozen_minus_pilot_by_cause") or {}).items():
         out.append(f"  frozen - pilot, {cause}: {c['decisions']} decision(s), {c['filled_in_the_frozen_ledger']} filled in the frozen ledger, "
+                   f"{c.get('unknown_in_the_frozen_ledger', 0)} unknown there, "
                    f"frozen={s(c['frozen_pnl'])} pilot={s(c['pilot_pnl'])} difference={s(c['frozen_minus_pilot'])}")
     for name in ("by_market", "by_day"):
         for k, v in m[name].items():
             out.append(f"  {name[3:]} {k}: frozen={s(v['frozen'])} pilot={s(v['pilot'])} actual={s(v['actual'])} "
-                       f"cap_effect={s(v['cap_effect'])} shadow_vs_live_gap={s(v['shadow_vs_live_gap'])}")
+                       f"frozen_minus_pilot_all_causes={s(v['frozen_minus_pilot'])} shadow_vs_live_gap={s(v['shadow_vs_live_gap'])}")
     out.append("  NOTE: " + m["disclaimer"])
     return "\n".join(out)

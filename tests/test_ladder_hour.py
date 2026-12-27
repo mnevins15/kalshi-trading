@@ -24,6 +24,7 @@ from decimal import Decimal
 import pytest
 from kit import MS, NS, T0
 
+from kalshi_trading import qualify
 from kalshi_trading.modes import pilot_live, series, standin
 from kalshi_trading.modes import series_rehearsal as sr
 from kalshi_trading.money import TickTable
@@ -295,9 +296,12 @@ def test_a_whole_hour_of_the_ladder_is_read_recorded_and_compared(tmp_path):
     cause = b["frozen_minus_pilot_by_cause"]
     assert set(cause) == {f"safeguard: {NOT_WHOLE}", "sent by the pilot"} and cause[f"safeguard: {NOT_WHOLE}"]["decisions"] == 2
     assert cause[f"safeguard: {NOT_WHOLE}"]["filled_in_the_frozen_ledger"] == 2 and D(cause[f"safeguard: {NOT_WHOLE}"]["pilot_pnl"]) == 0
-    assert sum(D(x["frozen_minus_pilot"]) for x in cause.values()) == D(b["cap_effect"]) == D(cause[f"safeguard: {NOT_WHOLE}"]["frozen_pnl"])
-    assert d["frozen_minus_pilot_by_cause"][f"safeguard: {YOUNG}"]["decisions"] == 1 and D(d["cap_effect"]) == D(d["frozen_minus_pilot_by_cause"][f"safeguard: {YOUNG}"]["frozen_pnl"])
-    assert D(a["cap_effect"]) == D(e["cap_effect"]) == 0 and D(c["cap_effect"]) == D(c["frozen_minus_pilot_by_cause"][f"safeguard: {NOT_WHOLE}"]["frozen_pnl"])
+    # the difference from all causes is the safeguard's here; nothing of it is the caps' (measure.cap_effect)
+    assert sum(D(x["frozen_minus_pilot"]) for x in cause.values()) == D(b["frozen_minus_pilot_all_causes"]) == D(cause[f"safeguard: {NOT_WHOLE}"]["frozen_pnl"])
+    assert all(m["cap_effect"]["decisions_blocked_by_the_caps"] == 0 == D(m["cap_effect"]["dollars"]) for m in out["markets"])
+    assert d["frozen_minus_pilot_by_cause"][f"safeguard: {YOUNG}"]["decisions"] == 1 and D(d["frozen_minus_pilot_all_causes"]) == D(d["frozen_minus_pilot_by_cause"][f"safeguard: {YOUNG}"]["frozen_pnl"])
+    assert D(a["frozen_minus_pilot_all_causes"]) == D(e["frozen_minus_pilot_all_causes"]) == 0
+    assert D(c["frozen_minus_pilot_all_causes"]) == D(c["frozen_minus_pilot_by_cause"][f"safeguard: {NOT_WHOLE}"]["frozen_pnl"])
     assert out["paper"]["safeguard_blocks_by_kind"] == {NOT_WHOLE: 3, YOUNG: 1}
     total = series.summarize(out["markets"])
     assert total["paper"]["safeguard_blocks_by_kind"] == {NOT_WHOLE: 3, YOUNG: 1} and total["paper"]["safeguard_blocks"] == 4
@@ -306,7 +310,8 @@ def test_a_whole_hour_of_the_ladder_is_read_recorded_and_compared(tmp_path):
         "seconds_the_ladder_read_held_a_strike_in_its_first_minute": 117}
     by_cause = total["paper"]["frozen_minus_pilot_by_cause"]
     assert by_cause[f"safeguard: {NOT_WHOLE}"]["decisions"] == 3 and by_cause[f"safeguard: {YOUNG}"]["decisions"] == 1 and by_cause["sent by the pilot"]["decisions"] == 21
-    assert sum(D(x["frozen_minus_pilot"]) for x in by_cause.values()) == D(total["paper"]["cap_effect"])
+    assert sum(D(x["frozen_minus_pilot"]) for x in by_cause.values()) == D(total["paper"]["frozen_minus_pilot_all_causes"])
+    assert D(total["paper"]["cap_effect"]["dollars"]) == 0 == total["paper"]["cap_effect"]["decisions_blocked_by_the_caps"]
 
     # ---- the run's own account of the ladder
     lad = out["hourly_ladder"]
@@ -380,7 +385,11 @@ def test_a_whole_hour_of_the_ladder_is_read_recorded_and_compared(tmp_path):
         assert len(pilot_live.ladder_evidence(str(state), out["markets"])[0]) == 1
     faults = {m["ticker"]: pilot_live._market_faults(m) for m in out["markets"]}
     LOOK_BACK = "decision second(s) from its first eligible decision"
-    assert {t: [f for f in fs if LOOK_BACK not in f] for t, fs in faults.items()} == {
+    # the launch criteria's own faults are taken apart here and asserted below: a scripted stand-in has no spot history
+    # and no frozen reader of the book, so none of its markets can count (`qualify.py`)
+    criteria = {m["ticker"]: qualify.faults(m, "paper") for m in out["markets"]}
+    assert all([part for part, _ in qualify.judge(m, "paper")] == ["model", "history", "book"] for m in out["markets"])
+    assert {t: [f for f in fs if LOOK_BACK not in f and f not in criteria[t]] for t, fs in faults.items()} == {
         MARKETS[0]: [], MARKETS[1]: ["the hourly ladder was not read whole in 60 second(s)"],
         MARKETS[2]: ["the hourly ladder was not read whole in 110 second(s)"], MARKETS[3]: [], MARKETS[4]: []}
     # the stricter qualification (Prompt 17): the rehearsal's process starts 27 s before the first market, so the index's

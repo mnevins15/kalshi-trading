@@ -121,7 +121,7 @@ def test_three_ledgers_share_keys_and_separate_cap_effect_from_execution_drag(ru
     m = run["measurement"]
     assert m["frozen"]["opportunities"] == run["n_signals"] == m["pilot"]["opportunities"] == m["actual"]["opportunities"]
     assert "SIMULATED" in m["actual_label"]
-    assert m["cap_effect_total"] == m["frozen"]["net_pnl"] - m["pilot"]["net_pnl"]
+    assert m["frozen_minus_pilot_total"] == m["frozen"]["net_pnl"] - m["pilot"]["net_pnl"]      # the difference from ALL causes
     assert m["execution_drag_total"] == m["pilot"]["net_pnl"] - m["actual"]["net_pnl"]
     assert m["frozen"]["contracts"] > m["pilot"]["contracts"]               # the cap binds in this fixture
     rows = m["rows"]
@@ -132,7 +132,13 @@ def test_three_ledgers_share_keys_and_separate_cap_effect_from_execution_drag(ru
     assert any(r.get("own_orders_may_have_moved_book") for r in rows)
     day = m["by_day"]["2030-01-01"]
     assert day["shadow_vs_live_gap"] == m["execution_drag_total"] and "annualize" in m["disclaimer"]
-    assert sum((r["cap_effect"] for r in rows if r["cap_effect"] is not None), D(0)) == m["cap_effect_total"]
+    assert sum((r["frozen_minus_pilot"] for r in rows if r["frozen_minus_pilot"] is not None), D(0)) == m["frozen_minus_pilot_total"]
+    # The cap effect is only the decisions the caps blocked (the same decision in both ledgers), at the frozen ledger's
+    # figure for them; it is stated apart from the difference from all causes and is never that difference by name.
+    capped = [r for r in rows if r["pilot_status"] == "blocked" and r["pilot_reason"] in ("cap", "pilot_stopped:cap")]
+    assert capped and m["cap_effect"]["decisions_blocked_by_the_caps"] == len(capped)
+    assert m["cap_effect"]["dollars"] == sum((r["frozen_pnl"] for r in capped), D(0)) and m["cap_effect"]["of_those_with_an_unknown_frozen_outcome"] == 0
+    assert "cap_effect_total" not in m and all("cap_effect" not in r for r in rows)
 
 
 def test_measure_compare_small_example():
@@ -145,7 +151,8 @@ def test_measure_compare_small_example():
               k2: dict(miss("no"), decision_ts=2000, send_ts=2030, ack_ts=2090), k3: pilot[k3]}
     m = measure.compare(frozen, pilot, actual, {"M": "yes"})
     assert m["frozen"]["net_pnl"] == D("0.59") - D("0.31") + D("0.49")
-    assert m["pilot"]["net_pnl"] == D("0.28") and m["cap_effect_total"] == D("0.49")
+    assert m["pilot"]["net_pnl"] == D("0.28") and m["frozen_minus_pilot_total"] == D("0.49")
+    assert m["cap_effect"]["dollars"] == D("0.49") and m["cap_effect"]["decisions_blocked_by_the_caps"] == 1    # here the cap is the only cause
     assert m["actual"]["net_pnl"] == 0 and m["execution_drag_total"] == D("0.28")
     assert m["missed_wins"] == dict(n=1, dollars=D("0.59")) and m["avoided_losses"] == dict(n=1, dollars=D("0.31"))
     assert m["rows"][0]["decision_to_send_ms"] == 40 and m["rows"][0]["send_to_ack_ms"] == 60
