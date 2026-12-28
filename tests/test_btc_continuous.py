@@ -771,6 +771,8 @@ def test_one_continuous_run_from_the_model_check_to_a_capped_pilot_order_reconci
         assert diag["can_send_orders"] is False and diag["qualifies_nothing"] is True, diag
         states = {k: v["state"] for k, v in diag["source_states"].items()}
         assert states.pop("deribit") == states.pop("deribit_history") == "disabled", diag["source_states"]   # the stock build
+        # no market of the hourly event closed early enough for its candles to be due: never asked, so never called usable
+        assert states.pop("kalshi_hourly_candles") == "untested" and diag["sources"]["kalshi_hourly_candles"]["messages"] == 0, diag["source_states"]
         assert set(states.values()) == {"usable for diagnosis only"}, diag["source_states"]               # reachability and data, never a right
         assert diag["options_input"].startswith("not opened: the Deribit adapter is disabled"), diag["options_input"]
         assert diag["first_feed_fault"] is None and diag["first_blocking_reason"].startswith("input kalshi: not shown by the shadow runs' records")

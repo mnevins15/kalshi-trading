@@ -271,13 +271,27 @@ inputs it names is in one state:
 |---|---|
 | `disabled` | not attachable in this build or configuration (the options venue while its route is off) |
 | `ungranted` | no grant for diagnostic use holds: none, withdrawn, expired, or naming no region that covers the server. Never opened or asked. Also a grant lost while running |
-| `untested` | attached, but no evidence either way: a poll with nothing due, a stream that never came up, whole data but too little of it to judge (the provisional minimums below), or (Kalshi's book) the frozen reader's reading was not established |
-| `denied` | the venue refused it: HTTP 401, 403 or 451, or a refused subscription |
+| `untested` | attached, but no evidence either way: a poll with nothing due (never asked), a stream that never came up, whole data but too little of it to judge (the provisional minimums below), or (Kalshi's book) the frozen reader's reading was not established |
+| `denied` | the venue refused it: HTTP 401, 403 or 451, or a refused subscription with nothing received |
 | `transient fault` | it failed to connect or answer, was rate limited or gave up |
 | `incomplete or stale` | data came, but a required field was missing, a silence ran past its limit, Kalshi's numbering broke, the frozen fill reader could not read Kalshi's book text as it was received, or the options record has an open fault or never finished its start-up load. Also a stream that came up and sent nothing |
 | `usable for diagnosis only` | whole and on time for the whole check, enough of it to judge, and (Kalshi's book) read by the frozen fill reader as received. It qualifies nothing, and a later run judges its inputs afresh |
 
 `reachability` (was it reached) and `data_quality` (what came) are reported separately, and neither is a right.
+
+Four readings changed after `7b656aa` (Prompt 27). A report of `7b656aa` or an earlier build is read with these limits:
+* **Never asked.** The two candle inputs and the options history are asked only when something is due. When nothing
+  was, that build still said `usable`; now it says `untested`, "never asked" (`polls_with_nothing_due`).
+* **A set granted in part.** The check's own result counted the sources left out as a fault, so it could never succeed
+  (exit 3). Now it is judged on the sources it attached. The run's own health is unchanged: it needs them all.
+* **A refused subscription.** Only the options venue's was called `denied`; every other showed as a stream that came
+  up and sent nothing. Now recognised: Kalshi's error answer, with its number (a refusal of the index channel is the
+  index's alone, so a missing BRTI entitlement is told from a fault of the books); Kraken's documented
+  `success: false`; Coinbase's `type: error` and Bitstamp's `bts:error`, whose exact form is **unverified**. With
+  nothing received the input is `denied`; with data, `incomplete or stale`. A refusal in a form the check does not know
+  still shows as a stream that came up and sent nothing.
+* **A polled input that failed later.** A listing or a candle request that was refused or failed after one good answer
+  showed so in its state, but did not stop the check from succeeding (exit 0). Now it does.
 
 **Enough to judge (provisional minimums, `feed_check.ENOUGH`).** Counted in the run, each input by itself: Kalshi's
 15-minute books 1 snapshot and 20 changes; the index 30 ticks; the hourly ladder 1 snapshot; Coinbase 20 trades;
@@ -292,8 +306,10 @@ and reports whether the seconds that sample should make readable were readable. 
 "What reaches the frozen book reader", says which text shapes the frozen reader can read.
 
 **The check's own result (`diagnostic_result`).** `success` means every attached stream was `usable for diagnosis
-only` and the frozen reader's verdict was `readable`. It is not eligibility. `not_attached` names the inputs it
-never looked at.
+only`, no polled input was refused or failed, and, with Kalshi's books attached, the frozen reader's verdict was
+`readable`. With Kalshi left out nothing measures this machine's clock against an exchange's, and the report says so
+(`health.clock_offset`). It is not eligibility.
+`not_attached` names the inputs it never looked at, for want of a grant or because this build cannot open them.
 
 The inputs: `kalshi` (KXBTC15M books), `kalshi_index` (BRTI on the same connection), `kalshi_rest` (the 15-minute
 listing), `kalshi_hourly`, `kalshi_hourly_rest` and `kalshi_hourly_candles` (the KXBTCD ladder, its listing and its

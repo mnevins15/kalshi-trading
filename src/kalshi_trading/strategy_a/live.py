@@ -472,8 +472,13 @@ class RawHub:
         out, self.queue = self.queue, []
         return out
 
-    def status(self, now: int) -> Health:
+    def status(self, now: int, without=()) -> Health:
+        """Whether every input is current and unbroken now. `without`: sources that were never attached, whose absence
+        is then no fault. Only the feed check names any (a set the owner granted in part, `modes/feed_check.py`), for its
+        own result; the run's health, in every mode, is asked with none left out."""
         for stream, limit in self.max_silence_ms.items():
+            if stream in without:
+                continue
             last = self.last.get(stream)
             if last is None:
                 return Health(False, f"{stream}: nothing received yet")
@@ -488,9 +493,9 @@ class RawHub:
             return Health(False, "options input not current: the model is not allowed to fall back silently to its realized-variance value")
         for check in self.checks:
             h = check(now)
-            if not h.ok:
+            if not h.ok and not (without and h.reason.split(":", 1)[0] in without):      # a check names its source first
                 return h
-        return self.drift.status()
+        return Health(True) if "kalshi" in without else self.drift.status()              # the offset is measured on Kalshi's stream
 
 
 def venue_ns(text) -> int:

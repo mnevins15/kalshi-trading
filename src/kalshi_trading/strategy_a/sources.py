@@ -92,6 +92,7 @@ BLOCKED_HOSTS = {"www.deribit.com": SOURCES["deribit"]["rights"]}
 
 KALSHI_MARKET_CHANNELS = ("orderbook_delta", "trade")     # what the rule reads of a 15-minute market
 KALSHI_INDEX_COMMAND = {"channels": ["cfbenchmarks_value"], "index_ids": ["BRTI"]}
+KALSHI_INDEX_COMMAND_ID = 1                               # on every 15-minute connection; the markets' commands have other numbers
 
 
 # ---- what the owner kept PROVISIONALLY on 22 December 2026, and what no real feed has yet shown ----------------------
@@ -223,7 +224,7 @@ def subscriptions(source: str, *, tickers: list[str] | None = None) -> list[dict
     connection by the same command (`strategy_a/roll.py`). The hourly ladder's connection carries books only and may open with nothing."""
     tickers = [str(t) for t in (tickers or [])]
     if source == "kalshi":
-        return ([{"id": 1, "cmd": "subscribe", "params": dict(KALSHI_INDEX_COMMAND)}]
+        return ([{"id": KALSHI_INDEX_COMMAND_ID, "cmd": "subscribe", "params": dict(KALSHI_INDEX_COMMAND)}]
                 + ([market_subscribe(c, tickers, n) for n, c in enumerate(KALSHI_MARKET_CHANNELS, start=2)] if tickers else []))
     if source == "kalshi_hourly":
         return [market_subscribe("orderbook_delta", tickers, 1)] if tickers else []

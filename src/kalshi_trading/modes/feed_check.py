@@ -54,8 +54,9 @@ make readable is its answer, not this engine's guess. A digest shows the text it
 
 A DIAGNOSTIC RESULT IS NOT ELIGIBILITY (`diagnostic_result`): "success" says every input that was attached sent
 enough whole data in these seconds (`ENOUGH`, provisional minimums; nothing received is never a healthy stream) and
-the frozen reader read the book. It qualifies no market, opens no gate and grants nothing; the options input, which
-this build cannot attach, is named as not covered."""
+the frozen reader read the book. With some sources left out for want of a grant, the attached ones are judged by
+themselves and the others are named. It qualifies no market, opens no gate and grants nothing; the options input,
+which this build cannot attach, is named as not covered."""
 from __future__ import annotations
 
 import fcntl
@@ -73,7 +74,7 @@ from datetime import datetime
 
 from .. import fivepm, guards
 from ..ledger import Ledger
-from ..strategy_a import live, pump, sources, store
+from ..strategy_a import live, pump, roll, sources, store
 from . import series, shadow
 
 MIN_SECONDS, MAX_SECONDS, DEFAULT_SECONDS = 10, 900, 120
@@ -112,7 +113,11 @@ OPTIONS_OFF = ("not opened: the Deribit adapter is disabled (deribit.ENABLED is 
 CHECKED = ("kalshi", "kalshi_index", "kalshi_rest", "kalshi_hourly", "kalshi_hourly_rest", "kalshi_hourly_candles", "coinbase",
            "coinbase_candles", "kraken", "bitstamp", "deribit", "deribit_history")
 STATES = ("disabled", "ungranted", "untested", "denied", "transient fault", "incomplete or stale", "usable for diagnosis only")
+FAULTS = ("denied", "transient fault", "incomplete or stale")
 POLLED = ("kalshi_rest", "kalshi_hourly_rest", "kalshi_hourly_candles", "coinbase_candles", "deribit_history")
+# Polled inputs that are asked only when something is due: their poller comes round with "{}" when nothing was, and that
+# is no request, no answer and no evidence.
+ASKED_WHEN_DUE = ("kalshi_hourly_candles", "coinbase_candles", "deribit_history")
 DENIED_STATUS = (401, 403, 451)
 _LOCAL = re.compile(r"^(?:DataNotGranted|NotReleased|SourceBlocked|IsolationError|AdapterDisabled|OfflineError|ShadowBlocked|PermitError)\b")
 _HTTP = re.compile(r"\bHTTP(?:/\d(?:\.\d)?)? (\d{3})\b")
@@ -267,7 +272,8 @@ class Tally:
         if s is None:
             s = self.by[name] = {"messages": 0, "data_messages": 0, "not_json": 0, "events": {}, "first_ms": None, "last_ms": None, "first_after_ms": None,
                                  "longest_silence_ms": 0, "ms_beyond_the_silence_limit": 0, "missing_fields": {},
-                                 "taker_sides": {}, "size_types": {}, "why": {}, "types": {}, "trades": 0,
+                                 "taker_sides": {}, "size_types": {}, "why": {}, "types": {}, "trades": 0, "nothing_due": 0, "venue_errors": 0,
+                                 "error_codes": {},
                                  "change_stamp": {"valid": 0, "absent": 0, "invalid": 0},
                                  "snapshot_sent_stamp": {"valid": 0, "absent": 0, "invalid": 0}}
         return s
@@ -322,6 +328,9 @@ class Tally:
             if kind in ("failed", "refused", "gave_up"):
                 self._count(s["why"], f"{kind.replace('_', ' ')}: {why_kind(payload)}")
             return
+        if name in ASKED_WHEN_DUE and isinstance(payload, str) and payload.strip() == "{}":
+            s["nothing_due"] += 1                                # nothing was asked: neither a message nor data
+            return
         ms = stamp_ns // 1_000_000
         self._arrived(name, s, ms)
         kept = name == "kalshi" and self._keep(payload, stamp_ns, wall_ns)
@@ -363,6 +372,13 @@ class Tally:
         kind, m = d.get("type"), d.get("msg")
         self._lag(name, wall_ns, _num(d.get("sending_ts_ms")))
         self._count(s["types"], kind if kind in KALSHI_TYPES else "other")
+        if kind == "error":                                      # a command of ours was refused. The passing codes say that a subscription broke: no refusal
+            code = m.get("code") if isinstance(m, dict) else None
+            if code not in roll.PASSING_CODES:
+                of = self._s("kalshi_index") if name == "kalshi" and d.get("id") == sources.KALSHI_INDEX_COMMAND_ID else s   # the index's own command
+                of["venue_errors"] += 1
+                if type(code) is int:                            # Kalshi's number for it (documented): its words are not kept
+                    self._count(of["error_codes"], code)
         if kind in ("orderbook_delta", "orderbook_snapshot") or (name == "kalshi" and kind in ("trade", "cfbenchmarks_value")):
             self._missing(s, ("kalshi", kind), m)
         if kind == "orderbook_snapshot":                         # the frozen reader times a snapshot by this stamp when it is there
@@ -402,8 +418,13 @@ class Tally:
                 if name == "kalshi":                             # the index ticks as a stream of their own, as the hub judges them
                     self._arrived("kalshi_index", self._s("kalshi_index"), ms)
 
+    # A venue that refuses a subscription says so in a message of its own. Kraken documents `success` in its answers
+    # (docs.kraken.com, spot WebSocket v2, book and trade). Coinbase's "type": "error" and Bitstamp's "bts:error" are NOT
+    # verified: no page read shows them, and this engine has met none of the three. Only their number is kept.
     def _coinbase(self, s: dict, d: dict, wall_ns) -> None:
         kind = d.get("type")
+        if kind == "error":
+            s["venue_errors"] += 1
         if kind in ("match", "l2update", "snapshot"):
             self._missing(s, ("coinbase", kind), d)
         if kind == "match":
@@ -414,6 +435,8 @@ class Tally:
 
     def _kraken(self, s: dict, d: dict, wall_ns) -> None:
         channel, rows = d.get("channel"), d.get("data")
+        if d.get("success") is False:
+            s["venue_errors"] += 1
         if channel == "trade" and d.get("type") != "snapshot" and isinstance(rows, list):
             for tr in rows:
                 s["trades"] += 1
@@ -426,6 +449,8 @@ class Tally:
 
     def _bitstamp(self, s: dict, d: dict, wall_ns) -> None:
         event, channel, data = d.get("event"), str(d.get("channel", "")), d.get("data")
+        if event == "bts:error":
+            s["venue_errors"] += 1
         if event == "data" and channel.startswith("order_book_"):
             self._missing(s, ("bitstamp", "order_book"), data)
             micro = data.get("microtimestamp") if isinstance(data, dict) else None
@@ -685,6 +710,8 @@ def run(*, state_dir: str, artifacts_dir: str, connect_api, stop_files, seconds:
         held = {"a": None, "ended": "its time was up", "last_s": start_s}
         before = _coverage(copy, start_s)
 
+        absent = frozenset(left_out) | (frozenset(("kalshi_index",)) if "kalshi" in left_out else frozenset())
+
         def on_ready(a):
             held["a"] = a
             on = [n for n in sorted(a.pump.routes) if n not in left_out]
@@ -693,7 +720,9 @@ def run(*, state_dir: str, artifacts_dir: str, connect_api, stop_files, seconds:
 
             def each(second: int) -> None:
                 held["last_s"] = second
-                tally.on_second(second, a.run.last_health)
+                # The run's own health needs every source. With some left out, this check judges the ones it attached, and a
+                # second decided late as itself, as the pump has the run do (`pump.Pump.round`).
+                tally.on_second(second, a.run.last_health if not left_out else a.run.hub.status(min(clock(), second * 1000 + 999), without=absent))
                 for ticker, e in a.run.live.items():             # the markets followed, for the frozen reading (never shown)
                     tally.markets.setdefault(ticker, (int(e["market"]["open_ts"]), int(e["market"]["close_ts"])))
                 lifted = stops_refusal(stop_states(stop_files))
@@ -824,14 +853,18 @@ def source_states(by_source: dict, status: dict, *, left_out=(), why_left=None, 
                                   off and its adapter locked), or stopped by another of this engine's own guards
       ungranted                   no grant for diagnostic use holds (none, withdrawn, expired, or naming no region that
                                   covers the server's): never opened or asked; or one lost while it ran
-      untested                    attached, and the check gave no evidence either way (a poll with nothing due, or a
-                                  stream that never came up in the time); or data came whole, too little of it to
-                                  judge (`ENOUGH`), or (Kalshi's book) the frozen reader's reading was not established
+      untested                    attached, and the check gave no evidence either way (a poll with nothing due, which is
+                                  never asked, or a stream that never came up in the time); or data came whole, too
+                                  little of it to judge (`ENOUGH`), or (Kalshi's book) the frozen reader's reading was
+                                  not established
       denied                      the venue refused it: HTTP 401, 403 or 451, at the handshake or on a request, or a
-                                  refused subscription
+                                  refused subscription with nothing received (how Coinbase and Bitstamp word such a
+                                  refusal is not verified; one this check does not recognise shows as a stream that
+                                  came up and sent nothing)
       transient fault             it failed to connect or answer, was rate limited or gave up; with data or without
       incomplete or stale         data came, with a required field missing, a silence beyond its limit, a break in
-                                  Kalshi's numbering, a book the frozen fill reader could not read as it was received
+                                  Kalshi's numbering, an error in answer to a command although data came, a book the
+                                  frozen fill reader could not read as it was received
                                   (`reading`), or an open fault of the options record (or its start-up load not
                                   complete); or a stream came up and sent nothing
       usable for diagnosis only   data came whole and on time for the whole check, enough of it to judge, and (Kalshi's
@@ -871,8 +904,10 @@ def source_states(by_source: dict, status: dict, *, left_out=(), why_left=None, 
                 why[key] = why.get(key, 0) + int(n)
         else:
             data = int(s.get("data_messages") or 0)
-        if name == "deribit" and opt is not None and opt.get("refused"):
-            why["refused: denied by the venue (its subscription was refused)"] = 1
+        errors = int(s.get("venue_errors") or 0)         # answers in which the venue said that a command of ours failed
+        if (name == "deribit" and opt is not None and opt.get("refused")) or (errors and data == 0):
+            codes = ", ".join(sorted(s.get("venue_error_codes") or {}))
+            why[f"refused: denied by the venue (its subscription was refused{f', code {codes}' if codes else ''})"] = max(1, errors)
         denied = sorted(k for k in why if "denied by the venue" in k)
         grants_lost = sorted(k for k in why if "(DataNotGranted)" in k)
         guarded = sorted(k for k in why if "refused by this engine" in k and k not in grants_lost)
@@ -882,6 +917,8 @@ def source_states(by_source: dict, status: dict, *, left_out=(), why_left=None, 
             problems.append("fields the rule reads were missing: " + ", ".join(f"{k} x{v}" for k, v in sorted(s["missing_fields"].items())))
         if int(s.get("ms_beyond_the_silence_limit") or 0) > 0:
             problems.append(f"silent beyond its limit ({s.get('silence_limit_ms')} ms) for {s['ms_beyond_the_silence_limit']} ms in all")
+        if errors and data:
+            problems.append(f"the venue answered a command with an error {errors} time(s)")
         if name in ("kalshi", "kalshi_hourly") and _numbering_breaks(status, name):
             problems.append(f"Kalshi's numbering broke {_numbering_breaks(status, name)} time(s)")
         if name in ("deribit", "deribit_history") and opt is not None:
@@ -897,6 +934,10 @@ def source_states(by_source: dict, status: dict, *, left_out=(), why_left=None, 
                 f"{k.replace('_', ' ')} {enough['counted'][k]} of the {v} asked" for k, v in enough["needed"].items() if enough["counted"][k] < v))
         if name == "kalshi" and reading is not None and reading.get("verdict") in ("not checked", "too little to judge"):
             short.append(f"the frozen fill reader's reading of the book was not established: {reading.get('why')}")
+        if name == "deribit_history" and data == 0 and not why and int((opt or {}).get("history requests") or 0):
+            short.append("only the venue's instrument list was asked for in these seconds: no trade history was read")
+        elif name in ASKED_WHEN_DUE and data == 0 and int(s.get("polls_with_nothing_due") or 0) and not why:
+            short.append("nothing of it was due in these seconds: it was never asked")
         answered = any(_HTTP.search(k) or "rate limited" in k for k in why)   # the venue answered, if only to refuse
         reached = (data > 0 or answered or int(s.get("messages") or 0) > 0) if name in POLLED else bool(events.get("connected"))
         if denied:
@@ -955,9 +996,10 @@ def _options_summary(d) -> dict:
 
 def diagnostic_result(states: dict, *, feed_fault, reading, stops, lost) -> dict:
     """The diagnostic's own result, which is NOT eligibility. "success": every stream that was attached sent enough
-    whole data for these seconds, the frozen reader read Kalshi's book as it was received, no fault was seen, no grant
-    was lost and no STOP switch lifted. Nothing received is never a success. A polled input with nothing due in the
-    time is named as not judged and does not decide it. Whatever it says, it qualifies nothing."""
+    whole data for these seconds, the frozen reader read Kalshi's book as it was received, no fault was seen of any
+    input that was attached (a polled one that was refused or failed counts, also after a good answer), no grant was
+    lost and no STOP switch lifted. Nothing received is never a success. A polled input with nothing due in the time
+    is named as not judged and does not decide it. Whatever it says, it qualifies nothing."""
     attached = [n for n in CHECKED if states[n]["state"] not in ("disabled", "ungranted")]
     not_attached = [n for n in CHECKED if n not in attached]
     streams = [n for n in attached if n in STREAMS]
@@ -974,6 +1016,10 @@ def diagnostic_result(states: dict, *, feed_fault, reading, stops, lost) -> dict
         st = states[n]
         if st["state"] != "usable for diagnosis only":
             why.append(f"{n}: {st['state']}" + (f" ({st['why'][0]})" if st.get("why") else ""))
+    for n in CHECKED:                                            # a polled input, or one this engine's own guard stopped, that met a fault
+        st = states[n]
+        if n not in streams and (st["state"] in FAULTS or (st["state"] in ("disabled", "ungranted") and st["reachability"] != "not attempted")):
+            why.append(f"{n}: {st['state']}" + (f" ({st['why'][0]})" if st.get("why") else ""))
     if "kalshi" in streams and reading is not None and reading.get("verdict") != "readable":
         why.append(f"kalshi: the frozen fill reader's reading of the book is {reading.get('verdict')!r} ({reading.get('why')})")
     seen, why_not = set(), []
@@ -984,7 +1030,7 @@ def diagnostic_result(states: dict, *, feed_fault, reading, stops, lost) -> dict
     return dict(success=not why_not, why_not=why_not,
                 usable=[n for n in attached if states[n]["state"] == "usable for diagnosis only"],
                 not_judged=[n for n in attached if states[n]["state"] == "untested"],
-                with_a_fault=[n for n in attached if states[n]["state"] in ("denied", "transient fault", "incomplete or stale")],
+                with_a_fault=[n for n in attached if states[n]["state"] in FAULTS],
                 not_attached=not_attached, covers_every_input_of_the_rule=not not_attached,
                 is_not=("eligibility. A success here qualifies no market, source or run, opens no gate and grants nothing: the paper "
                         "phase's gate reads the shadow runs' own records (paper_phase_blockers), and a later run judges its own inputs "
@@ -1006,7 +1052,8 @@ def report(status: dict, tally: Tally, markets: list, *, before, after, seconds:
                              silence_limit_ms=tally.limits.get(name), missing_fields=dict(s["missing_fields"]),
                              taker_sides={redact(k): v for k, v in s["taker_sides"].items()}, size_types=dict(s["size_types"]),
                              reconnections=(p.get("reconnections") or {}).get(name, 0), ended=redact((p.get("ended") or {}).get(name))
-                             if (p.get("ended") or {}).get(name) else None, why=dict(s["why"]), trades=s["trades"])
+                             if (p.get("ended") or {}).get(name) else None, why=dict(s["why"]), trades=s["trades"],
+                             polls_with_nothing_due=s["nothing_due"], venue_errors=s["venue_errors"], venue_error_codes=dict(s["error_codes"]))
         if name in ("kalshi", "kalshi_hourly"):
             by_source[name].update(types=dict(s["types"]), change_stamp=dict(s["change_stamp"]), snapshot_sent_stamp=dict(s["snapshot_sent_stamp"]))
     subs = {}
@@ -1039,7 +1086,10 @@ def report(status: dict, tally: Tally, markets: list, *, before, after, seconds:
             break
     if feed_fault is None:
         for name in tally.expected:
-            if name not in tally.by or tally.by[name]["messages"] == 0:
+            s = tally.by.get(name)
+            if s is not None and s["nothing_due"] and not s["messages"] and not s["why"]:
+                continue                                         # never asked, because nothing of it was due: no silence
+            if s is None or s["messages"] == 0:
                 feed_fault = f"{name}: nothing received in the whole run"
                 break
     if feed_fault is None and tally.first_unhealthy is not None:
@@ -1069,8 +1119,8 @@ def report(status: dict, tally: Tally, markets: list, *, before, after, seconds:
                 data_permission_stated_by_the_owner=" ".join(str(permission).split()),
                 data_permission_note="the owner's statement; not stored, not verified and not judged by this engine",
                 sources_left_out_without_a_grant=list(left_out),
-                sources_left_out_note=("never attached, opened or asked; a run's health needs every source, so with any left out its "
-                                       "seconds count as unhealthy, and this check qualifies nothing either way") if left_out else None,
+                sources_left_out_note=("never attached, opened or asked. This check's own result is judged on the sources it attached; a "
+                                       "shadow run needs every source, and this check qualifies nothing either way") if left_out else None,
                 five_pm_policy=fivepm.POLICY, five_pm_exclusion=status.get("five_pm_exclusion"),
                 sources=by_source, receipt_lag_ms=tally.lag_summary(),
                 receipt_lag_note=("the receipt wall clock minus the sender's own stamp, from the fields the frozen reference reads for its "
@@ -1095,5 +1145,8 @@ def report(status: dict, tally: Tally, markets: list, *, before, after, seconds:
                 source_states_note=("reachability is whether the source was reached; data_quality is what came; neither is a right "
                                     "to use the data, and no state here qualifies anything"),
                 health=dict(seconds_counted=tally.seconds, grace_s=GRACE_S, seconds_unhealthy=tally.unhealthy, first_unhealthy=tally.first_unhealthy,
-                            reasons=dict(tally.reasons)),
+                            reasons=dict(tally.reasons),
+                            clock_offset=("NOT judged: it is measured on Kalshi's order-book stream, which was not attached; the receipt lags "
+                                          "above hold any offset of this machine's clock" if "kalshi" in left_out else
+                                          "judged on Kalshi's order-book stream, with the rest of the feed's health")),
                 markets=seen, first_feed_fault=feed_fault, paper_phase_blockers=list(paper_blockers), first_blocking_reason=blocking)

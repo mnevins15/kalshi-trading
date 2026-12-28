@@ -414,7 +414,9 @@ adapter is enabled; in this build it is not, and the report says so (`modes/feed
 
   An input that sent whole data but too little is `untested`, not failed. The remedy is a longer run, never a
   lower bar: `--seconds 300` or more is a sensible first run in Ohio. A stream that came up and sent nothing is
-  never healthy.
+  never healthy. A candle input nothing was due of is `untested` too: it was never asked (`7b656aa` and earlier
+  call it usable). Coinbase's minutes are asked for only from the release acknowledgment on, so start the check at
+  least five minutes after it.
 * **Exit codes:**
   * 0: the diagnostic succeeded (`diagnostic_result.success`). Every stream that was attached sent enough whole
     data, the frozen reader read Kalshi's book as received, no fault was seen, no grant was lost and no STOP was
@@ -424,8 +426,11 @@ adapter is enabled; in this build it is not, and the report says so (`modes/feed
     replaced.
 
   `diagnostic_result.not_attached` names any input that was not looked at (the options venue while its route is
-  off), and `covers_every_input_of_the_rule` is then false. The paper phase still needs eight markets reported by
-  a shadow run, and the options input.
+  off, a source without a grant), and `covers_every_input_of_the_rule` is then false. A set granted in part is judged
+  on the sources it attached and can exit 0. **In `7b656aa` and earlier it always exits 3**, because the sources left
+  out counted as a fault; and with every source granted it can exit 0 although a listing or candle request failed after
+  a good answer. In those builds read `source_states`, not the exit code alone. The paper phase still needs eight
+  markets reported by a shadow run, and the options input.
 * **Memory.** The kept sample can reach about 32 MB of text, and the engine and the strategy process each hold a
   copy while it is read: allow roughly 100 MB each at the 900-second maximum.
 * **`--permission` is your statement, not the engine's judgment:** it is shown in the report and never stored. The

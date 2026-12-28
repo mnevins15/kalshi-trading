@@ -77,7 +77,8 @@ shadow run each. Moving from observe to paper is a new preview and arm, and the 
   one is lifted, and changes none. The sender's switch is in a folder user `kt` cannot look into: it is counted
   as set and reported as not verified here (`sudo kt-server-check` shows both). Stage B's switch is not read.
 * **Its result is not eligibility.** Exit 0 means the diagnostic succeeded: every attached stream sent enough
-  whole data and the frozen reader read Kalshi's book text as received. It still qualifies nothing.
+  whole data and the frozen reader read Kalshi's book text as received. It still qualifies nothing. A set granted in
+  part is judged on what it attached (since Prompt 27; `7b656aa` and earlier always exit 3 for one).
 * **No lock conflict.** It holds the shadow run's own lock (`<state>/shadow.lock`, exclusive, never waited for) for
   its whole life. While a shadow run holds that lock, the check is refused. A shadow run started during a check is
   refused at the same lock.
@@ -316,7 +317,7 @@ listed in §1.
 | 30 Dec 00:50 | 29 Dec 19:50 | `kt ack-release`, completion 00:48, with statement and evidence | recorded: after the scheduled start and before now |
 | 14 Jun 18:30 | 14:30 | `kt data-grant` for kalshi, brti, coinbase, coinbase_candles, kraken, bitstamp | recorded (made-up basis) |
 | same | same | `kt data-grant deribit --use observe` | refused by the build: the host is blocked |
-| same | same | feed check, 120 s, both STOPs set | every source but options `usable for diagnosis only`; options `disabled`; `can_send_orders: false`, `qualifies_nothing: true` |
+| same | same | feed check, 120 s, both STOPs set | every source `usable for diagnosis only` but two: options `disabled`, and the hourly markets' published candles `untested` (none was due, so none was asked; before Prompt 27 the check called them usable); `can_send_orders: false`, `qualifies_nothing: true` |
 | same | same | `kt shadow check --phase paper` | 1: the diagnostic earned nothing, and no observe record exists |
 | 18:32 | 14:32 | HYPOTHETICAL options route and its grant | recorded for observe, paper and pilot, region US-OH |
 | 18:58 | 14:58 | `kt shadow preview / arm --phase observe` | armed, `can_send_orders: false` |

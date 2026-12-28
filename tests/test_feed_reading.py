@@ -8,7 +8,10 @@ an input has sent enough to be judged, what its result means, and the STOP rule.
   the reading   `frozen_reading`: each verdict, on crafted answers of the frozen reader. The reader itself, on text of
                 each shape, is the private test `tests/test_book_text_private.py`.
   enough        each input by itself against the PROVISIONAL minimums; nothing received is never a healthy stream.
-  the result    `diagnostic_result`: success is not eligibility, and an input that was not attached is named.
+  asked or not  a poll that had nothing due is no message, no evidence and no fault: never "usable".
+  refused       a venue's own answer that a subscription failed: "denied" with nothing received, a problem with data.
+  the result    `diagnostic_result`: success is not eligibility, and an input that was not attached is named. A set
+                granted in part is judged on what was attached.
   STOP          it starts only with every STOP switch set, ends within a second when one is lifted, changes none; a
                 switch this user cannot examine counts as set and is reported as not verified.
 
@@ -27,7 +30,7 @@ from test_series import BTC, jan
 
 from kalshi_trading import cli, guards
 from kalshi_trading.modes import feed_check as fc
-from kalshi_trading.strategy_a import client, live, sources
+from kalshi_trading.strategy_a import client, live, roll, sources
 
 NS, MS = 1_000_000_000, 1_000_000
 OPEN_S = jan(15)                                   # the made-up market: 15:00 to 15:15 on 5 January 2027 (test_series)
@@ -394,8 +397,10 @@ def test_too_little_is_said_to_be_too_little_and_nothing_handed_over_is_not_chec
 
 
 # ------------------------------------------------------------------------------------------------ enough, each input by itself
-def whole_feed(seconds: int = 120, *, index: int = 120, coinbase: int = 60, kraken: int = 30, bitstamp: int = 30, changes: int = 100) -> Feed:
-    """Every stream of the stock build up and sending, each as many data messages as said, spread over the run."""
+def whole_feed(seconds: int = 120, *, index: int = 120, coinbase: int = 60, kraken: int = 30, bitstamp: int = 30, changes: int = 100,
+               also=()) -> Feed:
+    """Every stream of the stock build up and sending, each as many data messages as said, spread over the run. `also`:
+    further messages, (ms after the start, stream, text), each received in its turn."""
     f = Feed().up("kalshi", "kalshi_hourly", "coinbase", "kraken", "bitstamp")
     t0 = f.start_s * 1000
 
@@ -410,6 +415,7 @@ def whole_feed(seconds: int = 120, *, index: int = 120, coinbase: int = 60, krak
     due = [(at(i, n), 1, name, make(i, at(i, n))) for name, make, n in events for i in range(n)]
     for name, n in (("coinbase", coinbase), ("kraken", kraken), ("bitstamp", bitstamp)):   # a venue that trades also sends its book, each second
         due += [(t0 + 250 + 1000 * i, 0, name, books[name](t0 + 250 + 1000 * i)) for i in range(seconds if n else 0)]
+    due += [(t0 + ms, 2, name, text) for ms, name, text in also]
     for t, _, name, text in sorted(due):
         f.put("kalshi" if name == "index" else name, text, t)
     f.put("kalshi_hourly", snapshot(1, t0 + 200, "KXBTCD-27JAN0516-T97249.99"), t0 + 200)
@@ -491,6 +497,132 @@ def test_nothing_received_is_never_a_healthy_stream_and_never_a_success():
                                                 "kalshi_hourly_candles", "coinbase_candles"))
     d = fc.diagnostic_result(states, feed_fault=None, reading=None, stops=STOPS, lost=None)
     assert d["success"] is False and d["why_not"] == ["no stream was attached: nothing was received, and nothing received is never a healthy stream"]
+
+
+def test_a_poll_that_had_nothing_due_is_no_message_and_its_input_is_untested_never_usable():
+    """The candle pollers come round with "{}" when nothing is due and nothing was asked. That was once counted as data,
+    and an input nobody had asked for anything was shown as reached and usable."""
+    f = whole_feed()
+    t0 = f.start_s * 1000
+    for i in range(6):
+        for name in ("coinbase_candles", "kalshi_hourly_candles", "deribit_history"):
+            f.put(name, "{}", t0 + 20_000 * i + 500)
+    asked = ["kalshi", "kalshi_hourly", "coinbase", "kraken", "bitstamp", "kalshi_index", "coinbase_candles", "kalshi_hourly_candles"]
+    rep = f.report(reading=READ, stops=STOPS, expected=asked)
+    for name in ("coinbase_candles", "kalshi_hourly_candles"):
+        assert rep["source_states"][name] == dict(state="untested", reachability="not reached in the time", data_quality="none", data_messages=0,
+                                                  why=["nothing of it was due in these seconds: it was never asked"]), rep["source_states"][name]
+        assert (rep["sources"][name]["messages"], rep["sources"][name]["data_messages"], rep["sources"][name]["polls_with_nothing_due"]) == (0, 0, 6)
+        assert rep["sources"][name]["first_message_after_ms"] is None
+    assert rep["first_feed_fault"] is None                                         # never asked is no silence ...
+    d = rep["diagnostic_result"]
+    assert d["success"] is True and {"coinbase_candles", "kalshi_hourly_candles"} <= set(d["not_judged"])     # ... and no pass: named as not judged
+    assert not {"coinbase_candles", "kalshi_hourly_candles"} & set(d["usable"])
+    # one answer that was asked for is evidence
+    f.put("coinbase_candles", json.dumps({"asked": [f.start_s - 60, f.start_s], "candles": []}), t0 + 119_000)
+    rep = f.report(reading=READ, stops=STOPS, expected=asked)
+    assert rep["source_states"]["coinbase_candles"]["state"] == "usable for diagnosis only" and rep["source_states"]["coinbase_candles"]["reachability"] == "reached"
+    assert rep["sources"]["coinbase_candles"]["messages"] == rep["sources"]["coinbase_candles"]["data_messages"] == 1
+    # and a request that failed is a fault, whatever else came round empty
+    g = whole_feed()
+    g.put("coinbase_candles", "{}", t0 + 500)
+    g.t.observe("coinbase_candles", "failed", "ExchangeError: candles: HTTP 500", (t0 + 20_500) * MS, (t0 + 20_500) * MS)
+    rep = g.report(reading=READ, stops=STOPS, expected=asked[:-1])
+    assert rep["source_states"]["coinbase_candles"]["state"] == "transient fault" and rep["first_feed_fault"] == "coinbase_candles: nothing received in the whole run"
+    assert fc.ASKED_WHEN_DUE == ("kalshi_hourly_candles", "coinbase_candles", "deribit_history") and set(fc.ASKED_WHEN_DUE) < set(fc.POLLED)
+    # a poll that failed after a good answer is a fault of the check, whatever the streams showed
+    for why, state in (("ExchangeError: candles: HTTP 403", "denied"), ("ExchangeError: candles: HTTP 500", "transient fault"),
+                       ("RateLimited: candles: HTTP 429; the poller stops", "transient fault"), ("IsolationError: a guard of this engine", "disabled")):
+        g = whole_feed()
+        g.put("coinbase_candles", json.dumps({"asked": [g.start_s - 60, g.start_s], "candles": []}), t0 + 500)
+        g.t.observe("coinbase_candles", "failed", why, (t0 + 20_500) * MS, (t0 + 20_500) * MS)
+        rep = g.report(reading=READ, stops=STOPS, expected=asked[:-1])
+        d = rep["diagnostic_result"]
+        assert rep["source_states"]["coinbase_candles"]["state"] == state and rep["first_feed_fault"] is None, rep["source_states"]["coinbase_candles"]
+        assert d["success"] is False and len(d["why_not"]) == 1 and d["why_not"][0].startswith(f"coinbase_candles: {state} ("), d
+        assert set(STREAMS) <= set(d["usable"]) and ("coinbase_candles" in d["with_a_fault"]) == (state != "disabled")
+    # a listing that came back as an empty object was asked for: it is an answer
+    h = whole_feed()
+    h.put("kalshi_rest", "{}", t0 + 500)
+    assert h.report(reading=READ, stops=STOPS)["sources"]["kalshi_rest"]["messages"] == 1
+
+
+# How each venue may word a refused subscription: Kraken documents `success`; the other two forms are NOT verified.
+REFUSALS = {
+    "kraken": {"method": "subscribe", "success": False, "error": "MADE UP words of the venue", "time_in": "x", "time_out": "x"},
+    "coinbase": {"type": "error", "message": "MADE UP words of the venue", "reason": "MADE UP words of the venue"},
+    "bitstamp": {"event": "bts:error", "channel": "", "data": {"code": 4999, "message": "MADE UP words of the venue"}},
+}
+
+
+@pytest.mark.parametrize("name", list(REFUSALS))
+def test_a_refused_subscription_is_denied_when_nothing_came_and_a_problem_when_data_came(name):
+    order = ["kalshi", "kalshi_hourly", "coinbase", "kraken", "bitstamp", "kalshi_index"]
+    f = whole_feed(**{name: 0})
+    f.put(name, json.dumps(REFUSALS[name]), f.start_s * 1000 + 300)
+    rep = f.report(reading=READ, stops=STOPS, expected=order)
+    st = rep["source_states"][name]
+    assert st["state"] == "denied" and st["reachability"] == "reached, and denied by the venue" and st["data_quality"] == "none", st
+    assert st["why"][0] == "refused: denied by the venue (its subscription was refused)" and rep["sources"][name]["venue_errors"] == 1
+    assert name in rep["diagnostic_result"]["with_a_fault"] and rep["diagnostic_result"]["success"] is False
+    assert "MADE UP" not in json.dumps(rep)                                        # its words are counted, never shown
+    f = whole_feed()                                                               # one of its two subscriptions refused, and data came on the other
+    f.put(name, json.dumps(REFUSALS[name]), f.start_s * 1000 + 300)
+    rep = f.report(reading=READ, stops=STOPS, expected=order)
+    st = rep["source_states"][name]
+    assert st["state"] == "incomplete or stale" and "the venue answered a command with an error 1 time(s)" in st["why"], st
+    assert rep["diagnostic_result"]["success"] is False
+    f = whole_feed(**{name: 0})                                                    # an answer in a form nobody here has seen: not called a refusal
+    f.put(name, json.dumps({"made_up": "MADE UP words of the venue"}), f.start_s * 1000 + 300)
+    st = f.report(reading=READ, stops=STOPS, expected=order)["source_states"][name]
+    assert st["state"] == "incomplete or stale" and "it came up and sent nothing" in st["why"], st
+
+
+def refusal(cmd_id, code, text: str = "MADE UP words of the venue") -> str:
+    """Kalshi's documented answer to a command it refused: `{"id", "type": "error", "msg": {"code", "msg"}}`."""
+    return json.dumps({"id": cmd_id, "type": "error", "msg": {"code": code, "msg": text}})
+
+
+def test_a_command_kalshi_refuses_is_its_own_channels_and_the_index_is_told_from_the_books():
+    order = ["kalshi", "kalshi_hourly", "coinbase", "kraken", "bitstamp", "kalshi_index"]
+    assert [c["id"] for c in sources.subscriptions("kalshi", tickers=[BTC])] == [sources.KALSHI_INDEX_COMMAND_ID, 2, 3]
+    # the index's own command: the index is denied, with Kalshi's number for it, and the books beside it are not
+    rep = whole_feed(index=0, also=[(300, "kalshi", refusal(sources.KALSHI_INDEX_COMMAND_ID, 9))]).report(reading=READ, stops=STOPS, expected=order)
+    st = rep["source_states"]
+    assert st["kalshi_index"]["state"] == "denied" and st["kalshi_index"]["reachability"] == "reached, and denied by the venue", st["kalshi_index"]
+    assert st["kalshi_index"]["why"][0] == "refused: denied by the venue (its subscription was refused, code 9)" and st["kalshi_index"]["data_quality"] == "none"
+    assert st["kalshi"]["state"] == "usable for diagnosis only" and rep["sources"]["kalshi"]["venue_errors"] == 0
+    assert rep["sources"]["kalshi_index"]["venue_errors"] == 1 and rep["sources"]["kalshi_index"]["venue_error_codes"] == {"9": 1}
+    assert rep["diagnostic_result"]["success"] is False and rep["diagnostic_result"]["with_a_fault"] == ["kalshi_index"] and "MADE UP" not in json.dumps(rep)
+    # the hourly ladder's connection has a first command of its own number 1: it is the ladder's
+    f = whole_feed()
+    f.t.by.pop("kalshi_hourly")
+    f.up("kalshi_hourly")
+    f.put("kalshi_hourly", refusal(1, 16), f.start_s * 1000 + 300)
+    st = f.report(reading=READ, stops=STOPS, expected=order)["source_states"]
+    assert st["kalshi_hourly"]["state"] == "denied" and "code 16" in st["kalshi_hourly"]["why"][0] and st["kalshi_index"]["state"] == "usable for diagnosis only"
+    # a market's command refused while the books of others flow is a problem of that stream
+    rep = whole_feed(also=[(60_300, "kalshi", refusal(101, 16))]).report(reading=READ, stops=STOPS, expected=order)
+    st = rep["source_states"]
+    assert st["kalshi"]["state"] == "incomplete or stale" and "the venue answered a command with an error 1 time(s)" in st["kalshi"]["why"], st["kalshi"]
+    assert st["kalshi_index"]["state"] == "usable for diagnosis only" and rep["diagnostic_result"]["success"] is False
+    # the numbers that say a subscription broke in passing are no refusal
+    for code in sorted(roll.PASSING_CODES):
+        rep = whole_feed(index=0, also=[(300, "kalshi", refusal(sources.KALSHI_INDEX_COMMAND_ID, code))]).report(reading=READ, stops=STOPS, expected=order)
+        assert rep["sources"].get("kalshi_index", {}).get("venue_errors", 0) == 0 and rep["source_states"]["kalshi_index"]["state"] == "incomplete or stale", code
+
+
+def test_an_options_history_of_which_only_the_instrument_list_was_asked_is_not_called_never_asked():
+    f = whole_feed()
+    f.put("deribit_history", "{}", f.start_s * 1000 + 500)
+    f.put("deribit_history", json.dumps({"number": 1, "purpose": "instruments", "requests": 1, "failed": [], "listed": {}}), f.start_s * 1000 + 1_500)
+    f.put("deribit_history", "{}", f.start_s * 1000 + 2_500)
+    opt = {"history reads": 0, "history requests": 1, "failed_reads": {}, "bootstrapped": False, "open_faults": [], "refused": None}
+    st = fc.source_states({n: dict(v, data_messages=v["data_messages"], polls_with_nothing_due=v["nothing_due"]) for n, v in f.t.by.items()},
+                          {"options_input": opt, "options_route": {"open": True}}, options_route={"server_region": "US-OH"})["deribit_history"]
+    assert st["state"] == "untested" and st["reachability"] == "reached" and st["data_quality"] == "none", st
+    assert "only the venue's instrument list was asked for in these seconds: no trade history was read" in st["why"]
+    assert not any("never asked" in w for w in st["why"])
 
 
 READINGS = {
@@ -668,6 +800,72 @@ def test_a_run_hands_the_frozen_reader_the_text_as_received_after_the_feeds_are_
     for word in (BTC, "KXBTC15M-", "KXBTCD-", "made-up", "0.4600", "key-id", "acct-1", "sig"):
         assert word not in text, word
     assert not any(t in text for t in sent if len(t) > 20)                         # no message of the stream is in the report
+
+
+def test_a_set_granted_in_part_is_judged_on_the_sources_it_attached_and_can_succeed(tmp_path, gates, monkeypatch):
+    """Kraken and Bitstamp without a grant: never opened. The run's own health needs every source and stays unhealthy;
+    the check's result is judged on the ones it attached. A fault of one of those still decides it."""
+    from test_data_rights import only
+    monkeypatch.setattr(fc, "MIN_SECONDS", 3)
+    monkeypatch.setattr(fc, "GRACE_S", 3)
+    monkeypatch.setattr(fc, "ENOUGH_READABLE_S", 1)                                # TEST ONLY: a run of a few seconds
+    monkeypatch.setattr(fc, "ENOUGH", {name: {what: 1 for what in need} for name, need in fc.ENOUGH.items()})
+    w = World(tmp_path)
+    w.connect = lambda host, path, headers=None: w.sockets.append(BookWs(w, host, path, headers or {})) or w.sockets[-1]
+    only(os.path.join(w.state_dir, "control.db"), {s: ["diagnostic"] for s in ("kalshi", "brti", "coinbase", "coinbase_candles")})
+    before, health = files(w.state_dir), []
+
+    judged, real_status = [], live.RawHub.status
+
+    def status(self, now, without=()):
+        if without:
+            judged.append(now)
+        return real_status(self, now, without)
+    monkeypatch.setattr(live.RawHub, "status", status)
+
+    def watch(a):
+        a.run.after.append(lambda second: health.append((second, a.run.last_health)))
+    rep = start(w, seconds=8, frozen=Reader(([0, 897, "ok"],)), on_ready_extra=watch)
+    assert len(judged) == len(health) >= 8 and all(0 <= now - second * 1000 <= 999 for now, (second, _) in zip(judged, health, strict=True))
+    assert sorted({ws.host for ws in w.sockets}) == sorted({sources.KALSHI_WS_HOST, "ws-feed.exchange.coinbase.com"})
+    assert not health[-1][1].ok and health[-1][1].reason == "kraken: nothing received yet"     # the run itself is not a healthy one, and says so
+    assert rep["health"]["clock_offset"] == "judged on Kalshi's order-book stream, with the rest of the feed's health"
+    d = rep["diagnostic_result"]
+    assert d["success"] is True and d["why_not"] == [] and rep["first_feed_fault"] is None, (d, rep["first_feed_fault"])
+    assert d["not_attached"] == ["kraken", "bitstamp", "deribit", "deribit_history"] and d["covers_every_input_of_the_rule"] is False
+    assert {n: rep["source_states"][n]["state"] for n in ("kraken", "bitstamp")} == {"kraken": "ungranted", "bitstamp": "ungranted"}
+    assert rep["sources_left_out_without_a_grant"] == ["kraken", "bitstamp"] and "a shadow run needs every source" in rep["sources_left_out_note"]
+    assert rep["qualifies_nothing"] is True and any(b.startswith("input ") for b in rep["paper_phase_blockers"])
+    assert {k: v for k, v in files(w.state_dir).items() if k != "shadow.lock"} == before
+    # the same set, and Coinbase falls silent: that is the check's fault to name, not the venues nobody opened
+    real = BookWs.recv
+    monkeypatch.setattr(BookWs, "recv", lambda self, timeout: None if "coinbase" in self.host else real(self, timeout))
+    rep = start(w, seconds=8, frozen=Reader(([0, 897, "ok"],)))
+    assert rep["diagnostic_result"]["success"] is False and rep["first_feed_fault"] == "coinbase: nothing received in the whole run"
+    assert not any("kraken" in x or "bitstamp" in x for x in rep["diagnostic_result"]["why_not"])
+
+
+def test_the_health_of_a_set_granted_in_part_leaves_out_only_what_was_never_attached():
+    """`RawHub.status(now, without=...)`: the hub's own rules on the rest. With none named it is the run's health."""
+    now = OPEN_MS
+    hub = live.RawHub(max_silence_ms=live.PILOT_SILENCE_MS, options_required=False)
+    verdicts = {"kalshi_rest": live.Health(False, "kalshi_rest: no listing received yet"), "clock": live.Health(False, "the machine's clock moved")}
+    hub.checks.append(lambda now_ms: verdicts["kalshi_rest"])
+    assert hub.status(now).reason == "kalshi: nothing received yet"
+    venues = ("coinbase", "kraken", "bitstamp")
+    everything = ("kalshi", "kalshi_index", "kalshi_rest") + venues
+    assert hub.status(now, without=everything).ok                                  # nothing attached: nothing to judge here (the check says so elsewhere)
+    assert hub.status(now, without=[n for n in everything if n != "coinbase"]).reason == "coinbase: nothing received yet"
+    assert hub.status(now, without=[n for n in everything if n != "kalshi_rest"]).reason == "kalshi_rest: no listing received yet"
+    hub.checks.append(lambda now_ms: verdicts["clock"])                            # a fault of the machine is no source's: never left out
+    assert hub.status(now, without=everything).reason == "the machine's clock moved"
+    hub.checks.pop()
+    hub.last.update({"coinbase": now - 6_000})
+    assert hub.status(now, without=[n for n in everything if n != "coinbase"]).reason == "coinbase: silent for 6000 ms"
+    hub.last.update({n: now for n in ("kalshi", "kalshi_index", "coinbase")})
+    verdicts["kalshi_rest"] = live.Health(True)
+    assert hub.status(now, without=("kraken", "bitstamp")).reason == "clock: no offset samples"     # with Kalshi attached the clock's offset is asked for
+    assert hub.status(now).reason == "kraken: nothing received yet"
 
 
 def test_a_run_with_a_stand_in_strategy_and_no_reader_leaves_the_book_untested_and_is_no_success(tmp_path, gates, monkeypatch):
