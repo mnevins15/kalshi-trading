@@ -646,6 +646,34 @@ def test_a_partial_fill_whose_rest_is_still_hidden_stays_open_and_reads_refused_
     assert out["intents"][0]["now"] == L.PARTIAL and D(only(led)["filled_count"]) == D("0.70") and out["proof"]["proven"]
 
 
+@pytest.mark.parametrize("seen, order_shows", [(1, None), (2, "0.00")], ids=["one of its two fills", "both, and an order record without them"])
+def test_fills_the_engine_stored_before_the_order_was_final_are_counted_once_against_the_position(tmp_path, seen, order_shows):
+    """The engine stores a fill as it reads it, also while the order is not final: here its reads right after the order
+    showed one of two fills, or both beside an order record that was still behind. The recovery then compares the
+    position with this order's fills once, not with them and those already stored."""
+    lag = {"on": True}
+
+    def partly_listed(ex):
+        get_order, get_fills = ex.get_order, ex.get_fills
+
+        def fills(**kw):
+            page, cursor = get_fills(**kw)
+            return (page[:seen] if lag["on"] else page), cursor
+        ex.get_fills = fills
+        if order_shows is not None:
+            ex.get_order = lambda oid: dataclasses.replace(get_order(oid), status="canceled", filled=D(order_shows)) if lag["on"] else get_order(oid)
+    ex, led, _, clock, r = attempt(tmp_path, before=partly_listed, book=((D("0.10"), D("0.40")), (D("0.11"), D("0.30"))))
+    i = only(led)
+    assert i["status"] == L.ACKED and len(led.fills()) == seen and "acknowledged but not reconciled" in led.halted() and not r["fill_confirmed"]
+    lag["on"] = False
+    clock.t += TEN_MINUTES
+    out = recover(ex, led)
+    assert out["intents"][0]["now"] == L.PARTIAL, out["intents"][0]
+    i = only(led)
+    assert D(i["filled_count"]) == D("0.70") and len(led.fills()) == 2 and D(i["charged"]) == D(i["actual_cost"]) + D(i["actual_fee"])
+    assert out["proof"]["proven"] and led.halted() and ex.create_calls == 1       # the halt stays for the owner's review
+
+
 def test_an_order_called_executed_with_nothing_filled_is_not_a_zero_fill(tmp_path):
     ex, led, _, clock, _ = attempt(tmp_path, fault="lost_ack", limit="0.05")
     clock.t += TEN_MINUTES

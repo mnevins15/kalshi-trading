@@ -356,10 +356,13 @@ def _write(ledger: L.Ledger, sql: str, args: tuple, journal: dict) -> None:
         ledger.journal("stage_b_recover", journal)
 
 
-def expected_position(ledger: L.Ledger, ticker: str) -> Decimal:
+def expected_position(ledger: L.Ledger, ticker: str, *, without: str | None = None) -> Decimal:
+    """What the record's fills make, `without` those of one order (its fills are then counted from the exchange's list:
+    the engine stores a fill as it reads it, also while the order is not final)."""
     net = ZERO
     for f in ledger.fills("ticker=?", (ticker,)):
-        net += dec(f["count"]) if f["side"] == "yes" else -dec(f["count"])
+        if without is None or f["order_id"] != without:
+            net += dec(f["count"]) if f["side"] == "yes" else -dec(f["count"])
     return net
 
 
@@ -401,7 +404,7 @@ def _nothing_hidden(api, ledger: L.Ledger, row, o: VenueOrder, filled: Decimal, 
     ticker, st = row["ticker"], api.get_settlement(row["ticker"])
     if st is None:
         actual = api.get_position(ticker)
-        want = expected_position(ledger, ticker) + (filled if row["side"] == "yes" else -filled)
+        want = expected_position(ledger, ticker, without=o.order_id) + (filled if row["side"] == "yes" else -filled)
         if actual != want:
             raise Incomplete(f"the exchange's position on {ticker} is {actual}, and what the order shows makes {want}: a record is behind, or "
                              "someone traded this market outside this check")
