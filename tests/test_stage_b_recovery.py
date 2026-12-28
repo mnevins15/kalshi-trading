@@ -78,6 +78,14 @@ def journal(led, kind):
     return [json.loads(r["body"]) for r in led.db.execute("SELECT body FROM journal WHERE kind=? ORDER BY id", (kind,))]
 
 
+TEN_MINUTES = 10 * 60_000                  # anything less than a whole fill waits this long after the send (`rec.MIN_AGE_MS`)
+
+
+def behind(kind, raw):
+    """Reads that are behind the order: its record shows it cancelled with nothing filled, and no fill is listed."""
+    return None if kind == "fill" else dict(raw, status="canceled", fill_count_fp="0.00", taker_fees_dollars="0", taker_fill_cost_dollars="0")
+
+
 # ------------------------------------------------------------------------------------------- the outcomes, one by one
 def test_a_lost_acknowledgement_is_settled_from_the_exchanges_records_and_never_resent(tmp_path):
     ex, led, fees, _, r = attempt(tmp_path, fault="lost_ack")
@@ -179,7 +187,9 @@ def test_storage_lost_after_the_reservation_is_proven_unsent_and_the_attempt_is_
 
 
 def test_a_partial_fill_with_its_remainder_canceled_qualifies_once_reconciled(tmp_path):
-    ex, led, _, _, _ = attempt(tmp_path, fault="lost_ack", count="2", book=((D("0.10"), D("1")),))
+    ex, led, _, clock, _ = attempt(tmp_path, fault="lost_ack", count="2", book=((D("0.10"), D("1")),))
+    assert "less than ten minutes ago" in recover(ex, led)["intents"][0]["note"] and only(led)["status"] == L.UNKNOWN
+    clock.t += TEN_MINUTES
     out = recover(ex, led)
     i = only(led)
     assert out["intents"][0]["now"] == L.PARTIAL and D(i["filled_count"]) == 1 and ex.orders[i["order_id"]].status == "canceled"
@@ -191,8 +201,10 @@ def test_a_partial_fill_with_its_remainder_canceled_qualifies_once_reconciled(tm
 
 @pytest.mark.parametrize("fault", ["lost_ack", None])
 def test_a_zero_fill_spends_the_attempt_without_qualifying(tmp_path, fault):
-    ex, led, fees, _, r = attempt(tmp_path, fault=fault, limit="0.05")          # nothing offered at or under 0.05
+    ex, led, fees, clock, r = attempt(tmp_path, fault=fault, limit="0.05")      # nothing offered at or under 0.05
     if fault:
+        assert "less than ten minutes ago" in recover(ex, led)["intents"][0]["note"] and only(led)["status"] == L.UNKNOWN
+        clock.t += TEN_MINUTES
         recover(ex, led)
     i = only(led)
     assert i["status"] == L.ZERO_FILL and D(i["charged"]) == 0 and rec.proof(led) is None
@@ -590,6 +602,60 @@ def test_records_that_show_less_than_the_orders_own_answer_reported_settle_nothi
     assert x["now"] == L.FILLED and D(i["filled_count"]) == 1 and D(i["charged"]) < D(i["reserved"]) and ex.create_calls == 1
 
 
+@pytest.mark.parametrize("settled", [None, "yes", "no"])
+def test_a_fill_that_lagging_records_hide_is_never_booked_as_a_zero_fill(tmp_path, settled):
+    """The answer is lost and the order filled; the records still show it cancelled with nothing filled. Until this commit
+    the first recovery booked that as a final zero fill, whatever the position said, and no later one read the order
+    again: the one attempt was spent on a fill the record denied (reproduced on 7b656aa). Now: ten minutes first; then the
+    position, or the market's settlement, must agree. A contract that lost pays nothing, as no fill does: that a
+    settlement is listed at all is what tells the two apart."""
+    ex, led, _, clock, _ = attempt(tmp_path, fault="lost_ack")
+    i, before = only(led), sbr.digest(led)
+    ex.record_hook = behind
+    assert "less than ten minutes ago" in recover(ex, led)["intents"][0]["note"]
+    clock.t += 60 * 60_000
+    if settled:
+        ex.settle(PC, settled)
+    for _ in range(3):
+        x = recover(ex, led)["intents"][0]
+        assert x["now"] == L.UNKNOWN and ("the market's settlement is listed" if settled else "position on") in x["note"], x
+    assert sbr.digest(led) == before and led.intent(i["intent_id"])["charged"] == i["reserved"] and rec.proof(led) is None
+    ex.record_hook = None                                              # the records catch up
+    out = recover(ex, led)
+    assert out["intents"][0]["now"] == L.FILLED and D(only(led)["filled_count"]) == 1 and ex.create_calls == 1
+    assert out["proof"]["proven"] is (settled is None) and led.halted()   # settled first: the proof is the owner's to judge
+
+
+def test_a_partial_fill_whose_rest_is_still_hidden_stays_open_and_reads_refused_conclude_nothing(tmp_path):
+    ex, led, _, clock, _ = attempt(tmp_path, fault="lost_ack", book=((D("0.10"), D("0.40")), (D("0.11"), D("0.30"))))
+    clock.t += TEN_MINUTES
+
+    def first_fill_only(kind, raw):                                    # the order's own record and the list agree with each other, and are behind
+        if kind == "order":
+            return dict(raw, fill_count_fp="0.40", taker_fees_dollars=None, maker_fees_dollars=None, taker_fill_cost_dollars="0.0400")
+        return raw if raw["yes_price_dollars"] == "0.10" else None
+    ex.record_hook, before = first_fill_only, sbr.digest(led)
+    x = recover(ex, led)["intents"][0]
+    assert x["now"] == L.UNKNOWN and "position on KXHIGHNY-TEST-1 is 0.70" in x["note"] and "makes 0.40" in x["note"], x
+    assert sbr.digest(led) == before and led.fills() == []
+    ex.record_hook, real = None, ex.get_position
+    ex.get_position = lambda t: (_ for _ in ()).throw(RateLimited("429"))
+    assert "RateLimited" in recover(ex, led)["intents"][0]["note"] and sbr.digest(led) == before
+    ex.get_position = real
+    out = recover(ex, led)
+    assert out["intents"][0]["now"] == L.PARTIAL and D(only(led)["filled_count"]) == D("0.70") and out["proof"]["proven"]
+
+
+def test_an_order_called_executed_with_nothing_filled_is_not_a_zero_fill(tmp_path):
+    ex, led, _, clock, _ = attempt(tmp_path, fault="lost_ack", limit="0.05")
+    clock.t += TEN_MINUTES
+    ex.record_hook = lambda kind, raw: dict(raw, status="executed") if kind == "order" else raw
+    x = recover(ex, led)["intents"][0]
+    assert x["now"] == L.UNKNOWN and "executed and shows nothing filled" in x["note"], x
+    ex.record_hook = None
+    assert recover(ex, led)["intents"][0]["now"] == L.ZERO_FILL
+
+
 def test_a_stale_pending_state_changes_nothing_and_adds_no_halt(tmp_path):
     """The other stale answer: the order's previous state, not yet terminal. Nothing is written and no halt is added;
     a stale RESTING state halts instead (an immediate-or-cancel order never rests:
@@ -609,7 +675,8 @@ def test_a_stale_pending_state_changes_nothing_and_adds_no_halt(tmp_path):
 def test_a_partial_fill_published_in_two_parts_is_settled_once_both_are_listed_and_never_resent(tmp_path):
     """Two levels of the book fill 0.40 and 0.30 of one contract; the rest is canceled. The second fill is published
     later: until it is listed, the order's filled count is not met and nothing is stored."""
-    ex, led, _, _, _ = attempt(tmp_path, fault="lost_ack", book=((D("0.10"), D("0.40")), (D("0.11"), D("0.30"))))
+    ex, led, _, clock, _ = attempt(tmp_path, fault="lost_ack", book=((D("0.10"), D("0.40")), (D("0.11"), D("0.30"))))
+    clock.t += TEN_MINUTES
     i = only(led)
     late = {"n": 1}                                                    # the live list, once (it is not archived)
 

@@ -609,6 +609,9 @@ re-run execute; use the follow-up below.
 
 ```
 kt --config $CFG prodcheck recover                         # read-only, data key: an UNKNOWN or unreconciled order, then settlement
+                                                           # (on a build up to 7b656aa: only after ten minutes AND once your
+                                                           # position on Kalshi's own website reads what you expect; that
+                                                           # build books a lagging record as a final zero fill)
 kt --config $CFG prodcheck status --order-id <ORDER_ID>    # read-only; reports settlement when it happens
 kt --config $CFG prodcheck recheck                         # read-only, data key: the stored proof against the exchange's records now
 kt --config $CFG prodcheck review-proof                    # read-only: after an invalidation, what a reinstatement would write

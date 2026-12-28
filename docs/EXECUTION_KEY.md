@@ -822,6 +822,7 @@ settlement. A fill seen in both tiers is counted once.
 |---|---|
 | the order (its exact client id), terminal, its fills adding up and matching | FILLED, PARTIAL or ZERO_FILL; actual cost and fees charged, the rest of the reservation released |
 | the order, with fills still being published, or a list that could not be read (429, an error) | unchanged; run it again later |
+| the order terminal with nothing, or less than the whole, filled, and: it was sent less than ten minutes ago, or the position (once settled: the settlement) says that more filled, or it is called executed with nothing filled | unchanged, its reservation held; run it again later. Until the build of 28 December 2026 this ended at once as a final ZERO_FILL or PARTIAL, which no later recovery read again |
 | records that contradict the intent or each other (price, side, size, type, subaccount, user id, fees, cost, two orders with its client id, the live list against the archive, a fill the record holds that the exchange does not) | halted; the order unchanged, its reservation held |
 | no order with its client id, the intent SENT, ACKED or UNKNOWN | unchanged (SENT becomes UNKNOWN): never taken as proof that it was not delivered |
 | no order with its client id, the intent RESERVED (its SENT mark was never stored) | UNSENT, nothing charged: the one write comes only after that mark |

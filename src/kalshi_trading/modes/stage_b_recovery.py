@@ -24,6 +24,12 @@ fills. Records that contradict each other halt the record and leave the order as
 incomplete (a fill not yet published, an order listed late, a rate limit) change nothing. Not finding the order changes
 nothing either, except for an order whose SENT mark was never stored: the one write comes only after that mark.
 
+Anything less than a whole fill is final only when nothing at hand says that more filled. The order's own record can be
+behind the order, and what is settled here is never read again. So it waits until ten minutes after the send; a record
+that calls the order executed must show a fill; and the position must be what the order shows, or, once the market
+settled, its payout. A settlement listed beside an order that shows nothing filled means that its records are behind:
+a contract that lost pays nothing, as no fill does. Until these agree, nothing changes and the reservation is held.
+
 Stage B's proof (`stage_b_proof`), stored here or by `prodcheck.execute`, once: an exchange-confirmed fill or partial
 fill, reconciled, with the position matching the fills while the market was still open. It is kept through settlement.
 An attempt that filled nothing, was rejected or failed is spent and does not qualify. No second attempt is authorized.
@@ -65,6 +71,7 @@ from ..exchange import ExchangeError, RateLimited
 from ..money import ONE, ZERO, dec
 
 PROOF = "stage_b_proof"
+MIN_AGE_MS = 10 * 60 * 1000              # as `resolution.MIN_AGE_MS`: a slow record is never taken for a final one
 
 
 class Refused(Exception):
@@ -384,6 +391,27 @@ def proof(ledger: L.Ledger) -> dict | None:
     return json.loads(have) if have else None
 
 
+def _nothing_hidden(api, ledger: L.Ledger, row, o: VenueOrder, filled: Decimal, told: Decimal | None) -> None:
+    """Anything less than a whole fill is final only when nothing at hand says that more filled: the order's own record
+    can be behind the order, which another host took. Raises `Incomplete`; a settled intent is never read again."""
+    if o.status == "executed" and filled == ZERO and told != ZERO:
+        raise Incomplete(f"order {o.order_id} is called executed and shows nothing filled: one of the two is behind the other")
+    if ledger.now() - (row["send_ts"] or row["created_ts"]) < MIN_AGE_MS:
+        raise Incomplete(f"the records show {filled} of {row['count']} filled, and the order was sent less than ten minutes ago: run again later")
+    ticker, st = row["ticker"], api.get_settlement(row["ticker"])
+    if st is None:
+        actual = api.get_position(ticker)
+        want = expected_position(ledger, ticker) + (filled if row["side"] == "yes" else -filled)
+        if actual != want:
+            raise Incomplete(f"the exchange's position on {ticker} is {actual}, and what the order shows makes {want}: a record is behind, or "
+                             "someone traded this market outside this check")
+    elif filled == ZERO:
+        raise Incomplete("the market's settlement is listed, which means that something was held in it, and the order shows nothing filled: its "
+                         "records are behind")
+    elif _d(st.get("payout"), "the settlement's payout") != _payout([(row["side"], filled)], st.get("result")):
+        raise Incomplete(f"{ticker} settled {st.get('result')} and paid {st.get('payout')}, which is not what the {filled} shown as filled make")
+
+
 def _one(api, ledger: L.Ledger, row, pinned) -> dict:
     res = dict(intent_id=row["intent_id"], client_order_id=row["client_order_id"], was=row["status"])
     ev = evidence(api, row["ticker"])
@@ -428,6 +456,8 @@ def _one(api, ledger: L.Ledger, row, pinned) -> dict:
     if told is not None and filled < told:           # the same rule as the engine's own reads (`Engine._reconcile_intent`)
         raise Incomplete(f"the order's own answer reported {told} filled and the exchange's records show {filled} so far: "
                          "not yet complete")
+    if filled < dec(row["count"]):
+        _nothing_hidden(api, ledger, row, o, filled, told)
     status = _store(ledger, row, o, fills, filled, cost, fee)
     return dict(res, now=status, order_id=o.order_id, tier=o.tier, filled=str(filled), cost=str(cost), fee=str(fee), written=True)
 
