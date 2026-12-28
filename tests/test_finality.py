@@ -2,12 +2,14 @@
 How each process applies it, through its own reads and its own ledger, is in test_fill_reconciliation.py (the engine),
 test_stage_b_recovery.py and test_pilot_recovery.py (the owner's two recoveries), their two random files, and
 test_sender_e2e.py (separate processes)."""
+import random
 from decimal import Decimal as D
 
 import pytest
 
 from kalshi_trading import finality as F
 from kalshi_trading import ledger as L
+from kalshi_trading.fees import OrderFeeTracker
 
 ONE, ZERO = D("1"), D("0")
 ANSWER, STATEMENT = L.ANSWER, L.STATEMENT
@@ -51,6 +53,42 @@ def test_a_fee_that_is_missing_where_the_rule_expects_one_waits_and_a_free_fill_
     assert why("1", fee=ZERO, settled=True) == ""                              # the settlement's fee, no more than the fills', says that this is all
     assert why("1", fee=ZERO, fee_expected=ZERO) == ""                         # a market whose rule expects none
     assert why("0", fee=ZERO, told=ZERO) == ""                                 # nothing filled: nothing to pay
+
+
+@pytest.mark.parametrize("total,fees,one_fee", [
+    ("0.0090", ["0.0090"], True), (None, ["0.0090"], True), ("0", [], True),
+    ("0.008925", ["0.0090"], True), ("0.0090", ["0.008925"], True),            # one contract at 0.15: before its rounding, and after it
+    ("0.0089", ["0.0090"], False), ("0.0091", ["0.0090"], False),              # a whole unit apart: no rounding of one fill
+    ("0.0089", ["0.0045", "0.0045"], True), ("0.0088", ["0.0045", "0.0045"], False),       # two fills: less than two units
+    ("0.0100", ["0.0090"], False), ("0", ["0.0090"], False), ("0.0090", [], False),
+    ("0.00901", ["0.0090", "0"], False), ("0.0090", ["0.0090", "0"], True)])               # a fill that shows no fee may be one still missing
+def test_an_orders_fee_and_its_fills_fees_are_one_fee_only_where_rounding_explains_the_difference(total, fees, one_fee):
+    apart = F.fees_apart(None if total is None else D(total), [D(f) for f in fees])
+    assert (apart == "") is one_fee and (one_fee or apart == f"reports fees of {total}, its fills {sum(map(D, fees), ZERO)}")
+
+
+def test_the_documented_rounding_never_reads_as_two_fees_and_a_missing_fee_always_does():
+    """The documented mechanics (`fees.OrderFeeTracker`) on made-up orders in up to six fills, at a direct member's unit:
+    whichever of the two records shows the fees before rounding and rebates, and whichever after, they are one fee. With
+    any one fee missing they are not, whichever way the rest is shown."""
+    rnd, both, missing = random.Random(28), 0, 0
+    for _ in range(3000):
+        rule, tracker, before, after = D("0.07"), OrderFeeTracker(F.FEE_UNIT), [], []
+        for _ in range(rnd.randint(1, 6)):
+            count, price = D(rnd.randint(1, 100)) / 100, D(rnd.randint(1, 99)) / 100
+            f = tracker.fill(count, price, rule * count * price * (1 - price))
+            before.append(f["trade_fee"])
+            after.append(f["net_fee"])
+        shapes = [(sum(before), after), (sum(after), before), (sum(before), before), (sum(after), after)]
+        if all(after):                                                          # a rebate can leave a fill without a fee: that one waits
+            both += 1
+            assert [F.fees_apart(total, fees) for total, fees in shapes] == [""] * 4
+        i = rnd.randrange(len(before))
+        for total, fees in shapes:
+            if fees[i]:
+                missing += 1
+                assert F.fees_apart(total, fees[:i] + [ZERO] + fees[i + 1:])
+    assert both > 2500 and missing > 10000
 
 
 # ------------------------------------------------------------------------------------------- the market's settlement as proof

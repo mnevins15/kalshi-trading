@@ -1593,9 +1593,18 @@ def cmd_prodcheck(a, cfg):
                   "exchange's records, read-only: kt --config <cfg> prodcheck recover. It is never sent again.")
         else:
             print(f"\nNo order was sent ({r.get('reason')}): there is nothing to keep, and this approval is used up.")
+            return 2
         if r.get("status") in NON_TERMINAL:
             print("\nHOW THIS ORDER ENDED IS NOT PROVEN YET. Its whole reservation stays held, the record is halted and the one attempt is spent. "
                   "Nothing is sent again. Read docs/RUNBOOK.md, \"An order whose outcome is not proven\".")
+            return 3
+        if (halt := led.halted()):
+            print(f"\nSTAGE B'S RECORD IS HALTED: {halt}\nThis is no finished check, whatever the order's own status above says, and Stage B is not "
+                  "passed. Nothing is sent again. Look first, read-only: this same command with `prodcheck recover`")
+            return 1
+        if r.get("position_reconciled") is False:
+            print("\nSTAGE B IS NOT PROVEN: the position does not match this record's fills, or could not be read (\"position_note\" or "
+                  "\"stage_b_proof\" above says which). Nothing is sent again. Look again, read-only: this same command with `prodcheck recover`")
             return 3
     else:
         try:

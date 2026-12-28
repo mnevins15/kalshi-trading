@@ -95,6 +95,7 @@ class StrictKalshi:
         self.bids: dict[str, list] = {}          # ticker -> [(yes price, count)] the next IOC buy of NO can take, highest first
         self.consume_depth = False               # off: every order is offered the listed levels whole (as before); on: taken once
         self.fee_step = Decimal("0.01")          # a fill's fee is rounded up to this; 0.0001 is a direct member's balance precision
+        self.total_off = Decimal(0)              # what an order's own fee total shows more (or less) than its fills' fees
         self.partial_status = "executed"         # NOT documented: what a partly filled IOC reads as once its rest is cancelled
         self.answer_fill = None                  # None: the order's answer reports what was filled; a string: that instead; False: nothing
         self.answer_remaining = "0.00"           # what it reports as remaining (documented for an IOC: the final state); None: nothing
@@ -389,8 +390,7 @@ class StrictKalshi:
         login, the website's included."""
         return [o for o in self.orders if o["user"] == k.user and (sub == "all" or o["sub"] == sub)]
 
-    @staticmethod
-    def _public(o):
+    def _public(self, o):
         """The Order object as documented (docs/KALSHI_API_NOTES.md): `subaccount_number` only for an order made with an
         explicit subaccount (nullable, may be omitted); the deprecated `side`/`action` kept beside `outcome_side`."""
         out = {x: o[x] for x in ("order_id", "client_order_id", "ticker", "status", "user_id", "side", "action", "outcome_side",
@@ -398,6 +398,8 @@ class StrictKalshi:
                                  "taker_fees_dollars", "taker_fill_cost_dollars", "created_time", "last_update_time")}
         if o["sub"] is not None:
             out["subaccount_number"] = o["sub"]
+        if self.total_off and Decimal(o["taker_fees_dollars"]):
+            out["taker_fees_dollars"] = str(Decimal(o["taker_fees_dollars"]) + self.total_off)
         return out
 
     def _order(self, user, sub, ticker, client_id, status, count, filled, price=Decimal("0.50")):

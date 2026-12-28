@@ -424,7 +424,7 @@ def follow_up_exchange_only(api, order_id: str) -> dict:
     exact = stage_b_recovery.pays_for(st, fills.values())
     if filled != o.filled or o.status not in ("executed", "canceled"):
         why = f"the order reads {o.status} with {o.filled} filled, and its listed fills add up to {filled}"
-    elif not exact and o.fees is not None and o.fees != fee:
+    elif not exact and finality.fees_apart(o.fees, [f.fee for f in fills.values()]):
         why = f"the order reports fees of {o.fees}, and its listed fills {fee}"
     else:           # no answer of its own to hold the lists against, and no fee rule: a fill without a fee waits for one
         why = finality.open_because(o.count, filled, fee, told=None, fee_expected=ONE, settled=exact)

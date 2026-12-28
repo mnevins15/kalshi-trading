@@ -5,7 +5,8 @@ twice against the position, so that a real partial fill could never be settled. 
 result, as in test_pilot_recovery_random.py: one order of one to three contracts, filled whole, in part or not at all, its
 answer lost, without a count or whole, and records that lag in every way the stand-in knows and change between the runs
 of the recovery, and between what the owner read and what the apply reads, live or archived, before or after the
-settlement. The rules, without any exception:
+settlement. The order's own fee total is up to $0.0001 away from its fills' fees, as rounding may leave it. The rules,
+without any exception:
 
   1  the record is never final at another figure than the true one, by the engine or by the recovery;
   2  an order that stays open keeps its whole reservation, and an apply that is refused changes nothing;
@@ -44,6 +45,7 @@ def _attempt(tmp_path, rnd):
     prices = ("0.10", "0.11", "0.12")[:rnd.randint(1, 3)] if rnd.random() < 0.85 else ()
     w.k.asks[w.T] = [(D(p), D(rnd.choice(("0.30", "0.40", "0.60", "1", "2", "5")))) for p in prices]
     w.k.partial_status, w.k.page = rnd.choice(("executed", "canceled")), rnd.choice((0, 0, 1))
+    w.k.total_off = D(rnd.choice((0, rnd.randint(-99, 99)))) / 1_000_000
     assert w.stage_a()["passed"]
     p = w.preview(count=rnd.choice(("1", "2", "3")))
     w.k.lag_new_orders = dict(rnd.choice(LAGS) or {}) or None
@@ -126,7 +128,8 @@ def test_random_stage_b_orders_are_never_settled_against_what_the_exchange_reall
             assert rec.proof(w.led) is None, f"attempt {n}: {out}"
         elif loose:
             seen["by_settlement"] += 1
-        assert r["status"] in L.TERMINAL and _booked(r) == true and D(r["charged"]) == true[1] + true[2], f"attempt {n}, true {true}: {out}"
+        charged = true[1] + true[2] + (max(w.k.total_off, 0) if true[0] else 0)      # the larger of the two fee figures
+        assert r["status"] in L.TERMINAL and _booked(r) == true and D(r["charged"]) == charged, f"attempt {n}, true {true}: {out}"
         seen["nothing" if not true[0] else "whole" if true[0] == D(r["count"]) else "partial"] += 1
         proof = rec.proof(w.led)
         seen["proofs"] += bool(proof)

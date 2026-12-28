@@ -436,9 +436,8 @@ class Engine:
         if rec is not None:
             self.ledger.journal("handoff", dict(rec, intent_id=intent_id, outcome=what))
 
-    def _terminal(self, intent_id, status, *, filled=ZERO, cost=ZERO, fee=ZERO, detail="", fills=()):
+    def _terminal(self, intent_id, status, *, filled=ZERO, cost=ZERO, fee=ZERO, charged=ZERO, detail="", fills=()):
         row = self.ledger.intent(intent_id)
-        charged = cost + fee
         self.ledger.update_intent(intent_id, fills=fills, status=status, filled_count=filled, actual_cost=cost, actual_fee=fee,
                                   charged=charged, terminal_ts=self.ledger.now(), detail=detail)
         if charged > dec(row["reserved"]):
@@ -495,8 +494,8 @@ class Engine:
         except finality.Contradiction as e:
             self.ledger.halt(f"intent {intent_id}: {e}")
             return False
-        if not wait and state.fees is not None and state.fees != fee:      # as both recoveries ask: the one is behind the other
-            wait = f"the exchange's record of the order shows fees of {state.fees}, and its fills {fee}: a fee may not be on record yet"
+        if not wait and (apart := finality.fees_apart(state.fees, [f.fee for f in fills.values()])):      # as both recoveries ask
+            wait = f"the exchange's record of the order {apart}: a fee may not be on record yet"
         if wait:
             kind = "records_behind_the_acknowledgment" if told is not None and filled < told else "order_not_final_yet"
             self.ledger.journal(kind, dict(intent_id=intent_id, acknowledged=None if told is None else str(told),
@@ -505,7 +504,7 @@ class Engine:
         if filled > dec(row["count"]) or any(f.price > dec(row["economic_limit"]) for f in fills.values()):
             self.ledger.halt(f"intent {intent_id}: exchange fills violate order terms")
         status = L.ZERO_FILL if filled == ZERO else (L.FILLED if filled == dec(row["count"]) else L.PARTIAL)
-        self._terminal(intent_id, status, filled=filled, cost=cost, fee=fee, fills=list(fills.values()))
+        self._terminal(intent_id, status, filled=filled, cost=cost, fee=fee, charged=cost + max(fee, state.fees or ZERO), fills=list(fills.values()))
         return True
 
     def _confirm_identity(self, user_id) -> bool:

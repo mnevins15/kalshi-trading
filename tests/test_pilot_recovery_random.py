@@ -4,7 +4,8 @@ An independent review found an accounting fault in the recovery that its hand-wr
 filled and lost could end as a zero fill with a P&L of $0. Here the stand-in's own fills judge every answer. Up to five
 orders on both sides, some with their answer lost or without a count, records that lag in every way the stand-in knows
 (one of them: only an order's first fill shows, in every list alike), any time from the last order to ten hours later,
-settled yes, no or not yet, with either shape of the settlement's counts. The rules, without any exception:
+settled yes, no or not yet, with either shape of the settlement's counts, and each order's own fee total up to $0.0001
+away from its fills' fees, as rounding may leave it. The rules, without any exception:
 
   1  no order is offered as final, or called final, at another figure than its true one, by the engine or by the
      recovery, whatever the records show;
@@ -46,7 +47,7 @@ def _pilot(tmp_path, rnd):
     def book(*prices):
         return [(D(p), D(rnd.choice(("0.30", "0.60", "1", "1.40", "5")))) for p in prices] if rnd.random() < 0.85 else []
     w = started(tmp_path, asks=book("0.50", "0.52"), bids=book("0.48", "0.46"))
-    w.k.consume_depth = True
+    w.k.consume_depth, w.k.total_off = True, D(rnd.choice((0, rnd.randint(-99, 99)))) / 1_000_000
     for _ in range(rnd.randint(1, 5)):
         w.k.lag_new_orders = dict(rnd.choice(LAGS) or {}) or None
         w.k.answer_fill, w.k.lose_ack_after_create = rnd.choice((None, None, False)), rnd.random() < 0.35

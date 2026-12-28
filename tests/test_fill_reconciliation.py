@@ -330,6 +330,22 @@ def test_one_of_two_fills_without_its_fee_keeps_the_order_open(tmp_path):
     assert len(posts(w)) == 1
 
 
+@pytest.mark.parametrize("side", ["yes", "no"])
+@pytest.mark.parametrize("order,fill", [("0.008925", "0.0090"), ("0.0090", "0.008925"), ("0.0090", "0.0090"), (None, "0.0090")])
+def test_a_fee_shown_before_its_rounding_in_one_record_and_after_it_in_the_other_closes_the_order(tmp_path, order, fill, side):
+    """One contract at 0.15 costs a fee of 0.008925, and 0.0090 once it is rounded to a direct member's $0.0001. Kalshi does
+    not say which of the two the order's record shows, nor which its fill. The fill keeps the fee it shows, and the
+    budget is charged the larger. (Until this version a normal fill of such a price stayed open for good.)"""
+    w = armed(tmp_path, asks=[(D("0.15"), D("10"))], bids=[(D("0.85"), D("10"))])
+    public = w.k._public
+    w.k._public = lambda o: dict(public(o), taker_fees_dollars=order)
+    w.k.view = lambda path, rows: [dict(r, fee_cost=fill) for r in rows] if path.endswith("/fills") else rows
+    assert decide(w, side=side).status == L.FILLED and not w.led.halted() and not w.led.unresolved()
+    r = row(w)
+    assert (D(r["actual_cost"]), D(r["actual_fee"]), D(r["charged"])) == (D("0.15"), D(fill), D("0.1590"))
+    assert [D(f["fee"]) for f in w.led.fills()] == [D(fill)] and len(posts(w)) == 1
+
+
 # ------------------------------------------------------------------------------------------------ a lost acknowledgment
 @pytest.mark.parametrize("side", ["yes", "no"])
 @pytest.mark.parametrize("count", ["0.40", "10"])

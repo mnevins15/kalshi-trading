@@ -681,9 +681,16 @@ STOP seen before the reservation spends no attempt, but the approval is used up:
 
 The result separates three things: `submitted`, `fill_confirmed`, `settlement_reconciled`.
 A zero fill tested only submission and cancellation; the result says `ZERO_FILL` only when the exchange's own answer
-reported nothing filled and its records agree. If the status is `UNKNOWN` or `ACKED`, how it ended is not proven: the
-receipt is printed, every figure that is not known is `null`, the record is halted and the command ends with exit 3. You
-do not re-run execute; use the follow-up below.
+reported nothing filled and its records agree. How the command ends:
+
+| Exit | What it means |
+|---|---|
+| 0 | the order ended and its position agrees with the record. That alone is no fill: read `fill_confirmed` and `stage_b_proof` |
+| 1 | `STAGE B'S RECORD IS HALTED`, with the reason (the position does not match the fills, or the exchange limited the reads), whatever the order's own status says |
+| 2 | refused before anything was sent, with the reason |
+| 3 | not proven. With the status `UNKNOWN` or `ACKED`, how the order ended: the receipt is printed, every figure that is not known is `null` and the record is halted. With `STAGE B IS NOT PROVEN`, the order ended and its position could not be compared |
+
+You never re-run execute; after 1 or 3 use the follow-up below.
 
 ## 7. After the order: read-only follow-up and reconciliation
 
@@ -799,7 +806,8 @@ Stage A refuses crypto tickers. So a mismatch is first seen at the pilot's previ
 never lets an order through.
 
 **After the first fill (read-only).** Every fill's `fee_cost` from the exchange is recorded. A fill record without
-it is refused ("cannot reconcile fees"). An order's fills must add up to its reported fees, and `kt reconcile`
+it is refused ("cannot reconcile fees"). An order's fills must add up to its reported fees, to within the rounding of
+each fill (less than $0.0001; the budget is charged with the larger figure), and `kt reconcile`
 fails when an order's actual fee exceeds its reservation. The reservation is the worst case over every fragmentation
 into 0.01-contract fills, plus slack. It only reserves budget and never enters the edge.
 

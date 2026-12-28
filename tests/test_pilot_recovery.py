@@ -979,6 +979,38 @@ def test_an_order_whose_record_shows_more_fees_than_its_fills_waits_for_the_miss
     assert inspect(w).code
 
 
+@pytest.mark.parametrize("order,fill", [("0.008925", "0.0090"), ("0.0090", "0.008925")])
+def test_a_fee_shown_before_its_rounding_in_one_record_and_after_it_in_the_other_is_one_fee(tmp_path, order, fill):
+    """One contract at 0.15: 0.008925 before its rounding to a direct member's $0.0001, 0.0090 after it. It settles, whichever
+    of the two records shows which, and the budget is charged the larger. The settlement shows the fee before rounding, as
+    Kalshi documents it; the P&L is figured with the fee the fill shows."""
+    w = started(tmp_path, **level("yes", price="0.15"))
+    w.k.lose_ack_after_create = True
+    assert decide(w).status == L.UNKNOWN
+    gone(w)
+    w.k.view = edit(order={"taker_fees_dollars": order}, fill={"fee_cost": fill})
+    apply(w, inspect(w))
+    assert figures(one(w)) == (L.FILLED, D(1), D("0.15"), D(fill), D("0.1590")) and pr.exit_code(inspect(w)) == 0
+    w.k.settled[BTC], shown = "yes", w.k.view
+    w.k.view = lambda path, rows: [dict(r, fee_cost="0.008925") for r in rows] if path.endswith("/settlements") else shown(path, rows)
+    apply(w, inspect(w))
+    assert pr.exit_code(inspect(w)) == 0 and reconcile.ticker_economics(ledger(w), BTC)["net_pnl"] == D(1) - D("0.15") - D(fill)
+
+
+@pytest.mark.parametrize("order,code", [("0.0300", 3), ("0.0100", 1)])
+def test_a_fee_total_that_rounding_does_not_explain_waits_for_the_markets_settlement(tmp_path, order, code):
+    """Neither figure is chosen while the market is open. A settlement of exactly this fill, with no more fees than it
+    shows, leaves no fee missing: the order settles, and the budget is charged the larger of the two."""
+    w = lost_ack(tmp_path)
+    w.k.view = edit(order={"taker_fees_dollars": order})
+    was, p = books(w), inspect(w)
+    assert (pr.exit_code(p), p.code) == (code, None) and f"reports fees of {order}, its fills 0.0200" in pr.render(p) and books(w) == was
+    w.k.settled[BTC] = "yes"
+    apply(w, inspect(w))
+    assert figures(one(w)) == (L.FILLED, D(1), D("0.50"), D("0.02"), D("0.50") + max(D(order), D("0.02")))
+    assert pr.exit_code(inspect(w)) == 0 and reconcile.ticker_economics(ledger(w), BTC)["net_pnl"] == D(1) - D("0.52")
+
+
 @pytest.mark.parametrize("listed", [True, False])
 def test_the_final_report_names_the_open_order_of_an_engine_that_lost_its_storage(tmp_path, listed):
     """The disk failed for a moment, between the exchange's answer and its being stored: the engine is dead, and lists

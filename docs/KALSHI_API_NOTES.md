@@ -397,9 +397,15 @@ open, its money counted as spent, until Kalshi answers about it in writing. That
 
 One more wait of the same kind: fills listed without a fee, where the fee rule expects one, are not final until the fee
 shows, or the market's settlement proves the fills. A fill that is truly free (a rebate, a waiver) waits the same way.
-So are fills whose fees come to less than the order's own record gives (`taker_fees_dollars`, "Fees paid on filled taker
-contracts, in dollars", with `maker_fees_dollars`): one of them may not show its fee yet. Fees that come to more are a
-contradiction.
+
+An order's own fee total (`taker_fees_dollars`, "Fees paid on filled taker contracts, in dollars", with
+`maker_fees_dollars`) is held against its fills' `fee_cost`. Kalshi rounds each fill's fee to the account's balance unit
+and does not say which of its records show the fee before that and which after: one contract at $0.15 costs 0.008925
+before, 0.0090 after. The two count as one fee when they differ, either way, by less than $0.0001 (a direct member's
+unit) for each fill and every fill shows a fee (`finality.fees_apart`). Beyond that, a larger total waits as above, since
+one fill may not show its fee yet, and a smaller one is a contradiction. The market's settlement ends either where it
+proves the fills: it then shows no more in fees than they do. The budget is charged with the larger of the two figures; the
+P&L uses the fees the fills show. (Up to `98bd46e` any difference at all left a normal fill open for good.)
 
 ## Not verified
 
@@ -411,9 +417,10 @@ contradiction.
   series (for the BTC pilot: the event's override when one is shown, and the scheduled changes are read), and
   non-quadratic fee models are refused.
 * Whether `fee_cost` on a fill is the net fee after rounding fee and rebate is not stated.
-* Whether an order's fee total is exactly the sum of its fills' `fee_cost` is not stated. The engine and both recoveries
-  ask for that. If it is not so, every order stays open, its money held, and waits for the owner's review: no order is
-  closed on a guess, and the first real order shows which it is.
+* Whether an order's fee total is exactly the sum of its fills' `fee_cost` is not stated. A difference that rounding
+  explains is accepted (above). If the fills turn out to show the fee before rounding, the P&L stated here is too high, by
+  less than $0.0001 for each fill of a direct member. A non-direct member's one-cent unit is not allowed for: there such a
+  difference would leave the order open, its money held, for the owner's review.
 * How `fee_multiplier` maps onto the published rate is not stated.
 * Nothing here has round-tripped against the demo host.
 

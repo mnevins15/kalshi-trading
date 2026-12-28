@@ -22,8 +22,13 @@ Everything else stays as it is: unresolved, its whole reservation held, its P&L 
 whose outcome is not proven")."""
 from __future__ import annotations
 
+from decimal import Decimal
+
 from . import ledger as L
 from .money import ZERO
+
+# The balance unit a direct member's fees are rounded to (Kalshi, "Fee Rounding"), the smaller of the two there are.
+FEE_UNIT = Decimal("0.0001")
 
 # The documented codes of a 409 that says the exchange did not take the order. Any other 409 (an order with this client
 # id exists already, for one) says nothing of the kind.
@@ -74,6 +79,18 @@ def open_because(count, filled, fee, *, told, said: str = L.ANSWER, fee_expected
     if filled > ZERO and fee == ZERO and fee_expected > ZERO and not settled:
         return "its fills show no fee, and the fee rule expects one: the fee may not be on record yet"
     return ""
+
+
+def fees_apart(total, fees) -> str:
+    """"" when the fee total of an order's own record (`total`; None: it gives none) and its fills' fees (`fees`) are one
+    and the same fee; else what each shows. Kalshi rounds each fill's fee to the account's balance unit and does not say
+    which of its records show the fee before that and which after. So the two may differ, either way, by less than a unit
+    for each fill, while every fill shows a fee: one that shows none may be one whose fee is still missing, and beside it
+    any difference counts. The budget is charged with the larger of the two."""
+    paid = sum(fees, ZERO)
+    if total is None or total == paid or (all(fees) and abs(total - paid) < FEE_UNIT * len(fees)):
+        return ""
+    return f"reports fees of {total}, its fills {paid}"
 
 
 def unlisted(status: str, *, never_sent: bool, order_id, told, said: str, refused, settled: bool) -> tuple[str, str]:

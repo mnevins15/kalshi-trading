@@ -300,7 +300,7 @@ def check_order(o: VenueOrder, row, pinned: str | None) -> None:
         raise Inconsistent(f"order {o.order_id} does not match intent {row['intent_id']}: " + "; ".join(bad))
 
 
-def check_fills(fills: list[VenueFill], o: VenueOrder, row, held) -> tuple[Decimal, Decimal, Decimal]:
+def check_fills(fills: list[VenueFill], o: VenueOrder, row, held, settled: bool) -> tuple[Decimal, Decimal, Decimal]:
     limit = dec(row["economic_limit"])
     for f in fills:
         if f.ticker != row["ticker"] or f.side != row["side"] or f.count <= ZERO or f.fee < ZERO:
@@ -321,11 +321,11 @@ def check_fills(fills: list[VenueFill], o: VenueOrder, row, held) -> tuple[Decim
         raise Inconsistent(f"the fills of order {o.order_id} add up to {filled}, more than its filled count {o.filled}")
     if filled < o.filled:
         raise Incomplete(f"the fills of order {o.order_id} published so far add up to {filled} of {o.filled}: not yet complete")
-    if o.fees is not None and fee != o.fees:
-        say = f"order {o.order_id} reports fees of {o.fees}, its fills {fee}"
-        if fee < o.fees:
-            raise Incomplete(say + ": a fee is not on record yet")
-        raise Inconsistent(say)
+    apart = "" if settled else finality.fees_apart(o.fees, [f.fee for f in fills])      # settled: its settlement shows no more fees than these
+    if apart and fee < o.fees:
+        raise Incomplete(f"order {o.order_id} {apart}: a fee is not on record yet")
+    if apart:
+        raise Inconsistent(f"order {o.order_id} {apart}")
     if o.fill_cost is not None and cost != o.fill_cost:
         raise Inconsistent(f"order {o.order_id} reports a fill cost of {o.fill_cost}, its fills {cost}")
     return filled, cost, fee
@@ -358,11 +358,12 @@ def outcome(ledger: L.Ledger, row, o: VenueOrder | None, fills: list[VenueFill],
         check_order(replace(o, status="canceled"), row, pinned)      # its terms and its account; its status is judged next
         if o.status not in ("executed", "canceled"):
             raise Incomplete(f"the exchange still shows it {o.status}; an immediate-or-cancel order does not stay so: this reading is behind")
-        filled, cost, fee = check_fills(fills, o, row, ledger.fills("intent_id=?", (row["intent_id"],)))
+        filled, cost, fee = check_fills(fills, o, row, ledger.fills("intent_id=?", (row["intent_id"],)), settled)
+        charged = cost + max(fee, o.fees or ZERO)
         if o.status == "executed" and filled == ZERO and told is None:
             raise Incomplete("the exchange calls it executed and shows nothing filled: one of the two is behind the other")
-        if cost + fee > dec(row["reserved"]):
-            raise Inconsistent(f"its fills cost {cost + fee} with fees, more than its reservation of {row['reserved']}")
+        if charged > dec(row["reserved"]):
+            raise Inconsistent(f"its fills cost {charged} with fees, more than its reservation of {row['reserved']}")
         refused = refused or ("rejected" if row["status"] == L.REJECTED else "")
         if refused and filled < dec(row["count"]):
             raise Inconsistent(f"the exchange's own answer refused it ({refused}), and its lists show it with {filled} of {o.count} filled")
@@ -372,7 +373,7 @@ def outcome(ledger: L.Ledger, row, o: VenueOrder | None, fills: list[VenueFill],
     if wait:
         raise Incomplete(wait)
     status = L.ZERO_FILL if filled == ZERO else (L.FILLED if filled == dec(row["count"]) else L.PARTIAL)
-    return dict(status=status, order_id=o.order_id, filled_count=str(filled), actual_cost=str(cost), actual_fee=str(fee), charged=str(cost + fee)), ""
+    return dict(status=status, order_id=o.order_id, filled_count=str(filled), actual_cost=str(cost), actual_fee=str(fee), charged=str(charged)), ""
 
 
 def changed(row, after: dict) -> list[str]:
@@ -854,7 +855,7 @@ def _compare(api, ledger: L.Ledger, row, pinned, *, pages: int) -> dict:
             r["material"].append(f"fill {f.fill_id} of order {oid} ({f.count} {f.side} at {f.paid}, fee {f.fee}) is not in the record")
     if o.filled != dec(row["filled_count"]):
         r["material"].append(f"order {oid} now reports {o.filled} filled; the record holds {row['filled_count']}")
-    if o.fees is not None and o.fees != dec(row["actual_fee"]):
+    if finality.fees_apart(o.fees, [dec(h["fee"]) for h in held.values()]):
         r["material"].append(f"order {oid} now reports fees of {o.fees}; the record holds {row['actual_fee']}")
     if o.fill_cost is not None and o.fill_cost != dec(row["actual_cost"]):
         r["material"].append(f"order {oid} now reports a fill cost of {o.fill_cost}; the record holds {row['actual_cost']}")
@@ -987,11 +988,11 @@ def _plan(ledger: L.Ledger, row, c: dict) -> tuple[dict | None, list[str]]:
         why.append(f"{filled} filled is more than the order's {row['count']}")
     if filled <= ZERO:
         why.append("the order shows no fill now")
-    if o.fees is not None and o.fees != fee:
-        why.append(f"the order reports fees of {o.fees}; its fills {fee}")
+    if (apart := finality.fees_apart(o.fees, [f.fee for f in fills])):
+        why.append(f"the order {apart}")
     if o.fill_cost is not None and o.fill_cost != cost:
         why.append(f"the order reports a fill cost of {o.fill_cost}; its fills {cost}")
-    charged = cost + fee
+    charged = cost + max(fee, o.fees or ZERO)
     if charged > dec(row["reserved"]):
         why.append(f"its cost with fees, {charged}, is beyond its reservation of {row['reserved']}: never reinstated")
     others = [(f["side"], dec(f["count"])) for f in ledger.fills("ticker=? AND order_id<>?", (row["ticker"], row["order_id"]))]

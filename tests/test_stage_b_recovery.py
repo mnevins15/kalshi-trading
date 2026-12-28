@@ -7,11 +7,12 @@ import datetime as dt
 import gc
 import json
 import sqlite3
+import time
 from decimal import Decimal as D
 
 import pytest
 
-from conftest import Clock, stage_b_on
+from conftest import Clock, FakeTerminal, stage_b_on
 from kalshi_trading import cli, keyscope, kalshi_client as kc, ledger as L, resolution, stage_b_record as sbr
 from kalshi_trading.engine import PermitError
 from kalshi_trading.exchange import AmbiguousSubmit, ExchangeError, Fill, MockExchange, OrderAck, RateLimited
@@ -613,6 +614,62 @@ def test_the_attempt_itself_compares_the_position_only_where_the_outcome_is_know
         ex, led, _, _, r = attempt(tmp_path / n, before=outside, **how)
         assert r["status"] in (L.REJECTED, L.ZERO_FILL) and r["position_reconciled"] is False
         assert f"the position on {PC} is 1 and this record's fills make 0" == r["position_note"] and led.halted() == f"stage B: {r['position_note']}"
+
+
+def outside_fill(ex):
+    ex.external_fill(PC, "yes", D("1"), D("0.10"))
+
+
+def no_position(ex):
+    ex.get_position = lambda ticker: (_ for _ in ()).throw(ExchangeError("down"))
+
+
+@pytest.mark.parametrize("limit,fault,then,code,line", [
+    ("0.15", None, None, 0, None), ("0.15", "reject", None, 0, None), ("0.05", None, None, 0, None),        # filled and proven; refused; nothing filled
+    ("0.15", "STOP", None, 2, "No order was sent"), ("0.15", "lost_ack", None, 3, "HOW THIS ORDER ENDED IS NOT PROVEN YET"),
+    ("0.15", None, outside_fill, 1, "STAGE B'S RECORD IS HALTED: stage B proof: the position on"),
+    ("0.05", None, outside_fill, 1, "STAGE B'S RECORD IS HALTED: stage B: the position on"),
+    ("0.15", "rate_limit", None, 1, "STAGE B'S RECORD IS HALTED: rate_limited"),
+    ("0.15", None, no_position, 3, "STAGE B IS NOT PROVEN"), ("0.05", None, no_position, 3, "STAGE B IS NOT PROVEN")])
+def test_execute_exits_zero_only_where_its_order_and_its_position_leave_nothing_to_look_at(tmp_path, monkeypatch, capsys, limit, fault, then, code, line):
+    """`prodcheck execute` as the owner runs it, on the in-process mock. (Until this version it exited 0 beside a record
+    that it had just halted, and after sending nothing at all.)"""
+    ex = MockExchange(clock=lambda: int(time.time() * 1000))
+    ex.env, ex.account, state = "prod", "acct", tmp_path / "state"
+    ex.add_market(PC, category="Climate and Weather", title="Highest temperature in NYC today?")
+    ex.set_book(PC, yes_asks=[(D("0.10"), D("5"))])
+    fees, term = FeeBook([FeeSchedule("KXHIGHNY", D("0.07"), "t", "n/a", verified=True)], membership_confirmed=True), FakeTerminal()
+    for name, stand_in in (("_connect", lambda *a, **k: ex), ("_fees", lambda cfg: fees), ("_terminal", term)):
+        monkeypatch.setattr(cli, name, stand_in)
+    cfg = tmp_path / "c.toml"
+    cfg.write_text(f'state_dir = "{state}"\n[production]\nread_enabled = true\n[prodcheck]\nenabled = true\n')
+    state.mkdir()
+    (state / "STOP").touch()
+    run = ["--config", str(cfg), "prodcheck"]
+    assert cli.main([*run, "on"]) == 0
+    (state / "STOP").unlink()
+    led = L.Ledger(str(state / "prodcheck.db"), writer=True)
+    assert prodread.read_check(ex, led, fees, account="acct", ticker=PC, sleep=lambda s: None)["passed"]
+    led.close()
+    assert cli.main([*run, "preview", "--ticker", PC, "--side", "yes", "--count", "1", "--limit", limit]) == 0
+    term.typed = [term.phrase()]
+    if fault == "STOP":
+        (state / "STOP").touch()
+    elif fault:
+        ex.inject.append(fault)
+    if then:
+        real = ex.create_order
+
+        def create(req, **kw):
+            try:
+                return real(req, **kw)
+            finally:
+                then(ex)
+        ex.create_order = create
+    capsys.readouterr()
+    assert cli.main([*run, "execute"]) == code and ex.create_calls == (0 if code == 2 else 1)
+    out = capsys.readouterr().out
+    assert (line is None or line in out) and sum(map(out.count, ("STAGE B", "HOW THIS ORDER ENDED", "No order was sent"))) == (0 if line is None else 1), out
 
 
 def test_a_rejection_spends_the_attempt_without_qualifying_and_recovery_changes_nothing(tmp_path):
@@ -1254,6 +1311,63 @@ def test_an_order_whose_fee_total_differs_from_its_fragmented_fills_is_a_contrad
     code, note = shown(ex, led)
     assert code == 1 and "reports fees of 0.0089" in note
     assert led.intent(i["intent_id"])["charged"] == i["reserved"] and led.fills() == [] and rec.proof(led) is None
+
+
+def fees_as(order, fill):
+    """Every read, the engine's and the recovery's, shows the order with a fee total of `order` and each fill with `fill`."""
+    def before(ex):
+        get_order, get_fills = ex.get_order, ex.get_fills
+
+        def shown_fills(**k):
+            page, cursor = get_fills(**k)
+            return [dataclasses.replace(f, fee=D(fill)) for f in page], cursor
+        ex.get_order, ex.get_fills = (lambda oid: (o := get_order(oid)) and dataclasses.replace(o, fees=D(order))), shown_fills
+        ex.record_hook = lambda k, r: dict(r, **({"fee_cost": fill} if k == "fill" else {"taker_fees_dollars": order}))
+    return before
+
+
+@pytest.mark.parametrize("path", ["the attempt itself", "recovery after a lost acknowledgement"])
+@pytest.mark.parametrize("order,fill", [("0.008925", "0.0090"), ("0.0090", "0.008925")])
+def test_a_normal_fill_is_closed_and_proven_whichever_record_shows_its_fee_before_rounding(tmp_path, order, fill, path):
+    """One contract at 0.15: a fee of 0.008925, rounded to 0.0090 at a direct member's $0.0001. Kalshi does not say which
+    record shows which. The attempt is closed and proven either way, its budget charged the larger figure, and the
+    proof's own later checks agree. (Until this version it stayed open for good, and the one attempt was lost.)"""
+    lost = path.startswith("recovery")
+    ex, led, _, _, r = attempt(tmp_path, book=((D("0.15"), D("5")),), fault="lost_ack" if lost else None, before=fees_as(order, fill))
+    if lost:
+        assert recover(ex, led)["proof"]["proven"]
+        led.clear_halt("the owner, after reviewing the recovery")
+    else:
+        assert r["fill_confirmed"] and r["position_reconciled"] and r["stage_b_proof"]["proven"]
+    i = only(led)
+    assert (i["status"], D(i["actual_cost"]), D(i["actual_fee"]), D(i["charged"])) == (L.FILLED, D("0.15"), D(fill), D("0.1590"))
+    assert prodcheck.stage_b_passed(led) and rec.recheck(DataKey(ex), led, by="test")["verdict"] == "valid" and shown(ex, led)[0] == 0
+    alone = prodcheck.follow_up_exchange_only(DataKey(ex), i["order_id"])
+    assert (alone["filled"], alone["cost"], alone["fee"]) == ("1", "0.15", fill)
+    ex.settle(PC, "yes")
+    assert rec.recheck(DataKey(ex), led, by="test")["verdict"] == "valid" and prodcheck.stage_b_passed(led)
+    fees_as("0.0190", fill)(ex)                                                # further apart than any rounding: that is a contradiction still
+    again = rec.recheck(DataKey(ex), led, by="test")
+    assert again["verdict"] == "invalid" and "now reports fees of 0.0190" in again["material"][0] and not prodcheck.stage_b_passed(led)
+
+
+@pytest.mark.parametrize("order,code", [("0.0300", 3), ("0.0010", 1)])
+def test_a_fee_total_that_rounding_does_not_explain_waits_until_the_markets_settlement_counts_the_same_fill(tmp_path, order, code):
+    """Neither figure is chosen while the market is open. Its settlement, with exactly this fill and no more fees than it
+    shows, ends the wait: the larger figure is charged. Stage B stays unproven, since its position was never compared."""
+    ex, led, _, _, _ = attempt(tmp_path, book=((D("0.15"), D("5")),), fault="lost_ack", before=fees_as(order, "0.0090"))
+    before = sbr.digest(led)
+    got, note = shown(ex, led)
+    assert got == code and f"reports fees of {order}, its fills 0.0090" in note and sbr.digest(led) == before
+    real = ex.get_settlement
+    ex.get_settlement = lambda t: (st := real(t)) and dict(st, raw=dict(st["raw"], fee_cost="0.0100"))      # more than its fill shows: not yet
+    ex.settle(PC, "no")
+    assert shown(ex, led)[0] == code and sbr.digest(led) == before
+    ex.get_settlement = lambda t: (st := real(t)) and dict(st, raw=dict(st["raw"], fee_cost="0.008925"))
+    out = recover(ex, led)
+    i = only(led)
+    assert (i["status"], D(i["actual_fee"]), D(i["charged"])) == (L.FILLED, D("0.0090"), D("0.15") + max(D(order), D("0.0090")))
+    assert out["proof"]["proven"] is False and shown(ex, led)[0] == 0 and not prodcheck.stage_b_passed(led)
 
 
 def test_an_extra_fill_after_the_record_settled_is_shown_by_recovery_and_the_follow_up_s_recheck_invalidates(tmp_path):

@@ -843,7 +843,8 @@ failed is spent without qualifying, and no second attempt is authorized. A recon
 market does not block the BTC pilot (the pilot checks its own market only).
 
 Not verified on real records (each fails closed): that an order's `taker_fees_dollars` always equals the sum of its
-fills' `fee_cost` (a difference halts for your review), and where a rebate shows (the fee-rounding page names no
+fills' `fee_cost` (a difference that rounding explains, less than $0.0001 for each fill, is accepted and the larger figure
+charged; with any other the order stays open, or its proof is void, for your review), and where a rebate shows (the fee-rounding page names no
 response field); whether the single-order read serves archived orders; that the lists read with `subaccount=0` hold
 every order of the execution key's subaccount (the single-order read takes no subaccount, `subaccount_number` may be
 omitted, and an order naming another subaccount halts). The cutoff's fields are RFC 3339 times (OpenAPI 3.42.0); they
@@ -865,7 +866,7 @@ the record settled left `stage_b_passed` true (`tests/test_stage_b_proof.py`, it
 | never: a decision, an order, a feed, `kt status` | `kt status` shows what the record holds |
 
 A contradiction invalidates the proof (meta `stage_b_proof_invalid`) and halts the record, in one transaction: a fill
-the record lacks or one that reads differently, the order's filled count, fees or cost, the settlement's payout against
+the record lacks or one that reads differently, the order's filled count, cost or fees (beyond rounding), the settlement's payout against
 the record's fills, the position, a second order with its client id. The invalidation survives restarts, and clearing
 the halt does not touch it: `stage_b_passed` stays false, and with it every pilot gate that needs Stage B. Whatever
 could not be read, or reads as an earlier state (a 404, an order or fill listed late, a 429, a position of 0 while the
