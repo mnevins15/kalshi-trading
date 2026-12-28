@@ -66,10 +66,12 @@ Unchanged controls: you choose ticker, side, quantity and limit; one IOC, no ret
 no second order on that ledger; approval is single-use, bound to the exact preview, account and a
 5-minute expiry; the reservation covers cost at the limit plus the worst-case fee; everything is
 disarmed after the attempt. Reported separately: submitted, fill confirmed, position reconciled,
-settlement reconciled. A zero fill tests submission only and does not satisfy the Stage C gate.
+settlement reconciled. A zero fill tests submission only and does not satisfy the Stage C gate. What is not proven is
+`null`, never a zero, and `execute` then ends with exit 3 (`RUNBOOK.md`, "An order whose outcome is not proven").
 
 If the machine that ran Stage B is gone, `prodcheck status --order-id` falls back to an
-exchange-only read (order, fills, fees, settlement payout). Keep the order id from the receipt.
+exchange-only read (order, fills, fees, settlement payout), whose lists can be behind: it states an
+outcome only where they prove it. Keep the order id from the receipt.
 
 ## Network allowlist
 

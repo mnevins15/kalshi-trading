@@ -10,8 +10,9 @@ not yet exercised against any Kalshi host. **Re-read before launch** (RUNBOOK se
 | Create order | `POST /trade-api/v2/portfolio/events/orders`; required `ticker`, `side` (`bid`/`ask`), `count`, `price`, `time_in_force`, `self_trade_prevention_type`; legacy order endpoints return 410 | `kalshi_client.order_body` |
 | Price | always the YES price; `bid` buys YES, `ask` sells YES which equals buying NO at `1 - price` | `money.to_wire` |
 | IOC | `immediate_or_cancel`; `expiration_time` cannot be combined with it; `post_only` only with GTC | neither field is ever sent |
-| Response | top-level `order_id`, `fill_count`, `remaining_count`, `ts_ms`; 201 means accepted; an unmatched IOC returns 201 with `remaining_count` `0.00` | No fill, price or fee is ever taken from the answer: those come from the lists. Its `fill_count` is stored before anything else is done with the order, and is what says how much of it filled: the lists must reach it, and less than a whole fill is final only with it ("What makes an order's outcome final" below; `finality.py`, since 28 December 2026) |
-| Ambiguity | 408, any 5xx or a dropped connection leaves the outcome unknown; do not resubmit blindly; do not rely on `order_already_exists` for retry detection | intent goes `UNKNOWN`, engine halts, no resend. A 409 is treated the same; three documented codes of it are kept beside the order for the owner's recovery (`Ledger.refusal`) |
+| Response | top-level `order_id`, `fill_count`, `remaining_count`, `ts_ms`; 201 means accepted; an unmatched IOC returns 201 with `remaining_count` `0.00` | No fill, price or fee is ever taken from the answer: those come from the lists. Its `fill_count`, given together with nothing remaining, is stored before anything else is done with the order, and is what says how much of it filled: the lists must reach it, and less than a whole fill is final only with it ("What makes an order's outcome final" below; `finality.py`, since 28 December 2026) |
+| Refusal | "On a `400`, `403`, `404`, `409`, `410`, or `429`, treat an unknown code as a rejection" (Order Errors); Create Order's own page lists 401 as well | 400, 401, 403, 404 and 410: `REJECTED`. 429: `REJECTED`, and the engine halts. A 409 is not taken as one at once (next row) |
+| Ambiguity | 408, any 5xx or a dropped connection leaves the outcome unknown; do not resubmit blindly; do not rely on `order_already_exists` for retry detection | intent goes `UNKNOWN`, engine halts, no resend. The same for a 409, whose three documented codes are kept beside the order for the owner's recovery (`Ledger.refusal`), and for every status no page names (402, 422, a redirect) |
 | Fixed point | prices up to 4 decimals in requests; counts 0-2 decimals; fills may be fractional on markets that support it | `money.fmt_price`, `fmt_count`, Decimal throughout |
 | Ticks | `price_ranges` `[{start,end,step}]` is the source of truth; do not key off `price_level_structure` | `money.TickTable.from_rows` |
 | Fills | `GET /portfolio/fills` with `order_id`, `cursor`; fields `fill_id`, `order_id`, `outcome_side`, `count_fp`, `yes_price_dollars`/`no_price_dollars`, `fee_cost`; no `client_order_id` | `KalshiClient.get_fills` |
@@ -373,12 +374,13 @@ how it ended. The quotations are from the pages read on 24 and 28 December 2026;
 
 | Evidence | What the docs say | What it proves here |
 |---|---|---|
-| the order's own answer: 201 with `fill_count` and `remaining_count` | `fill_count`: "Number of contracts filled immediately upon placement." `remaining_count`: "For IOC orders, this reflects the final state after unfilled contracts are canceled." "The response of the write itself is the only immediate result" | **how the order ended.** Final once the lists show fills that add up to the same count (they carry the price and the fee). Stored before anything else is done with the order |
+| the order's own answer: 201 with `fill_count`, and `remaining_count` 0 | `fill_count`: "Number of contracts filled immediately upon placement." `remaining_count`: "For IOC orders, this reflects the final state after unfilled contracts are canceled." "The response of the write itself is the only immediate result" | **how the order ended.** Final once the lists show fills that add up to the same count (they carry the price and the fee). Stored before anything else is done with the order. An answer that leaves one of the two counts out, gives one of them twice and differently, or still has contracts remaining is not that answer: its counts are journaled, and nothing is concluded from them |
 | Get Order, Get Orders | "updated asynchronously after the matching engine processes a write", "can briefly return `404 not_found` or its previous state". Not stated: how long, or any sign that a read has caught up | a whole fill, with its fills listed. Never, by themselves, that less than that was filled: "canceled, 0 filled" can be such a read |
 | Get Fills | nothing about delay, order or caching; no `client_order_id` | the same |
 | the position, the balance | nothing about delay | nothing by themselves. A position that the listed orders do not explain keeps an order open |
 | the archive | records "are copied to the archive before they are removed from the live endpoints"; not stated: that a copy is final or complete | nothing more than the live lists |
 | the market's settlement | the contracts of each side "owned at the time of settlement", the revenue, the fee | that the listed fills are all, when counts and payout are exactly theirs, the fee no larger, and the orders without an answer all on one side. It is listed only where something was held: an account that held nothing shows no record, which is also what a missing record looks like, so it can never prove a zero by itself |
+| 400, 401, 403, 404, 410, 429 as the order's answer | a rejection, whatever the code (the row "Refusal" above) | not filled, at once |
 | 409 `market_inactive`, `trading_is_paused`, `exchange_is_paused` | the exchange did not take the order | not filled, once no list shows the order. A list that shows it after all is a contradiction. Any other 409 says nothing of the kind (one with this client id may exist already) |
 | 408, any 5xx, a timeout, a dropped connection | it "does not tell you whether the exchange processed the request" | nothing |
 | Kalshi, asked about that one order | | what its written answer says. The owner records it (`kt resolve-unknown`), and it stands where the lost answer would have stood |
@@ -395,6 +397,9 @@ open, its money counted as spent, until Kalshi answers about it in writing. That
 
 One more wait of the same kind: fills listed without a fee, where the fee rule expects one, are not final until the fee
 shows, or the market's settlement proves the fills. A fill that is truly free (a rebate, a waiver) waits the same way.
+So are fills whose fees come to less than the order's own record gives (`taker_fees_dollars`, "Fees paid on filled taker
+contracts, in dollars", with `maker_fees_dollars`): one of them may not show its fee yet. Fees that come to more are a
+contradiction.
 
 ## Not verified
 
@@ -406,6 +411,9 @@ shows, or the market's settlement proves the fills. A fill that is truly free (a
   series (for the BTC pilot: the event's override when one is shown, and the scheduled changes are read), and
   non-quadratic fee models are refused.
 * Whether `fee_cost` on a fill is the net fee after rounding fee and rebate is not stated.
+* Whether an order's fee total is exactly the sum of its fills' `fee_cost` is not stated. The engine and both recoveries
+  ask for that. If it is not so, every order stays open, its money held, and waits for the owner's review: no order is
+  closed on a guess, and the first real order shows which it is.
 * How `fee_multiplier` maps onto the published rate is not stated.
 * Nothing here has round-tripped against the demo host.
 

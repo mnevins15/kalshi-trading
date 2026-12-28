@@ -64,9 +64,9 @@ One rule says when it is final, for Stage B, the pilot and the process that send
 | What is on record | It is closed as |
 |---|---|
 | fills, with ids of their own, for the whole order | FILLED |
-| fills for less than the whole order, or none, and the order's own answer reported the same count. Where that answer was lost: Kalshi's written statement about the order (steps 4 and 5) | PARTIAL or ZERO_FILL |
+| fills for less than the whole order, or none, and the order's own answer reported the same count, with nothing left to fill. Where that answer was lost, or gave no count that can be used: Kalshi's written statement about the order (steps 4 and 5) | PARTIAL or ZERO_FILL |
 | some fills, and the market's settlement counts and pays exactly what the listed fills make, with no larger fee | PARTIAL |
-| the order in no list, and the exchange's own answer refused it with a documented code | REJECTED |
+| the exchange's own answer refused it. A 409 counts only with one of three documented codes, and once the order is in no list | REJECTED |
 | the order in no list, and Kalshi's written statement that nothing of it filled | RESOLVED_ABSENT |
 | the order in no list, and it was never marked sent (the mark comes before the one write) | UNSENT |
 
@@ -75,8 +75,10 @@ nothing filled, a position of zero, the archive, and what Kalshi's website shows
 
 What to do, with both STOP switches left set. Every command here reads the exchange with the data key only.
 
-1. **Look.** It changes nothing. Exit 0: final, and the exchange agrees. Exit 3: something can be applied, or the order
-   is still open. Exit 1: records contradict each other.
+1. **Look.** It changes nothing. Exit 0: final, and the exchange agrees. Exit 3: something can be applied, the order is
+   still open, or its market does not add up yet. Exit 1: records contradict each other. For Stage B that includes an
+   attempt that was closed with nothing filled while the account holds contracts in its market that no listed order
+   explains.
 
    ```
    sudo kt-exec-run prodcheck recover      # Stage B's one order
@@ -88,7 +90,8 @@ What to do, with both STOP switches left set. Every command here reads the excha
    normally catches up; Kalshi does not say how long that takes, so no number of tries makes an open order a zero.
 4. **If it stays open, ask Kalshi** (support, from your own account) about that exact order: its client order id, the
    exchange's order id if one is shown, the market and the time it was sent. Ask how many contracts of it were filled,
-   and whether that is final. Keep their written answer off this machine as well.
+   and whether that is final. "We cannot find that order" does not answer it: their lists can be behind as well. Ask
+   again for the count. Keep their written answer off this machine as well.
 5. **Put their answer on record**, in their words. The first command shows what would be recorded and its code; the same
    command with `--apply --plan <code> --by "<your name>"` records it.
 
@@ -98,7 +101,8 @@ What to do, with both STOP switches left set. Every command here reads the excha
         --statement "<Kalshi's reference and words; it names the order's id; at least 40 characters>"
    ```
 
-   This settles nothing. The statement stands where the lost answer would have stood; step 1 then judges the order with it.
+   Give `--filled 0` only where Kalshi wrote that no contract of that order was filled. This settles nothing. The
+   statement stands where the lost answer would have stood; step 1 then judges the order with it.
    It is refused for an order whose own answer is on record, and when it says less than the exchange's records show now.
 6. **If Kalshi's answer and its records disagree, or no answer comes,** the order stays open for good: the money stays
    counted as spent, the result unknown, the halt in place. Stage B has then not passed, and no second attempt is
@@ -662,8 +666,9 @@ STOP seen before the reservation spends no attempt, but the approval is used up:
 
 The result separates three things: `submitted`, `fill_confirmed`, `settlement_reconciled`.
 A zero fill tested only submission and cancellation; the result says `ZERO_FILL` only when the exchange's own answer
-reported nothing filled and its records agree. If the status is `UNKNOWN` or `ACKED`, how it ended is not proven, no
-figure is stated, and you do not re-run execute; use the follow-up below.
+reported nothing filled and its records agree. If the status is `UNKNOWN` or `ACKED`, how it ended is not proven: the
+receipt is printed, every figure that is not known is `null`, the record is halted and the command ends with exit 3. You
+do not re-run execute; use the follow-up below.
 
 ## 7. After the order: read-only follow-up and reconciliation
 
@@ -672,14 +677,16 @@ kt --config $CFG prodcheck recover                         # read-only, data key
                                                            # nothing until you run it again with --apply and the code it showed
                                                            # (NOT on a build up to 7b656aa: that one writes at once, and can
                                                            # book a record that is behind as a final zero fill)
-kt --config $CFG prodcheck status --order-id <ORDER_ID>    # read-only; reports settlement when it happens
+kt --config $CFG prodcheck status --order-id <ORDER_ID>    # read-only; shows the settlement when it happens. `recover` is what records it
 kt --config $CFG prodcheck recheck                         # read-only, data key: the stored proof against the exchange's records now
 kt --config $CFG prodcheck review-proof                    # read-only: after an invalidation, what a reinstatement would write
 kt --config $CFG reconcile --db state/prodcheck.db         # ledger-only report
 kt --config $CFG disarm
 ```
 
-If the local ledger is gone (ephemeral machine), `prodcheck status` reads the exchange only. A contradiction found by
+If the local ledger is gone (ephemeral machine), or Stage B is switched off, `prodcheck status` reads the exchange only.
+It then states what was filled only where the exchange's lists prove it; `listed_now` is what they show at that moment, and
+is no outcome. The P&L is stated only where the settlement counts and pays exactly the order's fills. A contradiction found by
 `recheck` (or by the pilot's own check at its preview and arm) invalidates Stage B's proof and halts its record;
 clearing the halt does not restore it (docs/EXECUTION_KEY.md section 10). After the migration each of these runs as
 `sudo kt-exec-run prodcheck ...`.
