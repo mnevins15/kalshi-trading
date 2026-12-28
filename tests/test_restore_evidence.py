@@ -31,6 +31,8 @@ off-host record, Kalshi's order history and the owner's fresh approval stand the
 """
 import gc
 import os
+import re
+import time
 from decimal import Decimal as D
 
 import pytest
@@ -156,11 +158,22 @@ def test_the_boundary_a_crash_just_after_the_reservation_commit_is_refused_resto
     assert row["status"] == L.RESERVED
     led.close()
     assert [w["intent_id"] for w in sbr.witness_entries(str(folder))] == [row["intent_id"]]   # written before the commit
-    # unrestored: the attempt is spent, and recovery (data key, read-only) shows it never reached the exchange
+    # unrestored: the attempt is spent; recovery (data key, read-only) shows it never reached the exchange, and its apply says so
     rc, err = srv.preview(user, PC2)
     assert rc == 2 and "already contains an order" in err
     rc, out, err = srv.run(user, "prodcheck", "recover")
+    assert rc == 3 and "reserved less than ten minutes ago: its process may still be ending" in out and "--apply" not in out, out + err
+    real_time = time.time
+    monkeypatch.setattr(time, "time", lambda: real_time() + 11 * 60)
+    rc, out, err = srv.run(user, "prodcheck", "recover")
+    assert rc == 3 and "it was never sent" in out, out + err
+    [code] = re.findall(r"--apply --plan ([0-9a-f]{12}) --by", out)
+    led = srv.ledger(db, readonly=True)
+    assert led.intents() == [row]                                 # shown, and nothing changed
+    led.close()
+    rc, out, err = srv.run(user, "prodcheck", "recover", "--apply", "--plan", code, "--by", "The Owner")
     assert rc == 0, out + err
+    monkeypatch.setattr(time, "time", real_time)
     led = srv.ledger(db, readonly=True)
     assert [(r["status"], D(r["charged"])) for r in led.intents()] == [(L.UNSENT, 0)]
     led.close()

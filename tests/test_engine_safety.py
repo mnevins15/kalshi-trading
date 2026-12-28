@@ -54,7 +54,7 @@ def test_engine_requires_the_writer_handle(tmp_path):
 
 
 # ---- lost acknowledgement after a fill ---------------------------------------------------------
-def test_lost_ack_after_fill_is_never_resent_and_reconciles_read_only(rig):
+def test_lost_ack_after_fill_is_never_resent_and_no_engine_settles_it(rig):
     rig.ex.inject.append("lost_ack")
     o = rig.buy()
     assert o.status == L.UNKNOWN and rig.ex.create_calls == 1
@@ -62,20 +62,18 @@ def test_lost_ack_after_fill_is_never_resent_and_reconciles_read_only(rig):
     assert rig.buy().status == "BLOCKED" and rig.ex.create_calls == 1          # no new orders, no resend
     rig.restart()
     assert rig.buy().status == "BLOCKED" and rig.ex.create_calls == 1          # still blocked in a new process
-    assert rig.engine.reconcile() == []
-    r = rig.ledger.intents()[0]
-    assert r["status"] == L.FILLED and rig.ledger.charged("total") == D("0.32")
-    assert rig.ex.create_calls == 1 and len(rig.ledger.fills()) == 1
-    assert rig.ledger.halted()                                                 # owner must clear the halt explicitly
-    rig.ledger.clear_halt("test")
-    assert rig.buy().status == L.FILLED
+    assert rig.engine.unsettled() == [o.intent_id]                             # open, although the exchange shows it filled by now:
+    assert rig.ledger.intents()[0]["status"] == L.UNKNOWN and not rig.ledger.fills()       # settling it is the owner's recovery
+    assert rig.ledger.charged("total") == D("0.43") and rig.ex.create_calls == 1
+    with pytest.raises(L.LedgerError):
+        rig.ledger.clear_halt("test")                                          # cannot clear while unresolved
 
 
 def test_disconnect_before_delivery_stays_unknown_and_reserved(rig):
     rig.ex.inject.append("disconnect_before")
     o = rig.buy()
     assert o.status == L.UNKNOWN
-    assert rig.engine.reconcile() == [o.intent_id]                             # cannot prove absence -> unresolved
+    assert rig.engine.unsettled() == [o.intent_id]                             # nothing proves that it never arrived
     assert rig.ledger.charged("total") == D("0.43") and rig.ex.create_calls == 1
     with pytest.raises(L.LedgerError):
         rig.ledger.clear_halt("test")                                          # cannot clear while unresolved
@@ -92,19 +90,19 @@ def _crash_after_reserve(rig, status):
     rig.restart()
 
 
-def test_restart_after_reserve_blocks_then_releases_only_when_confirmed_unsent(rig):
+def test_restart_after_reserve_keeps_the_reservation_and_sends_nothing(rig):
     _crash_after_reserve(rig, L.RESERVED)
     assert rig.ledger.charged("total") == D("0.43")
     assert rig.buy().status == "BLOCKED" and rig.ex.create_calls == 0
-    assert rig.engine.reconcile() == []
-    assert rig.ledger.intent("i1")["status"] == L.UNSENT and rig.ledger.charged("total") == 0
-    assert rig.ex.create_calls == 0                                            # recovery never sends
+    assert rig.engine.unsettled() == ["i1"]                                    # never sent, which the owner's recovery proves and records
+    assert rig.ledger.intent("i1")["status"] == L.RESERVED and rig.ledger.charged("total") == D("0.43")
+    assert rig.ex.create_calls == 0
 
 
 def test_restart_after_sent_marker_is_ambiguous_and_keeps_reservation(rig):
     _crash_after_reserve(rig, L.SENT)
-    assert rig.engine.reconcile() == ["i1"]
-    assert rig.ledger.intent("i1")["status"] == L.UNKNOWN
+    assert rig.engine.unsettled() == ["i1"]
+    assert rig.ledger.intent("i1")["status"] == L.SENT
     assert rig.ledger.charged("total") == D("0.43") and rig.ex.create_calls == 0
 
 
@@ -170,7 +168,7 @@ def test_ack_without_fill_records_is_not_a_fill(rig):
     assert o.status == L.ACKED and rig.ledger.halted()
     assert rig.ledger.charged("total") == D("0.43") and rig.buy(ts=2).status == "BLOCKED"
     rig.ex.hide_fills_for = 0
-    assert rig.engine.reconcile() == [] and rig.ledger.intent(o.intent_id)["status"] == L.FILLED
+    assert rig.engine.unsettled() == [o.intent_id] and rig.ledger.intent(o.intent_id)["status"] == L.ACKED and not rig.ledger.fills()
 
 
 def test_duplicate_out_of_order_paginated_fills_are_deduplicated(tmp_path):
@@ -182,8 +180,7 @@ def test_duplicate_out_of_order_paginated_fills_are_deduplicated(tmp_path):
     assert o.status == L.FILLED and len(rig.ledger.fills()) == 3
     # three fills on one order: per-order rounding accumulator rebates a cent (0.02 + 0.01 + 0.02)
     assert D(r["actual_cost"]) == D("0.93") and D(r["actual_fee"]) == D("0.05")
-    rig.engine.reconcile()
-    assert len(rig.ledger.fills()) == 3
+    assert rig.engine.unsettled() == [] and len(rig.ledger.fills()) == 3
     rig.ledger.close()
 
 

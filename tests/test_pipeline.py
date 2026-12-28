@@ -174,7 +174,7 @@ def test_a_restart_before_the_open_still_ends_the_run(make):
     assert budgets(out) == 0 and out["reconciliation"]["reconciled"]
 
 
-def test_a_crash_between_reserve_and_send_is_recovered_read_only_and_not_sent(make):
+def test_a_crash_between_reserve_and_send_keeps_the_reservation_and_sends_nothing(make):
     r = make()
     r.start()
     for t in range(r.first_s, T0 + 60):
@@ -187,13 +187,13 @@ def test_a_crash_between_reserve_and_send_is_recovered_read_only_and_not_sent(ma
     r.ledger.reserve(intent, list(eng.scopes))
     r.crash()
     rec = r.restart()
-    assert rec["unresolved"] == [] and r.ex.create_calls == 0
-    row = r.ledger.intent("i-crash")
-    assert row["status"] == L.UNSENT and D(row["charged"]) == 0 and "never sent" in row["detail"]
+    assert rec["unresolved"] == ["i-crash"] and r.ex.create_calls == 0
+    row = r.ledger.intent("i-crash")                         # no SENT mark: never sent. The owner's recovery says and records so, not a restart
+    assert row["status"] == L.RESERVED and D(row["charged"]) == D("0.59") and "without a final outcome: ['i-crash']" in r.ledger.halted()
     assert rec["pilot_stopped"] == "restart"
 
 
-def test_a_crash_after_the_send_marker_is_found_on_the_exchange_and_never_sent_again(make):
+def test_a_crash_after_the_send_marker_leaves_the_order_open_and_it_is_never_sent_again(make):
     from kalshi_trading.exchange import OrderRequest
     r = make()
     r.start()
@@ -211,11 +211,12 @@ def test_a_crash_after_the_send_marker_is_found_on_the_exchange_and_never_sent_a
     r.crash()
     rec = r.restart()
     row = r.ledger.intent("i-sent")
-    assert rec["unresolved"] == [] and row["status"] == L.FILLED and D(row["charged"]) == YES_COST
+    assert rec["unresolved"] == ["i-sent"] and row["status"] == L.SENT and D(row["charged"]) == D("0.59") and r.ledger.halted()
     for t in range(T0 + 60, r.last_s + 1):
         r.step(t)
-    out = r.finish()
-    assert r.ex.create_calls == 1 and out["reconciliation"]["reconciled"] and budgets(out) == YES_COST
+    out = r.finish()                                         # filled at the exchange, and no process but the owner's recovery says so
+    assert r.ex.create_calls == 1 and out["unresolved"] == ["i-sent"] and budgets(out) == D("0.59") and not out["reconciliation"]["reconciled"]
+    assert r.ledger.fills() == [] and r.ledger.intent("i-sent")["status"] == L.SENT
 
 
 # ------------------------------------------------------------------------------------------ duplicate processes
@@ -462,7 +463,7 @@ def test_a_rate_limit_halts_and_ends_the_pilot(make):
     assert statuses(out, "paper") == {k: "filled" for k in ALL_SIX}        # the paper pilot met no rate limit
 
 
-def test_a_lost_acknowledgement_after_a_fill_is_found_by_reading_and_never_sent_again(make):
+def test_a_lost_acknowledgement_after_a_fill_stays_open_with_its_whole_reservation_and_is_never_sent_again(make):
     r = make()
     r.start()
     r.ex.inject.append("lost_ack")                           # the first order is processed by the exchange; its answer never arrives
@@ -477,12 +478,13 @@ def test_a_lost_acknowledgement_after_a_fill_is_found_by_reading_and_never_sent_
     out = r.finish()
     row = r.ledger.intents()[0]
     assert r.ex.create_calls == 1 and len(r.ledger.intents()) == 1          # nothing was sent again, by anything
-    assert row["status"] == L.FILLED and D(row["charged"]) == YES_COST
-    assert out["unresolved"] == [] and only_the_halt(out) and budgets(out) == YES_COST
+    assert row["status"] == L.UNKNOWN and r.ledger.fills() == []             # the run's end settles nothing: `kt pilot recover` is the owner's
+    assert out["unresolved"] == [row["intent_id"]] and budgets(out) == D("0.59") and not out["reconciliation"]["reconciled"]
+    assert out["measurement"]["actual"]["net_pnl"] is None                   # unknown, not zero
     assert r.ledger.halted() and out["actual_stopped"] == "fault"           # the halt and the stop stay until the owner acts
 
 
-def test_an_order_that_may_not_have_arrived_stays_unknown_and_only_the_owner_can_release_it(make):
+def test_an_order_that_may_not_have_arrived_stays_unknown_and_a_look_around_releases_nothing(make):
     r = make()
     r.start()
     r.ex.inject.append("disconnect_before")                  # the connection dropped: the order never reached the exchange
@@ -490,13 +492,11 @@ def test_an_order_that_may_not_have_arrived_stays_unknown_and_only_the_owner_can
     row = r.ledger.intents()[0]
     assert row["status"] == L.UNKNOWN and out["unresolved"] == [row["intent_id"]] and r.ex.create_calls == 1
     assert budgets(out) == D("0.59") and not out["reconciliation"]["reconciled"]         # the whole reservation stays locked
-    with pytest.raises(resolution.ResolutionRefused, match="evidence"):
-        resolution.resolve_unknown_absent(r.ledger, r.ex, row["intent_id"], evidence="looks fine", by="owner", account=r.ACCOUNT)
-    del r.ex.settled[TK]                                     # Kalshi lists a settlement only where something was held; this stand-in always does
-    rec = resolution.resolve_unknown_absent(r.ledger, r.ex, row["intent_id"], by="owner", account=r.ACCOUNT,
-                                            evidence="Order list and fills for the market checked in the web app at 12:40 UTC: no such order.")
-    assert rec["released"] == "0.59" and r.ledger.intent(row["intent_id"])["status"] == L.RESOLVED_ABSENT
-    assert r.ledger.charged(f"market:{TK}") == 0
+    with pytest.raises(resolution.ResolutionRefused, match="naming the order"):
+        resolution.propose(r.ledger, r.ex, row["intent_id"], filled="0", answered_at="2027-01-05T12:40:00Z",
+                           statement="Order list and fills for the market checked in the web app at 12:40 UTC: no such order.",
+                           account=r.ACCOUNT)
+    assert r.ledger.intent(row["intent_id"])["status"] == L.UNKNOWN and r.ledger.charged(f"market:{TK}") == D("0.59")
     assert r.ledger.halted() and r.ledger.get_meta("pilot_stopped") == "fault" and r.ex.create_calls == 1
 
 

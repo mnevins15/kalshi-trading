@@ -4,19 +4,22 @@ The hand-written tests of the recovery had missed that a fill the engine stored 
 twice against the position, so that a real partial fill could never be settled. Here the stand-in's own fills judge every
 result, as in test_pilot_recovery_random.py: one order of one to three contracts, filled whole, in part or not at all, its
 answer lost, without a count or whole, and records that lag in every way the stand-in knows and change between the runs
-of the recovery, live or archived, before or after the settlement. The rules:
+of the recovery, and between what the owner read and what the apply reads, live or archived, before or after the
+settlement. The rules, without any exception:
 
-  1  the record is never final at another figure than the true one while anything that was read says otherwise. What is
-     left is the documented limit: the order's own record, the list of fills and the position all miss the fill, no
-     settlement is listed and the order's answer gave no count (`_nothing_says_so`);
-  2  an order that stays open keeps its whole reservation;
-  3  once every record is visible and ten minutes have passed, one recovery makes it final at the true figures;
-  4  a proof stands for a real fill only, the record stays halted for the owner's review, and no second order is made."""
+  1  the record is never final at another figure than the true one, by the engine or by the recovery;
+  2  an order that stays open keeps its whole reservation, and an apply that is refused changes nothing;
+  3  once every record is visible, one recovery makes it final at the true figures, except where nothing proves them: its
+     own answer is lost, less than all of it filled, and no settlement shows what was held. That one stays open until
+     Kalshi's written statement of the true count;
+  4  a proof stands for a real fill only, never for a partial one on a statement; the record stays halted for the owner's
+     review, and no second order is made."""
+import datetime as dt
 import random
 from decimal import Decimal as D
 from types import SimpleNamespace
 
-from kalshi_trading import engine, ledger as L
+from kalshi_trading import engine, ledger as L, resolution, stage_b_record as sbr
 from kalshi_trading.modes import stage_b_recovery as rec
 from test_execution_binding import World
 
@@ -48,55 +51,85 @@ def _attempt(tmp_path, rnd):
     return w
 
 
-def _nothing_says_so(w, lag, told) -> bool:
-    return bool(lag.get("order_stale") and lag.get("fills_hidden")) and not (w.k.settled or w.k.archived or told)
+def _recover(w, between=lambda: None) -> tuple[str, bool]:
+    """The owner's two steps; `between` them the exchange's records may change. (what it said, whether it was refused)"""
+    look = rec.inspect(w.api.data, w.led)
+    if look.code is None:
+        return look.note, False
+    between()
+    before = sbr.digest(w.led)
+    try:
+        rec.apply(w.api.data, w.led, plan=look.code, by="The Owner")
+    except rec.Refused as e:
+        assert sbr.digest(w.led) == before
+        return str(e), True
+    return look.note, False
+
+
+def _says(w, filled) -> None:
+    [r] = w.led.intents()
+    given = dict(filled=str(filled), answered_at=dt.datetime.fromtimestamp(w.clock.t / 1000, dt.timezone.utc).isoformat(), account=w.api.account,
+                 statement=f"Kalshi support, made-up ticket 4711, on order {r['client_order_id']}: {filled} contracts of it were filled.")
+    plan = resolution.propose(w.led, w.api, r["intent_id"], **given)["plan"]
+    resolution.record(w.led, w.api, r["intent_id"], plan=plan, by="The Owner", **given)
 
 
 def test_random_stage_b_orders_are_never_settled_against_what_the_exchange_really_did(tmp_path, monkeypatch):
     monkeypatch.setattr(engine, "time", SimpleNamespace(sleep=lambda s: None))    # the engine's pause between its closing reads
     rnd = random.Random(20261228)
-    seen = dict(by_the_engine=0, whole=0, partial=0, nothing=0, waited=0, proofs=0, stored_while_open=0, believed=0)
+    seen = dict(by_the_engine=0, whole=0, partial=0, nothing=0, waited=0, proofs=0, refused=0, unproven=0, by_settlement=0)
     for n in range(ATTEMPTS):
         w = _attempt(tmp_path / str(n), rnd)
         [row], true = w.led.intents(), _true(w)
         [order] = w.k.orders
-        lag, told, final = dict(w.k.lag_new_orders or {}), w.led.acknowledged_fill(row["intent_id"]), row["status"] in L.TERMINAL
-        where = f"attempt {n}, lag {lag}, answer {told}, true {true}"
+        told, final = w.led.acknowledged_fill(row["intent_id"]), row["status"] in L.TERMINAL
+        where = f"attempt {n}, lag {w.k.lag_new_orders}, answer {told}, true {true}"
+        assert not w.led.fills() or final, where                                 # fills are stored with the final outcome, and not before
         if final:                                                                # settled by the engine's own reads, right after the order
             seen["by_the_engine"] += 1
-        seen["stored_while_open"] += bool(w.led.fills()) and not final
+            assert _booked(row) == true, where
+
+        def another_reading():                                                   # more of the order is visible, or less
+            w.k.lag[order["order_id"]] = dict(rnd.choice(LAGS) or {})
         for _ in range(rnd.randint(1, 4)):
             if final:
                 break
-            w.clock.t += rnd.choice((0, 1, 6, 11, 30)) * MINUTE
+            w.clock.t += rnd.choice((0, 1, 6, 11, 30, 60 * 24 * 40)) * MINUTE
             if rnd.random() < 0.3 and not w.k.settled:
                 w.k.settled[w.T] = rnd.choice(("yes", "no"))
             if rnd.random() < 0.2:
                 w.k.archived[order["order_id"]] = rnd.choice(("archive", "both"))
-            if rnd.random() < 0.5:                                               # another reading: more of it is visible, or less
-                w.k.lag[order["order_id"]] = dict(rnd.choice(LAGS) or {})
+            if rnd.random() < 0.5:
+                another_reading()
             lag = dict(w.k.lag.get(order["order_id"], {}))
-            out = rec.recover(w.api.data, w.led)
+            out, refused = _recover(w, another_reading if rnd.random() < 0.3 else lambda: None)
             [r], where = w.led.intents(), f"attempt {n}, lag {lag}, answer {told}, true {true}, settled {w.k.settled}: {out}"
+            seen["refused"] += refused
             final = r["status"] in L.TERMINAL
-            if not final:
+            if final:
+                assert _booked(r) == true, where
+            else:
                 seen["waited"] += 1
-                assert D(r["charged"]) == D(r["reserved"]), where
-        [r] = w.led.intents()
-        if final and _booked(r) != true:
-            assert r["status"] == L.ZERO_FILL and _nothing_says_so(w, lag, told), where
-            seen["believed"] += 1
-            w.led.close()
-            continue
+                assert D(r["charged"]) == D(r["reserved"]) and not w.led.fills() and rec.proof(w.led) is None, where
         w.k.caught_up()
         w.clock.t += 11 * MINUTE
-        out = rec.recover(w.api.data, w.led)
+        out, _ = _recover(w)
         [r] = w.led.intents()
+        loose = told is None and true[0] < D(r["count"])
+        if loose and not (w.k.settled and true[0]):
+            seen["unproven"] += 1
+            assert r["status"] not in L.TERMINAL and D(r["charged"]) == D(r["reserved"]) and "this proves nothing yet" in out, f"attempt {n}: {out}"
+            _says(w, true[0])
+            out, _ = _recover(w)
+            [r] = w.led.intents()
+            assert rec.proof(w.led) is None, f"attempt {n}: {out}"
+        elif loose:
+            seen["by_settlement"] += 1
         assert r["status"] in L.TERMINAL and _booked(r) == true and D(r["charged"]) == true[1] + true[2], f"attempt {n}, true {true}: {out}"
         seen["nothing" if not true[0] else "whole" if true[0] == D(r["count"]) else "partial"] += 1
         proof = rec.proof(w.led)
         seen["proofs"] += bool(proof)
-        assert (D(proof["position"]) == true[0] > 0) if proof else (not true[0] or w.k.settled or row["status"] in L.TERMINAL), f"attempt {n}: {out}"
+        assert (D(proof["position"]) == true[0] > 0) if proof else (not true[0] or w.k.settled or loose or row["status"] in L.TERMINAL), f"attempt {n}: {out}"
         assert w.led.halted() or row["status"] in L.TERMINAL, f"attempt {n}"
         assert [m for _k, m, *_ in w.k.log].count("POST") == 1
         w.led.close()

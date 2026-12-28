@@ -4,10 +4,12 @@
 #
 #   bash tests/systemd/stage_b_operator.sh complete   the one order, uninterrupted
 #   bash tests/systemd/stage_b_operator.sh crash      the one order, its answer held back at the exchange while
-#                                                     sudo kt-emergency-stop runs; then the read-only recovery;
-#                                                     then the BTC pilot's own recovery (sudo kt-exec-run pilot recover)
-#                                                     of an order whose process was killed the same way, and the owner's
-#                                                     last resort (sudo kt-exec-run resolve-unknown) on made-up orders
+#                                                     sudo kt-emergency-stop runs; then the read-only recovery, while
+#                                                     the exchange's lists still show nothing filled and once they
+#                                                     show the fill, and its separate apply; then the same for the BTC
+#                                                     pilot's own recovery (sudo kt-exec-run pilot recover) of an order
+#                                                     whose process was killed the same way, and Kalshi's written
+#                                                     statement (sudo kt-exec-run resolve-unknown) on made-up orders
 #
 # REAL: systemd (PID 1); the distinct users kt, kt-strategy (key_isolation.sh), kt-deploy (made here, as bootstrap.sh
 # makes it) and kt-exec (the migration); sudo with Ubuntu's own rules (none added: only root may act as kt-exec);
@@ -377,21 +379,39 @@ else
     check "the intent is $st: written before the order, its answer never recorded" test "$st" = SENT -o "$st" = UNKNOWN
     check "one order at the exchange, filled there" is "$(venue '(s["posts"], len(s["orders"]), s["orders"][0]["status"], len(s["fills"]))')" "(1, 1, 'executed', 1)"
 
-    echo "== 7. the read-only recovery: STOP set, Stage B switched off, the data key only"
+    echo "== 7. the read-only recovery, shown first and then applied: STOP set, Stage B switched off, the data key only"
     sed -i '/^\[prodcheck\]/,/^\[/ s/^enabled = true /enabled = false/' /etc/kt/local.toml
     n1=$(venue 'len(s["requests"])')
+    record_rows() { ledger '[sorted(map(tuple, led.db.execute("SELECT * FROM " + t))) for t in ("intents", "fills", "settlements", "meta", "journal")]' | sha256sum; }
+    kept=$(record_rows)
+    : > "$V/behind"
+    sudo kt-exec-run prodcheck recover > "$W/r0.out" 2>&1
+    check "recover while every list still shows the order ended with nothing filled: exit 3, still open" is "$?" 3
+    show "$W/r0.out" 40
+    check "  it calls that no zero fill, offers nothing to apply and changed nothing" \
+        test "$(jf "$W/r0.out" '(d["intents"][0]["now"], d["to_apply"], d["plan"], len(d["unresolved"]))')" = "('$st', [], None, 1)" -a "$(record_rows)" = "$kept"
+    rm -f "$V/behind"
     sudo kt-exec-run prodcheck recover > "$W/r1.out" 2>&1
-    check "recover exited 0" is "$?" 0
+    check "recover once the lists show the fill: an inspection, exit 3 (it can be applied)" is "$?" 3
     show "$W/r1.out" 50
-    check "the order settled from the exchange's records: FILLED" is "$(jf "$W/r1.out" 'd["intents"][0]["now"]')" FILLED
-    check "the proof stored: a confirmed fill, the position matching its fills" is "$(jf "$W/r1.out" 'd["proof"]["proven"]')" True
-    check "halted for the owner's review: Stage B not passed yet" is "$(jf "$W/r1.out" '(bool(d["halted"]), d["stage_b_passed"])')" "(True, False)"
+    check "  it changed nothing" is "$(record_rows)" "$kept"
+    code=$(jf "$W/r1.out" 'd["plan"]')
+    sudo kt-exec-run prodcheck recover --apply --plan 000000000000 --by "CI: the owner" > "$W/r1a.out" 2>&1
+    check "an apply that names another plan: refused, nothing changed" test "$?" = 2 -a "$(record_rows)" = "$kept"
+    sudo kt-exec-run prodcheck recover --apply --plan "$code" --by "CI: the owner" > "$W/r1b.out" 2>&1
+    check "the separate apply of the plan shown: exit 0" is "$?" 0
+    show "$W/r1b.out" 50
+    check "the order settled from the exchange's records: FILLED" is "$(jf "$W/r1b.out" 'd["intents"][0]["now"]')" FILLED
+    check "the proof stored: a confirmed fill, the position matching its fills" is "$(jf "$W/r1b.out" 'd["proof"]["proven"]')" True
+    check "halted for the owner's review: Stage B not passed yet" is "$(jf "$W/r1b.out" '(bool(d["halted"]), d["stage_b_passed"])')" "(True, False)"
+    refused "the same apply again" sudo kt-exec-run prodcheck recover --apply --plan "$code" --by "CI: the owner"
     check "every request it made: the data key's, a read" is "$(venue "sorted({(r['key'], r['method']) for r in s['requests'][$n1:]})")" "[('data', 'GET')]"
     echo "  what it read:"
     since "$n1"
     check "still one order at the exchange" is "$(venue 's["posts"]')" 1
     sudo kt-exec-run prodcheck recover > "$W/r2.out" 2>&1
-    check "recover again: nothing changes" is "$(jf "$W/r2.out" 'd["intents"][0]["note"]')" "already settled in the record"
+    check "recover again: exit 0, nothing to apply" is "$?" 0
+    check "  its note" is "$(jf "$W/r2.out" 'd["intents"][0]["note"]')" "settled in the record, and the exchange agrees"
     sudo kt-exec-run clear-halt --db "$RECORD" --by "CI: the owner, after reviewing the recovery" > /dev/null
     check "after the owner clears the halt: Stage B passed on the record" is "$(ledger 'prodcheck.stage_b_passed(led)')" True
     sed -i '/^\[prodcheck\]/,/^\[/ s/^enabled = false/enabled = true /' /etc/kt/local.toml
@@ -404,7 +424,7 @@ check "  its reason: no second attempt is authorized" grep -q "no second attempt
 refused "the used approval again" execute "$W/p5.out" "$W/e6.out"
 n2=$(venue 'len(s["requests"])')
 sudo kt-exec-run prodcheck recover > "$W/r3.out" 2>&1
-check "recover now changes nothing" is "$(jf "$W/r3.out" '(d["intents"][0]["note"], d["stage_b_passed"])')" "('already settled in the record', True)"
+check "recover now changes nothing" is "$(jf "$W/r3.out" '(d["intents"][0]["note"], d["stage_b_passed"])')" "('settled in the record, and the exchange agrees', True)"
 check "  and signed reads only, with the data key" is "$(venue "sorted({(r['key'], r['method']) for r in s['requests'][$n2:]})")" "[('data', 'GET')]"
 check "one order in all at the exchange" is "$(venue 's["posts"]')" 1
 # Every ordinary user of the server (the engine's, the strategy's, the code's): none can act as kt-exec, start one of
@@ -458,8 +478,14 @@ check "  its ledger holds one SENT intent with its whole reservation, and no fil
 check "  the ledger is the sender's own file" is "$(stat -c '%U %a' "$PILOT")" "kt-exec 600"
 check "both STOP switches set again; Stage B switched off" test -e "$OLD/STOP" -a -e "$NEW/STOP"
 kept=$(intents); before=$(others); n4=$(venue 'len(s["requests"])')
+: > "$V/behind"
+sudo kt-exec-run pilot recover > "$W/pr0.out" 2>&1
+check "sudo kt-exec-run pilot recover while every list still shows the order ended with nothing filled: exit 3, still open" is "$?" 3
+show "$W/pr0.out" 40
+check "  it offers nothing to apply and changed nothing" test "$(grep -c 'recover --apply' "$W/pr0.out")" = 0 -a "$(intents) $(others)" = "$kept $before"
+rm -f "$V/behind"
 sudo kt-exec-run pilot recover > "$W/pr1.out" 2>&1
-check "sudo kt-exec-run pilot recover: an inspection, exit 3 (one order can be settled)" is "$?" 3
+check "  once the lists show the fill: an inspection, exit 3 (one order can be settled)" is "$?" 3
 show "$W/pr1.out" 40
 check "  it changed nothing" is "$(intents) $(others)" "$kept $before"
 code=$(sed -n 's/^  sudo kt-exec-run pilot recover --apply --plan \([0-9a-f]\{12\}\) --by .*/\1/p' "$W/pr1.out")
@@ -481,34 +507,54 @@ check "  two orders in all at the exchange: Stage B's and the pilot's" is "$(ven
 kt pilot recover > "$W/pr5.out" 2>&1
 check "the engine's own user is refused, and told the command" test "$?" = 2 -a "$(grep -c 'sudo kt-exec-run pilot recover' "$W/pr5.out")" = 1
 
-echo "== 9c. the owner's last resort, sudo kt-exec-run resolve-unknown (docs/RUNBOOK.md), on two orders made up in the pilot's ledger, sent 11"
-echo "       minutes ago with no answer: one the exchange never got, and one whose exchange id the ledger already holds"
+echo "== 9c. an order whose answer was lost and which no list shows: only Kalshi's own statement about it, put on record by the owner (sudo"
+echo "       kt-exec-run resolve-unknown, docs/RUNBOOK.md), lets the recovery close it. Two orders made up in the pilot's ledger, sent 11 minutes"
+echo "       ago with no answer: one that shows nowhere, and one whose exchange id the ledger already holds"
 (cd / && exec sudo -u kt-exec "$PY" -I - "$PILOT") <<'PYTHON'
 import sys, time
-from decimal import Decimal as D
 sys.path.insert(0, "/opt/kt-ci/src")
-from kalshi_trading import ledger as L
+from kalshi_trading import ledger as L, pilot_record
+from kalshi_trading.modes import pilot
 led = L.Ledger(sys.argv[1], writer=True)
 first, then = led.intents()[0], int(time.time() * 1000) - 11 * 60_000
-led.ensure_budget("made-up", D("5"))
-for name, order in (("never-arrived", None), ("shown-once", "made-up-exchange-id")):
-    led.reserve(dict({k: first[k] for k in ("mode", "env", "account", "model_pin", "ticker", "side", "count", "economic_limit", "book_side", "wire_price",
-                                            "max_cost", "expected_fee", "fee_ceiling", "reserved")},
-                     intent_id=name, client_order_id="kt-" + name, run_id="made-up", decision_ts=then), ["made-up"])
+scopes = {f"pilot:{first['run_id']}": pilot.PILOT_TOTAL_CAP, f"market:{first['ticker']}": pilot.PER_MARKET_CAP}
+for name, order in (("no-answer", None), ("shown-once", "made-up-exchange-id")):
+    made = dict({k: first[k] for k in ("mode", "env", "account", "model_pin", "ticker", "side", "count", "economic_limit", "book_side", "wire_price",
+                                       "max_cost", "expected_fee", "fee_ceiling", "reserved", "run_id")},
+                intent_id=name, client_order_id="kt-" + name, decision_ts=then)
+    pilot_record.reserve(led, made, scopes, run_id=first["run_id"], ticker=first["ticker"])        # the pilot's own record first, as its engine does
+    led.reserve(made, list(scopes))
     led.update_intent(name, status=L.UNKNOWN, send_ts=then, order_id=order, detail="made up: no answer came")
 led.halt("made up: an order whose outcome is unknown")           # as the engine does then
 PYTHON
 row() { pledger "[(r['status'], r['charged']) for r in led.intents() if r['intent_id'] == '$1']"; }
+whole="[('UNKNOWN', '$(pledger 'led.intents()[0]["reserved"]')')]"
 kept=$(intents); n5=$(venue 'len(s["requests"])')
-why="CI: the exchange's order list and fills for this market were read; no such order is there."
-sudo kt-exec-run resolve-unknown --db "$PILOT" --key execution --intent shown-once --by "CI: the owner" --evidence "$why" > "$W/ru1.out" 2>&1
-check "the order the exchange has shown before: refused (exit 2), nothing changed" test "$?" = 2 -a "$(intents)" = "$kept"
-show "$W/ru1.out" 5
-sudo kt-exec-run resolve-unknown --db "$PILOT" --key execution --intent never-arrived --by "CI: the owner" --evidence "too short" > "$W/ru2.out" 2>&1
-check "without the owner's evidence: refused (exit 2), nothing changed" test "$?" = 2 -a "$(intents)" = "$kept"
-sudo kt-exec-run resolve-unknown --db "$PILOT" --key execution --intent never-arrived --by "CI: the owner" --evidence "$why" > "$W/ru3.out" 2>&1
-check "the order that never arrived: released on the owner's evidence, exit 0" is "$?" 0
-check "  it alone; the other keeps its whole reservation" is "$(row never-arrived) $(row shown-once)" "[('RESOLVED_ABSENT', '0')] [('UNKNOWN', '$(pledger 'led.intents()[0]["reserved"]')')]"
+sudo kt-exec-run pilot recover > "$W/ps1.out" 2>&1
+check "pilot recover: neither is in any list, which proves nothing: exit 3, nothing to apply, nothing changed" \
+    test "$?" = 3 -a "$(grep -c 'recover --apply' "$W/ps1.out")" = 0 -a "$(intents)" = "$kept"
+state_it() { local intent=$1 words=$2 out=$3; shift 3
+    sudo kt-exec-run resolve-unknown --db "$PILOT" --key execution --intent "$intent" --filled 0 --answered-at "$at" --statement "$words" "$@" > "$out" 2>&1; }
+at=$(date -u +%Y-%m-%dT%H:%M:%S+00:00)
+words="CI, made up: Kalshi support, case 0000: order kt-no-answer was canceled with 0 contracts filled."
+state_it no-answer "too short" "$W/ru1.out"
+check "a statement that is not Kalshi's answer about this exact order: refused (exit 2), nothing recorded" test "$?" = 2 -a "$(intents)" = "$kept"
+show "$W/ru1.out" 4
+state_it shown-once "$words" "$W/ru2.out"
+check "a statement that names another order: refused (exit 2)" is "$?" 2
+state_it no-answer "$words" "$W/ru3.out"
+check "the statement shown first: exit 0, nothing recorded" test "$?" = 0 -a "$(pledger 'led.statement("no-answer")')" = None
+show "$W/ru3.out" 24
+state_it no-answer "$words" "$W/ru4.out" --apply --plan "$(jf "$W/ru3.out" 'd["plan"]')" --by "CI: the owner"
+check "the separate apply: exit 0, the statement is on record and the order as it was, its whole reservation held" \
+    test "$?" = 0 -a "$(pledger 'led.statement("no-answer")["filled"]')" = 0 -a "$(row no-answer)" = "$whole"
+sudo kt-exec-run pilot recover > "$W/ps2.out" 2>&1
+check "pilot recover now shows what the statement lets it write: exit 3" is "$?" 3
+show "$W/ps2.out" 40
+code=$(sed -n 's/^  sudo kt-exec-run pilot recover --apply --plan \([0-9a-f]\{12\}\) --by .*/\1/p' "$W/ps2.out")
+sudo kt-exec-run pilot recover --apply --plan "$code" --by "CI: the owner" > "$W/ps3.out" 2>&1
+check "its apply: exit 3, because the other order is still open" is "$?" 3
+check "  the first closed at nothing filled; the other keeps its whole reservation" is "$(row no-answer) $(row shown-once)" "[('RESOLVED_ABSENT', '0')] $whole"
 check "  the ledger's halt is still in place, and both STOP switches are set" test "$(pledger 'bool(led.halted())')" = True -a -e "$OLD/STOP" -a -e "$NEW/STOP"
 echo "  what these commands read:"
 since "$n5"

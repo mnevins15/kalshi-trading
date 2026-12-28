@@ -11,9 +11,12 @@ What is shown:
   - full and partial fills on both sides, found late, by client id or order id, live or archived, one page or many,
     settle at the venue's own cost, fee and quantity; repeating it counts nothing twice;
   - an order is never final on an empty page, a stale or missing record, a failed or limited read, or anything that
-    contradicts anything else: it keeps its reservation, and the market's P&L is not stated;
+    contradicts anything else, however long ago it was sent: it keeps its reservation, and the market's P&L is not stated;
+  - less than a whole fill is final only with the order's own answer, Kalshi's written statement about it, or a
+    settlement that leaves no room for another fill;
   - an interruption leaves all of it or none of it; two recoveries never both write; a running sender is never disturbed;
   - it has no way to send, change or cancel an order, clear a halt, remove a STOP switch, arm, or touch Stage B."""
+import datetime as dt
 import fcntl
 import json
 import os
@@ -23,7 +26,7 @@ from decimal import Decimal as D
 
 import pytest
 
-from kalshi_trading import cli, kalshi_client as kc, ledger as L, measure, pilot_record, reconcile, resolution
+from kalshi_trading import cli, finality, kalshi_client as kc, ledger as L, measure, pilot_record, reconcile, resolution
 from kalshi_trading.engine import PermitError
 from kalshi_trading.exchange import OrderRequest
 from kalshi_trading.modes import pilot, pilot_keys, pilot_live, pilot_recovery as pr
@@ -119,6 +122,35 @@ def lost_ack(tmp_path, side="yes", count="10"):
     return gone(w)
 
 
+def says(w, intent_id, filled, *, record=True, **change):
+    """The owner puts Kalshi's written statement about one order on record: shown first, then recorded with the code
+    that was shown. It settles nothing by itself."""
+    writer = L.Ledger(os.path.join(w.state, "pilot.db"), writer=True, clock=w.clock)
+    try:
+        writer.db.execute("INSERT INTO meta(k,v) VALUES('binding',?) ON CONFLICT(k) DO NOTHING", (f"prod|{w.api.account}",))
+        order = writer.intent(intent_id)["client_order_id"]
+        given = dict(filled=filled, answered_at=dt.datetime.fromtimestamp(w.clock.t / 1000 - 60, dt.timezone.utc).isoformat(), account=w.api.account,
+                     statement=f"Kalshi support, made-up ticket 4711, on order {order}: {filled} contracts of it were filled.") | change
+        p = resolution.propose(writer, w.api, intent_id, **given)
+        return resolution.record(writer, w.api, intent_id, plan=p["plan"], by="The Owner", **given) if record else p
+    finally:
+        writer.close()
+
+
+@pytest.fixture()
+def as_before(monkeypatch):
+    """`with as_before():` decides as the versions up to dd6af04 did, which closed an order on its records alone. Ledgers
+    they left are still read here."""
+    from contextlib import contextmanager
+
+    @contextmanager
+    def older():
+        with monkeypatch.context() as m:
+            m.setattr(finality, "open_because", lambda *a, **k: "")
+            yield
+    return older
+
+
 # ------------------------------------------------------------------------------------------------ the inspection
 def test_the_inspection_writes_nothing_and_signs_only_reads_of_the_accounts_own_records_with_the_data_key(tmp_path):
     w = lost_ack(tmp_path)
@@ -163,7 +195,11 @@ def test_the_client_has_no_write_and_can_ask_for_nothing_else(tmp_path):
 @pytest.mark.parametrize("side", ["yes", "no"])
 @pytest.mark.parametrize("count,status", [("10", L.FILLED), ("0.40", L.PARTIAL)])
 def test_a_lost_acknowledgment_is_settled_by_the_separate_apply_exactly_once(tmp_path, side, count, status):
+    """A whole fill from the records alone; a partial one once the market's settlement leaves no room for more of it."""
     w = lost_ack(tmp_path, side, count)
+    if status == L.PARTIAL:
+        assert (pr.exit_code(inspect(w)), inspect(w).code) == (3, None)
+        w.k.settled[BTC] = side
     r0, others, halt, sent = one(w), beside(w), ledger(w).halted(), len(posts(w))
     p = inspect(w)
     done = apply(w, p)
@@ -240,53 +276,173 @@ def test_an_answer_that_reported_a_fill_the_records_never_show_is_never_a_zero_f
     assert decide(w).status == L.ACKED
     gone(w, minutes=24 * 60)
     p = inspect(w)
-    assert (pr.exit_code(p), p.code) == (3, None) and "its own answer reported 1.00 filled and the records show 0" in pr.render(p)
+    assert (pr.exit_code(p), p.code) == (3, None) and "its own answer reported 1.00 filled, and the exchange's records show 0" in pr.render(p)
     assert D(one(w)["charged"]) == D(one(w)["reserved"])
 
 
 # ------------------------------------------------------------------------------------------------ less than a whole fill
-def test_a_zero_fill_is_the_orders_own_terminal_record_ten_minutes_on_and_never_an_empty_page(tmp_path):
-    w = started(tmp_path)                                                  # nothing on offer: the order is cancelled unfilled
+@pytest.mark.parametrize("tier", ["live", "archive"])
+@pytest.mark.parametrize("what", ["unfilled", "partial", "filled, and every record behind it"])
+def test_less_than_a_whole_fill_without_its_own_answer_stays_open_however_long(tmp_path, what, tier):
+    """The answer was lost, and the exchange's records call the order ended with less than all of it filled, at 1 minute
+    and at 60 days, live or archived, with a position that agrees. In the last case they are simply behind a real fill,
+    and nothing in them says so. All three read alike, so all three stay open: UNKNOWN, the whole reservation held, no
+    P&L. When a fill shows up at last, it is booked."""
+    w = started(tmp_path, **({} if what == "unfilled" else level("yes", count="0.40" if what == "partial" else "10")))
     w.k.lose_ack_after_create = True
-    decide(w)
-    gone(w, minutes=9)
-    p = inspect(w)
-    assert (pr.exit_code(p), p.code) == (3, None) and "too early to call that final" in pr.render(p)
-    w.clock.t += 2 * MINUTE
-    p = inspect(w)
-    assert p.items[0].verdict == pr.SETTLE and "status UNKNOWN -> ZERO_FILL" in pr.render(p)
-    apply(w, p)
-    assert figures(one(w)) == (L.ZERO_FILL, D(0), D(0), D(0), D(0)) and not ledger(w).fills()
+    if what.startswith("filled"):
+        w.k.lag_new_orders = dict(STALE)
+    assert decide(w).status == L.UNKNOWN
+    gone(w, minutes=1)
+    if tier == "archive":
+        w.k.archived = {o["order_id"]: tier for o in w.k.orders if o["ticker"] == BTC}
+    was = books(w)
+    for minutes in (0, 10, 60, 24 * 60, 60 * 24 * 60):
+        w.clock.t += minutes * MINUTE
+        p = inspect(w)
+        text = pr.render(p)
+        assert (pr.exit_code(p), p.code, p.items[0].verdict) == (3, None, pr.HELD), text
+        assert "its own answer to the order is not on record" in text and "this proves nothing yet" in text and "net P&L NOT STATED" in text
+        with pytest.raises(pr.Refused, match="finds nothing to apply"):
+            apply(w, "0" * 12)
+    assert books(w) == was and D(one(w)["charged"]) == D(one(w)["reserved"])
+    if what.startswith("filled"):
+        assert spent_at_the_venue(w) == D("0.52")                          # it had filled all along
+        w.k.caught_up()
+        apply(w, inspect(w))
+        assert figures(one(w)) == (L.FILLED, D(1), D("0.50"), D("0.02"), D("0.52")) and pr.exit_code(inspect(w)) == 0
 
-    w2 = lost_ack(tmp_path / "second")                                     # filled; its record says so, and the fills page is empty
-    w2.k.view = lambda path, rows: [] if path.endswith("/fills") else rows
-    p = inspect(w2)
+
+def test_empty_lists_and_a_flat_position_prove_nothing_at_any_age(tmp_path):
+    w = lost_ack(tmp_path)                                                 # filled; its record says so, and the fills page is empty
+    w.k.view = lambda path, rows: [] if path.endswith("/fills") else rows
+    p = inspect(w)
     assert (pr.exit_code(p), p.code) == (3, None) and "published so far add up to 0 of 1.00" in pr.render(p)
-    w2.k.view = lambda path, rows: []                                      # every list empty, for good, and the position too
-    w2.clock.t += 30 * 24 * 60 * MINUTE
-    p = inspect(w2)
+    w.k.view = lambda path, rows: []                                       # every list empty, for good, and the position too
+    w.clock.t += 30 * 24 * 60 * MINUTE
+    p = inspect(w)
     assert (pr.exit_code(p), p.code, p.items[0].verdict) == (3, None, pr.HELD) and "does not prove it was never delivered" in pr.render(p)
-    assert D(one(w2)["charged"]) == D(one(w2)["reserved"]) and one(w2)["status"] == L.UNKNOWN
+    assert D(one(w)["charged"]) == D(one(w)["reserved"]) and one(w)["status"] == L.UNKNOWN
 
 
-def test_a_partial_fill_too_waits_ten_minutes_and_a_whole_one_does_not(tmp_path):
-    for i, (count, code) in enumerate((("0.40", None), ("10", "a plan"))):
-        w = started(tmp_path / str(i), **level("yes", count=count))
-        w.k.lose_ack_after_create = True
-        decide(w)
+def test_with_its_own_answer_a_zero_or_partial_fill_is_final_as_soon_as_the_records_agree(tmp_path):
+    """The answer reported the count; the records were behind when the process ended, and agree now. No waiting time: the
+    count was known all along, and its two sources give the same."""
+    for i, (count, status) in enumerate(((None, L.ZERO_FILL), ("0.40", L.PARTIAL), ("10", L.FILLED))):
+        w = started(tmp_path / str(i), **({} if count is None else level("yes", count=count)))
+        w.k.lag_new_orders = {"order_404": True, "fills_hidden": True}
+        assert decide(w).status == L.ACKED
         gone(w, minutes=1)
-        assert bool(inspect(w).code) == bool(code)
+        assert inspect(w).code is None
+        w.k.caught_up()
+        apply(w, inspect(w))
+        assert one(w)["status"] == status and D(one(w)["charged"]) == spent_at_the_venue(w) and pr.exit_code(inspect(w)) == 0
 
 
-def test_a_wrong_zero_fill_is_corrected_from_the_records_and_what_it_said_is_kept(tmp_path):
-    """The known limit of the engine's own reading (test_fill_reconciliation): an answer without a count, and reads that
-    show the order terminal and empty, settle it as a zero fill although it filled. The recovery compares closed orders
-    too, and adds exactly the fill that was missing."""
+def test_a_fill_whose_fee_is_not_on_record_yet_waits_for_it(tmp_path):
+    w = lost_ack(tmp_path)
+    w.k.view = edit(fill={"fee_cost": "0.0000"}, order={"taker_fees_dollars": "0.0000"})
+    p = inspect(w)
+    assert (pr.exit_code(p), p.code) == (3, None) and "the fee may not be on record yet" in pr.render(p)
+    w.k.settled[BTC] = "yes"                                               # the settlement still reports the fee: held, as before
+    assert (pr.exit_code(inspect(w)), inspect(w).code) == (3, None)
+    w.k.view = lambda path, rows: edit(fill={"fee_cost": "0.0000"}, order={"taker_fees_dollars": "0.0000"})(
+        path, [dict(r, fee_cost="0.0000") for r in rows] if path.endswith("/settlements") else rows)
+    p = inspect(w)                                                         # the market settled without a fee: there is none
+    assert "status UNKNOWN -> FILLED" in pr.render(p) and "fee 0 -> 0" not in pr.render(p)
+    w.k.view = None
+    assert inspect(w).code != p.code                                       # and the real one, once listed, is another plan
+    with pytest.raises(pr.Refused, match="another plan"):
+        apply(w, p)
+    apply(w, inspect(w))
+    assert figures(one(w)) == (L.FILLED, D(1), D("0.50"), D("0.02"), D("0.52"))
+
+
+# ------------------------------------------------------------------------------------------------ Kalshi's written statement
+def test_kalshis_statement_stands_in_for_the_lost_answer_and_the_recovery_still_judges(tmp_path):
+    """Recorded, it changes no order. The recovery then closes the order only where the records give the same."""
+    w = unfilled(tmp_path)
+    i = one(w)["intent_id"]
+    was, shown = books(w), says(w, i, "0", record=False)
+    assert {k: v for k, v in books(w).items() if k != "meta"} == {k: v for k, v in was.items() if k != "meta"} and shown["statement"]["filled"] == "0"
+    says(w, i, "0")
+    assert one(w)["status"] == L.UNKNOWN and D(one(w)["charged"]) == D(one(w)["reserved"])
+    p = inspect(w)
+    assert "status UNKNOWN -> ZERO_FILL" in pr.render(p)
+    apply(w, p)
+    assert figures(one(w)) == (L.ZERO_FILL, D(0), D(0), D(0), D(0)) and pr.exit_code(inspect(w)) == 0
+    with pytest.raises(resolution.ResolutionRefused, match="intent is ZERO_FILL"):
+        says(w, i, "0")
+
+    w = stale_zero(tmp_path / "behind")                                    # the statement says it filled, and the lists do not show it
+    says(w, one(w)["intent_id"], "1")
+    p = inspect(w)
+    assert (pr.exit_code(p), p.code) == (3, None) and "Kalshi's written statement reported 1 filled, and the exchange's records show 0" in pr.render(p)
+    w.k.caught_up()
+    apply(w, inspect(w))
+    assert figures(one(w)) == (L.FILLED, D(1), D("0.50"), D("0.02"), D("0.52"))
+
+
+def test_a_wrong_statement_never_outvotes_what_the_records_show(tmp_path):
+    w = stale_zero(tmp_path)
+    i = one(w)["intent_id"]
+    says(w, i, "0")                                                        # wrong, and nothing at hand could tell when it was recorded
+    w.k.caught_up()
+    p = inspect(w)
+    assert (pr.exit_code(p), p.code) == (1, None) and "Kalshi's written statement reported 0 filled, and the exchange's records show 1.00" in pr.render(p)
+    with pytest.raises(resolution.ResolutionRefused, match="show 1.00 of this order filled, more than the 0 of the statement"):
+        says(w, i, "0", statement=f"Kalshi support again, on order {one(w)['client_order_id']}: nothing of it was filled.")
+    says(w, i, "1")                                                        # corrected; the journal keeps the one it replaces
+    apply(w, inspect(w))
+    assert figures(one(w))[:2] == (L.FILLED, D(1))
+    kept = [json.loads(b) for (b,) in ledger(w).db.execute("SELECT body FROM journal WHERE kind='stated_fill' ORDER BY id")]
+    assert [(k["statement"]["filled"], (k["replaces"] or {}).get("filled")) for k in kept] == [("0", None), ("1", "0")]
+
+
+@pytest.mark.parametrize("change,why", [
+    (dict(filled="1.5"), "from 0 to 1"), (dict(filled="-1"), "from 0 to 1"), (dict(filled="0.005"), "in hundredths"), (dict(filled="none"), "--filled"),
+    (dict(filled="NaN"), "--filled"), (dict(answered_at="2027-01-05T14:30:00"), "with its time zone"), (dict(answered_at="yesterday"), "with its time zone"),
+    (dict(answered_at="2026-12-30T00:00:00+00:00"), "after the order was sent"), (dict(answered_at="2027-03-01T00:00:00+00:00"), "not from the future"),
+    (dict(statement="Kalshi support, ticket 4711: that order was never filled at all, not even in part."), "naming the order"),
+    (dict(statement="kt-"), "at least 40 characters"), (dict(account="another"), "is not the environment/account"),
+])
+def test_a_statement_that_is_not_about_this_order_or_not_from_after_it_is_refused(tmp_path, change, why):
+    w = unfilled(tmp_path)
+    was = {k: v for k, v in books(w).items() if k != "meta"}
+    with pytest.raises(resolution.ResolutionRefused, match=why):
+        says(w, one(w)["intent_id"], **(dict(filled="0") | change))
+    assert {k: v for k, v in books(w).items() if k != "meta"} == was and ledger(w).statement(one(w)["intent_id"]) is None
+
+
+def test_a_statement_is_recorded_only_as_it_was_shown_and_under_a_name(tmp_path):
+    w = unfilled(tmp_path)
+    i, writer = one(w)["intent_id"], L.Ledger(os.path.join(w.state, "pilot.db"), writer=True, clock=w.clock)
+    writer.db.execute("INSERT INTO meta(k,v) VALUES('binding',?) ON CONFLICT(k) DO NOTHING", (f"prod|{w.api.account}",))
+    given = dict(filled="0", answered_at=dt.datetime.fromtimestamp(w.clock.t / 1000 - 1, dt.timezone.utc).isoformat(), account=w.api.account,
+                 statement=f"Kalshi support, made-up ticket 4711: nothing of {one(w)['client_order_id']} was filled.")
+    plan = resolution.propose(writer, w.api, i, **given)["plan"]
+    for code, by, change, why in ((plan, " ", {}, "under your name"), ("0" * 12, "The Owner", {}, "nothing was recorded"),
+                                  (plan, "The Owner", dict(filled="1"), "nothing was recorded")):
+        with pytest.raises(resolution.ResolutionRefused, match=why):
+            resolution.record(writer, w.api, i, plan=code, by=by, **dict(given, **change))
+    assert writer.statement(i) is None
+    resolution.record(writer, w.api, i, plan=plan, by="The Owner", **given)
+    with pytest.raises(resolution.ResolutionRefused, match="on record already"):
+        resolution.record(writer, w.api, i, plan=plan, by="The Owner", **given)
+    writer.close()
+
+
+def test_a_wrong_zero_fill_of_an_earlier_version_is_corrected_from_the_records_and_what_it_said_is_kept(tmp_path, as_before):
+    """Up to dd6af04 an answer without a count, and reads that show the order ended and empty, were closed as a zero fill
+    although it had filled. The recovery compares closed orders too: while the records are behind it says that the zero
+    is not proven, and once they show the fill it adds exactly that."""
     w = started(tmp_path, **level("yes"))
     w.k.answer_fill, w.k.lag_new_orders = False, {"order_stale": True, "fills_hidden": True}
-    assert decide(w).status == L.ZERO_FILL
-    gone(w, minutes=11)                                                    # the market is still open
-    assert pr.exit_code(inspect(w)) == 0                                   # its position is behind as well: nothing here can tell
+    with as_before():
+        assert decide(w).status == L.ZERO_FILL
+    gone(w, minutes=11)
+    p = inspect(w)
+    assert (pr.exit_code(p), p.code) == (3, None) and "which the ledger closed as ZERO_FILL: the exchange's records show 0 of 1" in pr.render(p)
     w.k.caught_up()
     p = inspect(w)
     text = pr.render(p)
@@ -314,21 +470,25 @@ def never_arrived(tmp_path, status=L.UNKNOWN):
     return gone(w), lost["intent_id"]
 
 
-def test_an_order_that_is_not_found_stays_unresolved_and_its_unknown_outcome_never_becomes_a_figure(tmp_path):
-    """Not found is not "not delivered". The market settles, everything else is recorded, and the P&L is still not
-    stated: not zero, and not the sum of the orders that are known. Only the owner's documented resolution ends it."""
+def unknown_beside_a_settlement(tmp_path):
+    """As `never_arrived`, and the exchange once gave an id for the lost order: it did arrive, so not even the market's
+    settlement proves what became of it while no list shows it."""
     w, lost = never_arrived(tmp_path)
-    p = inspect(w)
-    assert (pr.exit_code(p), p.code) == (3, None) and [i.verdict for i in p.items] == [pr.AGREES, pr.HELD]
+    db = sqlite3.connect(os.path.join(w.state, "pilot.db"))
+    db.execute("UPDATE intents SET order_id='ord-seen-once' WHERE intent_id=?", (lost,))
+    db.commit()
+    db.close()
     w.k.settled[BTC] = "yes"
+    return w, lost
+
+
+def test_an_unknown_outcome_never_becomes_a_figure_and_ends_with_kalshis_own_statement(tmp_path):
+    """Not found is not "not delivered". The market settles, everything else is recorded, and the P&L is still not
+    stated: not zero, and not the sum of the orders that are known."""
+    w, lost = unknown_beside_a_settlement(tmp_path)
     p = inspect(w)                                                         # the settlement agrees with every fill the exchange lists
+    assert [i.verdict for i in p.items] == [pr.AGREES, pr.HELD] and "do not show it" in pr.render(p)
     assert not p.changes and p.settlement and p.market["after"]["settled"] and p.market["after"]["net_pnl"] is None
-    release = dict(by="The Owner", account=w.api.account, evidence="Order history on the exchange's website, read twice, shows one order in this market")
-    writer = L.Ledger(os.path.join(w.state, "pilot.db"), writer=True, clock=w.clock)
-    writer.db.execute("INSERT INTO meta(k,v) VALUES('binding',?) ON CONFLICT(k) DO NOTHING", (f"prod|{w.api.account}",))
-    with pytest.raises(resolution.ResolutionRefused, match="has not recorded it: run the read-only recovery first"):
-        resolution.resolve_unknown_absent(writer, w.api, lost, **release)
-    writer.close()
     apply(w, p)
     led = ledger(w)
     assert led.intent(lost)["status"] == L.UNKNOWN and D(led.intent(lost)["charged"]) == D(led.intent(lost)["reserved"])
@@ -340,12 +500,64 @@ def test_an_order_that_is_not_found_stays_unresolved_and_its_unknown_outcome_nev
     rep = pilot_live.report(w.state)["pilot_ledger"]
     assert rep["market"]["net_pnl"] is None and rep["unresolved"] == 1 and rep["recoveries"][0]["settlement_recorded"] is True
     assert "net P&L NOT STATED: 1 order(s) unresolved" in pr.render(inspect(w)) and "an unknown outcome is never a zero" in pr.render(inspect(w))
-    # the owner's own evidence, in the command that exists for it, with the market settled: only now is there a figure
-    writer = L.Ledger(os.path.join(w.state, "pilot.db"), writer=True, clock=w.clock)
-    resolution.resolve_unknown_absent(writer, w.api, lost, **release)
-    writer.close()
+    assert pr.exit_code(inspect(w)) == 3 and inspect(w).code is None
+    # Kalshi's own statement about that order, recorded by the owner; the recovery closes it, and only now is there a figure
+    says(w, lost, "0")
+    p = inspect(w)
+    assert [i.verdict for i in p.items] == [pr.AGREES, pr.SETTLE] and "UNKNOWN -> RESOLVED_ABSENT" in pr.render(p)
+    apply(w, p)
     p = inspect(w)
     assert pr.exit_code(p) == 0 and p.market["before"]["net_pnl"] == D(1) - D("0.52") and "net P&L $0.48" in pr.render(p)
+
+
+@pytest.mark.parametrize("counts", ["gross", "net"])
+def test_an_order_no_list_shows_ends_with_a_settlement_that_leaves_no_room_for_it(tmp_path, counts):
+    """It stays open while the market does, however long. Then the settlement counts, pays and charges exactly what the
+    one listed fill makes: nothing of the lost order can have filled. With one contract more in it, it stays open."""
+    w, lost = never_arrived(tmp_path)
+    w.k.settlement_counts = counts
+    for minutes in (0, 24 * 60):
+        w.clock.t += minutes * MINUTE
+        p = inspect(w)
+        assert (pr.exit_code(p), p.code) == (3, None) and [i.verdict for i in p.items] == [pr.AGREES, pr.HELD]
+    w.k.settled[BTC] = "yes"
+    for change in ({"yes_count_fp": "2.00"}, {"revenue_dollars": "2.0000"}, {"fee_cost": "0.0400"}):
+        w.k.view = lambda path, rows, change=change: [dict(r, **change) for r in rows] if path.endswith("/settlements") else rows
+        p = inspect(w)
+        assert pr.exit_code(p) in (1, 3) and p.code is None and p.items[1].verdict == pr.HELD, pr.render(p)
+    w.k.view = None
+    p = inspect(w)
+    assert "UNKNOWN -> RESOLVED_ABSENT" in pr.render(p) and "nothing of it can have filled" in pr.render(p)
+    apply(w, p)
+    p = inspect(w)
+    assert ledger(w).intent(lost)["status"] == L.RESOLVED_ABSENT and pr.exit_code(p) == 0 and "net P&L $0.48" in pr.render(p)
+
+
+def test_a_documented_refusal_whose_status_was_ambiguous_ends_as_rejected_unless_the_lists_show_the_order(tmp_path):
+    """A 409 is not taken as a refusal when it arrives: the order stays UNKNOWN and the ledger halts. Its documented code
+    is kept, and with every list read to its end and no such order in them, the recovery offers to close it."""
+    for i, listed in enumerate((False, True)):
+        w = started(tmp_path / str(i), **level("yes"))
+        w.k.faults[("*", "POST", "/portfolio/events/orders")] = (409, "market_inactive")
+        assert decide(w).status == L.UNKNOWN and w.led.refusal(one(w)["intent_id"]) == "market_inactive" and w.led.halted()
+        gone(w)
+        w.k.faults.clear()
+        if listed:
+            w.k._order("user-A", 0, BTC, one(w)["client_order_id"], "canceled", D(1), D(0))
+        p = inspect(w)
+        text = pr.render(p)
+        if listed:
+            assert p.code is None and pr.exit_code(p) in (1, 3) and one(w)["status"] == L.UNKNOWN, text
+            continue
+        assert "status UNKNOWN -> REJECTED" in text and "market_inactive" in text, text
+        apply(w, p)
+        assert figures(one(w)) == (L.REJECTED, D(0), D(0), D(0), D(0)) and pr.exit_code(inspect(w)) == 0
+    w = started(tmp_path / "other", **level("yes"))                        # any other 409 says nothing of the kind
+    w.k.faults[("*", "POST", "/portfolio/events/orders")] = (409, "order_already_exists")
+    assert decide(w).status == L.UNKNOWN and not w.led.refusal(one(w)["intent_id"])
+    gone(w)
+    w.k.faults.clear()
+    assert inspect(w).code is None
 
 
 def test_an_order_the_process_died_sending_is_marked_unknown_and_keeps_its_reservation(tmp_path):
@@ -363,7 +575,7 @@ def test_an_order_the_process_died_sending_is_marked_unknown_and_keeps_its_reser
 
 def test_what_the_orders_own_answer_said_is_shown_and_never_set_aside(tmp_path):
     """Its answer reported a fill, the process died before that was stored as acknowledged, and no list shows the order.
-    It stays open with that figure beside it, and the owner's manual release refuses it: it did arrive."""
+    It stays open with that figure beside it, and no written statement is taken in its place."""
     w = started(tmp_path, **level("yes"))
     w.k.lag_new_orders = {"order_404": True, "fills_hidden": True}
     assert decide(w).status == L.ACKED
@@ -374,50 +586,48 @@ def test_what_the_orders_own_answer_said_is_shown_and_never_set_aside(tmp_path):
     apply(w, p)
     p = inspect(w)
     assert (pr.exit_code(p), p.code) == (3, None) and "Its own answer reported 1.00 filled" in pr.render(p) and "known so far: filled 0" in pr.render(p)
-    writer = L.Ledger(os.path.join(w.state, "pilot.db"), writer=True, clock=w.clock)
-    writer.db.execute("INSERT INTO meta(k,v) VALUES('binding',?) ON CONFLICT(k) DO NOTHING", (f"prod|{w.api.account}",))
-    release = dict(by="The Owner", account=w.api.account, evidence="Order history on the exchange's website, read twice, shows no order in this market")
-    with pytest.raises(resolution.ResolutionRefused, match="its own answer reported 1.00 filled"):
-        resolution.resolve_unknown_absent(writer, w.api, one(w)["intent_id"], **release)
+    with pytest.raises(resolution.ResolutionRefused, match="its own answer|own answer to this order is on record \\(1.00 filled\\)"):
+        says(w, one(w)["intent_id"], "0")                                  # no statement stands above it
     assert D(one(w)["charged"]) == D(one(w)["reserved"])
-    writer.db.execute("UPDATE intents SET status=?, charged='0'", (L.RESOLVED_ABSENT,))         # a ledger that says so all the same is no agreement
-    writer.close()
+    db = sqlite3.connect(os.path.join(w.state, "pilot.db"))
+    db.execute("UPDATE intents SET status=?, charged='0'", (L.RESOLVED_ABSENT,))                # a ledger that says so all the same is no agreement
+    db.commit()
+    db.close()
     p = inspect(w)
     assert (pr.exit_code(p), p.code) == (1, None) and "RESOLVED_ABSENT although its own answer reported 1.00 filled" in pr.render(p)
 
 
-def test_an_order_the_exchange_has_shown_once_is_never_released_as_absent(tmp_path):
-    """Its answer was lost. The engine's own reads then found it by its client id, before its fill was listed, and stored
-    its order id. Later the lists show neither the order nor its fill, and the position reads 0 (another copy of the
-    records answers): the owner's manual release refuses it all the same, for the exchange had it."""
-    w = started(tmp_path, **level("yes"))
-    w.k.lose_ack_after_create, w.k.lag_new_orders = True, {"fills_hidden": True}
-    assert decide(w).status == L.UNKNOWN
-    w.k.lose_ack_after_create = False
-    assert w.session.engine.reconcile() and one(w)["status"] == L.UNKNOWN and one(w)["order_id"] == w.k.orders[-1]["order_id"]
-    w.k.lag[one(w)["order_id"]] = {"order_404": True, "fills_hidden": True}
-    gone(w)
-    writer = L.Ledger(os.path.join(w.state, "pilot.db"), writer=True, clock=w.clock)
-    writer.db.execute("INSERT INTO meta(k,v) VALUES('binding',?) ON CONFLICT(k) DO NOTHING", (f"prod|{w.api.account}",))
-    release = dict(by="The Owner", account=w.api.account, evidence="Order history on the exchange's website, read twice, shows no order in this market")
-    with pytest.raises(resolution.ResolutionRefused, match="the exchange has shown this order"):
-        resolution.resolve_unknown_absent(writer, w.api, one(w)["intent_id"], **release)
-    assert one(w)["status"] == L.UNKNOWN and D(one(w)["charged"]) == D(one(w)["reserved"])
-    writer.db.execute("UPDATE intents SET status=?, charged='0'", (L.RESOLVED_ABSENT,))         # a ledger that says so all the same is no agreement
+def test_an_order_the_exchange_has_shown_once_is_never_absent(tmp_path):
+    """Its answer was lost, an earlier version found it by its client id and stored its order id, and now the lists show
+    neither the order nor its fill, and the position reads 0. It arrived, so nothing calls it absent."""
+    w = lost_ack(tmp_path)
+    oid = w.k.orders[-1]["order_id"]
+    w.k.lag[oid] = {"order_404": True, "fills_hidden": True}
+
+    def rewrite(**fields):
+        db = sqlite3.connect(os.path.join(w.state, "pilot.db"))
+        db.execute(f"UPDATE intents SET {','.join(k + '=?' for k in fields)}", tuple(fields.values()))
+        db.commit()
+        db.close()
+    rewrite(order_id=oid)
+    w.clock.t += 24 * 60 * MINUTE
+    p = inspect(w)
+    assert (pr.exit_code(p), p.code) == (3, None) and D(one(w)["charged"]) == D(one(w)["reserved"])
+    rewrite(status=L.RESOLVED_ABSENT, charged="0")                         # a ledger that says so all the same is no agreement
     p = inspect(w)
     assert (pr.exit_code(p), p.code) == (1, None) and "RESOLVED_ABSENT although it holds the exchange's id for it" in pr.render(p)
-    writer.db.execute("UPDATE intents SET status=?, charged=reserved", (L.UNKNOWN,))
-    writer.close()
+    rewrite(status=L.UNKNOWN, charged=one(w)["reserved"])
     w.k.caught_up()                                                        # the lists have it again: the recovery settles it
     apply(w, inspect(w))
     assert figures(one(w)) == (L.FILLED, D(1), D("0.50"), D("0.02"), D("0.52"))
 
 
 @pytest.mark.parametrize("shows, why", [
-    ("the archive's order", "in the exchange's archive as ord-"), ("the archive's fill alone", "which this ledger does not know"),
-    ("the settlement alone", "lists a settlement of this market, and the ledger holds no fill in it"),
-    ("a settlement with one contract more", "counts 2.00 YES and 0.00 NO")])
-def test_the_manual_release_reads_the_archive_and_the_settlement_before_it_calls_an_order_absent(tmp_path, shows, why):
+    ("the archive's order", "show 1.00 of this order filled, more than the 0 of the statement"),
+    ("the archive's fill alone", "lists a fill of an order that its order lists do not show"),
+    ("the settlement alone", "lists this market's settlement and not one fill"),
+    ("a settlement with one contract more", "counts 2 YES and 0 NO")])
+def test_a_statement_that_nothing_filled_closes_nothing_while_any_record_shows_a_fill(tmp_path, shows, why):
     """Kalshi keeps an ended order in its live list for about two weeks, and a settled market's position reads 0: weeks
     later the live lists alone would call an order absent that filled, and its loss would vanish from the P&L."""
     more = shows == "a settlement with one contract more"
@@ -436,31 +646,31 @@ def test_the_manual_release_reads_the_archive_and_the_settlement_before_it_calls
         w.k.view = lambda path, rows: [] if path in hidden else rows
     else:
         w.k.lag[unseen] = {"order_404": True, "fills_hidden": True}
-    writer = L.Ledger(os.path.join(w.state, "pilot.db"), writer=True, clock=w.clock)
-    writer.db.execute("INSERT INTO meta(k,v) VALUES('binding',?) ON CONFLICT(k) DO NOTHING", (f"prod|{w.api.account}",))
-    with pytest.raises(resolution.ResolutionRefused, match=why):
-        resolution.resolve_unknown_absent(writer, w.api, lost, by="The Owner", account=w.api.account,
-                                          evidence="Order history on the exchange's website, read twice, shows no such order in this market")
-    writer.close()
+    if shows == "the archive's order":
+        with pytest.raises(resolution.ResolutionRefused, match=why):
+            says(w, lost, "0")
+    else:
+        says(w, lost, "0")
+        p = inspect(w)
+        assert p.code is None and pr.exit_code(p) in (1, 3) and why in pr.render(p), pr.render(p)
     r = ledger(w).intent(lost)
     assert r["status"] == L.UNKNOWN and D(r["charged"]) == D(r["reserved"]) and {m for _k, m, *_ in w.k.log if m != "GET"} == {"POST"}
 
 
 def test_a_plans_code_covers_every_order_of_the_ledger_not_only_those_it_changes(tmp_path):
-    """Between the inspection and the apply the owner released another order by hand: what the owner read is no longer what
-    an apply would leave."""
-    w, lost = never_arrived(tmp_path)
-    w.k.settled[BTC] = "yes"
+    """Between the inspection and the apply something else changed about an order the plan leaves alone: what the owner
+    read is no longer what an apply would leave."""
+    w, lost = unknown_beside_a_settlement(tmp_path)
     p = inspect(w)
     assert p.settlement and not p.changes and "1 order(s) stay unresolved after that" in pr.render(p)
     writer = L.Ledger(os.path.join(w.state, "pilot.db"), writer=True, clock=w.clock)
-    writer.update_intent(lost, status=L.RESOLVED_ABSENT, charged="0")
+    writer.update_intent(lost, status=L.ACKED)
     writer.close()
     with pytest.raises(pr.Refused, match="another plan than the one you named"):
         apply(w, p)
     assert not ledger(w).settlements()
     apply(w, inspect(w))
-    assert pr.exit_code(inspect(w)) == 0
+    assert ledger(w).settlements() and pr.exit_code(inspect(w)) == 3
 
 
 def test_an_order_reserved_and_never_marked_sent_is_closed_as_unsent(tmp_path):
@@ -476,31 +686,30 @@ def test_an_order_reserved_and_never_marked_sent_is_closed_as_unsent(tmp_path):
 
 # ------------------------------------------------------------------------------------------------ pages, tiers, both sides
 def many(tmp_path, page=0):
-    """Six orders on both sides: filled, partial and unfilled; the last three with their acknowledgment lost."""
-    w = started(tmp_path, asks=[(D("0.50"), D("1.40"))], bids=[(D("0.48"), D("1.40"))])
+    """Four orders on both sides: filled and partial ones, and the last one whole with its acknowledgment lost."""
+    w = started(tmp_path, asks=[(D("0.50"), D("1.40"))], bids=[(D("0.48"), D("2.00"))])
     w.k.consume_depth = True
     for i, side in enumerate(("yes", "no", "yes")):
         assert decide(w, side=side).status == (L.PARTIAL if i == 2 else L.FILLED)
-    # the engine stops at the first uncertain order; the rest are made here as separate ones left uncertain, one by one
     w.k.lose_ack_after_create = True
     assert decide(w, side="no").status == L.UNKNOWN
     w.k.page = page
-    return gone(w, minutes=80)                                             # more than an hour after the close: everything netted, so no settlement is listed
+    return gone(w)
 
 
 @pytest.mark.parametrize("page", [0, 1, 2, 3])
 def test_every_page_is_read_and_a_record_listed_twice_counts_once(tmp_path, page):
     w = many(tmp_path, page)
     if page == 2:                                                          # each page begins with the last record of the one before
-        w.k.view = lambda path, rows: [x for r in rows for x in (r, dict(r))]
+        w.k.view = lambda path, rows: [x for r in rows for x in (r, dict(r))] if path.endswith(("/orders", "/fills")) else rows
     n = len(w.k.log)
     apply(w, inspect(w))
     led = ledger(w)
-    assert [r["status"] for r in led.intents()] == [L.FILLED, L.FILLED, L.PARTIAL, L.PARTIAL]
+    assert [r["status"] for r in led.intents()] == [L.FILLED, L.FILLED, L.PARTIAL, L.FILLED]
     assert sum((D(r["charged"]) for r in led.intents()), D(0)) == spent_at_the_venue(w)
     assert len(led.fills()) == len({f["fill_id"] for f in led.fills()}) == len(w.k.fills) == 4
     e = reconcile.ticker_economics(led, BTC)
-    assert (e["open_yes"], e["open_no"], e["netting_payout"]) == (D(0), D(0), D("1.40"))
+    assert (e["open_yes"], e["open_no"], e["netting_payout"]) == (D(0), D("0.60"), D("1.40"))
     if page == 1:
         assert sum(1 for _k, _m, path, *_ in w.k.log[n:] if path == "/portfolio/orders") == 8     # four pages, twice (inspected, then applied)
 
@@ -547,7 +756,7 @@ def unfilled(tmp_path):
     w = started(tmp_path)
     w.k.lose_ack_after_create = True
     assert decide(w).status == L.UNKNOWN
-    return gone(w, minutes=11)                                             # ten minutes after it, before the market's close
+    return gone(w, minutes=11)
 
 
 @pytest.mark.parametrize("counts", ["gross", "net"])
@@ -578,15 +787,16 @@ def test_a_fill_the_records_hide_is_never_a_zero_fill_once_the_market_settled(tm
 @pytest.mark.parametrize("hidden,counts,code,why", [
     (["yes"], "gross", 1, "counts 2 YES and 0 NO"), (["yes"], "net", 1, "counts 2 YES and 0 NO"),
     (["yes", "no"], "gross", 1, "counts 2 YES and 1 NO"), (["yes", "no"], "net", 3, "reports fees of 0.06, and its own fills only 0.02")])
-def test_what_was_held_and_paid_at_settlement_must_be_what_the_fills_make(tmp_path, hidden, counts, code, why):
-    """One order settled as filled, and one or two more that filled and were closed as zero fills by the engine's own
-    reading (its known limit). The market settled against all of them: no payout shows what is missing. A pair of opposing
-    contracts may not even show in the counts; its fees do."""
+def test_what_was_held_and_paid_at_settlement_must_be_what_the_fills_make(tmp_path, hidden, counts, code, why, as_before):
+    """One order settled as filled, and one or two more that filled and that an earlier version closed as zero fills. The
+    market settled against all of them: no payout shows what is missing. A pair of opposing contracts may not even show
+    in the counts; its fees do."""
     w = started(tmp_path, asks=[(D("0.50"), D(10))], bids=[(D("0.48"), D(10))])
     assert decide(w).status == L.FILLED
     w.k.answer_fill, w.k.lag_new_orders = False, dict(STALE)
-    for side in hidden:
-        assert decide(w, side=side).status == L.ZERO_FILL
+    with as_before():
+        for side in hidden:
+            assert decide(w, side=side).status == L.ZERO_FILL
     gone(w)
     w.k.settled[BTC], w.k.settlement_counts = "no", counts
     was = books(w)
@@ -623,22 +833,16 @@ def test_a_settlement_that_reports_less_in_fees_than_its_fills_is_shown_and_hold
     assert reconcile.ticker_economics(ledger(w), BTC)["net_pnl"] == D(1) - D("0.52")
 
 
-def test_between_the_close_and_the_settlement_a_missing_position_proves_nothing_for_an_hour(tmp_path):
-    """A settled market's position reads zero, as an unfilled order's does. Until the settlement is listed, or an hour has
-    passed since the close without one, nothing less than a whole fill is final."""
-    w = unfilled(tmp_path)
-    assert w.clock.t < CLOSE and "status UNKNOWN -> ZERO_FILL" in pr.render(inspect(w))        # open: its position is there to be read
-    for minutes in (0, 1, 59):
-        w.clock.t = CLOSE + minutes * MINUTE
+def test_the_markets_close_changes_nothing_for_an_order_without_its_answer(tmp_path):
+    """A settled market's position reads zero, as an unfilled order's does. Before the close, at it, an hour and a month
+    after it without a settlement: the zero stays unproven. A whole fill cannot become more: it waits for nothing."""
+    w, w2 = unfilled(tmp_path), lost_ack(tmp_path / "whole")
+    assert w.clock.t < CLOSE
+    for minutes in (-1, 0, 1, 59, 60, 30 * 24 * 60):
+        w.clock.t = w2.clock.t = CLOSE + minutes * MINUTE
         p = inspect(w)
-        assert (pr.exit_code(p), p.code) == (3, None) and "closed less than an hour ago" in pr.render(p), pr.render(p)
-    w.clock.t = CLOSE + 60 * MINUTE
-    apply(w, inspect(w))
-    assert one(w)["status"] == L.ZERO_FILL and pr.exit_code(inspect(w)) == 0
-
-    w2 = lost_ack(tmp_path / "whole")                                      # a whole fill cannot become more: it waits for nothing
-    w2.clock.t = CLOSE + MINUTE
-    assert "status UNKNOWN -> FILLED" in pr.render(inspect(w2))
+        assert (pr.exit_code(p), p.code) == (3, None) and "this proves nothing yet" in pr.render(p), pr.render(p)
+        assert "status UNKNOWN -> FILLED" in pr.render(inspect(w2))
 
 
 def test_an_order_called_executed_with_nothing_filled_is_not_final_unless_its_own_answer_said_so(tmp_path):
@@ -649,7 +853,7 @@ def test_an_order_called_executed_with_nothing_filled_is_not_final_unless_its_ow
     p = inspect(w)
     assert (pr.exit_code(p), p.code) == (3, None) and "executed and shows nothing filled" in pr.render(p)
     w.k.view = None
-    assert inspect(w).code
+    assert inspect(w).code is None and "this proves nothing yet" in pr.render(inspect(w))      # canceled, nothing filled: no better
     w2 = started(tmp_path / "answered")                                    # its answer arrived and said nothing filled; the reads were behind
     w2.k.lag_new_orders = {"order_404": True}
     assert decide(w2).status == L.ACKED
@@ -659,7 +863,7 @@ def test_an_order_called_executed_with_nothing_filled_is_not_final_unless_its_ow
     assert "status ACKED -> ZERO_FILL" in pr.render(inspect(w2))
 
 
-def test_no_pnl_is_stated_while_the_exchange_disagrees_about_an_order_the_ledger_closed(tmp_path):
+def test_no_pnl_is_stated_while_the_exchange_disagrees_about_an_order_the_ledger_closed(tmp_path, as_before):
     w = started(tmp_path, **level("yes"))
     assert decide(w).status == L.FILLED
     gone(w)
@@ -676,7 +880,8 @@ def test_no_pnl_is_stated_while_the_exchange_disagrees_about_an_order_the_ledger
 
     w2 = started(tmp_path / "wrong", **level("yes"))                       # closed as a zero fill, and the exchange now shows the fill
     w2.k.answer_fill, w2.k.lag_new_orders = False, dict(STALE)
-    assert decide(w2).status == L.ZERO_FILL
+    with as_before():
+        assert decide(w2).status == L.ZERO_FILL
     gone(w2)
     w2.k.caught_up()
     w2.k.settled[BTC] = "no"

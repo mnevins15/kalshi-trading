@@ -1,18 +1,22 @@
-"""Order engine: precheck -> journal+reserve -> send once -> reconcile.
+"""Order engine: precheck -> journal+reserve -> send once -> settle by its own answer and the exchange's records.
 
 Invariants enforced here:
   * the intent, its client order id and its full reservation are durable
     before any network write, and it is marked SENT before the single send;
   * a write is attempted at most once per intent, never retried, never resent;
   * an ambiguous outcome leaves the intent UNKNOWN, keeps the reservation and
-    halts all new orders until read-only reconciliation resolves it;
+    halts all new orders until the owner applies a read-only recovery;
   * a fill is only believed when the order is terminal on the exchange AND the
     authenticated fill records add up to the order's filled quantity;
-  * the order's own answer never establishes a fill, but the filled count it
-    reported is kept: while the exchange's records (read from another host,
-    possibly behind it) show less than that, the order is not final. No zero
-    fill is concluded and nothing is released until they agree;
-  * the reservation is released only on confirmed terminal status.
+  * an order is final only when `finality.py` says so. The exchange's records
+    are served by another host than the order and can be behind it, so less
+    than a whole fill needs the filled count of the order's own answer, and
+    the records to give the same. How long ago it was sent proves nothing;
+  * this engine settles an order only in the moments after its own answer.
+    Later, or in another process, only the owner's recovery does (`pilot
+    recover`, `prodcheck recover`): never a restart or the end of a run;
+  * the reservation is released only on such a final outcome, in one step with
+    the fills it stands on.
 """
 from __future__ import annotations
 
@@ -23,7 +27,7 @@ import uuid
 from dataclasses import dataclass, field
 from decimal import Decimal
 
-from . import guards
+from . import finality, guards
 from . import ledger as L
 from .exchange import AmbiguousSubmit, NotSent, OrderRequest, RateLimited, Rejected
 from .fees import FeeBook, FeeScheduleMissing
@@ -46,8 +50,9 @@ def fee_ceiling_for(fees: FeeBook, market, count, paid_limit, env: str = "mock")
 def acknowledged_fill(raw, count: Decimal) -> Decimal | None:
     """The filled count the trading host's answer to an order reported (Create Order V2: top-level `fill_count`), if it
     reported one this order could have: a finite number from 0 to the order's count. Anything else is not used (None).
-    It never ESTABLISHES a fill: fills come from the exchange's order and fill records. It is only held against them
-    (`Engine._reconcile_intent`): records that show less than the answer did are behind it, and are not final."""
+    It never ESTABLISHES a fill: fills come from the exchange's order and fill records. It is held against them
+    (`finality.open_because`): records that show less than it are behind it, and without it nothing less than a whole
+    fill is final."""
     if not isinstance(raw, dict):
         return None
     for name in ("fill_count", "fill_count_fp"):
@@ -367,8 +372,10 @@ class Engine:
             raise
         except Exception as e:  # noqa: BLE001 - everything else is ambiguous
             self._written()
+            if refused := getattr(e, "refused", ""):     # a refusal the documentation defines: evidence for the owner's recovery, no more
+                self.ledger.note_refusal(intent_id, refused)
             self.ledger.update_intent(intent_id, status=L.UNKNOWN, detail=f"ambiguous: {type(e).__name__}: {e}")
-            self.ledger.halt(f"ambiguous submit for intent {intent_id}; reconcile read-only, never resend")
+            self.ledger.halt(f"ambiguous submit for intent {intent_id}; recover read-only, never resend")
             self._handed(intent_id, "ambiguous")
             return Outcome(L.UNKNOWN, intent_id, str(e))
         self._stage("answered")
@@ -380,7 +387,7 @@ class Engine:
                                   exchange_ts=ack.exchange_ts)
         self._handed(intent_id, "acknowledged")
         for i in range(self.reconcile_attempts):
-            if self._reconcile_intent(intent_id):
+            if self._settle(intent_id):
                 break
             self.sleep(0.5 * (i + 1))
         else:
@@ -401,77 +408,74 @@ class Engine:
         if rec is not None:
             self.ledger.journal("handoff", dict(rec, intent_id=intent_id, outcome=what))
 
-    def _terminal(self, intent_id, status, *, filled=ZERO, cost=ZERO, fee=ZERO, detail=""):
+    def _terminal(self, intent_id, status, *, filled=ZERO, cost=ZERO, fee=ZERO, detail="", fills=()):
         row = self.ledger.intent(intent_id)
         charged = cost + fee
-        self.ledger.update_intent(intent_id, status=status, filled_count=filled, actual_cost=cost, actual_fee=fee,
+        self.ledger.update_intent(intent_id, fills=fills, status=status, filled_count=filled, actual_cost=cost, actual_fee=fee,
                                   charged=charged, terminal_ts=self.ledger.now(), detail=detail)
         if charged > dec(row["reserved"]):
             self.ledger.halt(f"intent {intent_id} cost {charged} exceeded its reservation {row['reserved']}")
 
-    # ---- reconciliation (read-only against the exchange) ----------------------
-    def reconcile(self) -> list[str]:
-        """Reconcile every unresolved intent. Returns ids still unresolved (and halts if any)."""
+    # ---- what became of an order (read-only against the exchange) -------------
+    def unsettled(self) -> list[str]:
+        """The ids of the orders without a final outcome; halts while there is one. It asks the exchange nothing and
+        settles nothing: at a run's end or after a restart that is the owner's recovery, never this engine's."""
         if self.dead:
             raise StorageLost("engine disabled after storage failure")
-        return self._guard(self._reconcile_all)
+        return self._guard(self._unsettled)
 
-    def _reconcile_all(self):
-        left = [r["intent_id"] for r in self.ledger.unresolved() if not self._reconcile_intent(r["intent_id"])]
+    def _unsettled(self):
+        left = [r["intent_id"] for r in self.ledger.unresolved()]
         if left:
-            self.ledger.halt(f"unresolved intents after reconciliation: {left}")
+            self.ledger.halt(f"order(s) without a final outcome: {left}")
         return left
 
-    def _reconcile_intent(self, intent_id) -> bool:
+    def _settle(self, intent_id) -> bool:
+        """The order just acknowledged, read once and closed if its answer, its record and its fills agree on how it
+        ended (`finality.open_because`). Its fills are stored with that, in one step, and not before: what a fill
+        shows (its fee, for one) can still change while the order is open here."""
         row = self.ledger.intent(intent_id)
-        if row["status"] in L.TERMINAL:
-            return True
-        state = (self.api.get_order(row["order_id"]) if row["order_id"]
-                 else self.api.find_order_by_client_id(row["ticker"], row["client_order_id"]))
+        state = self.api.get_order(row["order_id"])
         if state is None:
-            if row["status"] == L.RESERVED:
-                # SENT is persisted before any network write, so RESERVED was never sent.
-                self._terminal(intent_id, L.UNSENT, detail="never sent; confirmed absent on exchange")
-                return True
-            if row["status"] == L.SENT:
-                self.ledger.update_intent(intent_id, status=L.UNKNOWN, detail="process died mid-send; not found yet")
             return False
         if state.client_order_id != row["client_order_id"] or state.ticker != row["ticker"]:
             self.ledger.halt(f"order {state.order_id} does not match intent {intent_id}")
             return False
         if not self._confirm_identity(state.user_id):
             return False
-        if not row["order_id"]:
-            self.ledger.update_intent(intent_id, order_id=state.order_id)
-        cursor, seen = None, set()
+        fills, cursor, seen = {}, None, set()
         while True:
             page, cursor = self.api.get_fills(order_id=state.order_id, cursor=cursor)
             for f in page:
                 if f.order_id != state.order_id or f.ticker != row["ticker"] or f.side != row["side"]:
                     self.ledger.halt(f"fill {f.fill_id} inconsistent with intent {intent_id}")
                     return False
-                self.ledger.add_fill(dict(fill_id=f.fill_id, order_id=f.order_id, intent_id=intent_id, ticker=f.ticker,
-                                          side=f.side, count=f.count, price=f.price, fee=f.fee, ts=f.ts, raw=f.raw))
+                known = fills.setdefault(f.fill_id, f)       # listed twice, it counts once, and must read the same
+                if (known.count, known.price, known.fee) != (f.count, f.price, f.fee):
+                    return False                             # the list changed while it was read
             if not cursor or cursor in seen:
                 break
             seen.add(cursor)
-        fills = self.ledger.fills("order_id=?", (state.order_id,))
-        filled = sum((dec(f["count"]) for f in fills), ZERO)
+        filled = sum((f.count for f in fills.values()), ZERO)
         if state.status not in ("executed", "canceled") or filled != state.filled:
             return False  # not terminal yet, or fill records still arriving
+        cost = sum((f.count * f.price for f in fills.values()), ZERO)
+        fee = sum((f.fee for f in fills.values()), ZERO)
         told = self.ledger.acknowledged_fill(intent_id)
-        if told is not None and filled < told:
-            # The order's own answer reported more filled than the exchange's records show: the records are behind it
-            # (they are read from another host). Not final: no zero fill, and nothing released, until they agree.
-            self.ledger.journal("records_behind_the_acknowledgment", dict(intent_id=intent_id, acknowledged=str(told),
-                                                                         recorded=str(filled), order_status=state.status))
+        try:
+            wait = finality.open_because(dec(row["count"]), filled, fee, told=told, fee_expected=dec(row["expected_fee"]))
+        except finality.Contradiction as e:
+            self.ledger.halt(f"intent {intent_id}: {e}")
             return False
-        if filled > dec(row["count"]) or any(dec(f["price"]) > dec(row["economic_limit"]) for f in fills):
+        if wait:
+            kind = "records_behind_the_acknowledgment" if told is not None and filled < told else "order_not_final_yet"
+            self.ledger.journal(kind, dict(intent_id=intent_id, acknowledged=None if told is None else str(told),
+                                           recorded=str(filled), order_status=state.status, why=wait))
+            return False
+        if filled > dec(row["count"]) or any(f.price > dec(row["economic_limit"]) for f in fills.values()):
             self.ledger.halt(f"intent {intent_id}: exchange fills violate order terms")
-        cost = sum((dec(f["count"]) * dec(f["price"]) for f in fills), ZERO)
-        fee = sum((dec(f["fee"]) for f in fills), ZERO)
         status = L.ZERO_FILL if filled == ZERO else (L.FILLED if filled == dec(row["count"]) else L.PARTIAL)
-        self._terminal(intent_id, status, filled=filled, cost=cost, fee=fee)
+        self._terminal(intent_id, status, filled=filled, cost=cost, fee=fee, fills=list(fills.values()))
         return True
 
     def _confirm_identity(self, user_id) -> bool:

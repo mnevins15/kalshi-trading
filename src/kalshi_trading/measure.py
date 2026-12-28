@@ -7,8 +7,9 @@ EFFECT is only the part on matched decisions that the pilot's caps blocked (`cap
 never mixed. An order the frozen code could not judge (its book unknown at the arrival: status "unavailable" or
 "closed") has NO figure: it is unknown, never a zero, and is counted apart. So has an order that was SENT and whose
 outcome the ledger does not know yet (status "unresolved": acknowledged or uncertain, not reconciled): it may have
-filled, so it is never a zero, never a missed win or an avoided loss, and while one stands the execution drag and the
-live gap of its market and day are not stated. Output is operational fact only.
+filled, so it is never a zero, never a missed win or an avoided loss, and while one stands the actual ledger's P&L, the
+execution drag and the live gap are not stated, in total and for its market and day: only what the other orders made is
+given, under that name. Output is operational fact only.
 """
 from __future__ import annotations
 
@@ -129,14 +130,19 @@ def compare(frozen: dict, pilot: dict, actual: dict | None, results: dict, *, im
         for k, v in bucket.items():
             v["frozen_minus_pilot"] = v["frozen"] - v["pilot"]
             v["actual_orders_with_an_unknown_outcome"] = unresolved.get(k, 0) if have_actual else None
-            # with an order there whose outcome is not known, the gap is not known either: it is not a number yet
+            # with an order there whose outcome is not known, neither what was made there nor the gap is a number yet
             v["shadow_vs_live_gap"] = (v["pilot"] - v["actual"]) if have_actual and not unresolved.get(k) else None
+            if unresolved.get(k):
+                v["actual_on_the_orders_with_a_known_outcome"], v["actual"] = v["actual"], None
 
     def per(kind, src):
         filled = sum((dec(o.get("filled", "0")) for k, o in src.items() if k[2]), ZERO)
         n = sum(1 for k in src if k[2])
         unknown = sum(1 for k, o in src.items() if k[2] and o.get("status") in NO_FIGURE)
         known = n - unknown                         # an order with an unknown outcome is in no sum and in no average
+        if kind == "actual" and n_unresolved:       # real money, and an order that may have filled: no total, only what is known
+            return dict(net_pnl=None, net_pnl_of_the_orders_with_a_known_outcome=tot[kind], contracts=None, contracts_known=filled, opportunities=n,
+                        opportunities_with_an_unknown_outcome=unknown, pnl_per_contract=None, pnl_per_opportunity=None)
         return dict(net_pnl=tot[kind], contracts=filled, opportunities=n, opportunities_with_an_unknown_outcome=unknown,
                     pnl_per_contract=(tot[kind] / filled) if filled else None,
                     pnl_per_opportunity=(tot[kind] / known) if known else None)
@@ -229,6 +235,11 @@ def render(m: dict) -> str:
         v = m[k]
         if v:
             label = {"frozen": "frozen uncapped 1s sim", "pilot": "simulated capped pilot", "actual": m["actual_label"]}[k]
+            if "net_pnl_of_the_orders_with_a_known_outcome" in v:
+                out.append(f"  {label}: pnl=NOT STATED ({v['opportunities_with_an_unknown_outcome']} order(s) without a known outcome) "
+                           f"opps={v['opportunities']}; on the others: pnl={s(v['net_pnl_of_the_orders_with_a_known_outcome'])} "
+                           f"contracts={s(v['contracts_known'])}")
+                continue
             out.append(f"  {label}: pnl={s(v['net_pnl'])} contracts={s(v['contracts'])} opps={v['opportunities']} "
                        f"per_contract={s(v['pnl_per_contract'])} per_opp={s(v['pnl_per_opportunity'])}")
     out.append(f"  frozen - pilot, all causes: {s(m['frozen_minus_pilot_total'])}")
@@ -254,7 +265,8 @@ def render(m: dict) -> str:
                    f"frozen={s(c['frozen_pnl'])} pilot={s(c['pilot_pnl'])} difference={s(c['frozen_minus_pilot'])}")
     for name in ("by_market", "by_day"):
         for k, v in m[name].items():
-            out.append(f"  {name[3:]} {k}: frozen={s(v['frozen'])} pilot={s(v['pilot'])} actual={s(v['actual'])} "
-                       f"frozen_minus_pilot_all_causes={s(v['frozen_minus_pilot'])} shadow_vs_live_gap={s(v['shadow_vs_live_gap'])}")
+            none = "NOT STATED" if v.get("actual_orders_with_an_unknown_outcome") else None
+            out.append(f"  {name[3:]} {k}: frozen={s(v['frozen'])} pilot={s(v['pilot'])} actual={none or s(v['actual'])} "
+                       f"frozen_minus_pilot_all_causes={s(v['frozen_minus_pilot'])} shadow_vs_live_gap={none or s(v['shadow_vs_live_gap'])}")
     out.append("  NOTE: " + m["disclaimer"])
     return "\n".join(out)

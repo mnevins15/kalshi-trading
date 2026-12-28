@@ -251,8 +251,9 @@ def session(api, pilot_ledger: L.Ledger, fees, permit: WritePermit, stored: dict
 
 def recover(api, pilot_ledger: L.Ledger, fees, *, account: str, stop_file: str) -> dict:
     """After a restart nothing is armed. Outstanding authorizations are revoked; a pilot that had been armed is
-    stopped for good (a restart is a fault, and budgets never reset); what the dead process left is reconciled
-    READ-ONLY. The permit used here covers no market, so the engine it returns cannot send an order."""
+    stopped for good (a restart is a fault, and budgets never reset); an order the dead process left without a final
+    outcome stays so, with its whole reservation (`kt pilot recover` shows what the exchange's records prove). The
+    permit used here covers no market, so the engine it returns cannot send an order."""
     armed = json.loads(pilot_ledger.get_meta("pilot_armed") or "null")
     if armed and not pilot_ledger.get_meta("pilot_stopped"):
         pilot_ledger.set_meta("pilot_stopped", "restart")
@@ -260,7 +261,7 @@ def recover(api, pilot_ledger: L.Ledger, fees, *, account: str, stop_file: str) 
     engine = Engine(ledger=pilot_ledger, api=api, mode="pilot", account=account, fees=fees, scopes={},
                     permit=WritePermit(api.env, account, "pilot", frozenset()), stop_file=stop_file,
                     run_id=armed["run_id"] if armed else "recovery", model_pin="recovery (read-only)")
-    unresolved = engine.reconcile()
+    unresolved = engine.unsettled()
     record = pilot_record.summary(pilot_ledger)
     pilot_ledger.journal("recovery", {"revoked": revoked, "unresolved": unresolved, "record_lost": record.get("lost")})
     return dict(engine=engine, armed=armed, pilot_stopped=pilot_ledger.get_meta("pilot_stopped"), revoked=revoked,

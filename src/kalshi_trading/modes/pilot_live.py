@@ -864,17 +864,21 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
 
 
 def _close(state_dir: str, led: L.Ledger, api, state: dict, run_id: str, ticker: str, status: dict) -> dict:
-    """The end of an armed process: the pilot stopped for good, what it left reconciled read-only, the report written."""
+    """The end of an armed process: the pilot stopped for good, what it left open named, the report written. An order
+    without a final outcome stays as it is, with its reservation: `kt pilot recover` reads the exchange's records later."""
     _stop(led, "fault" if (state["why"] or "").startswith("fault") else "process_ended")
     led.revoke_authorizations()
     session, notes = state["session"], []
     unresolved: list = []
     if session is not None and not session.engine.dead:
         try:
-            unresolved = session.engine.reconcile()              # read-only on the exchange; never resends
+            unresolved = session.engine.unsettled()
         except Exception as e:  # noqa: BLE001
-            notes.append(f"reconciliation could not be completed: {type(e).__name__}: {e}"[:300])
-            led.halt("the pilot's closing reconciliation could not be completed")
+            notes.append(f"the open orders could not be listed: {type(e).__name__}: {e}"[:300])
+            led.halt("the pilot's open orders could not be listed when it ended")
+    if unresolved:
+        notes.append(f"{len(unresolved)} order(s) without a proven outcome: their whole reservation stays held and their P&L is unknown. "
+                     "`pilot recover` shows what the exchange's records prove about them")
     try:
         recon = reconcile.build_report(led, api)
     except Exception as e:  # noqa: BLE001 - the ledger alone still says what was sent and charged
@@ -984,7 +988,7 @@ def rehearse_standin(state_dir: str, *, n_markets: int = 2, hook=None, script: d
         _stop(led, "process_ended")
         led.revoke_authorizations()
         session = state["session"]
-        unresolved = session.engine.reconcile() if session is not None and not session.engine.dead else []
+        unresolved = session.engine.unsettled() if session is not None and not session.engine.dead else []
         recon = reconcile.build_report(led, ex)
         res = details.get(ticker)
         problems = []

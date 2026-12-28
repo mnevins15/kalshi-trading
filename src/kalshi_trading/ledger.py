@@ -55,9 +55,12 @@ CREATE TABLE IF NOT EXISTS exposure(
 # Statuses. Non-terminal ones keep the full reservation and block new orders.
 RESERVED, SENT, ACKED, UNKNOWN = "RESERVED", "SENT", "ACKED", "UNKNOWN"
 FILLED, PARTIAL, ZERO_FILL, REJECTED, UNSENT = "FILLED", "PARTIAL", "ZERO_FILL", "REJECTED", "UNSENT"
-RESOLVED_ABSENT = "RESOLVED_ABSENT"      # owner-resolved UNKNOWN: documented evidence that no order exists
+RESOLVED_ABSENT = "RESOLVED_ABSENT"      # closed by the owner on evidence from outside the order lists: nothing of it filled
 NON_TERMINAL = (RESERVED, SENT, ACKED, UNKNOWN)
 ACK_FILL = "ack_fill:"           # meta key + intent id: the filled count the order's own answer reported, if it reported one
+ACK_REFUSED = "ack_refused:"     # meta key + intent id: the documented code its own answer refused it with, where the engine still halted
+STATED_FILL = "stated_fill:"     # meta key + intent id: what the exchange's written statement to the owner says of the order (`resolution.py`)
+ANSWER, STATEMENT = "its own answer", "Kalshi's written statement"      # the two things `answered` can go by
 TERMINAL = (FILLED, PARTIAL, ZERO_FILL, REJECTED, UNSENT, RESOLVED_ABSENT)
 
 # What makes an SQLite file one of this engine's ledgers. Other SQLite files live in the same state folder (the
@@ -168,6 +171,26 @@ class Ledger:
         v = self.get_meta(ACK_FILL + intent_id)
         return None if v is None else dec(v)
 
+    def note_refusal(self, intent_id: str, code: str) -> None:
+        """The documented code (`finality.REFUSALS`) of a direct answer that refused the order, stored before the intent
+        is marked UNKNOWN: the sender halts on it all the same, and the owner's recovery may close the order with it."""
+        self.set_meta(ACK_REFUSED + intent_id, code)
+
+    def refusal(self, intent_id: str) -> str | None:
+        return self.get_meta(ACK_REFUSED + intent_id)
+
+    def statement(self, intent_id: str) -> dict | None:
+        v = self.get_meta(STATED_FILL + intent_id)
+        return None if v is None else json.loads(v)
+
+    def answered(self, intent_id: str) -> tuple[Decimal | None, str]:
+        """The filled count the exchange gave of this order apart from its lists, and in what: its own direct answer to
+        the order or, where that is not on record, its written statement to the owner. (None, "") without either."""
+        told, stated = self.acknowledged_fill(intent_id), self.statement(intent_id)
+        if told is not None:
+            return told, ANSWER
+        return (None, "") if stated is None else (dec(stated["filled"]), STATEMENT)
+
     def set_meta_dropping(self, k, v, drop: tuple[str, ...]):
         """`k` set to `v` and every key of `drop` removed, in one transaction (a new run's record, and the markers
         that belonged to the run before it)."""
@@ -251,8 +274,13 @@ class Ledger:
                 db.execute("INSERT INTO charges(intent_id,scope) VALUES(?,?)", (intent["intent_id"], s))
             self.journal("intent_reserved", {**row, "scopes": scopes})
 
-    def update_intent(self, intent_id: str, **fields):
+    def update_intent(self, intent_id: str, *, fills=(), **fields):
+        """`fills`: the exchange's fills (`exchange.Fill`) a final outcome stands on, stored with it or not at all."""
         with self.tx() as db:
+            for f in fills:                                  # plain INSERT: one already here would be counted twice, and raises
+                db.execute("INSERT INTO fills(fill_id,order_id,intent_id,ticker,side,count,price,fee,ts,raw) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                           (f.fill_id, f.order_id, intent_id, f.ticker, f.side, str(f.count), str(f.price), str(f.fee), f.ts,
+                            json.dumps(f.raw, default=str)))
             sets = ",".join(f"{k}=?" for k in fields)
             vals = [str(v) if isinstance(v, Decimal) else v for v in fields.values()]
             cur = db.execute(f"UPDATE intents SET {sets} WHERE intent_id=?", vals + [intent_id])

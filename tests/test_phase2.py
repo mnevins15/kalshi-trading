@@ -1,4 +1,5 @@
 """Phase 2: exchange fee model, margin vs reservation, account binding, UNKNOWN resolution, sizing, feeds, live loop."""
+import datetime as dt
 import random
 from decimal import Decimal as D
 
@@ -212,68 +213,61 @@ def test_client_reports_identity_from_order_objects():
     assert c.account_identity() == "u-123"
 
 
-# ---- UNKNOWN resolution --------------------------------------------------------------------------
-EVIDENCE = "Checked demo web UI order history and GET /portfolio/orders at 14:05 UTC: no such order."
-
-
+# ---- an UNKNOWN order and Kalshi's written statement about it (`resolution`; the recoveries that judge with it:
+#      test_pilot_recovery.py, test_stage_b_recovery.py)
 def _unknown(tmp_path, fault="disconnect_before"):
     rig = Rig(tmp_path)
     rig.ex.inject.append(fault)
     o = rig.buy()
     assert o.status == L.UNKNOWN
+    rig.clock.t += 60_000
     return rig, o.intent_id
 
 
-def test_unknown_resolution_requires_evidence_age_and_clean_reconciliation(tmp_path):
+def _given(rig, iid, filled="0", **change):
+    order = rig.ledger.intent(iid)["client_order_id"]
+    return dict(filled=filled, answered_at=dt.datetime.fromtimestamp(rig.clock.t / 1000, dt.timezone.utc).isoformat(), account="acct",
+                statement=f"Kalshi support, made-up ticket 4711, on order {order}: {filled} contracts of it were filled.") | change
+
+
+def test_a_recorded_statement_releases_nothing_clears_nothing_and_sends_nothing(tmp_path):
     rig, iid = _unknown(tmp_path)
-    kw = dict(evidence=EVIDENCE, by="owner", account="acct")
+    given = _given(rig, iid)
+    plan = resolution.propose(rig.ledger, rig.ex, iid, **given)["plan"]
+    assert rig.ledger.statement(iid) is None                                                    # shown, not recorded
+    resolution.record(rig.ledger, rig.ex, iid, plan=plan, by="owner", **given)
+    kept = rig.ledger.statement(iid)
+    assert (kept["filled"], kept["by"], kept["text"]) == ("0", "owner", given["statement"]) and kept["answered_ts"] == rig.clock.t
+    assert rig.ledger.answered(iid) == (D(0), L.STATEMENT)
+    assert rig.ledger.intent(iid)["status"] == L.UNKNOWN and rig.ledger.charged("total") == D("0.43") and rig.ledger.halted()
+    assert rig.engine.unsettled() == [iid] and rig.buy(ts=9).status == "BLOCKED" and rig.ex.create_calls == 1
+    with pytest.raises(L.LedgerError):
+        rig.ledger.clear_halt("owner")
+    rig.ledger.close()
+
+
+def test_a_statement_is_refused_where_the_exchange_shows_more_or_the_orders_own_answer_is_on_record(tmp_path):
     R = resolution.ResolutionRefused
-    with pytest.raises(R, match="old"):
-        resolution.resolve_unknown_absent(rig.ledger, rig.ex, iid, **kw)                       # too soon
-    rig.clock.t += resolution.MIN_AGE_MS
-    with pytest.raises(R, match="evidence"):
-        resolution.resolve_unknown_absent(rig.ledger, rig.ex, iid, **dict(kw, evidence="looked fine"))
-    with pytest.raises(R, match="evidence"):
-        resolution.resolve_unknown_absent(rig.ledger, rig.ex, iid, **dict(kw, by=""))
-    with pytest.raises(R, match="bound"):
-        resolution.resolve_unknown_absent(rig.ledger, rig.ex, iid, **dict(kw, account="other"))
-    assert rig.ledger.charged("total") == D("0.43")
-    rec = resolution.resolve_unknown_absent(rig.ledger, rig.ex, iid, **kw)
-    assert rec["released"] == "0.43" and rig.ledger.intent(iid)["status"] == L.RESOLVED_ABSENT
-    assert rig.ledger.charged("total") == 0 and rig.ex.create_calls == 1                        # never resent
-    assert rig.ledger.halted() and rig.buy(ts=9).status == "BLOCKED"                            # halt is separate
-    rig.ledger.clear_halt("owner")
-    assert rig.buy(ts=10).status == L.FILLED
-    j = [r["kind"] for r in rig.ledger.db.execute("SELECT kind FROM journal")]
-    assert "unknown_resolved_absent" in j
-    with pytest.raises(R, match="not UNKNOWN"):
-        resolution.resolve_unknown_absent(rig.ledger, rig.ex, iid, **kw)
-    rig.ledger.close()
-
-
-def test_unknown_resolution_refused_when_the_order_actually_exists(tmp_path):
     rig, iid = _unknown(tmp_path, "lost_ack")                             # the order DID execute
-    rig.clock.t += resolution.MIN_AGE_MS
-    with pytest.raises(resolution.ResolutionRefused, match="exists on the exchange"):
-        resolution.resolve_unknown_absent(rig.ledger, rig.ex, iid, evidence=EVIDENCE, by="owner", account="acct")
-    assert rig.ledger.intent(iid)["status"] == L.UNKNOWN and rig.ledger.charged("total") == D("0.43")
+    with pytest.raises(R, match="show 1 of this order filled, more than the 0 of the statement"):
+        resolution.propose(rig.ledger, rig.ex, iid, **_given(rig, iid))
+    with pytest.raises(R, match="is not the environment/account"):
+        resolution.propose(rig.ledger, rig.ex, iid, **_given(rig, iid, "1", account="other"))
+    rig.ex.read_faults = ["rate_limit"]
+    with pytest.raises(R, match="could not be read whole beside the statement"):
+        resolution.propose(rig.ledger, rig.ex, iid, **_given(rig, iid, "1"))
+    assert rig.ledger.statement(iid) is None and rig.ledger.charged("total") == D("0.43")
     rig.ledger.close()
-
-
-@pytest.mark.parametrize("tamper,why", [("fill", "does not know"), ("position", "position"), ("resting", "resting")])
-def test_unknown_resolution_refused_on_any_unexplained_exchange_state(tmp_path, tamper, why):
-    from kalshi_trading.exchange import Fill, OrderState
-    rig, iid = _unknown(tmp_path)
-    rig.clock.t += resolution.MIN_AGE_MS
-    if tamper == "fill":
-        rig.ex._fills.append(Fill("F-x", "O-foreign", T, "yes", D("1"), D("0.3"), D("0.02")))
-    elif tamper == "position":
-        rig.ex.pos[T]["yes"] += 1
-    else:
-        rig.ex.orders["O-r"] = OrderState("O-r", "other", T, "resting", D("1"), D("0"))
-    with pytest.raises(resolution.ResolutionRefused, match=why):
-        resolution.resolve_unknown_absent(rig.ledger, rig.ex, iid, evidence=EVIDENCE, by="owner", account="acct")
-    assert rig.ledger.charged("total") == D("0.43")
+    rig = Rig(tmp_path, name="answered.db")
+    rig.ex.hide_fills_for = 99                                            # its own answer said 1 filled; the fills are not listed yet
+    iid = rig.buy().intent_id
+    rig.clock.t += 60_000
+    assert rig.ledger.intent(iid)["status"] == L.ACKED
+    with pytest.raises(R, match="own answer to this order is on record \\(1 filled\\): no statement stands above it"):
+        resolution.propose(rig.ledger, rig.ex, iid, **_given(rig, iid))
+    rig.ledger.update_intent(iid, status=L.SENT)
+    with pytest.raises(R, match="intent is SENT.*Run the read-only recovery first"):
+        resolution.propose(rig.ledger, rig.ex, iid, **_given(rig, iid))
     rig.ledger.close()
 
 
@@ -296,19 +290,21 @@ def test_outage_during_reconciliation_leaves_order_unresolved_not_assumed(rig):
     rig.ex.get_order = flaky
     o = rig.buy()
     assert o.status == L.ACKED and calls["n"] == 3 and rig.ledger.halted()
-    rig.ex.get_order = real
-    assert rig.engine.reconcile() == [] and rig.ledger.intent(o.intent_id)["status"] == L.FILLED
-    assert rig.ex.create_calls == 1
+    rig.ex.get_order = real                                                # readable again: still open, for the owner's recovery
+    assert rig.engine.unsettled() == [o.intent_id] and rig.ledger.intent(o.intent_id)["status"] == L.ACKED
+    assert rig.ledger.charged("total") == D("0.43") and rig.ex.create_calls == 1
 
 
-def test_process_crash_between_ack_and_reconcile_recovers_without_resending(tmp_path):
+def test_process_crash_between_ack_and_its_records_leaves_the_order_open_and_never_resends(tmp_path):
     rig = Rig(tmp_path)
     rig.engine.reconcile_attempts = 0                                      # "crash" right after the ack is journaled
     o = rig.buy()
     assert o.status == L.ACKED
     rig.restart()
     assert rig.buy(ts=2).status == "BLOCKED"
-    assert rig.engine.reconcile() == [] and rig.ledger.intents()[0]["status"] == L.FILLED and rig.ex.create_calls == 1
+    row = rig.ledger.intents()[0]
+    assert rig.engine.unsettled() == [o.intent_id] and row["status"] == L.ACKED and rig.ledger.acknowledged_fill(o.intent_id) == 1
+    assert D(row["charged"]) == D(row["reserved"]) and rig.ex.create_calls == 1
     rig.ledger.close()
 
 

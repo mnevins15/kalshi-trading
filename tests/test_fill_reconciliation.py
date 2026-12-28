@@ -9,10 +9,11 @@ What is shown:
     part of the reservation released, and no order sent to "complete" it. Both statuses the exchange may report for it
     (the documentation does not say which) settle the same way;
   - reads that are BEHIND the order (served by another host since 24 December 2026): the order is never final on them.
-    No zero fill is concluded, the reservation is held, the ledger halts, nothing further is sent, and a later read-only
-    reconciliation records the fill once the records show it;
-  - the order's own answer never ESTABLISHES a fill, and what it reported is never thrown away either;
-  - a lost acknowledgment: one submission, never resent, found read-only by its client order id;
+    No zero fill is concluded, the reservation is held, the ledger halts and nothing further is sent. The engine never
+    reads such an order again: the owner's recovery does (test_pilot_recovery.py);
+  - the order's own answer never ESTABLISHES a fill, and what it reported is never thrown away either; without it nothing
+    less than a whole fill is final;
+  - a lost acknowledgment: one submission, never resent, and nothing settled in this process, whatever is listed;
   - nothing is sent or charged twice: the ledger's charges equal what left the venue's balance."""
 import json
 from decimal import Decimal as D
@@ -85,7 +86,7 @@ def test_a_no_buy_is_one_ask_at_the_complemented_yes_price_and_is_reconciled_at_
     assert (D(r["filled_count"]), D(r["actual_cost"]), D(r["actual_fee"]), D(r["charged"])) == (D(1), D("0.52"), D("0.02"), D("0.54"))
     assert D(r["charged"]) <= D(r["reserved"]) and D(f["price"]) <= D(r["economic_limit"])
     assert w.session.engine.expected_position(BTC) == D(-1) == w.api.get_position(BTC)      # NO held: a negative YES position
-    assert w.session.engine.check_account(BTC) == "" and w.session.engine.reconcile() == [] and not w.led.halted()
+    assert w.session.engine.check_account(BTC) == "" and w.session.engine.unsettled() == [] and not w.led.halted()
     assert charged(w) == spent_at_the_venue(w) == D("0.54")
     o = measure.engine_opportunities(w.led)[(BTC, r["decision_ts"], "no")]
     assert (o["status"], o["side"], D(o["avg_price"]), D(o["fee"])) == ("filled", "no", D("0.52"), D("0.02"))
@@ -136,7 +137,7 @@ def test_a_partial_fill_is_settled_at_its_exact_cost_and_fee_and_the_rest_is_rel
     assert (o["status"], D(o["filled"]), D(o["avg_price"])) == ("partial", D("0.40"), D("0.50"))
     held = D("0.40") if side == "yes" else D("-0.40")
     assert w.session.engine.expected_position(BTC) == held == w.api.get_position(BTC)
-    assert charged(w) == spent_at_the_venue(w) and w.session.engine.reconcile() == [] and not w.led.halted()
+    assert charged(w) == spent_at_the_venue(w) and w.session.engine.unsettled() == [] and not w.led.halted()
     assert w.led.acknowledged_fill(r["intent_id"]) == D("0.40")
 
 
@@ -173,10 +174,10 @@ BEHIND = {"the order answers 404": {"order_404": True},
 
 @pytest.mark.parametrize("side", ["yes", "no"])
 @pytest.mark.parametrize("how", list(BEHIND))
-def test_reads_behind_the_order_are_never_final_and_the_fill_is_recorded_once_they_catch_up(tmp_path, how, side):
+def test_reads_behind_the_order_are_never_final_and_the_engine_settles_nothing_later(tmp_path, how, side):
     """The order filled. Each of the three reads after its answer is behind it. The order stays unresolved: not a zero
-    fill, its whole reservation held, the ledger halted, the pilot stopped and nothing further sent. The later
-    reconciliation is read-only, by the data key, and records the fill once the records show it."""
+    fill, its whole reservation held, no fill stored, the ledger halted, the pilot stopped and nothing further sent. The
+    engine does not come back to it, also not once the records have caught up; the owner's recovery settles it then."""
     level = [(D("0.50"), D("10"))]
     w = armed(tmp_path, asks=level if side == "yes" else (), bids=level if side == "no" else ())
     w.k.lag_new_orders = dict(BEHIND[how])
@@ -189,39 +190,41 @@ def test_reads_behind_the_order_are_never_final_and_the_fill_is_recorded_once_th
     n = len(w.k.log)
     again = decide(w, side=side)
     assert again.reason == "pilot_stopped:fault" and len(w.k.log) == n                  # nothing sent, nothing even asked
-    assert w.session.engine.reconcile() == [r["intent_id"]]                             # still behind: still unresolved
-    assert row(w)["status"] == L.ACKED and D(row(w)["charged"]) == D(r["reserved"])
-    w.k.caught_up()
-    n = len(w.k.log)
-    assert w.session.engine.reconcile() == []
-    r = row(w)
-    assert (r["status"], D(r["filled_count"]), D(r["actual_cost"]), D(r["actual_fee"])) == (L.FILLED, D(1), D("0.50"), D("0.02"))
-    assert D(r["charged"]) == D("0.52") == spent_at_the_venue(w)
-    assert {who for who, *_ in w.signed(n)} == {"data"} and len(posts(w)) == 1          # read-only, and one order in all
-    assert w.led.halted()                                                               # the halt stays: clearing it is the owner's
+    w.k.caught_up()                                                                     # the records are whole now
+    was = dict(row(w))
+    assert w.session.engine.unsettled() == [r["intent_id"]] and dict(row(w)) == was      # listed as open: nothing asked, nothing changed
+    assert len(w.k.log) == n and len(posts(w)) == 1 and not w.led.fills() and w.led.halted()
 
 
-def test_without_the_answers_count_a_read_behind_the_fill_would_have_been_a_final_zero_fill(tmp_path):
-    """The reason the answer's count is kept. The order filled; the reads show it terminal with nothing filled and list
-    no fill. An answer that reports no count leaves nothing to hold against them: the order is settled as a zero fill
-    and its reservation is released, which is wrong. With the count the answer does report (the test above), it is not.
-    What then catches this case is the position: once the reads show the fill, the next order is refused and the ledger
-    halts. This is the limit of the guarantee, and it is live-only: how far the read host can be behind is not
-    documented."""
-    w = armed(tmp_path, asks=[(D("0.50"), D("10"))])
+@pytest.mark.parametrize("asks", [10, D("0.40"), 0])
+@pytest.mark.parametrize("behind", [True, False])
+def test_without_the_answers_count_only_a_whole_fill_is_final(tmp_path, asks, behind):
+    """An answer that reports no count leaves nothing to hold the records against: ended with nothing filled may be
+    true, or an earlier state of an order that filled. The two read the same, so neither is settled here. (Until this
+    version the engine closed both as zero fills and released the reservation.) A whole fill needs no answer."""
+    w = armed(tmp_path, asks=[(D("0.50"), D(asks))] if asks else ())
     w.k.answer_fill = False                                                             # the answer reports no filled count
-    w.k.lag_new_orders = {"order_stale": True, "fills_hidden": True}
+    w.k.lag_new_orders = {"order_stale": True, "fills_hidden": True} if behind else None
     out = decide(w)
     r = row(w)
     assert w.led.acknowledged_fill(r["intent_id"]) is None
-    assert out.status == L.ZERO_FILL and D(r["charged"]) == 0 and not w.led.halted()    # wrong, and nothing local can tell
-    assert spent_at_the_venue(w) == D("0.52")                                           # the account did pay
-    w.k.lag_new_orders = None
-    w.k.caught_up()
-    n = len(posts(w))
-    nxt = decide(w)
-    assert nxt.status == "BLOCKED" and nxt.reason.startswith("external_activity_or_drift: position on") and len(posts(w)) == n
-    assert "position" in w.led.halted() and w.session.stopped == "fault"
+    if asks == 10 and not behind:
+        assert out.status == L.FILLED and D(r["charged"]) == D("0.52") == spent_at_the_venue(w) and not w.led.halted()
+        return
+    assert out.status == L.ACKED and D(r["charged"]) == D(r["reserved"]) and not w.led.fills() and "not reconciled" in w.led.halted()
+    notes = journal(w, "order_not_final_yet")
+    assert len(notes) == 3 and all(x["acknowledged"] is None and "its own answer to the order is not on record" in x["why"] for x in notes)
+    assert decide(w).reason == "pilot_stopped:fault" and len(posts(w)) == 1
+
+
+def test_a_fee_the_fills_do_not_show_yet_keeps_the_order_open(tmp_path):
+    """The answer and the records agree on the count, and the fill shows no fee although the rule expects one."""
+    w = armed(tmp_path, asks=[(D("0.50"), D("10"))])
+    w.k.view = lambda path, rows: [dict(r, fee_cost="0.0000") for r in rows] if path.endswith("/fills") else rows
+    out = decide(w)
+    r = row(w)
+    assert out.status == L.ACKED and D(r["charged"]) == D(r["reserved"]) and w.led.halted()
+    assert "the fee may not be on record yet" in journal(w, "order_not_final_yet")[-1]["why"]
 
 
 def test_a_fill_the_answer_reported_and_the_records_never_show_is_never_final_by_itself(tmp_path):
@@ -232,7 +235,7 @@ def test_a_fill_the_answer_reported_and_the_records_never_show_is_never_final_by
     out = decide(w)
     r = row(w)
     assert out.status == L.ACKED and D(r["charged"]) == D(r["reserved"]) and w.led.halted()
-    assert w.session.engine.reconcile() == [r["intent_id"]] and row(w)["status"] == L.ACKED and not w.led.fills()
+    assert w.session.engine.unsettled() == [r["intent_id"]] and row(w)["status"] == L.ACKED and not w.led.fills()
     notes = journal(w, "records_behind_the_acknowledgment")
     assert notes and all((x["acknowledged"], x["recorded"], x["order_status"]) == ("1.00", "0", "canceled") for x in notes)
     assert len(posts(w)) == 1 and spent_at_the_venue(w) == 0
@@ -252,14 +255,15 @@ def test_the_answers_count_is_used_only_when_it_is_a_count_this_order_could_have
 def test_an_answer_whose_count_cannot_be_this_orders_is_not_used(tmp_path):
     w = armed(tmp_path)                                                                 # nothing on offer
     w.k.answer_fill = "100"                                                             # not a count of a one-contract order
-    out = decide(w)
-    assert out.status == L.ZERO_FILL and w.led.acknowledged_fill(row(w)["intent_id"]) is None and not w.led.halted()
+    out = decide(w)                                                                     # as no answer at all: not final
+    assert out.status == L.ACKED and w.led.acknowledged_fill(row(w)["intent_id"]) is None and w.led.halted()
 
 
 # ------------------------------------------------------------------------------------------------ a lost acknowledgment
 @pytest.mark.parametrize("side", ["yes", "no"])
-def test_a_lost_acknowledgment_of_a_partial_fill_is_never_resent_and_is_found_by_its_client_id(tmp_path, side):
-    level = [(D("0.50"), D("0.40"))]
+@pytest.mark.parametrize("count", ["0.40", "10"])
+def test_after_a_lost_acknowledgment_nothing_is_resent_and_nothing_is_settled_here(tmp_path, side, count):
+    level = [(D("0.50"), D(count))]
     w = armed(tmp_path, asks=level if side == "yes" else (), bids=level if side == "no" else ())
     w.k.lose_ack_after_create = True
     out = decide(w, side=side)
@@ -269,15 +273,9 @@ def test_a_lost_acknowledgment_of_a_partial_fill_is_never_resent_and_is_found_by
     w.k.lose_ack_after_create = False
     n = len(w.k.log)
     assert decide(w, side=side).reason == "pilot_stopped:fault" and len(w.k.log) == n     # never resent, not even with the same id
-    [oid] = [o["order_id"] for o in w.k.orders if o["client_order_id"] == r["client_order_id"]]
-    w.k.lag[oid] = {"order_404": 1}                                                      # the search does not list it yet
-    assert w.session.engine.reconcile() == [r["intent_id"]]
-    assert row(w)["status"] == L.UNKNOWN and D(row(w)["charged"]) == D(r["reserved"])    # not finding it is never "unsent"
-    assert w.session.engine.reconcile() == []                                           # listed now
-    r = row(w)
-    assert (r["status"], r["order_id"], D(r["filled_count"]), D(r["actual_cost"]), D(r["actual_fee"])) == (L.PARTIAL, oid, D("0.40"), D("0.20"), D("0.01"))
-    assert D(r["charged"]) == D("0.21") == spent_at_the_venue(w) and len(posts(w)) == 1
-    assert {who for who, *_ in w.signed(n)} == {"data"}
+    assert w.session.engine.unsettled() == [r["intent_id"]] and len(w.k.log) == n         # and never read again by this engine
+    assert row(w) == r and not w.led.fills() and len(posts(w)) == 1
+    assert spent_at_the_venue(w) > 0                                                      # what the account paid is the recovery's to find
 
 
 # ------------------------------------------------------------------------------------------------ the caps, both sides

@@ -14,7 +14,8 @@ request: each request with the key that signed it (by role), its method, path an
 While `FOLDER/hold` exists, an order is made and filled as usual but its answer is held back until the file is
 removed: the test stops the engine meanwhile. While `FOLDER/hold-get` exists and holds part of a path, a read of such a
 path is held, before it is answered, until the file is removed (tests/systemd/stage_b_review.sh interrupts a review
-there).
+there). While `FOLDER/behind` exists, every read is behind every order made so far, as Kalshi documents that a read can
+be: the order shows ended with nothing filled, no list shows its fill and the position reads as if there were none.
 
 HOSTS. Every read must name the read host and the order the trading host; anything else is answered 421, does nothing
 and is listed under `misrouted` in the state. The one exception is for the upgrade rehearsals, which run OLDER builds
@@ -62,7 +63,7 @@ def main(folder: str, data_pem: str, exec_pem: str) -> None:
         dst.write(src.read())
     os.chmod(os.path.join(folder, "ca.pem"), 0o644)
     hold, state, lock = os.path.join(folder, "hold"), os.path.join(folder, "state.json"), threading.Lock()
-    hold_get = os.path.join(folder, "hold-get")
+    hold_get, behind = os.path.join(folder, "hold-get"), os.path.join(folder, "behind")
     transition = os.path.join(folder, "transition-reads")
 
     def write_state():
@@ -90,6 +91,7 @@ def main(folder: str, data_pem: str, exec_pem: str) -> None:
             print("venue: the read hold was lifted; answering now (the client may be gone)", flush=True)
         with lock:
             venue.transition_reads = os.path.exists(transition)                       # an older build's rehearsal only
+            venue.lag = {o["order_id"]: dict(order_stale=True, fills_hidden=True) for o in venue.orders} if os.path.exists(behind) else {}
             status, data = venue(method, host_of(headers), path, h, body or None)     # the host the request named
             write_state()
         if method == "POST" and path.split("?")[0] == PREFIX + "/portfolio/events/orders" and os.path.exists(hold):

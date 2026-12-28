@@ -1,11 +1,16 @@
-"""`kt prodcheck recover`: Stage B's uncertain order, settled from the exchange's own records, read-only.
+"""`kt prodcheck recover`: what became of Stage B's one order, from the exchange's own records, read-only there.
 
-What it may do, and nothing more: read with the DATA key (its key list when needed, orders and fills of the one
-market, live and archived, the archive's cutoff, the position and the settlement), then store what those records prove,
-each change in one transaction of Stage B's record, journalled. It never writes to the exchange, never resends, never
-arms, never clears a halt, and works with the STOP switch set and Stage B switched off. Run it again at any time: what
-is settled stays settled and a fill is never counted twice. A second run at the same moment is refused by the record's
-writer lock (`kt` opens it; `SingleWriterError`).
+Two steps, at any time later, with the STOP switches set and Stage B switched off. Both read with the DATA key alone,
+GET only: its key list when needed, every order and fill of the one market, live and archived, the archive's cutoff, and
+the market's settlement or, while there is none, the position.
+  `inspect` (the default)  shows what the record holds, what the exchange shows and exactly what an apply would write.
+                           It opens the record read-only and writes nothing.
+  `apply`                  the owner's separate step. Under the record's writer lock it reads everything again and
+                           writes the plan only if it is still the one whose code the owner gives, under the owner's
+                           name: one transaction, with one journal line (`stage_b_recover`) that keeps the row it
+                           replaced. A crash leaves all of it or none of it; a repeat finds nothing to apply.
+Neither sends, changes, cancels or resends an order, arms anything or clears a halt; an apply that changes the order
+leaves the record halted, for the owner's review.
 
 Which account. Before anything about the order is read, the data key must be shown to read the attempt's account: it
 is the data key the attempt's own preview proved (its fingerprint, in the record), or a data key whose key list shows
@@ -16,23 +21,26 @@ How the order is found. Kalshi's order lists have no client-id filter and a fill
 to its end, and the order whose `client_order_id` is exactly this intent's is the order. Its fills are joined by
 `order_id`, live and archived (the archive cannot filter by order), and a fill seen in both tiers is counted once.
 
-What it checks before it believes anything: the order's client id, market, side (`outcome_side`, `book_side`), type,
+What is checked before anything is believed: the order's client id, market, side (`outcome_side`, `book_side`), type,
 YES price (exactly the wire price), size, subaccount (0, or not reported), user id and a terminal status; each fill's
 order, market, side, size, paid price (never beyond the economic limit) and fee; that the fills add up to the order's
-filled count, fees and cost; that the fills the record already holds are the exchange's; and the position against the
-fills. Records that contradict each other halt the record and leave the order as it was. Records that are only
-incomplete (a fill not yet published, an order listed late, a rate limit) change nothing. Not finding the order changes
-nothing either, except for an order whose SENT mark was never stored: the one write comes only after that mark.
+filled count, fees and cost, and cost no more than its reservation; and that the fills the record already holds are the
+exchange's.
 
-Anything less than a whole fill is final only when nothing at hand says that more filled. The order's own record can be
-behind the order, and what is settled here is never read again. So it waits until ten minutes after the send; a record
-that calls the order executed must show a fill; and the position must be what the order shows, or, once the market
-settled, its payout. A settlement listed beside an order that shows nothing filled means that its records are behind:
-a contract that lost pays nothing, as no fill does. Until these agree, nothing changes and the reservation is held.
+When it is final (`finality.py`, one rule for every process here; `outcome` applies it, for `kt pilot recover` too). A
+whole fill is. Anything less is only where the order's own answer (or, that answer lost, Kalshi's written statement about
+it, `resolution.py`) reported the same count, or, for a partial fill, where the market's settlement counts and pays exactly
+the fills listed and the account had no other order in that market. It also needs a position, or a settlement, that the
+account's listed orders explain. The time that has passed, an empty page, a 404, the archive and a position of zero prove
+nothing. An order that no list shows is closed only where it was never sent (no SENT mark, which is stored before the one
+write), where the exchange's own answer refused it with a documented code, or on Kalshi's statement that nothing of it
+filled. Records that are behind, or could not be read, change nothing: the order stays open and its whole reservation
+held. Records that contradict each other, or the record, change nothing either, and are reported as that.
 
-Stage B's proof (`stage_b_proof`), stored here or by `prodcheck.execute`, once: an exchange-confirmed fill or partial
-fill, reconciled, with the position matching the fills while the market was still open. It is kept through settlement.
-An attempt that filled nothing, was rejected or failed is spent and does not qualify. No second attempt is authorized.
+Stage B's proof (`stage_b_proof`), stored by an apply here or by `prodcheck.execute`, once: an exchange-confirmed fill or
+partial fill, with the position matching the fills while the market was still open. A partial fill whose end stands on a
+written statement is no proof. It is kept through settlement. An attempt that filled nothing, was rejected or failed is
+spent and does not qualify. No second attempt is authorized.
 
 The proof checked again (`recheck`). A stored proof cannot see a later fill by itself: nothing reads the exchange
 unless a command asks. `recheck` reads, with the data key, at most two pages of each of the four lists (the order, live
@@ -61,17 +69,18 @@ import hashlib
 import hmac
 import json
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
-from .. import keyscope
+from .. import finality, keyscope
 from .. import ledger as L
 from ..exchange import ExchangeError, RateLimited
 from ..money import ONE, ZERO, dec
 
 PROOF = "stage_b_proof"
-MIN_AGE_MS = 10 * 60 * 1000              # as `resolution.MIN_AGE_MS`: a slow record is never taken for a final one
+JOURNAL = "stage_b_recover"
+MIN_AGE_MS = 10 * 60 * 1000              # an order without a SENT mark is left alone this long: its process may still be ending
 
 
 class Refused(Exception):
@@ -315,31 +324,53 @@ def check_fills(fills: list[VenueFill], o: VenueOrder, row, held) -> tuple[Decim
     return filled, cost, fee
 
 
-def _store(ledger: L.Ledger, row, o: VenueOrder, fills: list[VenueFill], filled, cost, fee) -> str:
+MONEY = ("filled_count", "actual_cost", "actual_fee", "charged")
+NOTHING = {k: "0" for k in MONEY}
+
+
+def never_sent(row, now: int) -> bool:
+    """No SENT mark, which is stored before the one write, and nothing left of its process that could still store it."""
+    return row["status"] == L.RESERVED and now - int(row["created_ts"] or 0) >= MIN_AGE_MS
+
+
+def outcome(ledger: L.Ledger, row, o: VenueOrder | None, fills: list[VenueFill], *, pinned, now: int, settled: bool) -> tuple[dict | None, str]:
+    """What the exchange's records prove about one order of a ledger, by the one rule (`finality.py`): (the fields its row
+    takes, or None when nothing is proven; why). Both recoveries judge every order with it; it writes nothing. `o`: the
+    exchange's order with its client id, None when no list, read to its end, shows one; `fills`: all of that order's;
+    `settled`: `finality.settlement_proves`. An order still marked SENT that no list shows gives only its status,
+    UNKNOWN. Raises `Incomplete` (a record is behind, or not enough of one) or `Inconsistent` (they contradict)."""
+    told, said = ledger.answered(row["intent_id"])
+    refused = ledger.refusal(row["intent_id"])
+    try:
+        if o is None:
+            if row["status"] == L.RESERVED and not never_sent(row, now):
+                return None, "reserved less than ten minutes ago: its process may still be ending"
+            status, why = finality.unlisted(row["status"], never_sent=row["status"] == L.RESERVED, order_id=row["order_id"], told=told,
+                                            said=said, refused=refused, settled=settled)
+            return (dict(NOTHING, status=status) if status else dict(status=L.UNKNOWN) if row["status"] == L.SENT else None), why
+        check_order(replace(o, status="canceled"), row, pinned)      # its terms and its account; its status is judged next
+        if o.status not in ("executed", "canceled"):
+            raise Incomplete(f"the exchange still shows it {o.status}; an immediate-or-cancel order does not stay so: this reading is behind")
+        filled, cost, fee = check_fills(fills, o, row, ledger.fills("intent_id=?", (row["intent_id"],)))
+        if o.status == "executed" and filled == ZERO and told is None:
+            raise Incomplete("the exchange calls it executed and shows nothing filled: one of the two is behind the other")
+        if cost + fee > dec(row["reserved"]):
+            raise Inconsistent(f"its fills cost {cost + fee} with fees, more than its reservation of {row['reserved']}")
+        refused = refused or ("rejected" if row["status"] == L.REJECTED else "")
+        if refused and filled < dec(row["count"]):
+            raise Inconsistent(f"the exchange's own answer refused it ({refused}), and its lists show it with {filled} of {o.count} filled")
+        wait = finality.open_because(dec(row["count"]), filled, fee, told=told, said=said, fee_expected=dec(row["expected_fee"] or "0"), settled=settled)
+    except finality.Contradiction as e:
+        raise Inconsistent(str(e)) from None
+    if wait:
+        raise Incomplete(wait)
     status = L.ZERO_FILL if filled == ZERO else (L.FILLED if filled == dec(row["count"]) else L.PARTIAL)
-    charged = cost + fee
-    note = f"reconciled read-only by `kt prodcheck recover` from the {o.tier} order list"
-    with ledger.tx() as db:
-        for f in fills:
-            db.execute("INSERT OR IGNORE INTO fills(fill_id,order_id,intent_id,ticker,side,count,price,fee,ts,raw) "
-                       "VALUES(?,?,?,?,?,?,?,?,?,?)",
-                       (f.fill_id, f.order_id, row["intent_id"], f.ticker, f.side, str(f.count), str(f.paid), str(f.fee),
-                        f.ts, json.dumps(f.raw, sort_keys=True, default=str)))
-        if o.user_id and ledger.get_meta("exchange_user_id") is None:
-            db.execute("INSERT INTO meta(k,v) VALUES('exchange_user_id',?)", (o.user_id,))
-        cur = db.execute("UPDATE intents SET status=?, order_id=?, filled_count=?, actual_cost=?, actual_fee=?, charged=?, "
-                         f"terminal_ts=?, detail=? WHERE intent_id=? AND status IN ({','.join('?' * len(L.NON_TERMINAL))})",
-                         (status, o.order_id, str(filled), str(cost), str(fee), str(charged), ledger.now(), note,
-                          row["intent_id"], *L.NON_TERMINAL))
-        if cur.rowcount != 1:
-            raise L.LedgerError(f"intent {row['intent_id']} changed while it was being reconciled")
-        ledger.journal("stage_b_recover", dict(intent_id=row["intent_id"], order_id=o.order_id, status=status, filled=str(filled),
-                                               cost=str(cost), fee=str(fee), fills=[f.fill_id for f in fills], tier=o.tier))
-        if charged > dec(row["reserved"]):
-            reason = f"intent {row['intent_id']} cost {charged} exceeded its reservation {row['reserved']}"
-            db.execute("INSERT INTO meta(k,v) VALUES('halt',?) ON CONFLICT(k) DO NOTHING", (reason,))
-            ledger.journal("halt", {"reason": reason})
-    return status
+    return dict(status=status, order_id=o.order_id, filled_count=str(filled), actual_cost=str(cost), actual_fee=str(fee), charged=str(cost + fee)), ""
+
+
+def changed(row, after: dict) -> list[str]:
+    """The fields of `after` that the row does not hold already."""
+    return [k for k, v in after.items() if (dec(row[k] or "0") != dec(v) if k in MONEY else row[k] != v)]
 
 
 def _halt(ledger: L.Ledger, why: str, by: str = "recover") -> None:
@@ -349,21 +380,20 @@ def _halt(ledger: L.Ledger, why: str, by: str = "recover") -> None:
         ledger.journal("halt", {"reason": reason})
 
 
-def _write(ledger: L.Ledger, sql: str, args: tuple, journal: dict) -> None:
-    with ledger.tx() as db:
-        if db.execute(sql, args).rowcount != 1:
-            raise L.LedgerError("the intent changed while it was being reconciled")
-        ledger.journal("stage_b_recover", journal)
-
-
-def expected_position(ledger: L.Ledger, ticker: str, *, without: str | None = None) -> Decimal:
-    """What the record's fills make, `without` those of one order (its fills are then counted from the exchange's list:
-    the engine stores a fill as it reads it, also while the order is not final)."""
+def expected_position(ledger: L.Ledger, ticker: str) -> Decimal:
     net = ZERO
     for f in ledger.fills("ticker=?", (ticker,)):
-        if without is None or f["order_id"] != without:
-            net += dec(f["count"]) if f["side"] == "yes" else -dec(f["count"])
+        net += dec(f["count"]) if f["side"] == "yes" else -dec(f["count"])
     return net
+
+
+SETTLED_FIRST = ("the market settled before the position was compared with the fills: the owner judges from the fills and the settlement record, "
+                 "which are kept")
+
+
+def _proof(row, position: Decimal, now: int) -> dict:
+    return dict(proven=True, intent_id=row["intent_id"], order_id=row["order_id"], ticker=row["ticker"], position=str(position),
+                filled=row["filled_count"], cost=row["actual_cost"], fee=row["actual_fee"], ts=now)
 
 
 def prove(api, ledger: L.Ledger, row, *, settled: bool) -> dict:
@@ -375,14 +405,12 @@ def prove(api, ledger: L.Ledger, row, *, settled: bool) -> dict:
         return json.loads(have)
     ticker = row["ticker"]
     if settled:
-        return dict(proven=False, reason="the market settled before the position was compared with the fills: the owner "
-                                         "judges from the fills and the settlement record, which are kept")
+        return dict(proven=False, reason=SETTLED_FIRST)
     actual, want = api.get_position(ticker), expected_position(ledger, ticker)
     if actual != want:
         _halt(ledger, f"the position on {ticker} is {actual} and the reconciled fills make {want}", by="stage B proof")
         return dict(proven=False, reason=f"position mismatch: {actual} on the exchange, {want} from the fills")
-    out = dict(proven=True, intent_id=row["intent_id"], order_id=row["order_id"], ticker=ticker, position=str(actual),
-               filled=row["filled_count"], cost=row["actual_cost"], fee=row["actual_fee"], ts=ledger.now())
+    out = _proof(row, actual, ledger.now())
     with ledger.tx() as db:
         db.execute("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO NOTHING", (PROOF, json.dumps(out, sort_keys=True)))
         ledger.journal(PROOF, out)
@@ -394,119 +422,249 @@ def proof(ledger: L.Ledger) -> dict | None:
     return json.loads(have) if have else None
 
 
-def _nothing_hidden(api, ledger: L.Ledger, row, o: VenueOrder, filled: Decimal, told: Decimal | None) -> None:
-    """Anything less than a whole fill is final only when nothing at hand says that more filled: the order's own record
-    can be behind the order, which another host took. Raises `Incomplete`; a settled intent is never read again."""
-    if o.status == "executed" and filled == ZERO and told != ZERO:
-        raise Incomplete(f"order {o.order_id} is called executed and shows nothing filled: one of the two is behind the other")
-    if ledger.now() - (row["send_ts"] or row["created_ts"]) < MIN_AGE_MS:
-        raise Incomplete(f"the records show {filled} of {row['count']} filled, and the order was sent less than ten minutes ago: run again later")
-    ticker, st = row["ticker"], api.get_settlement(row["ticker"])
-    if st is None:
-        actual = api.get_position(ticker)
-        want = expected_position(ledger, ticker, without=o.order_id) + (filled if row["side"] == "yes" else -filled)
-        if actual != want:
-            raise Incomplete(f"the exchange's position on {ticker} is {actual}, and what the order shows makes {want}: a record is behind, or "
-                             "someone traded this market outside this check")
-    elif filled == ZERO:
-        raise Incomplete("the market's settlement is listed, which means that something was held in it, and the order shows nothing filled: its "
-                         "records are behind")
-    elif _d(st.get("payout"), "the settlement's payout") != _payout([(row["side"], filled)], st.get("result")):
-        raise Incomplete(f"{ticker} settled {st.get('result')} and paid {st.get('payout')}, which is not what the {filled} shown as filled make")
+# ------------------------------------------------------------------------------------------------- the two steps
+FIELDS = ("status", "order_id", *MONEY)
 
 
-def _one(api, ledger: L.Ledger, row, pinned) -> dict:
-    res = dict(intent_id=row["intent_id"], client_order_id=row["client_order_id"], was=row["status"])
-    ev = evidence(api, row["ticker"])
-    res["archive_cutoff"] = ev["cutoff"]
-    orders = ev["orders"]
-    mine = {k: o for k, o in orders.items() if o.client_order_id == row["client_order_id"]}
+@dataclass
+class Look:
+    """What an inspection found of the record's one attempt, and what an apply would write. Nothing in it was written."""
+    row: dict
+    account: dict
+    at: int                                    # the moment it was judged at, by the record's clock
+    records: object                            # `read`'s, or why the exchange's records could not be read whole
+    note: str = ""
+    final: bool = False                        # they prove how the order ended
+    contradiction: bool = False
+    after: dict | None = None                  # the fields an apply would write to its row
+    add: list = field(default_factory=list)    # the fills it would add
+    settlement: dict | None = None             # the market's settlement it would record
+    proof: dict | None = None                  # Stage B's proof it would store
+    unproven: str = ""                         # why an attempt that filled is not proven
+    mismatch: bool = False                     # ... and the position is why, which a later read can still settle
+    code: str | None = None
+
+
+def read(api, row) -> dict:
+    """Everything the judgment needs, read once and before anything is judged: every order of the market in both tiers,
+    all fills of this attempt's order, and the settlement or, while there is none, the position. An exception rather than
+    a partial picture; nothing is read twice."""
+    ev, ticker = evidence(api, row["ticker"]), row["ticker"]
+    mine = [o for o in ev["orders"].values() if o.client_order_id == row["client_order_id"]]
     if len(mine) > 1:
-        raise Inconsistent(f"more than one order carries client id {row['client_order_id']}: {', '.join(sorted(mine))}")
-    if row["order_id"] and not mine:
-        if row["order_id"] in orders:
-            raise Inconsistent(f"order {row['order_id']} carries client id {orders[row['order_id']].client_order_id!r}, "
-                               f"not {row['client_order_id']!r}")
-        if api.get_order(row["order_id"]) is not None:
-            raise Incomplete(f"order {row['order_id']} answers by its id but is in neither list yet: run again later")
-    if not mine:
-        if row["status"] == L.RESERVED:
-            note = ("never sent: its SENT mark was never stored, and the one write comes only after it; no order with its "
-                    "client id is in the live or archived lists")
-            _write(ledger, "UPDATE intents SET status=?, charged='0', filled_count='0', actual_cost='0', actual_fee='0', "
-                           "terminal_ts=?, detail=? WHERE intent_id=? AND status=?",
-                   (L.UNSENT, ledger.now(), note, row["intent_id"], L.RESERVED),
-                   dict(intent_id=row["intent_id"], status=L.UNSENT, note=note))
-            return dict(res, now=L.UNSENT, note=note, written=True)
-        written = False
-        if row["status"] == L.SENT:
-            _write(ledger, "UPDATE intents SET status=?, detail=? WHERE intent_id=? AND status=?",
-                   (L.UNKNOWN, "not found yet; never taken as unsent", row["intent_id"], L.SENT),
-                   dict(intent_id=row["intent_id"], status=L.UNKNOWN))
-            written = True
-        return dict(res, now=L.UNKNOWN if row["status"] == L.SENT else row["status"], written=written,
-                    note=f"no order with client id {row['client_order_id']} in subaccount 0's live or archived lists. Not "
-                         "finding it is never taken as proof that it was not delivered: it stays unresolved, its "
-                         "reservation held. Run this again later; if it stays absent, the owner decides with the "
-                         "exchange's own records (`kt resolve-unknown`, docs/RUNBOOK.md)")
-    o = next(iter(mine.values()))
-    check_order(o, row, pinned)
-    if o.status not in ("executed", "canceled"):
-        raise Incomplete(f"order {o.order_id} is {o.status}, not yet terminal")
-    fills = fills_of(api, row["ticker"], o.order_id)
-    filled, cost, fee = check_fills(fills, o, row, ledger.fills("order_id=?", (o.order_id,)))
-    told = ledger.acknowledged_fill(row["intent_id"])
-    if told is not None and filled < told:           # the same rule as the engine's own reads (`Engine._reconcile_intent`)
-        raise Incomplete(f"the order's own answer reported {told} filled and the exchange's records show {filled} so far: "
-                         "not yet complete")
-    if filled < dec(row["count"]):
-        _nothing_hidden(api, ledger, row, o, filled, told)
-    status = _store(ledger, row, o, fills, filled, cost, fee)
-    return dict(res, now=status, order_id=o.order_id, tier=o.tier, filled=str(filled), cost=str(cost), fee=str(fee), written=True)
+        raise Inconsistent(f"more than one order carries client id {row['client_order_id']}: " + ", ".join(sorted(o.order_id for o in mine)))
+    if not mine and row["order_id"] in ev["orders"]:
+        raise Inconsistent(f"order {row['order_id']} carries client id {ev['orders'][row['order_id']].client_order_id!r}, not {row['client_order_id']!r}")
+    o = mine[0] if mine else None
+    fills = fills_of(api, ticker, o.order_id) if o else []
+    st = api.get_settlement(ticker)
+    return dict(cutoff=ev["cutoff"], orders=ev["orders"], order=o, fills=fills, settlement=st, position=None if st else api.get_position(ticker))
 
 
-def recover(api, ledger: L.Ledger) -> dict:
-    """Every Stage B intent of the record settled from the exchange's records where they prove it (module docstring).
-    Raises `Refused` before any order read when the data key cannot be shown to read the attempt's account."""
-    rows = ledger.intents()
-    out = dict(intents=[], account=None, proof=proof(ledger), settlements=[])
+def settled_exactly(st, fills) -> bool:
+    """`finality.settlement_proves` for the fills of one order: the market's settlement, as the client gives it, says what
+    it counts, and that is exactly these."""
+    raw = (st or {}).get("raw") or {}
+    if any(raw.get(k) is None for k in ("yes_count_fp", "no_count_fp", "fee_cost")):
+        return False
+    says = dict(result=st.get("result"), payout=_d(st.get("payout"), "the settlement's payout"), yes=_d(raw["yes_count_fp"], "yes_count_fp"),
+                no=_d(raw["no_count_fp"], "no_count_fp"), fee=_d(raw["fee_cost"], "fee_cost"))
+    return finality.settlement_proves(says, [(f.side, f.count) for f in fills], sum((f.fee for f in fills), ZERO), ())
+
+
+def _no_room(rec: dict) -> bool:
+    """That, for the attempt: only where the account shows no other order in the market, whose fills would count too."""
+    o = rec["order"]
+    return o is not None and set(rec["orders"]) == {o.order_id} and settled_exactly(rec["settlement"], rec["fills"])
+
+
+def _unexplained(rec: dict, ticker: str) -> str:
+    """Why the market as a whole does not add up: its position or, once settled, what its settlement counts, beside what
+    the account's listed orders filled. It proves nothing about the order; where it differs, less than a whole fill of it
+    stays open, whatever else says that this was all."""
+    pairs, st = [(o.side or ("yes" if o.book_side == "bid" else "no"), o.filled) for o in rec["orders"].values()], rec["settlement"]
+    gross, net = finality.held(pairs)
+    if st is None:
+        make = net[0] - net[1]
+        return "" if rec["position"] == make else (f"the position on {ticker} is {rec['position']} and the account's listed orders in it make {make}: a "
+                                                   "fill may be missing from the lists")
+    counts = [(st.get("raw") or {}).get(k) for k in ("yes_count_fp", "no_count_fp")]
+    if None not in counts and tuple(_d(c, "the settlement's count") for c in counts) in (gross, net):
+        return ""
+    return (f"the market's settlement counts {counts[0]} YES and {counts[1]} NO held, and the account's listed orders in it make {gross[0]} and {gross[1]}: "
+            "a fill may be missing from the lists")
+
+
+def judge(ledger: L.Ledger, row: dict, rec, account: dict, now: int) -> Look:
+    """What the exchange's records, as read, prove about the attempt, and what an apply would write. It writes nothing."""
+    look, have = Look(row, account, now, rec), proof(ledger)
+    try:
+        if isinstance(rec, Exception):
+            raise rec
+        if rec["settlement"] and not rec["fills"] and not any(o.filled for o in rec["orders"].values()):
+            raise Incomplete("the market's settlement is listed, which means that something was held in it, and no list shows anything filled: they "
+                             "are behind")
+        after, look.note = outcome(ledger, row, rec["order"], rec["fills"], pinned=ledger.get_meta("exchange_user_id"), now=now,
+                                   settled=_no_room(rec))
+        look.final = after is not None and after["status"] != L.UNKNOWN
+        if look.final:
+            held = {h["fill_id"] for h in ledger.fills("intent_id=?", (row["intent_id"],))}
+            look.add = [f for f in rec["fills"] if f.fill_id not in held]
+        if after is not None and (look.add or changed(row, after)):
+            if look.final and after["status"] not in (L.FILLED, L.UNSENT) and (why := _unexplained(rec, row["ticker"])):
+                raise Incomplete(why)
+            if have and have.get("intent_id") == row["intent_id"]:
+                raise Inconsistent(f"the record closed it as {row['status']} with {row['filled_count']} filled, and Stage B's proof stands on that; the "
+                                   f"exchange now shows {after['filled_count']} filled. `prodcheck recheck` judges a proof, not this")
+            look.after = after
+            look.note = look.note or ("the exchange's records prove how it ended" if row["status"] in L.NON_TERMINAL else
+                                      f"the record closed it as {row['status']}, and the exchange's complete records say otherwise")
+        look.note = look.note or "settled in the record, and the exchange agrees"
+        end = dict(row, **(look.after or {}))
+        if look.final and end["status"] in (L.FILLED, L.PARTIAL):
+            _market(ledger, look, end, have)
+    except Inconsistent as e:
+        look.final, look.after, look.add, look.contradiction, look.note = False, None, [], True, str(e)
+    except (Incomplete, RateLimited, ExchangeError) as e:
+        look.final, look.note = False, str(e) if isinstance(e, Incomplete) else f"{type(e).__name__}: {e}"
+    if look.after or look.settlement or look.proof:
+        look.code = digest(dict(row=[row[k] for k in FIELDS], after=look.after, add=[_fill(f) for f in look.add], settlement=look.settlement,
+                                proof=look.proof is not None, position=rec["position"], fills=sorted(_fill(f) for f in rec["fills"]),
+                                orders=sorted([o.order_id, o.status, str(o.filled)] for o in rec["orders"].values())))[:12]
+    return look
+
+
+def _market(ledger: L.Ledger, look: Look, end: dict, have: dict | None) -> None:
+    """For an attempt that filled: its market's settlement, once listed, and Stage B's proof, while it still can be made."""
+    ticker, rec = look.row["ticker"], look.records
+    st, filled = rec["settlement"], dec(end["filled_count"])
+    held = any(s["ticker"] == ticker for s in ledger.settlements())
+    if st and not held:
+        look.settlement = dict(result=st["result"], payout=str(dec(st["payout"])), ts=st.get("ts"), raw=st.get("raw") or st)
+    if have:
+        return
+    want = filled if end["side"] == "yes" else -filled
+    if st or held:
+        look.unproven = SETTLED_FIRST
+    elif end["status"] == L.PARTIAL and ledger.answered(end["intent_id"])[1] == L.STATEMENT:
+        look.unproven = "its outcome stands on Kalshi's written statement, and only the exchange's own records are Stage B's proof"
+    elif rec["position"] != want:
+        look.unproven, look.mismatch = f"position mismatch: {rec['position']} on the exchange, {want} from the fills", True
+    else:
+        look.proof = _proof(end, rec["position"], look.at)
+
+
+def _fill(f: VenueFill) -> list:
+    return [f.fill_id, f.order_id, f.side, str(f.count), str(f.paid), str(f.fee)]
+
+
+def inspect(api, ledger: L.Ledger) -> Look | None:
+    """Read-only, here and at the exchange; the record may be open read-only. None: it holds no attempt. Raises `Refused`
+    before any order is read when the data key cannot be shown to read the attempt's account."""
+    rows = [dict(r) for r in ledger.intents()]
     if not rows:
-        out.update(note="this record holds no Stage B attempt: nothing to recover", unresolved=[], halted=ledger.halted())
-        return out
-    out["account"] = account_proof(api, ledger, rows[0])
-    for row in rows[1:]:
-        account_proof(api, ledger, row)
-    pinned = ledger.get_meta("exchange_user_id")
-    for row in rows:
-        if row["status"] in L.TERMINAL:
-            out["intents"].append(dict(intent_id=row["intent_id"], was=row["status"], now=row["status"],
-                                       note="already settled in the record"))
-            continue
-        try:
-            got = _one(api, ledger, row, pinned)
-            out["intents"].append(got)
-            if got["now"] != row["status"]:                  # a change is the owner's to review before Stage B counts
-                _halt(ledger, f"intent {row['intent_id']} went from {row['status']} to {got['now']} on the exchange's records; "
-                      "nothing was sent. Review it, then clear this halt yourself (kt clear-halt)")
-        except Inconsistent as e:
-            _halt(ledger, str(e))
-            out["intents"].append(dict(intent_id=row["intent_id"], was=row["status"], now=ledger.intent(row["intent_id"])["status"],
-                                       note=f"HALTED, nothing else changed: {e}", written=True))
-        except (Incomplete, RateLimited, ExchangeError) as e:
-            out["intents"].append(dict(intent_id=row["intent_id"], was=row["status"], now=row["status"],
-                                       note=f"nothing changed: {type(e).__name__}: {e}"))
-    for ticker in sorted({r["ticker"] for r in ledger.intents() if r["status"] in (L.FILLED, L.PARTIAL)}):
-        try:
-            st = api.get_settlement(ticker)
-            held = any(s["ticker"] == ticker for s in ledger.settlements())
-            for r in ledger.intents("ticker=? AND status IN (?,?)", (ticker, L.FILLED, L.PARTIAL)):
-                out["proof"] = prove(api, ledger, r, settled=held or st is not None)
-            if st and ledger.add_settlement(ticker, st["result"], dec(st["payout"]), st.get("ts"), st.get("raw") or st):
-                out["settlements"].append(ticker)
-        except (RateLimited, ExchangeError) as e:
-            out.setdefault("notes", []).append(f"{ticker}: position or settlement not read ({type(e).__name__}: {e}); nothing changed")
-    out["unresolved"] = [r["intent_id"] for r in ledger.unresolved()]
-    out["halted"] = ledger.halted()
+        return None
+    if len(rows) > 1:
+        raise Refused(f"this record holds {len(rows)} attempts, and this engine makes one at most: it is not as this engine leaves one. Nothing was read")
+    [row] = rows
+    account = account_proof(api, ledger, row)
+    try:
+        rec = read(api, row)
+    except (Inconsistent, Incomplete, RateLimited, ExchangeError) as e:
+        rec = e
+    return judge(ledger, row, rec, account, ledger.now())
+
+
+def apply(api, ledger: L.Ledger, *, plan: str, by: str) -> tuple[Look, Look]:
+    """What `inspect` showed, applied if a fresh read still makes exactly that plan: one transaction, with one journal
+    line that keeps the row it replaced, the owner's name and the code. Returns (what was applied, the record afterwards
+    beside the same records). Raises `Refused`, having changed nothing, in every other case."""
+    if not by.strip():
+        raise Refused("an apply needs your name (--by), which its journal line keeps")
+    look = inspect(api, ledger)
+    if look is None or look.code is None:
+        raise Refused("a fresh read finds nothing to apply" + (f": {look.note}" if look else "") + ". Nothing was changed")
+    if look.code != plan.strip():
+        raise Refused("a fresh read makes another plan than the one you named: nothing was changed. Run `prodcheck recover` again and read the new plan")
+    with ledger.tx() as db:
+        return look, _write(db, ledger, look, by.strip())
+
+
+def _write(db, ledger: L.Ledger, look: Look, by: str) -> Look:
+    """The whole plan inside the caller's transaction, and then its own check: with the same records, at the same moment,
+    the record must leave nothing to apply. Anything unexpected raises, and all of it is undone."""
+    row, o, halt = look.row, look.records["order"], ledger.halted()
+    for f in look.add:                          # plain INSERT: a fill already there would be a second count, and raises
+        db.execute("INSERT INTO fills(fill_id,order_id,intent_id,ticker,side,count,price,fee,ts,raw) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                   (f.fill_id, f.order_id, row["intent_id"], f.ticker, f.side, str(f.count), str(f.paid), str(f.fee), f.ts,
+                    json.dumps(f.raw, sort_keys=True, default=str)))
+    if look.after:
+        new = dict(look.after, detail=f"settled read-only from the exchange's records by `kt prodcheck recover` (plan {look.code})")
+        if new["status"] in L.TERMINAL:
+            new["terminal_ts"] = ledger.now()
+        else:
+            new["detail"] = "sent, and not in the exchange's lists; its outcome is not known"
+        cur = db.execute(f"UPDATE intents SET {','.join(f'{k}=?' for k in new)} WHERE intent_id=? AND status=? AND charged=? AND filled_count=?",
+                         (*new.values(), row["intent_id"], row["status"], row["charged"], row["filled_count"]))
+        if cur.rowcount != 1:
+            raise L.LedgerError(f"intent {row['intent_id']} is not as it was read: nothing was changed")
+        if o is not None and o.user_id:
+            db.execute("INSERT INTO meta(k,v) VALUES('exchange_user_id',?) ON CONFLICT(k) DO NOTHING", (o.user_id,))
+        reason = (f"recover: intent {row['intent_id']} went from {row['status']} to {new['status']} on the exchange's records; nothing was sent"
+                  + (f". {look.unproven}" if look.mismatch else "") + ". Review it, then clear this halt yourself (kt clear-halt)")[:500]
+        db.execute("INSERT INTO meta(k,v) VALUES('halt',?) ON CONFLICT(k) DO NOTHING", (reason,))
+        ledger.journal("halt", {"reason": reason})
+    if look.settlement:
+        s = look.settlement
+        db.execute("INSERT INTO settlements(ticker,result,payout,ts,raw) VALUES(?,?,?,?,?)",
+                   (row["ticker"], s["result"], s["payout"], s["ts"], json.dumps(s["raw"], default=str)))
+    if look.proof:
+        db.execute("INSERT INTO meta(k,v) VALUES(?,?)", (PROOF, json.dumps(look.proof, sort_keys=True)))
+        ledger.journal(PROOF, look.proof)
+    ledger.journal(JOURNAL, dict(plan=look.code, by=by, intent_id=row["intent_id"], before=row, after=look.after, fills_added=[_fill(f) for f in look.add],
+                                 settlement=look.settlement, proof_stored=look.proof is not None, halt_before=halt,
+                                 order=None if o is None else dict(order_id=o.order_id, status=o.status, filled=str(o.filled), tier=o.tier)))
+    again = judge(ledger, dict(ledger.intent(row["intent_id"])), look.records, look.account, look.at)
+    if again.code is not None or again.contradiction or again.final != look.final:
+        raise L.LedgerError("the record would not agree with the exchange's records after this apply: nothing was changed")
+    return again
+
+
+def exit_code(look: Look | None) -> int:
+    """0: the attempt is final, the exchange agrees, and nothing more can come of it (or there was none). 3: something
+    can be applied, or is still open. 1: a contradiction."""
+    if look is None:
+        return 0
+    return 1 if look.contradiction else 0 if look.final and look.code is None and not look.mismatch else 3
+
+
+def report(ledger: L.Ledger, look: Look | None, applied: Look | None = None) -> dict:
+    """What `kt prodcheck recover` prints: the inspection, or the record after `applied`."""
+    out = dict(intents=[], account=None, proof=proof(ledger), settlements=[], plan=None, to_apply=[], unresolved=[r["intent_id"] for r in ledger.unresolved()],
+               halted=ledger.halted())
+    if look is None:
+        return dict(out, note="this record holds no Stage B attempt: nothing to recover")
+    row, done, o = look.row, applied or look, look.records["order"] if isinstance(look.records, dict) else None
+    x = dict(intent_id=row["intent_id"], client_order_id=row["client_order_id"], was=done.row["status"], now=row["status"],
+             note=("CONTRADICTION: " if look.contradiction else "") + (done if applied else look).note)
+    if o is not None:
+        x.update(order_id=o.order_id, tier=o.tier, order_status=o.status)
+    if row["status"] in L.TERMINAL:
+        x.update(filled=row["filled_count"], cost=row["actual_cost"], fee=row["actual_fee"], charged=row["charged"])
+    if isinstance(look.records, dict):
+        x["archive_cutoff"] = look.records["cutoff"]
+    if out["proof"] is None and look.unproven:
+        out["proof"] = dict(proven=False, reason=look.unproven)
+    out.update(intents=[x], account=look.account, settlements=[row["ticker"]] if applied and applied.settlement else [], plan=look.code)
+    if look.after:
+        a = dict(row, **look.after)
+        out["to_apply"].append(f"{row['status']} -> {a['status']}" + ("" if a["status"] not in L.TERMINAL else (
+            f": filled {a['filled_count']} of {row['count']}, cost {a['actual_cost']}, fee {a['actual_fee']}, charged {row['charged']} -> {a['charged']}, "
+            f"{len(look.add)} fill(s) added")))
+    if look.settlement:
+        out["to_apply"].append(f"the settlement of {row['ticker']}: {look.settlement['result']}, {look.settlement['payout']}")
+    if look.proof:
+        out["to_apply"].append(f"Stage B's proof: an exchange-confirmed fill of {look.proof['filled']}, and a position of {look.proof['position']} that matches it")
     return out
 
 

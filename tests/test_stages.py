@@ -148,6 +148,10 @@ def test_follow_up_without_a_local_ledger_reads_the_exchange_only(tmp_path):
     ex.settle(PC, "yes")
     f = prodcheck.follow_up_exchange_only(ex, r["order_id"])
     assert f["settled"] and f["result"] == "yes" and D(f["net_pnl"]) > 0 and f["excluded_from_strategy_metrics"]
+    # its fills not listed yet, beside the settlement: what the settlement paid is no profit, and no figure is made of it
+    ex.hide_fills_for = 1
+    f = prodcheck.follow_up_exchange_only(ex, r["order_id"])
+    assert (D(f["filled"]), f["fill_confirmed"], f["settled"], f["net_pnl"]) == (0, False, True, None) and "The P&L is not stated" in f["note"]
     with pytest.raises(prodcheck.CheckRefused):
         prodcheck.follow_up_exchange_only(ex, "no-such-order")
     assert ex.create_calls == before

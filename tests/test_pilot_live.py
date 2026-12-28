@@ -321,14 +321,17 @@ def test_the_stop_switch_blocks_every_order_and_the_signals_are_recorded(tmp_pat
     assert r["pilot_stopped"] == "market_closed" and r["reconciliation"]["reconciled"]
 
 
-def test_a_lost_acknowledgement_after_a_fill_is_never_resent_and_is_reconciled_read_only(tmp_path):
+def test_a_lost_acknowledgement_after_a_fill_is_never_resent_and_stays_open_with_no_figure(tmp_path):
     r = rehearse(tmp_path, setup=lambda ex: ex.inject.append("lost_ack"))
     # The first order WAS filled and its answer never came: the intent is unknown, everything halts, nothing is sent again.
     assert r["orders_sent_to_the_mock_exchange"] == 1 and r["pilot_stopped"] == "fault" and "ambiguous submit" in r["halted"]
     assert [b["reason"] for b in r["blocked"]] == ["pilot_stopped:fault"] * 5
-    # The closing reconciliation found the order by its client id, read-only: one fill, charged once, nothing unresolved.
-    assert r["unresolved"] == [] and len(r["intents"]) == 1 and r["intents"][0]["status"] == L.FILLED
-    assert r["reconciliation"]["problems"] == [f"HALTED: {r['halted']}"]                               # position and cash agree; the halt is the owner's to clear
+    # The run's end settles nothing: the order is left open, its whole reservation charged, and no figure is given for it.
+    [i] = r["intents"]
+    assert r["unresolved"] == [i["intent_id"]] and i["status"] == L.UNKNOWN and D(i["charged"]) == D(i["reserved"])
+    assert r["reconciliation"]["reconciled"] is False and f"intent {i['intent_id']} unresolved (UNKNOWN)" in r["reconciliation"]["problems"]
+    m = r["result"]["measurement"]
+    assert m["actual"]["net_pnl"] is None and m["execution_drag_total"] is None and m["actual"]["net_pnl_of_the_orders_with_a_known_outcome"] == 0
 
 
 def test_rejections_a_rate_limit_and_a_partial_fill(tmp_path):
@@ -948,7 +951,7 @@ def test_a_reopening_refused_401_or_403_by_kalshi_voids_the_binding_and_another_
         w.start(p, lambda a: True)
 
 
-def test_a_reconciliation_failure_in_the_live_pilot_resends_nothing_and_recovery_reads_with_the_data_key(tmp_path, gates_open):
+def test_a_reconciliation_failure_in_the_live_pilot_resends_nothing_and_a_restart_settles_nothing(tmp_path, gates_open):
     w = PilotWorld(tmp_path)
     p = w.preview()
     mark = len(w.calls)
@@ -957,16 +960,16 @@ def test_a_reconciliation_failure_in_the_live_pilot_resends_nothing_and_recovery
         w.status["data"]["get_fills"] = 503
     out = w.start(p, lambda a: False, ready=fills_fail, timeout_s=20)
     assert out["ended"].startswith("fault: ExchangeError") and out["pilot_stopped"] == "fault" and w.ex.create_calls == 1
-    assert out["reconciled"] is False and any("reconciliation could not be completed" in n for n in out["notes"])
+    assert out["reconciled"] is False and any("1 order(s) without a proven outcome" in n and "P&L is unknown" in n for n in out["notes"])
     assert w.by("execution", since=mark) == ["get_balance", "bind_permit", "open_write_gate", "get_balance", "create_order"]
     led = L.Ledger(os.path.join(w.state, "pilot.db"), writer=True, clock=w.clock)
     assert [i["status"] for i in led.intents()] == [L.ACKED]
-    # Later, the fault gone: the service's recovery reads what the process left, read-only, with the data key.
+    # Later, the fault gone: a restart says what is open and changes nothing about it (`kt pilot recover` is the owner's).
     del w.status["data"]["get_fills"]
-    mark = len(w.calls)
+    mark, [held] = len(w.calls), led.intents()
     r = pilot.recover(w.connect_api(), led, w.fees, account="acct-1", stop_file=os.path.join(w.state, "STOP"))
-    assert r["unresolved"] == [] and [i["status"] for i in led.intents()] == [L.FILLED] and r["pilot_stopped"] == "fault"
-    assert w.by("execution", since=mark) == [] and w.ex.create_calls == 1
+    assert r["unresolved"] == [held["intent_id"]] and led.intents() == [held] and D(held["charged"]) == D(held["reserved"])
+    assert r["pilot_stopped"] == "fault" and w.calls[mark:] == [("data", "account_identity")] and w.ex.create_calls == 1      # no order, no fill read
     led.close()
 
 

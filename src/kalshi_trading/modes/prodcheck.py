@@ -356,17 +356,22 @@ def outcome(ledger: L.Ledger, run_id: str) -> dict:
     filled = r["status"] in (L.FILLED, L.PARTIAL)
     econ = reconcile.ticker_economics(ledger, r["ticker"])
     settled_ok = bool(filled and econ["settled"] and econ["settlement_payout"] == econ["expected_settlement_payout"])
+    open_ = r["status"] in L.NON_TERMINAL           # what it filled, cost and made is not known: no figure, never a zero
     note = {L.ZERO_FILL: "zero fill: this tested only submission and cancellation",
-            L.UNKNOWN: "outcome unknown: reconcile read-only by client order id; never resend",
-            L.REJECTED: "rejected by the exchange; nothing was bought"}.get(r["status"], "")
+            L.REJECTED: "rejected by the exchange; nothing was bought"}.get(r["status"], "" if not open_ else (
+                "how it ended is not proven: what it filled, cost and made is unknown, and its whole reservation stays held. `prodcheck recover` shows "
+                "what the exchange's records prove about it, read-only; it is never sent again"))
     return dict(run_id=run_id, order_id=r["order_id"], client_order_id=r["client_order_id"], status=r["status"],
                 submitted=submitted, fill_confirmed=filled, settlement_reconciled=settled_ok,
-                filled=r["filled_count"], cost=r["actual_cost"], fee=r["actual_fee"], net_pnl=econ["net_pnl"], note=note,
+                filled=None if open_ else r["filled_count"], cost=None if open_ else r["actual_cost"], fee=None if open_ else r["actual_fee"],
+                net_pnl=econ["net_pnl"], note=note,
                 excluded_from_strategy_metrics=True)
 
 
 def follow_up_exchange_only(api, order_id: str) -> dict:
-    """Read-only follow-up when the local ledger is gone (e.g. an ephemeral machine was reclaimed)."""
+    """Read-only follow-up when the local ledger is gone (e.g. an ephemeral machine was reclaimed). The exchange's own
+    answer to the order went with it, and its lists can be behind: the P&L is stated only where the market's settlement
+    counts and pays exactly the fills they show (`finality`)."""
     o = api.get_order(order_id)
     if o is None:
         raise CheckRefused("order not found on the exchange")
@@ -383,13 +388,19 @@ def follow_up_exchange_only(api, order_id: str) -> dict:
     cost = sum((f.count * f.price for f in fills.values()), ZERO)
     fee = sum((f.fee for f in fills.values()), ZERO)
     st = api.get_settlement(o.ticker)
+    try:
+        exact = stage_b_recovery.settled_exactly(st, fills.values())
+    except (stage_b_recovery.Incomplete, stage_b_recovery.Inconsistent):
+        exact = False
     return dict(source="exchange only (no local ledger)", order_id=order_id, ticker=o.ticker, order_status=o.status,
                 submitted=True, fill_confirmed=bool(filled > ZERO and filled == o.filled and o.status != "resting"),
                 filled=str(filled), cost=str(cost), fee=str(fee), settled=bool(st),
                 result=st["result"] if st else None, payout=str(st["payout"]) if st else None,
-                net_pnl=str(dec(st["payout"]) - cost - fee) if st else None,
+                net_pnl=str(dec(st["payout"]) - cost - fee) if exact else None,
                 settlement_reconciled=False, excluded_from_strategy_metrics=True,
-                note="settlement_reconciled needs the local ledger; payout shown is the exchange's figure")
+                note="settlement_reconciled needs the local ledger; fills and payout shown are the exchange's figures as listed now" + (
+                    "" if exact or not st else ". The P&L is not stated: the market's settlement does not count and pay exactly these fills, so one may "
+                                               "be missing from the list, or the account held something else in this market"))
 
 
 def stage_b_passed(ledger: L.Ledger) -> bool:

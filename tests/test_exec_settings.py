@@ -14,18 +14,21 @@ from kalshi_trading.engine import PermitError
 
 REPO = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
 NAMES = ("KALSHI_PROD_EXEC_KEY_ID", "KALSHI_PROD_EXEC_PRIVATE_KEY_FILE")
+STATED = ("--filled", "0", "--answered-at", "2027-01-05T12:00Z", "--statement", "s")
 DATA_ONLY = [["status"], ["reconcile", "--db", "x.db"], ["fees", "--ticker", "KXFED-X", "--count", "1", "--limit", "0.10"],
              ["prod", "read-check", "--ticker", "KXFED-X"], ["prod", "read-check", "--ticker", "KXFED-X", "--key", "data"],
              ["prodcheck", "status", "--order-id", "o-1"], ["prodcheck", "review-proof"], ["pilot", "report"], ["pilot", "recover"],
              ["pilot", "recover", "--apply", "--plan", "c", "--by", "me"], ["pilot", "gates"], ["pilot", "rehearse", "--stand-in"],
-             ["rebind", "--db", "x.db", "--env", "prod", "--by", "me"], ["resolve-unknown", "--db", "x.db", "--intent", "i", "--evidence", "e", "--by", "me"],
+             ["rebind", "--db", "x.db", "--env", "prod", "--by", "me"], ["resolve-unknown", "--db", "x.db", "--intent", "i", *STATED],
+             ["resolve-unknown", "--db", "x.db", "--intent", "i", *STATED, "--apply", "--plan", "c", "--by", "me"], ["prodcheck", "recover"],
+             ["prodcheck", "recover", "--apply", "--plan", "c", "--by", "me"],
              ["disarm"], ["recover"], ["shadow", "status"], ["warmup", "status"], ["backfill", "status"], ["exposure"],
              ["feed-check", "--permission", "the owner's own statement"]]
 EXECUTION = [["prod", "read-check", "--ticker", "KXFED-X", "--key", "execution"], ["prodcheck", "preview", "--ticker", "KXFED-X", "--side", "yes", "--count", "1", "--limit", "0.10"],
              ["prodcheck", "review", "--ticker", "KXFED-X", "--side", "yes", "--count", "1", "--limit", "0.10"],
              ["prodcheck", "execute"], ["pilot", "preview", "--ticker", "KXBTC15M-X"], ["pilot", "run", "--run-id", "r", "--approval-file", "a"],
              ["rebind", "--db", "x.db", "--env", "prod", "--by", "me", "--key", "execution"],
-             ["resolve-unknown", "--db", "x.db", "--intent", "i", "--evidence", "e", "--by", "me", "--key", "execution"]]
+             ["resolve-unknown", "--db", "x.db", "--intent", "i", *STATED, "--key", "execution"]]
 
 
 def args(words):

@@ -47,6 +47,7 @@ from . import CODE_ROOT, fivepm, guards, keyscope
 from .engine import NotYet, PermitError, WritePermit
 from .exchange import (AmbiguousSubmit, ExchangeError, Fill, MarketInfo, NotSent, OfflineError, OrderAck, OrderRequest, OrderState,
                        RateLimited, Rejected, hand_over)
+from .finality import REFUSALS
 from .money import ONE, ZERO, TickTable, dec, fmt_count, fmt_price
 
 # Kalshi's REST hosts (docs: getting_started/api_environments; changelog of 24 December 2026). EVERY GET, private reads
@@ -331,6 +332,16 @@ def _ts(v) -> int | None:
         return int(datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp() * 1000)
     except ValueError:
         return None
+
+
+def _error_code(data) -> str:
+    """The `error.code` of an error answer, "" when it has none that can be read. Never raises: the answer to an order
+    was refused or is not understood, and both are the caller's to judge."""
+    try:
+        code = json.loads(data)["error"]["code"]
+    except Exception:  # noqa: BLE001
+        return ""
+    return code if isinstance(code, str) and re.fullmatch(r"[a-z0-9_]{1,64}", code) else ""
 
 
 def _first(d: dict, *names):
@@ -629,8 +640,9 @@ class KalshiClient:
             raise RateLimited("429 rate limited")
         if 400 <= status < 500 and status not in (408, 409):
             raise Rejected(f"HTTP {status}")
-        if status not in (200, 201):
-            raise AmbiguousSubmit(f"HTTP {status} on submit")   # 5xx/408/409: outcome unknown
+        if status not in (200, 201):                      # 5xx/408/409: outcome unknown
+            code = _error_code(data) if status == 409 else ""
+            raise AmbiguousSubmit(f"HTTP {status} on submit" + (f" ({code})" if code else ""), refused=code if code in REFUSALS else "")
         try:
             o = json.loads(data, parse_float=Decimal)
             oid = o["order_id"]

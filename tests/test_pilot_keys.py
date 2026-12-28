@@ -187,7 +187,7 @@ def test_every_request_of_the_pilot_is_signed_by_its_own_key_in_order(tmp_path):
     assert w.by_exec() == [("GET", "/portfolio/balance")] * 4 + [("POST", "/portfolio/events/orders")] * 2
     assert [k for k, _p in w.journal] == ["key_binding_proven"] and w.journal[0][1]["moment"] == "first_order"
     assert EXEC not in json.dumps(w.journal) and DATA not in json.dumps(w.journal) and "user-A" not in json.dumps(w.journal)   # fingerprints only
-    assert w.session.engine.reconcile() == [] and w.blocked() == []
+    assert w.session.engine.unsettled() == [] and w.blocked() == []
 
 
 def _ro(w):
@@ -410,7 +410,7 @@ def test_rate_limits_halt_and_nothing_is_retried(tmp_path):
         assert w.decide().reason == "pilot_stopped:fault" and len(w.k.log) == n
 
 
-def test_a_lost_acknowledgement_is_never_resent_and_the_data_key_reconciles_it(tmp_path):
+def test_a_lost_acknowledgement_is_never_resent_and_the_engine_reads_nothing_to_settle_it(tmp_path):
     w = ready(tmp_path)
     w.arm()
     w.k.lose_ack_after_create = True                                                  # the order is made; its answer never arrives
@@ -419,13 +419,13 @@ def test_a_lost_acknowledgement_is_never_resent_and_the_data_key_reconciles_it(t
     w.k.lose_ack_after_create = False
     n = len(w.k.log)
     assert w.decide().reason == "pilot_stopped:fault" and len(w.k.log) == n            # never resent, not even with the same id
-    assert w.session.engine.reconcile() == []                                         # read-only, by the data key
     row = w.led.intents()[0]
-    assert row["status"] == L.FILLED and D(row["filled_count"]) == 1
-    assert {who for who, *_ in w.signed(n)} == {"data"} and w.by_exec().count(("POST", "/portfolio/events/orders")) == 1
+    assert w.session.engine.unsettled() == [row["intent_id"]] and len(w.k.log) == n    # still open: `kt pilot recover` is the owner's
+    assert row["status"] == L.UNKNOWN and D(row["charged"]) == D(row["reserved"])
+    assert w.by_exec().count(("POST", "/portfolio/events/orders")) == 1
 
 
-def test_a_failure_during_reconciliation_resends_nothing_and_is_recovered_read_only_by_the_data_key(tmp_path):
+def test_a_failure_while_the_orders_records_are_read_resends_nothing_and_leaves_it_open(tmp_path):
     w = ready(tmp_path)
     w.arm()
     w.k.faults[(DATA, "GET", "/portfolio/fills")] = 503
@@ -436,12 +436,11 @@ def test_a_failure_during_reconciliation_resends_nothing_and_is_recovered_read_o
     n = len(w.k.log)
     out = w.decide()
     assert out.status == "BLOCKED" and out.reason == "unresolved_state" and len(w.k.log) == n   # an unresolved order blocks, asking nothing
-    with pytest.raises(ExchangeError):
-        w.session.engine.reconcile()                                                  # still failing: still unresolved, still nothing sent
     del w.k.faults[(DATA, "GET", "/portfolio/fills")]
-    n = len(w.k.log)
-    assert w.session.engine.reconcile() == [] and w.led.intents()[0]["status"] == L.FILLED
-    assert {who for who, *_ in w.signed(n)} == {"data"} and w.by_exec().count(("POST", "/portfolio/events/orders")) == 1
+    assert w.session.engine.unsettled() == [row["intent_id"]] and len(w.k.log) == n   # readable again: still the owner's recovery to settle
+    row = w.led.intents()[0]
+    assert row["status"] == L.ACKED and D(row["charged"]) == D(row["reserved"]) and w.led.acknowledged_fill(row["intent_id"]) == 1
+    assert w.led.fills() == [] and w.by_exec().count(("POST", "/portfolio/events/orders")) == 1
 
 
 def test_a_check_ledger_that_cannot_be_read_voids_the_arm_and_blocks_before_any_reservation(tmp_path, monkeypatch):

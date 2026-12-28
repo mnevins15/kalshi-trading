@@ -205,7 +205,7 @@ def test_outside_the_market_or_under_the_five_pm_policy_the_order_is_refused_at_
     assert out.status == L.UNSENT and (w.rig.ledger.halted() or "").startswith("handoff_market: ")
 
 
-def test_an_uncertain_delivery_after_the_handoff_stays_unknown_is_reconciled_read_only_and_never_resent(tmp_path):
+def test_an_uncertain_delivery_after_the_handoff_stays_unknown_and_is_never_resent(tmp_path):
     w = World(tmp_path, ms=10)
     w.rig.ex.inject.append("lost_ack")                          # handed over, written, filled, and the answer lost
     out = w.order(30)
@@ -214,7 +214,7 @@ def test_an_uncertain_delivery_after_the_handoff_stays_unknown_is_reconciled_rea
     assert w.journal("handoff")[0]["outcome"] == "ambiguous"
     later = w.order(20)                                         # halted: nothing more is sent, and the first is never resent
     assert later.status == "BLOCKED" and w.rig.ex.create_calls == 1
-    assert w.rig.engine.reconcile() == [] and w.rig.ledger.intent(out.intent_id)["status"] == L.FILLED and w.rig.ex.create_calls == 1
+    assert w.rig.engine.unsettled() == [out.intent_id] and w.rig.ledger.intent(out.intent_id)["status"] == L.UNKNOWN and w.rig.ex.create_calls == 1
 
 
 def test_the_counts_of_a_run_of_synthetic_decisions(tmp_path):

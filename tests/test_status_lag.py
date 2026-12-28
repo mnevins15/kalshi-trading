@@ -12,8 +12,9 @@ The engine reads the market before EVERY order and sends only on `active`. So:
   a stale "initialized"   the first signal after the open is blocked and the ledger halts: the pilot is over, nothing was
                           sent. It cannot be told from a market that really opens late, and nothing here tries to.
   a stale "active"        NOT seen by any check before the send: one order leaves. The exchange refuses it (documented: 409),
-                          the engine records it as UNKNOWN (a 409 is never read as "not delivered"), halts, keeps its whole
-                          reservation and never sends again. At most one submission, whatever the lag.
+                          the engine records it as UNKNOWN (it never acts on a 409), halts, keeps its whole reservation and
+                          never sends again. At most one submission, whatever the lag. The documented code is kept beside the
+                          order: with it, and the order in no list, the owner's recovery can show and write it as REJECTED.
 
 The scheduled open time is never taken as proof that the market trades, and no event is waited for.
 
@@ -188,8 +189,8 @@ def test_a_market_read_that_fails_halts_and_is_not_asked_again(make):
 def test_the_real_client_reads_each_documented_409_as_unknown_after_one_submission(tmp_path, code):
     """`kalshi_client` itself, both keys, on the strict stand-in: Get Market says `active`, the order is answered 409
     with the documented code. One POST, UNKNOWN, halted, the reservation whole; the next signal reaches no exchange.
-    (Kalshi documents these codes as rejections. The engine does not lean on that: releasing the reservation needs the
-    owner's evidence, `kt resolve-unknown`. The pilot is over either way.)"""
+    (Kalshi documents these codes as rejections. The engine does not act on that: it keeps the code beside the order, and
+    releasing the reservation is the owner's `kt pilot recover --apply`. The pilot is over either way.)"""
     w = ready(tmp_path)
     w.arm()
     first = w.decide()
@@ -200,7 +201,7 @@ def test_the_real_client_reads_each_documented_409_as_unknown_after_one_submissi
     posts = [(m, p, st) for _, m, p, _, _, st in w.k.log[n:] if m == "POST"]
     assert o.status == L.UNKNOWN and posts == [("POST", "/portfolio/events/orders", 409)], (o, posts)
     row = w.led.intent(o.intent_id)
-    assert D(row["charged"]) == D(row["reserved"]) > 0 and "never resend" in w.led.halted()
+    assert D(row["charged"]) == D(row["reserved"]) > 0 and "never resend" in w.led.halted() and w.led.refusal(o.intent_id) == code
     n = len(w.k.log)
     later = w.decide()
     assert later.status == "BLOCKED" and w.k.log[n:] == [] and w.session.stopped == "fault"

@@ -1,7 +1,7 @@
 """An order that was SENT and whose outcome the ledger does not know yet (acknowledged or uncertain, not reconciled) has
 no figure in the measurement. It may have filled, so it is never scored as a zero, never counted as a missed win or an
-avoided loss, and while one stands the execution drag and the live gap of its market and day are not stated. The same
-order, once reconciled, is measured like any other."""
+avoided loss, and while one stands the actual P&L, the execution drag and the live gap are not stated, in total and for
+its market and day. The same order, once its outcome is proven, is measured like any other."""
 from decimal import Decimal as D
 
 import pytest
@@ -38,10 +38,14 @@ def test_an_order_sent_with_an_unknown_outcome_is_no_zero_no_miss_and_leaves_the
     assert m["execution_drag_on_the_orders_with_a_known_outcome"] == D("0.01")
     for bucket in (m["by_market"]["M"], m["by_day"]["1970-01-01"]):
         assert bucket["shadow_vs_live_gap"] is None and bucket["actual_orders_with_an_unknown_outcome"] == 1
-    assert m["actual"]["net_pnl"] == D("-0.32")                               # the NO order alone; the unresolved one is in no sum
-    assert m["actual"]["pnl_per_opportunity"] == D("-0.32") / 2               # of the two whose outcome is known (one blocked)
+        assert bucket["actual"] is None and bucket["actual_on_the_orders_with_a_known_outcome"] == D("-0.32")
+    a = m["actual"]                                                           # no total: what the NO order alone made is given under its name
+    assert (a["net_pnl"], a["contracts"], a["pnl_per_contract"], a["pnl_per_opportunity"]) == (None, None, None, None)
+    assert (a["net_pnl_of_the_orders_with_a_known_outcome"], a["contracts_known"], a["opportunities"]) == (D("-0.32"), 1, 3)
     text = measure.render(m)
     assert "orders SENT whose outcome is not known yet: 1" in text and "execution drag (pilot - actual): NOT STATED" in text
+    assert "actual: pnl=NOT STATED (1 order(s) without a known outcome) opps=3; on the others: pnl=-0.32 contracts=1" in text
+    assert text.count("actual=NOT STATED") == 2 and text.count("shadow_vs_live_gap=NOT STATED") == 2
 
 
 @pytest.mark.parametrize("settled,pnl,missed", [
@@ -61,6 +65,7 @@ def test_only_the_market_and_day_of_the_unresolved_order_lose_their_gap():
     actual = {K1: UNRESOLVED, other: dict(filled("yes", "0.42"), decision_ts=90_000_000, send_ts=90_000_040, ack_ts=90_000_100)}
     m = measure.compare(frozen, dict(frozen), actual, {"M": "yes", "N": "yes"})
     assert m["by_market"]["M"]["shadow_vs_live_gap"] is None and m["by_market"]["N"]["shadow_vs_live_gap"] == D("0.02")
+    assert m["by_market"]["M"]["actual"] is None and m["by_market"]["N"]["actual"] == D("0.57") and m["actual"]["net_pnl"] is None
     assert m["by_day"]["1970-01-01"]["shadow_vs_live_gap"] is None and m["by_day"]["1970-01-02"]["shadow_vs_live_gap"] == D("0.02")
     assert m["execution_drag_total"] is None and m["execution_drag_on_the_orders_with_a_known_outcome"] == D("0.02")
 

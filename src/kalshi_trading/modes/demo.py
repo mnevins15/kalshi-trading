@@ -88,10 +88,10 @@ def run_scenarios(state_dir: str) -> list[dict]:
         l2 = L.Ledger(path, writer=True)
         e2 = Engine(ledger=l2, api=ex, mode="demo", account="mock-account", fees=eng.fees, scopes={"demo-sim": D("5")},
                     permit=eng.permit, stop_file=eng.stop_file, run_id="demo-restart", model_pin="synthetic decisions")
-        left = e2.reconcile()
-        st = l2.intents()[0]["status"]
+        left, row = e2.unsettled(), l2.intents()[0]
         l2.close()
-        return (not left and st == L.FILLED and ex.create_calls == 1), f"recovered read-only as {st}"
+        return (left == [row["intent_id"]] and row["status"] == L.UNKNOWN and row["charged"] == row["reserved"] and ex.create_calls == 1), \
+            f"still {row['status']}, its whole reservation held; writes sent={ex.create_calls}"
 
     def settlement(ex, ledger, eng):
         ledger.set_meta("baseline_cash", ex.get_balance())

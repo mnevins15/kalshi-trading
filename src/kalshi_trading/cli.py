@@ -20,7 +20,7 @@ import sys
 from . import guards, importer, owner_terminal, qualify, reconcile, stage_b_record, stage_b_switch
 from .engine import PermitError
 from .fees import FeeBook
-from .ledger import Ledger, LedgerError, SingleWriterError, is_ledger
+from .ledger import TERMINAL, Ledger, LedgerError, SingleWriterError, is_ledger
 
 DEFAULT_FIXTURE = os.path.join(os.path.dirname(__file__), "..", "..", "fixtures", "synthetic", "basic.json")
 
@@ -655,20 +655,44 @@ def cmd_rebind(a, cfg):
     return 0
 
 
+def _apply_options(a, name: str) -> bool:
+    """A command that only shows until `--apply --plan CODE --by NAME` are given together. False: it was refused."""
+    given = [bool(a.apply), bool(a.plan), bool(a.by)]
+    if any(given) and not all(given):
+        print(f"REFUSED: `{name}` alone inspects and writes nothing; to apply the plan it shows, all three are given: "
+              "--apply --plan CODE --by \"YOUR NAME\"")
+        return False
+    return True
+
+
 def cmd_resolve_unknown(a, cfg):
+    """Kalshi's own written statement about one order whose outcome nothing on record proves (`resolution`)."""
     from . import resolution
-    _refuse_if_not_record(cfg, a.db)
-    led = Ledger(a.db, writer=True)
-    env = (led.get_meta("binding") or "").split("|")[0]
-    if env not in ("demo", "prod"):
-        print(f"refused: ledger is bound to {env!r}; only demo/production ledgers can be resolved against an exchange")
+    if not _apply_options(a, "resolve-unknown"):
         return 2
-    # Read-only use: no permit is bound, so no write is possible. With `--key execution` every read is still the data
-    # key's (`TwoKeyClient`), and the execution key's private half is not even loaded.
-    api = _connect(cfg, env, role=a.key, **({"execution_signs": False} if a.key == "execution" else {}))
-    _p(resolution.resolve_unknown_absent(led, api, a.intent, evidence=a.evidence, by=a.by, account=api.account))
-    print("reservation released. The halt is still in place; clear it separately with `kt clear-halt`.")
-    return 0
+    _refuse_if_not_record(cfg, a.db)
+    clock, client_clock = _clocks()
+    led = Ledger(a.db, writer=True, clock=clock) if a.apply else Ledger(a.db, readonly=True, clock=clock)
+    try:
+        env = (led.get_meta("binding") or "").split("|")[0]
+        if env != "prod":
+            print(f"refused: ledger is bound to {env!r}; only the pilot's and Stage B's production ledgers have a recovery that reads a statement")
+            return 2
+        # Read-only use: no permit is bound, so no write is possible. With `--key execution` every read is still the data
+        # key's (`TwoKeyClient`), and the execution key's private half is not even loaded.
+        api = _connect(cfg, env, role=a.key, clock=client_clock, **({"execution_signs": False} if a.key == "execution" else {}))
+        given = dict(filled=a.filled, answered_at=a.answered_at, statement=a.statement, account=api.account)
+        if a.apply:
+            _p(resolution.record(led, api, a.intent, plan=a.plan, by=a.by, **given))
+            print("\nKalshi's statement is on record. The order itself is as it was, with its whole reservation held: the recovery judges it now, "
+                  "with this statement, and shows what it would write (`prodcheck recover` for Stage B, `pilot recover` for the pilot).")
+        else:
+            r = resolution.propose(led, api, a.intent, **given)
+            _p(r)
+            print(f"\nNOTHING WAS RECORDED. To record exactly this, give the same options again with: --apply --plan {r['plan']} --by \"YOUR NAME\"")
+        return 0
+    finally:
+        led.close()
 
 
 def cmd_stage_b_record(a, cfg):
@@ -1003,41 +1027,62 @@ def cmd_timing_diagnostic(a, cfg):
     return 0 if r["stopped"] is None else 1
 
 
-def _prodcheck_recover(cfg) -> int:
-    """`kt prodcheck recover`: read-only on the exchange, with the DATA key only; with STOP set and Stage B switched
-    off. It settles Stage B's uncertain order from the exchange's records into the record, and nothing more: no write
-    to the exchange, no resend, no arm, no halt cleared (`modes/stage_b_recovery.py`)."""
+def _prodcheck_recover(a, cfg) -> int:
+    """`kt prodcheck recover`: read-only on the exchange, with the DATA key only; with STOP set and Stage B switched off.
+    Alone it shows what became of Stage B's one attempt and what an apply would write, and changes nothing; with
+    `--apply --plan CODE --by NAME` exactly that goes into the record, in one transaction, if a fresh read still makes
+    the same plan. Never a write to the exchange, a resend, an arm or a halt cleared (`modes/stage_b_recovery.py`)."""
     from .modes import prodcheck, stage_b_recovery
     if not cfg["production"].get("read_enabled"):
         print("REFUSED: production reads are disabled in config (production.read_enabled is false); recovery reads the "
               "exchange with the data key")
         return 2
+    if not _apply_options(a, "prodcheck recover"):
+        return 2
     path = os.path.join(_check_state(cfg), stage_b_record.NAME)
     if not os.path.exists(path):
         print(f"REFUSED: there is no Stage B record at {path}: nothing to recover (an empty one is never made)")
         return 2
+    lock = led = applied = None
     try:
-        led = _db(cfg, stage_b_record.NAME, writer=True)
-    except SingleWriterError:
-        print("REFUSED: another kt command holds Stage B's record (its writer lock): run this again once it has ended")
-        return 2
-    try:
-        try:
-            r = stage_b_recovery.recover(_connect(cfg, "prod", role="data"), led)
-        except stage_b_recovery.Refused as e:
-            print(f"REFUSED: {e}")
-            return 2
+        api = _connect(cfg, "prod", role="data")
+        if a.apply:
+            led = _db(cfg, stage_b_record.NAME, writer=True)
+            applied, look = stage_b_recovery.apply(api, led, plan=a.plan, by=a.by)
+        else:
+            stage_b_record.require(path, sender_side=_sender_side(cfg))
+            lock = _record_read_lock(path, "recovery")
+            led = Ledger(path, readonly=True)
+            look = stage_b_recovery.inspect(api, led)
+        r = stage_b_recovery.report(led, look, applied)
         r["stage_b_passed"] = prodcheck.stage_b_passed(led)
         _p(r)
+        if applied:
+            print("\nThis is Stage B's record now. The journal keeps the row it replaced, your name and the plan's code.")
+        elif r["plan"]:
+            command = "sudo kt-exec-run prodcheck recover" if cfg["pilot"].get("sender_state_dir") else "kt prodcheck recover"
+            print(f"\nNOTHING WAS CHANGED. To store exactly what `to_apply` says in Stage B's record: {command} --apply --plan {r['plan']} --by \"YOUR NAME\"")
+        else:
+            print("\nNOTHING WAS CHANGED, and there is nothing to apply.")
         if r["halted"]:
             print(f"\nThe record is halted ({r['halted']}). Nothing clears it but you, after your review: `kt clear-halt`.")
-        if r["unresolved"]:
-            print("\nStill unresolved: " + ", ".join(r["unresolved"]) + ". Their reservations stay held. Run this again later;"
-                  " nothing is ever resent.")
+        if r["unresolved"] and not (look.after and look.after["status"] in TERMINAL):      # what is offered above would settle it
+            print("\nStill unresolved: " + ", ".join(r["unresolved"]) + ". Its whole reservation stays held and nothing is ever resent. Run this again "
+                  "later; if it stays so, see docs/RUNBOOK.md, \"An order whose outcome is not proven\".")
         print("\nNo second Stage B attempt is authorized, whatever this shows.")
-        return 0
+        return stage_b_recovery.exit_code(look)
+    except stage_b_recovery.Refused as e:
+        print(f"REFUSED: {e}")
+        return 2
+    except (SingleWriterError, _HeldByAnother) as e:
+        print("REFUSED: " + (str(e) if isinstance(e, _HeldByAnother) else "another kt command holds Stage B's record (its writer lock): run this again "
+                             "once it has ended. Nothing was changed"))
+        return 2
     finally:
-        led.close()
+        if led is not None:
+            led.close()
+        if lock is not None:
+            os.close(lock)
 
 
 def _prodcheck_proof(a, cfg) -> int:
@@ -1198,22 +1243,22 @@ class _HeldByAnother(Exception):
     pass
 
 
-def _record_read_lock(record: str):
-    """Stage B's record's writer lock, held SHARED for a review: no command that writes the record (a preview, an execute,
+def _record_read_lock(record: str, what: str = "review"):
+    """Stage B's record's writer lock, held SHARED for `what`, a command that only reads it: no command that writes the record (a preview, an execute,
     either key's Stage A, a recovery, a migration step) can start while it is held, and none is under way when it is
     taken. `kt disarm` and the emergency stop take no lock and are never held up. The lock file is opened read-only and
-    never made here: without one, no review. Returns the open descriptor; closing it releases the lock."""
+    never made here: without one, it does not run. Returns the open descriptor; closing it releases the lock."""
     import fcntl
     try:
         fd = os.open(record + ".lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except FileNotFoundError:
-        raise _HeldByAnother(f"Stage B's record has no writer lock file ({record}.lock): a review makes none. Both keys' Stage A "
+        raise _HeldByAnother(f"Stage B's record has no writer lock file ({record}.lock): a {what} makes none. Both keys' Stage A "
                              "make it; run them first") from None
     try:
         fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
     except OSError:
         os.close(fd)
-        raise _HeldByAnother("another kt command holds Stage B's record (its writer lock): run the review again once it has ended") from None
+        raise _HeldByAnother(f"another kt command holds Stage B's record (its writer lock): run the {what} again once it has ended") from None
     return fd
 
 
@@ -1469,7 +1514,7 @@ def cmd_prodcheck(a, cfg):
     if a.pc_cmd == "review":
         return _prodcheck_review(a, cfg)
     if a.pc_cmd == "recover":
-        return _prodcheck_recover(cfg)
+        return _prodcheck_recover(a, cfg)
     if a.pc_cmd in ("recheck", "review-proof", "reinstate-proof"):
         return _prodcheck_proof(a, cfg)
     if a.pc_cmd == "status" and (_check_ledger(cfg) is None or not cfg["prodcheck"].get("enabled") or not _record(cfg)["is_the_record"]):
@@ -1826,10 +1871,7 @@ def _pilot_recover(a, cfg, state_dir) -> int:
     if not cfg["production"].get("read_enabled"):
         print("REFUSED: production reads are disabled in config (production.read_enabled is false); recovery reads the exchange with the data key")
         return 2
-    given = [bool(a.apply), bool(a.plan), bool(a.by)]
-    if any(given) and not all(given):
-        print("REFUSED: `pilot recover` alone inspects and writes nothing; to apply the plan it shows, all three are given: "
-              "--apply --plan CODE --by \"YOUR NAME\"")
+    if not _apply_options(a, "pilot recover"):
         return 2
     isolated = bool(cfg["pilot"].get("sender_state_dir"))
     if isolated and not _sender_side(cfg):
@@ -2031,13 +2073,16 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--by", required=True)
     s.add_argument("--confirm", default="")
     s.set_defaults(fn=cmd_rebind)
-    s = sub.add_parser("resolve-unknown", help="owner resolution of an UNKNOWN intent as never-arrived (never resends)")
+    s = sub.add_parser("resolve-unknown", help="put Kalshi's own written statement about one order on record, where nothing else proves how it "
+                                               "ended (settles nothing itself; never resends; writes nothing unless --apply is given)")
     s.add_argument("--db", required=True)
     s.add_argument("--intent", required=True)
-    s.add_argument("--evidence", required=True, help="what you checked on the exchange, where and when")
-    s.add_argument("--by", required=True)
+    s.add_argument("--filled", required=True, help="how many contracts Kalshi says were filled (0 if none)")
+    s.add_argument("--answered-at", required=True, help="when Kalshi said so, with its time zone, e.g. 2027-01-05T14:30:00-05:00")
+    s.add_argument("--statement", required=True, help="its reference and its words, naming the order's client id or order id")
     s.add_argument("--key", choices=("data", "execution"), default="data",
                    help="the key whose account the ledger is bound to: execution for prodcheck.db (Stage B) and pilot.db (the BTC pilot). Every read is signed by the read-only data key either way; the execution key signs nothing here")
+    _apply_arguments(s, "record exactly the statement an earlier run showed")
     s.set_defaults(fn=cmd_resolve_unknown)
     s = sub.add_parser("stage-b-record", help="ADMIN, run by kt-exec-migrate only: which Stage B ledger is the record (inspect, or move it)")
     d = s.add_subparsers(dest="sbr_cmd", required=True)
@@ -2133,8 +2178,9 @@ def parser() -> argparse.ArgumentParser:
     _no_phrase_arguments(o)
     o = d.add_parser("status", help="READ-ONLY follow-up by order id")
     o.add_argument("--order-id", required=True)
-    d.add_parser("recover", help="READ-ONLY on the exchange (data key): settle an uncertain Stage B order from the exchange's "
-                                 "records; never resends, arms or clears a halt; works with STOP set and Stage B off")
+    o = d.add_parser("recover", help="READ-ONLY on the exchange (data key): what became of Stage B's order; writes nothing unless --apply is given; "
+                                     "never resends, arms or clears a halt; works with STOP set and Stage B off")
+    _apply_arguments(o, "store exactly the plan an inspection showed in Stage B's record (never an order)")
     d.add_parser("recheck", help="READ-ONLY on the exchange (data key): check Stage B's proof against the exchange's records now; "
                                  "a contradiction invalidates it and halts the record; works with STOP set and Stage B off")
     d.add_parser("review-proof", help="READ-ONLY: what reinstating an invalidated Stage B proof would write, and its phrase")
@@ -2180,9 +2226,7 @@ def parser() -> argparse.ArgumentParser:
     o = d.add_parser("report", help="the report a pilot process wrote, and what its ledger says (files only)")
     o.add_argument("--run-id", default=None)
     o = d.add_parser("recover", help="READ-ONLY on the exchange (data key): what became of the pilot's orders; writes nothing unless --apply is given")
-    o.add_argument("--apply", action="store_true", help="store exactly the plan an inspection showed in the sender's own ledger (never an order)")
-    o.add_argument("--plan", default=None, help="with --apply: the code of the plan you read")
-    o.add_argument("--by", default=None, help="with --apply: your name, kept in the ledger's journal")
+    _apply_arguments(o, "store exactly the plan an inspection showed in the sender's own ledger (never an order)")
     s.set_defaults(fn=cmd_pilot)
     s = sub.add_parser("ladder", help="the hourly ladder: live reads against published candles, re-pricing, delay study (files and offline only)")
     d = s.add_subparsers(dest="ld_cmd", required=True)
@@ -2263,6 +2307,12 @@ def _no_phrase_arguments(o) -> None:
     o.add_argument("--approve", dest="legacy_approve", nargs="*", help=argparse.SUPPRESS)
     o.add_argument("--run-id", dest="legacy_run_id", nargs="*", help=argparse.SUPPRESS)
     o.add_argument("legacy_words", nargs="*", help=argparse.SUPPRESS)
+
+
+def _apply_arguments(o, what: str) -> None:
+    o.add_argument("--apply", action="store_true", help=what)
+    o.add_argument("--plan", default=None, help="with --apply: the code you read")
+    o.add_argument("--by", default=None, help="with --apply: your name, kept in the ledger's journal")
 
 
 def needs_execution_settings(a) -> bool:

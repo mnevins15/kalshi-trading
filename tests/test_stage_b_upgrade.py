@@ -307,9 +307,11 @@ def test_an_order_left_unknown_before_the_update_is_settled_after_it_read_only_a
     work = _copy(made["unknown"], tmp_path)
     led = _ledger(work, ex, writer=True)
     try:
-        data = R.DataKey(ex)
-        out = rec.recover(data, led)
-        [x] = out["intents"]
+        data, before = R.DataKey(ex), sbr.digest(led)
+        look = rec.inspect(data, led)
+        assert look.final and sbr.digest(led) == before              # shown: nothing has changed yet
+        done, now = rec.apply(data, led, plan=look.code, by="The Owner")
+        [x] = (out := rec.report(led, now, done))["intents"]
         assert x["now"] == L.FILLED and out["proof"]["proven"] and ex.create_calls == 1
         assert "create_order" not in data.calls and led.halted()
         assert prodcheck.stage_b_passed(led) is False                # halted: the owner's to clear

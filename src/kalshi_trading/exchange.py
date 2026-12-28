@@ -37,7 +37,13 @@ class OfflineError(ExchangeError):
 
 
 class AmbiguousSubmit(ExchangeError):
-    """Outcome unknown (timeout, disconnect, 5xx). The order may or may not exist."""
+    """Outcome unknown (timeout, disconnect, 5xx). The order may or may not exist. `refused`: the documented code of the
+    exchange's own answer, when that answer was a refusal the documentation defines (`finality.REFUSALS`). The
+    sender halts on it all the same; only a recovery the owner applies may take it as the order's end."""
+
+    def __init__(self, why: str, *, refused: str = ""):
+        super().__init__(why)
+        self.refused = refused
 
 
 class NotSent(ExchangeError):
@@ -248,7 +254,8 @@ class MockExchange:
         self.by_client[req.client_order_id] = oid
         if fault == "lost_ack":
             raise AmbiguousSubmit("timeout waiting for acknowledgement (order WAS processed)")
-        return OrderAck(oid, self._clock())
+        # The answer of Create Order V2: what filled at once, and nothing left of an immediate-or-cancel order.
+        return OrderAck(oid, self._clock(), {} if fault == "answer_without_count" else {"fill_count": str(filled), "remaining_count": "0.00"})
 
     def _net(self, ticker):
         """Exchange netting: an opposing YES+NO pair closes out and pays $1."""
@@ -266,11 +273,14 @@ class MockExchange:
         self._net(ticker)
 
     def settle(self, ticker, result):
+        """The settlement record counts what was held as it settled (netted) and the fees of every fill in the market."""
         p = self.pos[ticker]
         payout = p[result]
         self.cash += payout
         self.settled[ticker] = {"ticker": ticker, "result": result, "payout": payout, "ts": self._clock(),
-                                "raw": {"ticker": ticker, "market_result": result, "revenue_dollars": str(payout)}}
+                                "raw": {"ticker": ticker, "market_result": result, "revenue_dollars": str(payout),
+                                        "yes_count_fp": str(p["yes"]), "no_count_fp": str(p["no"]),
+                                        "fee_cost": str(sum((f.fee for f in self._fills if f.ticker == ticker), ZERO))}}
         self.pos[ticker] = {"yes": ZERO, "no": ZERO}
         self.markets[ticker] = replace(self.markets[ticker], status="settled", result=result)
 

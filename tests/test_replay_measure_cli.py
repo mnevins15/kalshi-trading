@@ -209,7 +209,8 @@ def test_cli_phase2_commands(tmp_path, capsys):
     capsys.readouterr()
     db = [p for p in os.listdir(tmp_path / "state") if p.startswith("replay-") and p.endswith(".db")][0]
     db = str(tmp_path / "state" / db)
-    assert cli.main(base + ["resolve-unknown", "--db", db, "--intent", "x", "--evidence", "e" * 50, "--by", "o"]) == 2
-    assert "only demo/production" in capsys.readouterr().out
+    assert cli.main(base + ["resolve-unknown", "--db", db, "--intent", "x", "--filled", "0", "--answered-at", "2026-12-28T12:00:00Z",
+                            "--statement", "s" * 50]) == 2
+    assert "only the pilot's and Stage B's production ledgers" in capsys.readouterr().out
     assert cli.main(base + ["rebind", "--db", db, "--env", "demo", "--by", "o"]) == 2          # no --confirm
     assert cli.main(base + ["rebind", "--db", db, "--env", "demo", "--by", "o", "--confirm", "REBIND"]) == 2  # no creds

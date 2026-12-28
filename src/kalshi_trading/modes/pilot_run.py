@@ -467,7 +467,7 @@ class Rehearsal:
         self.strategy = self.ledger = self.run = self.actual = self.paper = None
 
     def restart(self) -> dict:
-        """A new process on the same files: read-only recovery, nothing armed, the pilot stopped for good."""
+        """A new process on the same files: nothing armed, the pilot stopped for good, an open order left as it is."""
         self.restarts += 1
         self.strategy = self._strategy()
         self.ledger = Ledger(os.path.join(self.state_dir, self.name + ".db"), writer=True, clock=self.clock)
@@ -504,7 +504,7 @@ class Rehearsal:
         self.clock.t = max(self.clock.t, self.market["close_ts"])
         note = "unavailable: the process restarted inside this market and the recorded stream was lost" if self.restarts else None
         out = self.run.finish(self.result, actual_label="MOCK exchange (rehearsal) -- not real execution", frozen_note=note)
-        unresolved = self.actual.engine.reconcile() if not self.actual.engine.dead else ["storage lost"]
+        unresolved = self.actual.engine.unsettled() if not self.actual.engine.dead else ["storage lost"]
         rep = reconcile.build_report(self.ledger, self.ex)
         out.update(label=self.label, restarts=self.restarts, orders_sent_to_the_mock_exchange=self.ex.create_calls,
                    unresolved=unresolved, reconciliation=rep, ledger_path=self.ledger.path, paper_ledger_path=self.paper.ledger.path,

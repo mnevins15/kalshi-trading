@@ -269,8 +269,10 @@ class StrictKalshi:
                 return 400, {"error": {"code": "invalid_subaccount"}}
             what, old = r.rsplit("/", 1)[1], [o for o in self._orders_for(k, "all" if query.get("subaccount") is None else int(query["subaccount"]))
                                               if o["order_id"] in self.archived and o["ticker"] == query.get("ticker", o["ticker"])]
-            ids = {o["order_id"] for o in old}                             # none, unless a test archived one
-            return self._listed(r, what, [self._public(o) for o in old] if what == "orders" else [f for f in self.fills if f["order_id"] in ids], query)
+            # none, unless a test archived one; nothing documents an archived record as final, so it can be behind as well
+            ids = {o["order_id"] for o in old if not self._behind(o["order_id"], "fills_hidden", use=False)}
+            shown = [self._as_before_its_fill(o) if self._behind(o["order_id"], "order_stale", use=False) else o for o in old]
+            return self._listed(r, what, [self._public(o) for o in shown] if what == "orders" else [f for f in self.fills if f["order_id"] in ids], query)
         if r.startswith("/portfolio/"):
             sub = self._subaccount(k, query, default_all=r in ("/portfolio/orders", "/portfolio/fills", "/portfolio/settlements"))
             if sub == "bad":

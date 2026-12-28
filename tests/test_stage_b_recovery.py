@@ -1,7 +1,10 @@
-"""`kt prodcheck recover` (round 15R): Stage B's uncertain order settled read-only from the exchange's records, with the
-data key only, never resent. Every exchange is the in-process mock (or a fake transport for the live client's paging);
-every key is a made-up id. What each test shows is in its name; the rules are in modes/stage_b_recovery.py."""
+"""`kt prodcheck recover`: Stage B's uncertain order, shown from the exchange's records with the data key only, and settled
+by the owner's separate apply; never resent. Every exchange is the in-process mock (or a fake transport for the live
+client's paging); every key is a made-up id. What each test shows is in its name; the rules are in
+modes/stage_b_recovery.py and finality.py."""
 import dataclasses
+import datetime as dt
+import gc
 import json
 import sqlite3
 from decimal import Decimal as D
@@ -9,9 +12,9 @@ from decimal import Decimal as D
 import pytest
 
 from conftest import Clock, stage_b_on
-from kalshi_trading import cli, keyscope, kalshi_client as kc, ledger as L, stage_b_record as sbr
+from kalshi_trading import cli, keyscope, kalshi_client as kc, ledger as L, resolution, stage_b_record as sbr
 from kalshi_trading.engine import PermitError
-from kalshi_trading.exchange import ExchangeError, Fill, MockExchange, OrderAck, RateLimited
+from kalshi_trading.exchange import AmbiguousSubmit, ExchangeError, Fill, MockExchange, OrderAck, RateLimited
 from kalshi_trading.fees import FeeBook, FeeSchedule
 from kalshi_trading.modes import pilot, prodcheck, prodread, stage_b_recovery as rec
 from test_stage_b_record import Server
@@ -71,14 +74,51 @@ def only(led):
 
 
 def recover(ex, led, **kw):
-    return rec.recover(DataKey(ex, **kw), led)
+    """The owner's two steps as `kt prodcheck recover` takes them: the inspection and, if it shows a plan, that plan
+    applied. The inspection writes nothing, and without a plan nothing is written at all."""
+    before = sbr.digest(led)
+    look = rec.inspect(DataKey(ex, **kw), led)
+    assert sbr.digest(led) == before
+    if look is None or look.code is None:
+        return rec.report(led, look)
+    done, now = rec.apply(DataKey(ex, **kw), led, plan=look.code, by="The Owner")
+    assert now.code is None and not now.contradiction
+    return rec.report(led, now, done)
+
+
+def shown(ex, led):
+    """The inspection's exit code and its one line about the order."""
+    look = rec.inspect(DataKey(ex), led)
+    return rec.exit_code(look), rec.report(led, look)["intents"][0]["note"]
+
+
+def says(ex, led, filled, **change):
+    """Kalshi's written statement about the attempt's order, recorded as the owner would (`resolution.py`)."""
+    i = only(led)
+    given = dict(filled=filled, answered_at=dt.datetime.fromtimestamp(led.now() / 1000, dt.timezone.utc).isoformat(), account="acct",
+                 statement=f"Kalshi support, made-up ticket 4711, on order {i['client_order_id']}: {filled} contracts of it were filled.") | change
+    plan = resolution.propose(led, DataKey(ex), i["intent_id"], **given)["plan"]
+    return resolution.record(led, DataKey(ex), i["intent_id"], plan=plan, by="The Owner", **given)
+
+
+def records_late(ex):
+    """From the order on, the exchange's order records show nothing of it, until the test sets `hide_orders_for` to 0.
+    Its own answer has arrived."""
+    real = ex.create_order
+
+    def create(req, **kw):
+        ack = real(req, **kw)
+        ex.hide_orders_for = 10**6
+        return ack
+    ex.create_order = create
 
 
 def journal(led, kind):
     return [json.loads(r["body"]) for r in led.db.execute("SELECT body FROM journal WHERE kind=? ORDER BY id", (kind,))]
 
 
-TEN_MINUTES = 10 * 60_000                  # anything less than a whole fill waits this long after the send (`rec.MIN_AGE_MS`)
+TEN_MINUTES = 10 * 60_000                  # an order without a SENT mark is left alone this long (`rec.MIN_AGE_MS`)
+DAY = 24 * 60 * 60_000
 
 
 def behind(kind, raw):
@@ -92,8 +132,12 @@ def test_a_lost_acknowledgement_is_settled_from_the_exchanges_records_and_never_
     i = only(led)
     assert i["status"] == L.UNKNOWN and i["order_id"] is None and led.halted() and ex.create_calls == 1
     assert not r["fill_confirmed"] and not prodcheck.stage_b_passed(led)
-    data = DataKey(ex)
-    out = rec.recover(data, led)
+    data, before = DataKey(ex), sbr.digest(led)
+    look = rec.inspect(data, led)
+    assert rec.exit_code(look) == 3 and look.code and sbr.digest(led) == before        # shown, and nothing written
+    done, now = rec.apply(data, led, plan=look.code, by="The Owner")
+    assert rec.exit_code(now) == 0
+    out = rec.report(led, now, done)
     [x] = out["intents"]
     oid = ex.by_client[i["client_order_id"]]
     assert x["now"] == L.FILLED and x["order_id"] == oid and x["tier"] == "live"
@@ -109,8 +153,37 @@ def test_a_lost_acknowledgement_is_settled_from_the_exchanges_records_and_never_
         prodcheck.preview(ex, led, fees, ticker=PC, side="yes", count="1", limit="0.15", account="acct")
     before = sbr.digest(led)
     again = recover(ex, led)                                           # run again: nothing changes, nothing counted twice
-    assert again["intents"][0]["note"] == "already settled in the record" and sbr.digest(led) == before
-    assert len(led.fills()) == 1 and ex.create_calls == 1
+    assert again["intents"][0]["note"] == "settled in the record, and the exchange agrees" and sbr.digest(led) == before
+    with pytest.raises(rec.Refused, match="finds nothing to apply"):
+        rec.apply(data, led, plan=look.code, by="The Owner")            # the same plan a second time
+    assert len(led.fills()) == 1 and ex.create_calls == 1 and sbr.digest(led) == before
+
+
+def test_a_plan_is_applied_only_as_it_was_shown_whole_and_under_a_name(tmp_path):
+    ex, led, _, _, _ = attempt(tmp_path, fault="lost_ack")
+    code, before = rec.inspect(DataKey(ex), led).code, sbr.digest(led)
+    for plan, by, why in ((code, "  ", "needs your name"), ("0" * 12, "The Owner", "another plan than the one you named")):
+        with pytest.raises(rec.Refused, match=why):
+            rec.apply(DataKey(ex), led, plan=plan, by=by)
+    ex.external_fill(PC, "yes", D("1"), D("0.10"))                      # what the exchange shows changed after the owner read it
+    with pytest.raises(rec.Refused, match="another plan than the one you named"):
+        rec.apply(DataKey(ex), led, plan=code, by="The Owner")
+    ex.pos[PC]["yes"] -= 1
+    real = led.journal
+
+    def fails(kind, body):
+        if kind == rec.JOURNAL:
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(kind, body)
+    led.journal = fails                                                # the last line of the apply cannot be written
+    with pytest.raises(sqlite3.OperationalError):
+        rec.apply(DataKey(ex), led, plan=code, by="The Owner")
+    led.journal = real
+    assert sbr.digest(led) == before and led.fills() == [] and rec.proof(led) is None       # all of it or nothing
+    rec.apply(DataKey(ex), led, plan=code, by="The Owner")
+    [j] = journal(led, rec.JOURNAL)
+    assert j["by"] == "The Owner" and j["plan"] == code and j["before"]["status"] == L.UNKNOWN and j["after"]["status"] == L.FILLED
+    assert only(led)["status"] == L.FILLED and rec.proof(led)["proven"] and ex.create_calls == 1
 
 
 def test_fills_published_after_the_order_change_nothing_until_they_add_up(tmp_path):
@@ -125,12 +198,13 @@ def test_fills_published_after_the_order_change_nothing_until_they_add_up(tmp_pa
 
 
 def test_an_order_listed_late_stays_unresolved_and_is_never_taken_as_unsent(tmp_path):
-    ex, led, _, _, _ = attempt(tmp_path, fault="lost_ack")
+    ex, led, _, clock, _ = attempt(tmp_path, fault="lost_ack")
     i = only(led)
-    for n in range(3):                                                 # absent from both lists, three runs in a row
+    for days in (0, 1, 60):                                            # absent from both lists, whenever it is asked
+        clock.t += days * DAY
         ex.hide_orders_for = 2
         out = recover(ex, led)
-        assert out["intents"][0]["now"] == L.UNKNOWN and "never taken as proof" in out["intents"][0]["note"]
+        assert out["intents"][0]["now"] == L.UNKNOWN and "does not prove it was never delivered or never filled" in out["intents"][0]["note"]
         assert led.intent(i["intent_id"])["charged"] == i["reserved"] and led.unresolved()
     out = recover(ex, led)
     assert out["intents"][0]["now"] == L.FILLED and ex.create_calls == 1
@@ -179,6 +253,8 @@ def test_storage_lost_after_the_reservation_is_proven_unsent_and_the_attempt_is_
     led = L.Ledger(str(tmp_path / "prodcheck.db"), writer=True, clock=clock)    # the next process
     i = only(led)
     assert i["status"] == L.RESERVED and sbr.witness_entries(str(tmp_path))     # reserved, seen by the witness
+    assert shown(ex, led) == (3, "reserved less than ten minutes ago: its process may still be ending")
+    clock.t += TEN_MINUTES
     out = recover(ex, led)
     assert out["intents"][0]["now"] == L.UNSENT and D(led.intent(i["intent_id"])["charged"]) == 0
     assert not led.unresolved() and not prodcheck.stage_b_passed(led) and ex.create_calls == 0
@@ -187,9 +263,12 @@ def test_storage_lost_after_the_reservation_is_proven_unsent_and_the_attempt_is_
 
 
 def test_a_partial_fill_with_its_remainder_canceled_qualifies_once_reconciled(tmp_path):
-    ex, led, _, clock, _ = attempt(tmp_path, fault="lost_ack", count="2", book=((D("0.10"), D("1")),))
-    assert "less than ten minutes ago" in recover(ex, led)["intents"][0]["note"] and only(led)["status"] == L.UNKNOWN
-    clock.t += TEN_MINUTES
+    """Its own answer said 1 of 2 filled, and the records behind it agree at last: final, whatever the time."""
+    ex, led, _, _, _ = attempt(tmp_path, before=records_late, count="2", book=((D("0.10"), D("1")),))
+    assert only(led)["status"] == L.ACKED and led.acknowledged_fill(only(led)["intent_id"]) == 1
+    code, note = shown(ex, led)
+    assert code == 3 and "do not show it" in note and "its own answer reported 1" in note.lower()
+    ex.hide_orders_for = 0
     out = recover(ex, led)
     i = only(led)
     assert out["intents"][0]["now"] == L.PARTIAL and D(i["filled_count"]) == 1 and ex.orders[i["order_id"]].status == "canceled"
@@ -199,20 +278,177 @@ def test_a_partial_fill_with_its_remainder_canceled_qualifies_once_reconciled(tm
     assert prodcheck.stage_b_passed(led)
 
 
+@pytest.mark.parametrize("archived", [False, True])
+@pytest.mark.parametrize("what", ["unfilled", "partial", "filled, and every record behind it"])
+def test_less_than_a_whole_fill_without_its_own_answer_stays_open_however_long(tmp_path, what, archived):
+    """The case Prompt 28 asks about. The answer was lost and the records call the order cancelled with less than all of
+    it filled: truly unfilled, truly partial, or filled with every record still behind it, the position included. The
+    three read alike at every age, so each stays UNKNOWN: its whole reservation held, the halt and the spent attempt in
+    place, no proof. (Up to dd6af04, ten minutes and a flat position were enough: the third was booked as a final zero
+    fill.) When the records catch up after a restart, the fill is booked, once."""
+    late = what.startswith("filled")
+    limit, book = ("0.05", ((D("0.10"), D("5")),)) if what == "unfilled" else ("0.15", ((D("0.10"), D("5" if late else "0.40")),))
+    ex, led, fees, clock, _ = attempt(tmp_path, fault="lost_ack", limit=limit, book=book)
+    i, before = only(led), sbr.digest(led)
+    held = dict(ex.pos[PC])
+    if archived:
+        ex.archive(ex.by_client[i["client_order_id"]])
+    if late:
+        ex.record_hook, ex.pos[PC] = behind, {"yes": D(0), "no": D(0)}
+    for minutes in (0, 10, 60, 24 * 60, 60 * 24 * 60):
+        clock.t += minutes * 60_000
+        code, note = shown(ex, led)
+        assert code == 3 and "its own answer to the order is not on record" in note and "this proves nothing yet" in note, note
+        with pytest.raises(rec.Refused, match="finds nothing to apply"):
+            rec.apply(DataKey(ex), led, plan="0" * 12, by="The Owner")
+        with pytest.raises(prodcheck.CheckRefused):                    # no second allowance, whatever the record shows
+            prodcheck.preview(ex, led, fees, ticker=PC, side="yes", count="1", limit="0.15", account="acct")
+    assert sbr.digest(led) == before and led.intent(i["intent_id"])["charged"] == i["reserved"] and led.halted()
+    assert rec.proof(led) is None and not prodcheck.stage_b_passed(led)
+    if late:
+        led.close()
+        ex.record_hook, ex.pos[PC] = None, held                        # the exchange's records caught up, and a new process reads them
+        led = L.Ledger(str(tmp_path / "prodcheck.db"), writer=True, clock=clock)
+        assert recover(ex, led)["intents"][0]["now"] == L.FILLED and len(led.fills()) == 1
+        i = only(led)
+        assert D(i["filled_count"]) == 1 and D(i["charged"]) == D(i["actual_cost"]) + D(i["actual_fee"]) > 0 and shown(ex, led)[0] == 0
+    assert ex.create_calls == 1
+
+
 @pytest.mark.parametrize("fault", ["lost_ack", None])
 def test_a_zero_fill_spends_the_attempt_without_qualifying(tmp_path, fault):
     ex, led, fees, clock, r = attempt(tmp_path, fault=fault, limit="0.05")      # nothing offered at or under 0.05
-    if fault:
-        assert "less than ten minutes ago" in recover(ex, led)["intents"][0]["note"] and only(led)["status"] == L.UNKNOWN
-        clock.t += TEN_MINUTES
+    if fault:                                                                   # final only with what Kalshi says of that very order
+        clock.t += DAY
+        assert recover(ex, led)["intents"][0]["now"] == L.UNKNOWN
+        says(ex, led, "0")
+        assert only(led)["status"] == L.UNKNOWN and D(only(led)["charged"]) == D(only(led)["reserved"])      # recorded, and nothing settled by it
         recover(ex, led)
     i = only(led)
-    assert i["status"] == L.ZERO_FILL and D(i["charged"]) == 0 and rec.proof(led) is None
+    assert i["status"] == L.ZERO_FILL and D(i["charged"]) == 0 and rec.proof(led) is None and shown(ex, led)[0] == 0
     if led.halted():
         led.clear_halt("the owner")
     assert not prodcheck.stage_b_passed(led)
     with pytest.raises(prodcheck.CheckRefused, match="no second attempt is authorized"):
         prodcheck.preview(ex, led, fees, ticker=PC, side="yes", count="1", limit="0.15", account="acct")
+
+
+def test_kalshis_statement_never_outvotes_the_records_and_never_makes_stage_bs_proof(tmp_path):
+    """A partial fill, its answer lost. A statement that gives less than the records show is refused; one that gives more
+    holds the order open until they show it; the right one lets the owner's apply close it, and proves no Stage B."""
+    ex, led, _, clock, _ = attempt(tmp_path, fault="lost_ack", count="2", book=((D("0.10"), D("1")),))
+    clock.t += DAY
+    with pytest.raises(resolution.ResolutionRefused, match="show 1 of this order filled, more than the 0 of the statement"):
+        says(ex, led, "0")
+    says(ex, led, "2")
+    code, note = shown(ex, led)
+    assert code == 3 and "Kalshi's written statement reported 2 filled, and the exchange's records show 1: they are behind it" in note
+    says(ex, led, "1")
+    out = recover(ex, led)
+    assert out["intents"][0]["now"] == L.PARTIAL and out["proof"]["proven"] is False and "stands on Kalshi's written statement" in out["proof"]["reason"]
+    led.clear_halt("the owner")
+    assert rec.proof(led) is None and not prodcheck.stage_b_passed(led)
+
+
+@pytest.mark.parametrize("own_answer", [True, False])
+def test_an_unexplained_position_keeps_less_than_a_whole_fill_open_whatever_says_that_this_was_all(tmp_path, own_answer):
+    """The order's own answer, or Kalshi's statement, says that nothing filled and its record agrees; the account holds one
+    contract in that market which no listed order explains. It stays open until the position is explained: here by an
+    order made on the website, listed later."""
+    ex, led, _, clock, _ = attempt(tmp_path, limit="0.05", **(dict(before=records_late) if own_answer else dict(fault="lost_ack")))
+    ex.hide_orders_for = 0
+    clock.t += DAY
+    if own_answer:
+        assert led.acknowledged_fill(only(led)["intent_id"]) == 0 and only(led)["status"] == L.ACKED
+    else:
+        says(ex, led, "0")
+    ex.external_fill(PC, "yes", D("1"), D("0.10"))
+    before = sbr.digest(led)
+    code, note = shown(ex, led)
+    assert code == 3 and "is 1 and the account's listed orders in it make 0: a fill may be missing from the lists" in note and sbr.digest(led) == before
+    mine = ex.orders[ex.by_client[only(led)["client_order_id"]]]
+    ex.orders["WEBSITE-1"] = mine.__class__("WEBSITE-1", "made-on-the-website", PC, "executed", D("1"), D("1"), mine.user_id)
+    ex.terms["WEBSITE-1"] = dict(ex.terms[mine.order_id])
+    assert recover(ex, led)["intents"][0]["now"] == L.ZERO_FILL and D(only(led)["charged"]) == 0
+
+
+@pytest.mark.parametrize("hidden", [False, True])
+def test_a_partial_fill_ends_with_a_settlement_that_leaves_no_room_for_another_fill(tmp_path, hidden):
+    """Lost answer, 0.40 and 0.30 of one contract filled. While the second is not listed, the settlement counts more than
+    the lists show, and nothing is settled. Once both are, it counts, pays and charges exactly them. The proof is then
+    the owner's to judge: the position was never compared."""
+    ex, led, _, _, _ = attempt(tmp_path, fault="lost_ack", book=((D("0.10"), D("0.40")), (D("0.11"), D("0.30"))))
+    ex.settle(PC, "yes")
+
+    def first_only(kind, raw):
+        if kind == "order":
+            return dict(raw, fill_count_fp="0.40", taker_fees_dollars=None, maker_fees_dollars=None, taker_fill_cost_dollars="0.0400")
+        return raw if raw["yes_price_dollars"] == "0.10" else None
+    ex.record_hook = first_only if hidden else None
+    if hidden:
+        before = sbr.digest(led)
+        code, note = shown(ex, led)
+        assert code == 3 and "show 0.40 of 1 filled" in note and sbr.digest(led) == before, note
+        ex.record_hook = None
+    out = recover(ex, led)
+    assert out["intents"][0]["now"] == L.PARTIAL and D(only(led)["filled_count"]) == D("0.70") and out["settlements"] == [PC]
+    assert out["proof"]["proven"] is False and "settled before" in out["proof"]["reason"] and rec.proof(led) is None
+
+
+def test_another_order_of_the_account_in_the_market_makes_its_settlement_no_proof(tmp_path):
+    """The settlement counts the whole account. An order this record does not know could be what it counts, so with one
+    in the list the partial fill stays open."""
+    ex, led, _, _, _ = attempt(tmp_path, fault="lost_ack", count="2", book=((D("0.10"), D("1")),))
+    o = ex.orders[ex.by_client[only(led)["client_order_id"]]]
+    ex.orders["WEBSITE-1"] = o.__class__("WEBSITE-1", "made-on-the-website", PC, "canceled", D("1"), D("0"), o.user_id)
+    ex.terms["WEBSITE-1"] = dict(ex.terms[o.order_id])
+    ex.settle(PC, "yes")
+    code, note = shown(ex, led)
+    assert code == 3 and "this proves nothing yet" in note
+    del ex.orders["WEBSITE-1"]
+    assert recover(ex, led)["intents"][0]["now"] == L.PARTIAL
+
+
+def test_a_documented_refusal_whose_status_was_ambiguous_ends_as_rejected_unless_the_lists_show_the_order(tmp_path):
+    """A 409 is not taken as a refusal when it arrives (`kalshi_client`): the order stays UNKNOWN and the record halts. Its
+    documented code is kept, and the owner's recovery may close the order with it, once every list was read to its end
+    and shows no such order."""
+    for i, (refused, listed) in enumerate((("market_inactive", False), ("market_inactive", True), ("", False))):
+        def ambiguous(ex, refused=refused, listed=listed):
+            real = ex.create_order
+
+            def create(req, **kw):
+                if listed:
+                    real(req, **kw)
+                ex.create_calls = 1
+                raise AmbiguousSubmit("HTTP 409", refused=refused)
+            ex.create_order = create
+        (tmp_path / str(i)).mkdir()
+        ex, led, fees, _, _ = attempt(tmp_path / str(i), before=ambiguous)
+        assert only(led)["status"] == L.UNKNOWN and led.halted() and (led.refusal(only(led)["intent_id"]) or "") == refused
+        out = recover(ex, led)
+        if refused and not listed:
+            assert out["intents"][0]["now"] == L.REJECTED and D(only(led)["charged"]) == 0 and shown(ex, led)[0] == 0
+            led.clear_halt("the owner")
+            assert not prodcheck.stage_b_passed(led)
+            with pytest.raises(prodcheck.CheckRefused, match="no second attempt is authorized"):
+                prodcheck.preview(ex, led, fees, ticker=PC, side="yes", count="1", limit="0.15", account="acct")
+        elif listed:                                                    # refused, and there it is, filled: the fill counts
+            assert out["intents"][0]["now"] == L.FILLED and D(only(led)["charged"]) > 0
+        else:                                                           # a 409 that says nothing of the kind proves nothing
+            assert out["intents"][0]["now"] == L.UNKNOWN and D(only(led)["charged"]) == D(only(led)["reserved"])
+        assert ex.create_calls == 1
+
+
+def test_a_fill_whose_fee_is_not_on_record_yet_waits_for_it(tmp_path):
+    """The fee rule expects a fee and the records show none: it may come late, and would be missing for good."""
+    ex, led, _, clock, _ = attempt(tmp_path, fault="lost_ack")
+    ex.record_hook = lambda k, r: dict(r, **({"fee_cost": "0"} if k == "fill" else {"taker_fees_dollars": "0"}))
+    clock.t += DAY
+    code, note = shown(ex, led)
+    assert code == 3 and "the fee may not be on record yet" in note and only(led)["status"] == L.UNKNOWN
+    ex.record_hook = None
+    assert recover(ex, led)["intents"][0]["now"] == L.FILLED and D(only(led)["actual_fee"]) > 0
 
 
 def test_a_rejection_spends_the_attempt_without_qualifying_and_recovery_changes_nothing(tmp_path):
@@ -221,7 +457,7 @@ def test_a_rejection_spends_the_attempt_without_qualifying_and_recovery_changes_
     assert i["status"] == L.REJECTED and D(i["charged"]) == 0
     before = sbr.digest(led)
     out = recover(ex, led)
-    assert out["intents"][0]["note"] == "already settled in the record" and sbr.digest(led) == before
+    assert out["intents"][0]["note"] == "settled in the record, and the exchange agrees" and sbr.digest(led) == before
     assert not prodcheck.stage_b_passed(led)
     with pytest.raises(prodcheck.CheckRefused, match="no second attempt is authorized"):
         prodcheck.preview(ex, led, fees, ticker=PC, side="yes", count="1", limit="0.15", account="acct")
@@ -238,9 +474,9 @@ def test_rate_limits_and_read_errors_change_nothing_and_add_no_halt(tmp_path):
         assert sbr.digest(led) == before and led.halted() == halt
     ex.read_faults = []
     real = ex.get_position
-    ex.get_position = lambda t: (_ for _ in ()).throw(RateLimited("429"))   # the proof's position read is refused
+    ex.get_position = lambda t: (_ for _ in ()).throw(RateLimited("429"))   # the last read of all is refused: nothing is concluded
     out = recover(ex, led)
-    assert out["intents"][0]["now"] == L.FILLED and out["proof"] is None and "not read" in out["notes"][0]
+    assert out["intents"][0]["now"] == L.UNKNOWN and "RateLimited" in out["intents"][0]["note"] and out["proof"] is None and sbr.digest(led) == before
     ex.get_position = real
     assert recover(ex, led)["proof"]["proven"]
 
@@ -273,6 +509,10 @@ def test_a_position_that_does_not_match_the_fills_halts_and_never_proves(tmp_pat
     out = recover(ex, led)
     assert out["intents"][0]["now"] == L.FILLED and out["proof"]["proven"] is False and "mismatch" in out["proof"]["reason"]
     assert rec.proof(led) is None and not prodcheck.stage_b_passed(led)
+    code, _ = shown(ex, led)
+    assert code == 3 and rec.inspect(DataKey(ex), led).code is None              # stays open: nothing to apply while they differ
+    ex.pos[PC]["yes"] -= 1
+    assert recover(ex, led)["proof"]["proven"] and shown(ex, led)[0] == 0        # the position agrees now: the proof is stored by its own apply
     # and on the ordinary path: execute itself halts on a mismatch
     (tmp_path / "b").mkdir()
     ex2, led2, fees2, _ = rig(tmp_path / "b")
@@ -319,40 +559,41 @@ def test_an_archived_order_and_its_fills_are_found_and_a_record_in_both_tiers_co
     ("fees that differ", lambda k, r: dict(r, taker_fees_dollars="0.0300") if k == "order" else r),
     ("a cost that differs", lambda k, r: dict(r, taker_fill_cost_dollars="0.1100") if k == "order" else r),
     ("more fills than filled", lambda k, r: dict(r, count_fp="2") if k == "fill" else r),
-    ("a resting order", lambda k, r: dict(r, status="resting") if k == "order" else r),
 ])
-def test_records_that_contradict_the_intent_halt_and_leave_the_order_unresolved(tmp_path, what, change):
+def test_records_that_contradict_the_intent_are_shown_as_that_and_leave_the_order_unresolved(tmp_path, what, change):
     ex, led, _, _, _ = attempt(tmp_path, fault="lost_ack")
-    i = only(led)
+    i, before = only(led), sbr.digest(led)
     ex.record_hook = change
-    out = recover(ex, led)
-    assert out["intents"][0]["now"] == L.UNKNOWN and out["intents"][0]["note"].startswith("HALTED"), what
-    assert led.intent(i["intent_id"])["charged"] == i["reserved"] and led.fills() == [] and rec.proof(led) is None
-    assert "recover:" in json.dumps(journal(led, "halt")) and ex.create_calls == 1
+    code, note = shown(ex, led)
+    assert code == 1 and note.startswith("CONTRADICTION: "), (what, note)
+    with pytest.raises(rec.Refused, match="finds nothing to apply"):
+        rec.apply(DataKey(ex), led, plan="0" * 12, by="The Owner")
+    assert sbr.digest(led) == before and led.intent(i["intent_id"])["charged"] == i["reserved"] and led.fills() == [] and rec.proof(led) is None
+    assert led.halted() and ex.create_calls == 1                                 # halted since the answer was lost
 
 
-def test_another_user_id_than_the_pinned_one_halts(tmp_path):
+def test_another_user_id_than_the_pinned_one_is_a_contradiction(tmp_path):
     ex, led, _, _, _ = attempt(tmp_path, fault="lost_ack")
     led.set_meta("exchange_user_id", "the-owners-user-id")
-    out = recover(ex, led)                                                       # the mock reports "mock-user"
-    assert "user id" in out["intents"][0]["note"] and only(led)["status"] == L.UNKNOWN
+    code, note = shown(ex, led)                                                  # the mock reports "mock-user"
+    assert code == 1 and "user id" in note and only(led)["status"] == L.UNKNOWN
 
 
-def test_two_orders_with_its_client_id_or_a_live_list_that_disagrees_with_the_archive_halt(tmp_path):
+def test_two_orders_with_its_client_id_or_a_live_list_that_disagrees_with_the_archive_are_contradictions(tmp_path):
     ex, led, _, _, _ = attempt(tmp_path, fault="lost_ack")
     i = only(led)
     oid = ex.by_client[i["client_order_id"]]
     o = ex.orders[oid]
     ex.orders["MOCK-OTHER"] = o.__class__("MOCK-OTHER", o.client_order_id, o.ticker, o.status, o.count, o.filled, o.user_id)
     ex.terms["MOCK-OTHER"] = dict(ex.terms[oid])
-    out = recover(ex, led)
-    assert "more than one order carries" in out["intents"][0]["note"] and only(led)["status"] == L.UNKNOWN
+    code, note = shown(ex, led)
+    assert code == 1 and "more than one order carries" in note and only(led)["status"] == L.UNKNOWN
     (tmp_path / "b").mkdir()
     ex2, led2, _, _, _ = attempt(tmp_path / "b", fault="lost_ack")
     ex2.archive(ex2.by_client[only(led2)["client_order_id"]], keep_live=True)
     ex2.record_hook = lambda k, r: dict(r, fill_count_fp="0") if k == "order" and ex2.record_reads[-1][2] else r
-    out = recover(ex2, led2)
-    assert "differs between the live list and the archive" in out["intents"][0]["note"]
+    code, note = shown(ex2, led2)
+    assert code == 1 and "differs between the live list and the archive" in note
 
 
 def test_a_fill_the_record_holds_must_be_the_exchanges(tmp_path):
@@ -360,8 +601,8 @@ def test_a_fill_the_record_holds_must_be_the_exchanges(tmp_path):
     i = only(led)
     led.add_fill(dict(fill_id="MADE-UP", order_id=ex.by_client[i["client_order_id"]], intent_id=i["intent_id"], ticker=PC,
                       side="yes", count=D("1"), price=D("0.10"), fee=D("0.01"), ts=None, raw=None))
-    out = recover(ex, led)
-    assert "which the exchange does not show" in out["intents"][0]["note"] and only(led)["status"] == L.UNKNOWN
+    code, note = shown(ex, led)
+    assert code == 1 and "which the exchange does not show" in note and only(led)["status"] == L.UNKNOWN
 
 
 def test_missing_fields_change_nothing(tmp_path):
@@ -379,16 +620,23 @@ def test_against_the_strict_stand_in_the_data_key_alone_reads_the_documented_rec
     w.k.lose_ack_after_create = True                                 # made at the exchange; its answer lost
     assert w.execute(w.preview(count="2"))["status"] == L.UNKNOWN
     w.k.lose_ack_after_create = False
+    documented = ["/historical/cutoff", "/portfolio/orders", "/historical/orders", "/portfolio/fills", "/historical/fills", "/portfolio/settlements",
+                  "/portfolio/positions"]
+
+    def reads(n):
+        got = [(WHO.get(k, k), m, p, q) for k, m, p, q, _b, _s in w.k.log[n:]]
+        assert {(who, m) for who, m, _p, _q in got} == {("data", "GET")}          # the data key, reads only
+        assert [p for _w, _m, p, _q in got] == documented and all(q.get("subaccount") == "0" for _w, _m, p, q in got if p != "/historical/cutoff")
     n = len(w.k.log)
-    out = rec.recover(w.api.data, w.led)
+    look = rec.inspect(w.api.data, w.led)
+    reads(n)
+    n = len(w.k.log)
+    done, now = rec.apply(w.api.data, w.led, plan=look.code, by="The Owner")     # reads it all again, once, and then writes
+    reads(n)
+    out = rec.report(w.led, now, done)
     assert out["intents"][0]["now"] == L.FILLED and out["proof"]["proven"] and out["account"]["how"].startswith("the data key")
     row = only(w.led)
     assert D(row["filled_count"]) == 2 and D(row["actual_cost"]) == D("0.20") and D(row["actual_fee"]) == D("0.02")
-    read = [(WHO.get(k, k), m, p, q) for k, m, p, q, _b, _s in w.k.log[n:]]
-    assert {(who, m) for who, m, _p, _q in read} == {("data", "GET")}             # the data key, reads only
-    assert [p for _w, _m, p, _q in read] == ["/historical/cutoff", "/portfolio/orders", "/historical/orders", "/portfolio/fills",
-                                             "/historical/fills", "/portfolio/settlements", "/portfolio/positions"]
-    assert all(q.get("subaccount") == "0" for _w, _m, p, q in read if p != "/historical/cutoff")
     assert [m for _k, m, *_ in w.k.log].count("POST") == 1
 
 
@@ -397,17 +645,17 @@ def test_another_data_key_must_show_the_attempts_execution_key_or_nothing_is_rea
     ex, led, _, _, _ = attempt(tmp_path, fault="lost_ack")
     stranger = DataKey(ex, key_id="someone-elses-data-key")
     with pytest.raises(rec.Refused, match="may read another account"):
-        rec.recover(stranger, led)
+        rec.inspect(stranger, led)
     assert stranger.calls == ["list_api_keys"]                                   # only its own key list was read
     ex.api_keys.append({"api_key_id": "someone-elses-data-key", "name": "kt-data-2", "scopes": ["read"]})
-    out = rec.recover(DataKey(ex, key_id="someone-elses-data-key"), led)         # a new data key of the same account
+    out = recover(ex, led, key_id="someone-elses-data-key")                      # a new data key of the same account
     assert out["account"]["how"].startswith("a new data key") and out["intents"][0]["now"] == L.FILLED
 
 
 def test_the_execution_key_is_never_used_for_recovery(tmp_path):
     ex, led, _, _, _ = attempt(tmp_path, fault="lost_ack")
     with pytest.raises(rec.Refused, match="data key only"):
-        rec.recover(ex, led)                                                     # the mock as the execution key's client
+        rec.inspect(ex, led)                                                     # the mock as the execution key's client
     assert only(led)["status"] == L.UNKNOWN
 
 
@@ -496,12 +744,41 @@ def test_recover_runs_with_stop_set_and_stage_b_switched_off_on_the_data_key_onl
     lost_ack_on_record(srv)
     srv.cfg.write_text(srv.cfg.read_text().replace("[prodcheck]\nenabled = true", "[prodcheck]\nenabled = false"))
     del srv.roles[:]
+
+    def files():                                                               # the record, and what SQLite has yet to write into it: byte for byte
+        wal = srv.old_dir / "prodcheck.db-wal"                                 # (a reader may make this one, empty)
+        return srv.old_db.read_bytes(), wal.read_bytes() if wal.exists() else b""
+
+    def content():
+        led = L.Ledger(str(srv.old_db), readonly=True)
+        try:
+            return sbr.digest(led)
+        finally:
+            led.close()
+    gc.collect()                                                               # the earlier commands' connections: each is its own process on the server
+    before = files()
+    srv.ex.hide_orders_for = 2                                                 # neither list shows it yet
+    rc, out, _ = srv.run("kt", "prodcheck", "recover")
+    assert rc == 3 and "there is nothing to apply" in out and "Still unresolved" in out and "An order whose outcome is not proven" in out
+    assert srv.ex.hide_orders_for == 0 and "--apply" not in out and files() == before
     rc, out, err = srv.run("kt", "prodcheck", "recover")
+    r = json.loads(out[out.index("{"):out.rindex("}") + 1])
+    assert rc == 3 and r["intents"][0]["now"] == L.UNKNOWN and r["to_apply"][0].startswith("UNKNOWN -> FILLED") and "NOTHING WAS CHANGED" in out, err
+    assert f"kt prodcheck recover --apply --plan {r['plan']} --by" in out and "Still unresolved" not in out and files() == before
+    held = content()
+    for given in (["--apply"], ["--plan", r["plan"]], ["--apply", "--plan", r["plan"]], ["--apply", "--by", "The Owner"]):
+        rc, out, _ = srv.run("kt", "prodcheck", "recover", *given)
+        assert rc == 2 and "all three are given" in out
+    rc, out, _ = srv.run("kt", "prodcheck", "recover", "--apply", "--plan", "0" * 12, "--by", "The Owner")
+    assert rc == 2 and "another plan than the one you named" in out and content() == held
+    rc, out, err = srv.run("kt", "prodcheck", "recover", "--apply", "--plan", r["plan"], "--by", "The Owner")
     assert rc == 0, err
     r = json.loads(out[out.index("{"):out.rindex("}") + 1])
     assert r["intents"][0]["now"] == L.FILLED and r["proof"]["proven"] and r["halted"] and r["stage_b_passed"] is False
     assert "Nothing clears it but you" in out and "No second Stage B attempt is authorized" in out
-    assert srv.roles == ["data"] and srv.ex.create_calls == 1 and (srv.old_dir / "STOP").exists()
+    assert set(srv.roles) == {"data"} and srv.ex.create_calls == 1 and (srv.old_dir / "STOP").exists()
+    rc, out, _ = srv.run("kt", "prodcheck", "recover")                          # afterwards: final, and the exchange agrees
+    assert rc == 0 and "there is nothing to apply" in out
     assert not cli.needs_execution_settings(cli.parser().parse_args(["--config", "x", "prodcheck", "recover"]))
 
 
@@ -511,8 +788,9 @@ def test_recover_refuses_without_production_reads_a_record_or_the_writer_lock(sr
     lost_ack_on_record(srv)
     held = L.Ledger(str(srv.old_db), writer=True)
     try:
-        rc, out, _ = srv.run("kt", "prodcheck", "recover")
-        assert rc == 2 and "writer lock" in out
+        for given in ([], ["--apply", "--plan", "0" * 12, "--by", "The Owner"]):
+            rc, out, _ = srv.run("kt", "prodcheck", "recover", *given)
+            assert rc == 2 and "writer lock" in out
     finally:
         held.close()
     srv.cfg.write_text(srv.cfg.read_text().replace("[production]\nread_enabled = true", "[production]\nread_enabled = false"))
@@ -529,6 +807,9 @@ def test_after_the_migration_recover_runs_as_the_sender_on_the_record_only(srv):
     rc, out = srv.stage_b("kt-exec")
     assert rc == 0, out
     rc, out, err = srv.run("kt-exec", "prodcheck", "recover")
+    r = json.loads(out[out.index("{"):out.rindex("}") + 1])
+    assert rc == 3 and f"sudo kt-exec-run prodcheck recover --apply --plan {r['plan']}" in out, err
+    rc, out, err = srv.run("kt-exec", "prodcheck", "recover", "--apply", "--plan", r["plan"], "--by", "The Owner")
     assert rc == 0, err
     assert '"now": "FILLED"' in out
     rc, out, err = srv.run("kt", "prodcheck", "recover")                          # the superseded ledger: no record there
@@ -539,29 +820,20 @@ def test_after_the_migration_recover_runs_as_the_sender_on_the_record_only(srv):
 def test_a_temporary_404_after_the_acknowledgement_blocks_and_is_settled_later_without_a_second_write(tmp_path):
     """GET /portfolio/orders/{order_id} "can briefly return 404 not_found or its previous state" (the API reference; the
     live client turns a 404 into None). The engine's reads after the acknowledgement all 404: the order stays ACKED,
-    its reservation held, the record halted. Recovery leaves it so while the order is in neither list, says "run again"
-    while it answers by its id only, and settles it once listed. One write in all."""
-    def acked_then_404(ex):
-        real = ex.create_order
-
-        def create(req, **kw):
-            ack = real(req, **kw)
-            ex.hide_orders_for = 5                                     # its reads 404 for a while
-            return ack
-        ex.create_order = create
-    ex, led, _, _, _ = attempt(tmp_path, before=acked_then_404)
+    its reservation held, the record halted. The recovery leaves it so while the order is in neither list, and settles it
+    once it is listed. One write in all."""
+    ex, led, _, clock, _ = attempt(tmp_path, before=records_late)
     i = only(led)
     assert i["status"] == L.ACKED and i["order_id"] and "acknowledged but not reconciled" in led.halted()
     assert D(i["charged"]) == D(i["reserved"]) and not prodcheck.stage_b_passed(led) and ex.create_calls == 1
-    notes = []
-    for _ in range(5):
-        x = recover(ex, led)["intents"][0]
-        notes.append(x.get("note", ""))
-        if x["now"] != L.ACKED:
-            break
-        assert led.intent(i["intent_id"])["charged"] == i["reserved"] and led.unresolved() and rec.proof(led) is None
-    assert x["now"] == L.FILLED and ex.create_calls == 1 and len(notes) == 4
-    assert "never taken as proof" in notes[0] and "answers by its id but is in neither list yet" in notes[2]
+    before = sbr.digest(led)
+    for days in (0, 30):
+        clock.t += days * DAY
+        out = recover(ex, led)
+        assert out["intents"][0]["now"] == L.ACKED and "do not show it" in out["intents"][0]["note"] and "Its own answer reported 1 filled" in out["intents"][0]["note"]
+    assert sbr.digest(led) == before and led.unresolved() and rec.proof(led) is None
+    ex.hide_orders_for = 0
+    assert recover(ex, led)["intents"][0]["now"] == L.FILLED and ex.create_calls == 1
 
 
 def test_records_that_show_less_than_the_orders_own_answer_reported_settle_nothing(tmp_path):
@@ -594,7 +866,7 @@ def test_records_that_show_less_than_the_orders_own_answer_reported_settle_nothi
     assert {(x["acknowledged"], x["recorded"]) for x in journal(led, "records_behind_the_acknowledgment")} == {("1.00", "0")}
     before = sbr.digest(led)
     x = recover(ex, led)["intents"][0]
-    assert x["now"] == L.ACKED and "the order's own answer reported 1.00 filled and the exchange's records show 0 so far" in x["note"]
+    assert x["now"] == L.ACKED and "its own answer reported 1.00 filled, and the exchange's records show 0: they are behind it" in x["note"]
     assert sbr.digest(led) == before and led.fills() == [] and rec.proof(led) is None
     behind["on"] = False                                               # the records catch up
     x = recover(ex, led)["intents"][0]
@@ -602,71 +874,34 @@ def test_records_that_show_less_than_the_orders_own_answer_reported_settle_nothi
     assert x["now"] == L.FILLED and D(i["filled_count"]) == 1 and D(i["charged"]) < D(i["reserved"]) and ex.create_calls == 1
 
 
-@pytest.mark.parametrize("settled", [None, "yes", "no"])
-def test_a_fill_that_lagging_records_hide_is_never_booked_as_a_zero_fill(tmp_path, settled):
-    """The answer is lost and the order filled; the records still show it cancelled with nothing filled. Until this commit
-    the first recovery booked that as a final zero fill, whatever the position said, and no later one read the order
-    again: the one attempt was spent on a fill the record denied (reproduced on 7b656aa). Now: ten minutes first; then the
-    position, or the market's settlement, must agree. A contract that lost pays nothing, as no fill does: that a
-    settlement is listed at all is what tells the two apart."""
+@pytest.mark.parametrize("settled", ["yes", "no"])
+def test_a_settlement_listed_beside_records_that_show_nothing_filled_means_that_they_are_behind(tmp_path, settled):
+    """The market settled while the records still hide the fill. A contract that lost pays nothing, as no fill does; that a
+    settlement is listed at all says that something was held. Nothing is booked until the records show it."""
     ex, led, _, clock, _ = attempt(tmp_path, fault="lost_ack")
-    i, before = only(led), sbr.digest(led)
+    before = sbr.digest(led)
     ex.record_hook = behind
-    assert "less than ten minutes ago" in recover(ex, led)["intents"][0]["note"]
-    clock.t += 60 * 60_000
-    if settled:
-        ex.settle(PC, settled)
-    for _ in range(3):
-        x = recover(ex, led)["intents"][0]
-        assert x["now"] == L.UNKNOWN and ("the market's settlement is listed" if settled else "position on") in x["note"], x
-    assert sbr.digest(led) == before and led.intent(i["intent_id"])["charged"] == i["reserved"] and rec.proof(led) is None
+    clock.t += DAY
+    ex.settle(PC, settled)
+    code, note = shown(ex, led)
+    assert code == 3 and "the market's settlement is listed" in note and "they are behind" in note and sbr.digest(led) == before
     ex.record_hook = None                                              # the records catch up
     out = recover(ex, led)
-    assert out["intents"][0]["now"] == L.FILLED and D(only(led)["filled_count"]) == 1 and ex.create_calls == 1
-    assert out["proof"]["proven"] is (settled is None) and led.halted()   # settled first: the proof is the owner's to judge
+    assert out["intents"][0]["now"] == L.FILLED and D(only(led)["filled_count"]) == 1 and ex.create_calls == 1 and out["settlements"] == [PC]
+    assert out["proof"]["proven"] is False and led.halted()            # settled first: the proof is the owner's to judge
 
 
-def test_a_partial_fill_whose_rest_is_still_hidden_stays_open_and_reads_refused_conclude_nothing(tmp_path):
-    ex, led, _, clock, _ = attempt(tmp_path, fault="lost_ack", book=((D("0.10"), D("0.40")), (D("0.11"), D("0.30"))))
-    clock.t += TEN_MINUTES
-
-    def first_fill_only(kind, raw):                                    # the order's own record and the list agree with each other, and are behind
-        if kind == "order":
-            return dict(raw, fill_count_fp="0.40", taker_fees_dollars=None, maker_fees_dollars=None, taker_fill_cost_dollars="0.0400")
-        return raw if raw["yes_price_dollars"] == "0.10" else None
-    ex.record_hook, before = first_fill_only, sbr.digest(led)
-    x = recover(ex, led)["intents"][0]
-    assert x["now"] == L.UNKNOWN and "position on KXHIGHNY-TEST-1 is 0.70" in x["note"] and "makes 0.40" in x["note"], x
-    assert sbr.digest(led) == before and led.fills() == []
-    ex.record_hook, real = None, ex.get_position
-    ex.get_position = lambda t: (_ for _ in ()).throw(RateLimited("429"))
-    assert "RateLimited" in recover(ex, led)["intents"][0]["note"] and sbr.digest(led) == before
-    ex.get_position = real
-    out = recover(ex, led)
-    assert out["intents"][0]["now"] == L.PARTIAL and D(only(led)["filled_count"]) == D("0.70") and out["proof"]["proven"]
-
-
-@pytest.mark.parametrize("seen, order_shows", [(1, None), (2, "0.00")], ids=["one of its two fills", "both, and an order record without them"])
-def test_fills_the_engine_stored_before_the_order_was_final_are_counted_once_against_the_position(tmp_path, seen, order_shows):
-    """The engine stores a fill as it reads it, also while the order is not final: here its reads right after the order
-    showed one of two fills, or both beside an order record that was still behind. The recovery then compares the
-    position with this order's fills once, not with them and those already stored."""
-    lag = {"on": True}
-
-    def partly_listed(ex):
-        get_order, get_fills = ex.get_order, ex.get_fills
-
-        def fills(**kw):
-            page, cursor = get_fills(**kw)
-            return (page[:seen] if lag["on"] else page), cursor
-        ex.get_fills = fills
-        if order_shows is not None:
-            ex.get_order = lambda oid: dataclasses.replace(get_order(oid), status="canceled", filled=D(order_shows)) if lag["on"] else get_order(oid)
-    ex, led, _, clock, r = attempt(tmp_path, before=partly_listed, book=((D("0.10"), D("0.40")), (D("0.11"), D("0.30"))))
+@pytest.mark.parametrize("stored", [0, 1, 2])
+def test_fills_already_stored_before_the_order_was_final_are_counted_once(tmp_path, stored):
+    """This engine stores an order's fills with its final outcome and not before. Up to dd6af04 it stored each as it read
+    it, so a record may hold one or both of two fills beside an order that is still open: they are the same fills, once."""
+    ex, led, _, _, r = attempt(tmp_path, before=records_late, book=((D("0.10"), D("0.40")), (D("0.11"), D("0.30"))))
     i = only(led)
-    assert i["status"] == L.ACKED and len(led.fills()) == seen and "acknowledged but not reconciled" in led.halted() and not r["fill_confirmed"]
-    lag["on"] = False
-    clock.t += TEN_MINUTES
+    assert i["status"] == L.ACKED and not led.fills() and "acknowledged but not reconciled" in led.halted() and not r["fill_confirmed"]
+    for f in ex._fills[:stored]:
+        led.add_fill(dict(fill_id=f.fill_id, order_id=f.order_id, intent_id=i["intent_id"], ticker=PC, side="yes", count=f.count, price=f.price,
+                          fee=f.fee, ts=f.ts, raw=None))
+    ex.hide_orders_for = 0
     out = recover(ex, led)
     assert out["intents"][0]["now"] == L.PARTIAL, out["intents"][0]
     i = only(led)
@@ -676,25 +911,25 @@ def test_fills_the_engine_stored_before_the_order_was_final_are_counted_once_aga
 
 def test_an_order_called_executed_with_nothing_filled_is_not_a_zero_fill(tmp_path):
     ex, led, _, clock, _ = attempt(tmp_path, fault="lost_ack", limit="0.05")
-    clock.t += TEN_MINUTES
+    clock.t += DAY
     ex.record_hook = lambda kind, raw: dict(raw, status="executed") if kind == "order" else raw
-    x = recover(ex, led)["intents"][0]
-    assert x["now"] == L.UNKNOWN and "executed and shows nothing filled" in x["note"], x
+    code, note = shown(ex, led)
+    assert code == 3 and "executed and shows nothing filled" in note
     ex.record_hook = None
-    assert recover(ex, led)["intents"][0]["now"] == L.ZERO_FILL
+    code, note = shown(ex, led)                                         # cancelled, with nothing filled: no better without its answer
+    assert code == 3 and "this proves nothing yet" in note
 
 
-def test_a_stale_pending_state_changes_nothing_and_adds_no_halt(tmp_path):
-    """The other stale answer: the order's previous state, not yet terminal. Nothing is written and no halt is added;
-    a stale RESTING state halts instead (an immediate-or-cancel order never rests:
-    test_records_that_contradict_the_intent_halt_and_leave_the_order_unresolved[a resting order])."""
+@pytest.mark.parametrize("state", ["pending", "resting"])
+def test_a_stale_state_changes_nothing_and_adds_no_halt(tmp_path, state):
+    """The other stale answer: the order's previous state. An immediate-or-cancel order never stays pending or resting,
+    so either is a reading from before its end: open, not a contradiction."""
     ex, led, _, _, _ = attempt(tmp_path, fault="lost_ack")
-    i = only(led)
-    halts, before = len(journal(led, "halt")), sbr.digest(led)
-    ex.record_hook = lambda k, r: dict(r, status="pending", fill_count_fp="0", taker_fees_dollars="0",
+    i, halts, before = only(led), len(journal(led, "halt")), sbr.digest(led)
+    ex.record_hook = lambda k, r: dict(r, status=state, fill_count_fp="0", taker_fees_dollars="0",
                                        taker_fill_cost_dollars="0") if k == "order" else r
-    x = recover(ex, led)["intents"][0]
-    assert x["now"] == L.UNKNOWN and "is pending, not yet terminal" in x["note"]
+    code, note = shown(ex, led)
+    assert code == 3 and f"the exchange still shows it {state}" in note
     assert sbr.digest(led) == before and len(journal(led, "halt")) == halts and led.fills() == []
     ex.record_hook = None
     assert recover(ex, led)["intents"][0]["now"] == L.FILLED and ex.create_calls == 1 and only(led)["intent_id"] == i["intent_id"]
@@ -703,23 +938,17 @@ def test_a_stale_pending_state_changes_nothing_and_adds_no_halt(tmp_path):
 def test_a_partial_fill_published_in_two_parts_is_settled_once_both_are_listed_and_never_resent(tmp_path):
     """Two levels of the book fill 0.40 and 0.30 of one contract; the rest is canceled. The second fill is published
     later: until it is listed, the order's filled count is not met and nothing is stored."""
-    ex, led, _, clock, _ = attempt(tmp_path, fault="lost_ack", book=((D("0.10"), D("0.40")), (D("0.11"), D("0.30"))))
-    clock.t += TEN_MINUTES
+    ex, led, _, _, _ = attempt(tmp_path, before=records_late, book=((D("0.10"), D("0.40")), (D("0.11"), D("0.30"))))
+    ex.hide_orders_for = 0
     i = only(led)
-    late = {"n": 1}                                                    # the live list, once (it is not archived)
-
-    def second_fill_late(kind, raw):
-        if kind == "fill" and raw["yes_price_dollars"] == "0.11" and late["n"] > 0:
-            late["n"] -= 1
-            return None
-        return raw
-    ex.record_hook = second_fill_late
-    x = recover(ex, led)["intents"][0]
-    assert x["now"] == L.UNKNOWN and "0.40 of 0.70: not yet complete" in x["note"]
+    ex.record_hook = lambda kind, raw: None if kind == "fill" and raw["yes_price_dollars"] == "0.11" else raw
+    code, note = shown(ex, led)
+    assert code == 3 and "0.40 of 0.70: not yet complete" in note
     assert led.fills() == [] and led.intent(i["intent_id"])["charged"] == i["reserved"]
+    ex.record_hook = None
     x = recover(ex, led)["intents"][0]
     assert x["now"] == L.PARTIAL and D(x["filled"]) == D("0.70") and len(led.fills()) == 2 and ex.create_calls == 1
-    assert recover(ex, led)["intents"][0]["note"] == "already settled in the record" and ex.create_calls == 1
+    assert recover(ex, led)["intents"][0]["note"] == "settled in the record, and the exchange agrees" and ex.create_calls == 1
 
 
 @pytest.mark.parametrize("order_archived, fills_archived", [(True, False), (False, True)])
@@ -791,31 +1020,32 @@ def test_fee_rounding_on_a_fragmented_ioc_fill_is_reconciled_fill_by_fill(tmp_pa
     assert cash_out == {"direct": D("0.1162"), "non_direct": D("0.1200")}[membership]
 
 
-def test_an_order_whose_fee_total_differs_from_its_fragmented_fills_halts(tmp_path):
+def test_an_order_whose_fee_total_differs_from_its_fragmented_fills_is_a_contradiction(tmp_path):
     """If the order's fee total were figured as one fill (the model fee of the whole contract), it would not equal the
-    sum of its fills' fees. Neither figure is chosen: the record halts and the order stays unresolved."""
+    sum of its fills' fees. Neither figure is chosen: the order stays unresolved."""
     ex, led, _, _, _ = attempt(tmp_path, fault="lost_ack",
                                book=((D("0.10"), D("0.37")), (D("0.11"), D("0.33")), (D("0.12"), D("0.30"))))
     i = only(led)
     ex.record_hook = lambda k, r: dict(r, taker_fees_dollars="0.0089") if k == "order" else r
-    x = recover(ex, led)["intents"][0]
-    assert x["now"] == L.UNKNOWN and "reports fees of 0.0089" in x["note"] and x["note"].startswith("HALTED")
+    code, note = shown(ex, led)
+    assert code == 1 and "reports fees of 0.0089" in note
     assert led.intent(i["intent_id"])["charged"] == i["reserved"] and led.fills() == [] and rec.proof(led) is None
 
 
-def test_an_extra_fill_after_the_record_settled_is_not_read_again_by_recovery_and_the_follow_up_s_recheck_invalidates(tmp_path):
-    """Recovery settles uncertain intents only: a settled intent is never read again by it, so a fill that appeared for
-    it afterwards leaves the record as it was. Until P1 (Prompt 17) that was the whole story and `stage_b_passed` stayed
-    true (reproduced on 7633eb1). Now the follow-up checks the proof again (`stage_b_recovery.recheck`; its own tests
-    are in test_stage_b_proof.py): the contradiction invalidates the proof and halts the record."""
+def test_an_extra_fill_after_the_record_settled_is_shown_by_recovery_and_the_follow_up_s_recheck_invalidates(tmp_path):
+    """A fill of the proven order that its own answer did not report: the recovery shows the contradiction, and neither
+    books it nor touches the proof. The proof's own check does that (`stage_b_recovery.recheck`; its tests are in
+    test_stage_b_proof.py): it invalidates the proof and halts the record."""
     ex, led, _, _, r = attempt(tmp_path)
     i = only(led)
     assert i["status"] == L.FILLED and r["stage_b_proof"]["proven"] and prodcheck.stage_b_passed(led)
     oid = i["order_id"]
     ex._fills.append(Fill("LATE-F", oid, PC, "yes", D("1"), D("0.10"), D("0.01"), 0))
     ex.pos[PC]["yes"] += 1
-    x = recover(ex, led)["intents"][0]
-    assert x["note"] == "already settled in the record" and len(led.fills()) == 1 and rec.proof(led)["position"] == "1"
+    before = sbr.digest(led)
+    code, note = shown(ex, led)
+    assert code == 1 and "CONTRADICTION" in note and rec.inspect(DataKey(ex), led).code is None
+    assert sbr.digest(led) == before and len(led.fills()) == 1 and rec.proof(led)["position"] == "1"
     assert prodcheck.stage_b_passed(led)                               # the record alone cannot see the exchange
     ex.settle(PC, "yes")
     out = prodcheck.follow_up(DataKey(ex), led, oid)

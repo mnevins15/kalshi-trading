@@ -536,7 +536,8 @@ def test_an_uncertain_outcome_on_the_execution_key_is_never_resent_and_its_budge
     ex.inject.append("lost_ack")                                # the order filled; its answer never arrived
     r = execute(ex, led, book, p, tmp_path)
     assert ex.create_calls == 1 and r["status"] == L.UNKNOWN and r["submitted"] is False and r["fill_confirmed"] is False
-    assert "never resend" in r["note"] and led.halted() and len(led.unresolved()) == 1
+    assert "it is never sent again" in r["note"] and led.halted() and len(led.unresolved()) == 1
+    assert (r["filled"], r["cost"], r["fee"], r["net_pnl"]) == (None, None, None, None)      # it did fill, and nothing here knows: no figure, not a zero
     held = led.charged(prodcheck.SCOPE)
     assert held > 0 and held <= prodcheck.HARD_CEILING           # the reservation stays charged until the owner resolves it
     with pytest.raises(prodcheck.CheckRefused):
@@ -565,7 +566,7 @@ def test_commands_read_with_the_data_key_and_load_the_execution_key_only_for_sta
                    "[production]\nread_enabled = true\n[prodcheck]\nenabled = true\n")
     seen = []
 
-    def fake_connect(env, repo_root=None, subaccount=0, role="data", *, execution_signs=True):
+    def fake_connect(env, repo_root=None, subaccount=0, role="data", *, execution_signs=True, clock=None):
         seen.append((env, role) if execution_signs else (env, role, "its private half not loaded"))
         raise PermitError(f"stopped here ({role})")
     monkeypatch.setattr(kc, "connect", fake_connect)
@@ -577,14 +578,15 @@ def test_commands_read_with_the_data_key_and_load_the_execution_key_only_for_sta
     os.makedirs(tmp_path / "state", exist_ok=True)
     (tmp_path / "state" / "STOP").touch()
     assert cli.main(base + ["prodcheck", "on"]) == 0 and seen == []       # Stage B's switch recorded on: no key loaded
+    stated = ("--filled", "0", "--answered-at", "2026-12-28T12:00:00Z", "--statement", "Kalshi support, made-up ticket 4711: nothing filled.")
     for argv in (["prod", "read-check", "--ticker", PC],
                  ["prod", "read-check", "--ticker", PC, "--key", "execution"],
                  ["prodcheck", "preview", "--ticker", PC, "--side", "yes", "--count", "1", "--limit", "0.1"],
                  ["prodcheck", "execute"],                                # no approval armed: refused before any key
                  ["prodcheck", "status", "--order-id", "x"],
                  ["rebind", "--db", str(tmp_path / "bound.db"), "--env", "prod", "--by", "owner", "--confirm", "REBIND", "--key", "execution"],
-                 ["resolve-unknown", "--db", str(tmp_path / "bound.db"), "--intent", "i", "--evidence", "e", "--by", "owner"],
-                 ["resolve-unknown", "--db", str(tmp_path / "bound.db"), "--intent", "i", "--evidence", "e", "--by", "owner", "--key", "execution"]):
+                 ["resolve-unknown", "--db", str(tmp_path / "bound.db"), "--intent", "i", *stated],
+                 ["resolve-unknown", "--db", str(tmp_path / "bound.db"), "--intent", "i", *stated, "--key", "execution"]):
         assert cli.main(base + argv) == 2
     # Read-only commands on a ledger bound to the execution key's account name it, and read with the data key: the
     # execution key's private half is not loaded for them (the pilot's follow-up, Stage B's too).

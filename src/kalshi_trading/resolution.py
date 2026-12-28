@@ -1,123 +1,107 @@
-"""Manual resolution of UNKNOWN intents.
+"""`kt resolve-unknown`: Kalshi's own written statement about one order, put on record beside it.
 
-An UNKNOWN intent is an order whose submission outcome was ambiguous. It is
-never resent. Normal read-only reconciliation resolves it if the order turns
-up. If the order never reached the exchange, the reservation stays locked
-until the owner resolves it here, which requires all of:
+An order is final here only when its end is proven (`finality`). Where the exchange's direct answer to it was lost, its
+lists cannot prove that less than the whole order was filled: they are updated after the fact, and nothing says how long
+after. Time, an empty page, a flat position and a look at the website prove no more than the lists do. What is left is to
+ask Kalshi about that exact order, and to record its answer here: how many contracts were filled, when Kalshi said so,
+and its words.
 
-  * written evidence from the owner (what they checked, where, when);
-  * a minimum age since the send, so a slow exchange read cannot be mistaken
-    for absence;
-  * no answer of its own on record that reported a fill, and no order id of
-    the exchange's (it did arrive then, whatever the lists show now);
-  * a fresh read-only reconciliation at resolution time showing the client
-    order id is not on the exchange, live or archived (an ended order leaves
-    the live list after about two weeks), that every exchange fill on the
-    market, live or archived, belongs to an order this ledger knows, that a
-    settlement of the market, if one is listed, is what the ledger's own fills
-    make (a contract that lost pays nothing, and a settled position reads 0),
-    that the position matches the ledger, and that nothing is resting there.
+Recording it settles nothing. The statement stands where the exchange's own answer would have stood, and `kt prodcheck
+recover` (Stage B) or `kt pilot recover` then judges the order with it and shows what it would write; those two alone
+write an outcome, each into its own ledger. Refused here: an order whose own answer is on record, or that is not open; a
+statement that does not name the order, that is older than it, or that gives less than the exchange's records show now.
 
-Only then is the intent marked RESOLVED_ABSENT and its reservation released.
-The halt is not cleared here; that stays a separate deliberate step.
+Read-only on the exchange. Nothing is sent, no reservation is released and no halt is cleared.
 """
 from __future__ import annotations
 
+import datetime as dt
+import json
+from decimal import Decimal, InvalidOperation
+
 from . import ledger as L
+from .exchange import ExchangeError
+from .modes.stage_b_recovery import Incomplete, Inconsistent, digest, evidence, fills_of
 from .money import ZERO, dec
 
-MIN_AGE_MS = 10 * 60 * 1000
-MIN_EVIDENCE_CHARS = 40
+MIN_STATEMENT_CHARS = 40
+JOURNAL = "stated_fill"
 
 
 class ResolutionRefused(Exception):
     pass
 
 
-def _more_than_known(st: dict, ledger: L.Ledger, ticker: str) -> str:
-    """Why a settlement the exchange lists is not what this ledger's own fills make ("" when it is)."""
-    bought = {side: sum((dec(f["count"]) for f in ledger.fills("ticker=? AND side=?", (ticker, side))), ZERO) for side in ("yes", "no")}
-    if not any(bought.values()):
-        return "the exchange lists a settlement of this market, and the ledger holds no fill in it: something was held there"
-    pairs = min(bought.values())                   # opposing contracts net out and are paid at once
-    left = {side: n - pairs for side, n in bought.items()}
-    if st["result"] not in left or dec(st["payout"]) != left[st["result"]]:
-        return f"the market settled {st['result']!r} and paid {st['payout']}, which the ledger's own fills do not make"
-    counts = [(st.get("raw") or {}).get(k) for k in ("yes_count_fp", "no_count_fp")]
-    if None in counts:
-        return "the market's settlement does not say how many contracts it counts"
-    if [dec(str(n)) for n in counts] not in (list(bought.values()), list(left.values())):     # before or after netting: not documented
-        return (f"the market's settlement counts {counts[0]} YES and {counts[1]} NO, and the ledger's own fills make {bought['yes']} and "
-                f"{bought['no']}: a contract that lost pays nothing, and it is missing here")
-    return ""
+def _count(text, row) -> Decimal:
+    try:
+        n = Decimal(str(text))
+        ok = n.is_finite() and ZERO <= n <= dec(row["count"]) and n == n.quantize(Decimal("0.01"))
+    except InvalidOperation:
+        ok = False
+    if not ok:
+        raise ResolutionRefused(f"--filled is the number of contracts Kalshi says were filled: from 0 to {row['count']}, in hundredths at most")
+    return n
 
 
-def resolve_unknown_absent(ledger: L.Ledger, api, intent_id: str, *, evidence: str, by: str,
-                           account: str, min_age_ms: int = MIN_AGE_MS) -> dict:
-    row = ledger.intent(intent_id)
+def _said_at(text: str, row, now: int) -> int:
+    try:
+        t = dt.datetime.fromisoformat(str(text).strip())
+    except ValueError:
+        t = None
+    if t is None or t.tzinfo is None:
+        raise ResolutionRefused("--answered-at is when Kalshi gave the statement, with its time zone, for example 2027-01-05T14:30:00-05:00")
+    ms = int(t.timestamp() * 1000)
+    if not (row["send_ts"] or row["created_ts"]) < ms <= now:
+        raise ResolutionRefused("Kalshi's statement must be from after the order was sent, and not from the future")
+    return ms
+
+
+def propose(ledger: L.Ledger, api, intent_id: str, *, filled, answered_at: str, statement: str, account: str) -> dict:
+    """What would be recorded, and the code that records exactly it. The ledger may be open read-only; nothing is
+    written. Raises `ResolutionRefused`."""
+    row, now, text = ledger.intent(intent_id), ledger.now(), " ".join(str(statement).split())
     if row is None:
         raise ResolutionRefused("no such intent")
-    if row["status"] != L.UNKNOWN:
-        raise ResolutionRefused(f"intent is {row['status']}, not UNKNOWN; nothing to resolve")
+    if row["status"] not in (L.UNKNOWN, L.ACKED):
+        raise ResolutionRefused(f"intent is {row['status']}: a statement is for an order that was sent and whose outcome is still open" + (
+            ". Run the read-only recovery first" if row["status"] in L.NON_TERMINAL else ""))
     if ledger.get_meta("binding") != f"{api.env}|{account}":
         raise ResolutionRefused("this exchange connection is not the environment/account the ledger is bound to")
-    if not by.strip() or len(evidence.strip()) < MIN_EVIDENCE_CHARS:
-        raise ResolutionRefused(f"resolution needs the owner's name and at least {MIN_EVIDENCE_CHARS} characters of "
-                                "evidence (what was checked on the exchange, where, and when)")
-    age = ledger.now() - (row["send_ts"] or row["created_ts"])
-    if age < min_age_ms:
-        raise ResolutionRefused(f"intent is only {age} ms old; wait at least {min_age_ms} ms before declaring it absent")
     told = ledger.acknowledged_fill(intent_id)
-    if told:
-        raise ResolutionRefused(f"its own answer reported {told} filled: the order arrived and was filled, whatever the exchange's lists show")
-    if row["order_id"]:
-        raise ResolutionRefused(f"the exchange has shown this order before, as {row['order_id']}: it arrived, whatever the lists show now. "
-                                "Run the read-only recovery again later")
+    if told is not None:
+        raise ResolutionRefused(f"the exchange's own answer to this order is on record ({told} filled): no statement stands above it. Run the read-only "
+                                "recovery again later")
+    n = _count(filled, row)
+    if len(text) < MIN_STATEMENT_CHARS or not any(k and k in text for k in (row["client_order_id"], row["order_id"])):
+        raise ResolutionRefused(f"--statement is Kalshi's answer about this exact order: at least {MIN_STATEMENT_CHARS} characters, its reference and its "
+                                f"words, naming the order ({row['client_order_id']}" + (f" or {row['order_id']}" if row["order_id"] else "") + ")")
+    new = dict(filled=str(n), answered_ts=_said_at(answered_at, row, now), text=text)
+    try:
+        orders = [o for o in evidence(api, row["ticker"])["orders"].values() if o.client_order_id == row["client_order_id"]]
+        listed = max([ZERO] + [max(o.filled, sum((f.count for f in fills_of(api, row["ticker"], o.order_id)), ZERO)) for o in orders])
+    except (Incomplete, Inconsistent, ExchangeError) as e:
+        raise ResolutionRefused(f"the exchange's own records could not be read whole beside the statement: {type(e).__name__}: {e}") from None
+    if listed > n:
+        raise ResolutionRefused(f"the exchange's own records show {listed} of this order filled, more than the {n} of the statement: one of them is wrong. "
+                                "Run the read-only recovery, and ask Kalshi again")
+    old = ledger.statement(intent_id)
+    if old and all(old.get(k) == v for k, v in new.items()):
+        raise ResolutionRefused("exactly this statement is on record already")
+    return dict(intent_id=intent_id, client_order_id=row["client_order_id"], order_id=row["order_id"], status=row["status"], count=row["count"],
+                charged=row["charged"], statement=new, replaces=old, listed_now=str(listed),
+                plan=digest(dict(intent=intent_id, status=row["status"], order_id=row["order_id"], new=new, old=old))[:12])
 
-    ticker = row["ticker"]
-    found = api.find_order_by_client_id(ticker, row["client_order_id"])
-    if found is not None:
-        raise ResolutionRefused(f"the order exists on the exchange as {found.order_id}; run reconciliation instead")
-    for o in api.order_records(ticker, historical=True):
-        if o.get("client_order_id") == row["client_order_id"]:
-            raise ResolutionRefused(f"the order is in the exchange's archive as {o.get('order_id')}; run the read-only recovery instead")
-    known_orders = {r["order_id"] for r in ledger.intents("ticker=?", (ticker,)) if r["order_id"]}
-    cursor, seen, checked = None, set(), 0
-    while True:
-        page, cursor = api.get_fills(ticker=ticker, cursor=cursor)
-        for f in page:
-            checked += 1
-            if f.order_id not in known_orders:
-                raise ResolutionRefused(f"exchange fill {f.fill_id} on {ticker} belongs to order {f.order_id}, which "
-                                        "this ledger does not know; the UNKNOWN order may have executed")
-        if not cursor or cursor in seen:
-            break
-        seen.add(cursor)
-    for f in api.fill_records(ticker=ticker, historical=True):
-        checked += 1
-        if f.get("order_id") not in known_orders:
-            raise ResolutionRefused(f"archived exchange fill {f.get('fill_id')} on {ticker} belongs to order {f.get('order_id')}, which "
-                                    "this ledger does not know; the UNKNOWN order may have executed")
-    st = api.get_settlement(ticker)
-    more = _more_than_known(st, ledger, ticker) if st else ""
-    if more:
-        raise ResolutionRefused(more)
-    expected, recorded = ZERO, any(s["ticker"] == ticker for s in ledger.settlements())
-    if not recorded:
-        for f in ledger.fills("ticker=?", (ticker,)):
-            expected += dec(f["count"]) if f["side"] == "yes" else -dec(f["count"])
-    actual = api.get_position(ticker)
-    if actual != expected:
-        raise ResolutionRefused(f"exchange position {actual} on {ticker} differs from the ledger's {expected}" + (
-            "; the market has settled and this ledger has not recorded it: run the read-only recovery first, it does" if st and not recorded else ""))
-    if api.resting_orders(ticker):
-        raise ResolutionRefused(f"there are resting orders on {ticker}")
 
-    record = dict(intent_id=intent_id, client_order_id=row["client_order_id"], by=by, evidence=evidence.strip(),
-                  age_ms=age, exchange_fills_checked=checked, exchange_position=str(actual),
-                  released=row["charged"], resolved_ts=ledger.now())
-    ledger.update_intent(intent_id, status=L.RESOLVED_ABSENT, charged="0", terminal_ts=ledger.now(),
-                         detail=f"owner-resolved absent by {by}: {evidence.strip()[:200]}")
-    with ledger.tx():
-        ledger.journal("unknown_resolved_absent", record)
-    return record
+def record(ledger: L.Ledger, api, intent_id: str, *, plan: str, by: str, **given) -> dict:
+    """The statement `propose` showed, recorded if everything is as it was shown: beside the order, in one transaction
+    with its journal line, which also keeps the statement it replaces. The order itself stays as it is."""
+    if not by.strip():
+        raise ResolutionRefused("a statement is recorded under your name (--by)")
+    p = propose(ledger, api, intent_id, **given)
+    if p["plan"] != plan.strip():
+        raise ResolutionRefused("this is not what the code you named stands for: nothing was recorded. Run it without --apply and read it again")
+    kept = dict(p["statement"], by=by.strip(), recorded_ts=ledger.now())
+    with ledger.tx() as db:
+        db.execute("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (L.STATED_FILL + intent_id, json.dumps(kept, sort_keys=True)))
+        ledger.journal(JOURNAL, dict(intent_id=intent_id, client_order_id=p["client_order_id"], statement=kept, replaces=p["replaces"], plan=p["plan"]))
+    return dict(p, statement=kept)

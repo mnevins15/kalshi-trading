@@ -321,8 +321,11 @@ def test_an_order_whose_answer_is_lost_is_recovered_by_reads_at_the_read_host_an
     assert out["status"] == L.UNKNOWN and w.led.halted()
     w.k.lose_ack_after_create = False
     n = len(w.k.routes)
-    r = rec.recover(w.api.data, w.led)                             # `kt prodcheck recover`: the data key, reads only
-    assert only_reads_at_the_read_host(w.k, n), r
+    look = rec.inspect(w.api.data, w.led)                          # `kt prodcheck recover`: the data key, reads only, and no change
+    assert only_reads_at_the_read_host(w.k, n) and w.led.intents()[0]["status"] == L.UNKNOWN, look.note
+    m = len(w.k.routes)
+    rec.apply(w.api.data, w.led, plan=look.code, by="The Owner")   # ... `--apply`: read again, the same way
+    assert only_reads_at_the_read_host(w.k, m) and [p for _m, _h, p in w.k.routes[m:]] == [p for _m, _h, p in w.k.routes[n:m]]
     assert {"/historical/cutoff", "/portfolio/orders", "/historical/orders", "/portfolio/fills", "/historical/fills"} <= {
         p for _m, _h, p in w.k.routes[n:]}
     assert w.led.intents()[0]["status"] == L.FILLED and D(w.led.intents()[0]["filled_count"]) == D("2")
