@@ -91,7 +91,7 @@ are under `/trade-api/v2`. "Sub 0" means the query names `subaccount=0`; "accoun
 | **Final checks** `kt prodcheck execute`, before the order | `GET /api_keys` again; the terms again; identity account-wide; market, event, series; positions sub 0; resting orders sub 0 and account-wide | `GET /portfolio/balance?subaccount=0` again |
 | **The order** | nothing | `POST /portfolio/events/orders`, once: IOC, taker_at_cross, body `subaccount: 0` |
 | **Reconciliation** | `GET /portfolio/orders/{id}`; fills by order id, sub 0; positions sub 0 | nothing |
-| **Follow-up** `kt prodcheck status --order-id` and **UNKNOWN resolution** `kt resolve-unknown --key execution` | the order, fills, positions, settlement; for an unknown outcome by client order id, and the archived orders and fills too | nothing; with `--key execution` its id names the ledger's account and its private half is not even loaded |
+| **Follow-up** `kt prodcheck status --order-id`, and **Kalshi's statement about one order** `kt resolve-unknown --key execution` | the order, fills, positions, settlement; for the statement: the market's orders and that order's fills, live and archived | nothing; with `--key execution` its id names the ledger's account and its private half is not even loaded |
 | **Pilot preview** `kt pilot preview` (BTC, after every offline gate) | market, event, series; `GET /api_keys`; identity account-wide; market, event, series; positions sub 0; resting orders sub 0 and account-wide | `GET /portfolio/balance?subaccount=0` (after the list; it is also the account check's balance read) |
 | **Pilot arm** `kt pilot run`, once the strategy process and the sources are ready | `GET /api_keys`; identity account-wide; market, event, series; positions sub 0; resting orders sub 0 and account-wide; then the engine's identity read | `GET /portfolio/balance?subaccount=0`; then the permit is bound and the write gate opened, locally |
 | **Pilot market data**, the whole run | both Kalshi WebSocket openings (signed headers), the 15-minute listing every 15 s, the hourly ladder listing every minute, the ladder's candle check once per market | nothing: the sources are given the data key's client only |
@@ -807,37 +807,40 @@ that does not hold an order its witness names was replaced by an earlier copy, o
 and its reservation (nothing was sent then). Either way nothing is previewed or sent, and Stage B does not count as
 passed. A crash in that short interval therefore spends the attempt even though no intent was stored: owner review.
 
-**Recovering an uncertain order: `kt prodcheck recover`.** Read-only on the exchange and signed by the data key only;
-it works with STOP set and `prodcheck.enabled = false` (it needs `production.read_enabled`). Before the migration it is
-`kt prodcheck recover`, after it `sudo kt-exec-run prodcheck recover`; neither wrapper gives it the execution key. It
-never writes to the exchange, resends, arms or clears a halt, and a second run at the same moment is refused by the
-record's writer lock. It reads, in this order: the data key's own key list, only when it is not the data key the
-attempt's preview recorded (that list must show the attempt's execution key, or nothing else is read); the archive's
-cutoff; every order of the unrelated market in subaccount 0, live and archived, each list to its empty cursor; the
-order's fills, live by order id and archived by market (the archive cannot filter by order); then the position and the
-settlement. A fill seen in both tiers is counted once.
+**Recovering an uncertain order: `kt prodcheck recover`.** Read-only on the exchange and signed by the data key only; it
+works with STOP set and `prodcheck.enabled = false` (it needs `production.read_enabled`). Before the migration it is `kt
+prodcheck recover`, after it `sudo kt-exec-run prodcheck recover`; neither wrapper gives it the execution key. By itself
+it shows what the record holds, what the exchange shows and what an apply would write, and changes nothing (exit 3 while
+something can be applied or the order is open, 0 once it is final and agrees, 1 for a contradiction). A separate
+`--apply --plan <the code it showed> --by "<name>"` reads everything again and writes exactly that, in one transaction
+with one journal line, or refuses. It never writes to the exchange, resends, arms or clears a halt, and a second run at
+the same moment is refused by the record's writer lock. It reads, in this order: the data key's own key list, only when
+it is not the data key the attempt's preview recorded (that list must show the attempt's execution key, or nothing else
+is read); the archive's cutoff; every order of the unrelated market in subaccount 0, live and archived, each list to its
+empty cursor; the order's fills, live by order id and archived by market (the archive cannot filter by order); then the
+position and the settlement. A fill seen in both tiers is counted once.
 
-| the exchange's records show | the record becomes |
+| the exchange's records show | what an apply writes |
 |---|---|
-| the order (its exact client id), terminal, its fills adding up and matching | FILLED, PARTIAL or ZERO_FILL; actual cost and fees charged, the rest of the reservation released |
-| the order, with fills still being published, or a list that could not be read (429, an error) | unchanged; run it again later |
-| the order terminal with nothing, or less than the whole, filled, and: it was sent less than ten minutes ago, or the position (once settled: the settlement) says that more filled, or it is called executed with nothing filled | unchanged, its reservation held; run it again later. Until the build of 28 December 2026 this ended at once as a final ZERO_FILL or PARTIAL, which no later recovery read again |
-| records that contradict the intent or each other (price, side, size, type, subaccount, user id, fees, cost, two orders with its client id, the live list against the archive, a fill the record holds that the exchange does not) | halted; the order unchanged, its reservation held |
-| no order with its client id, the intent SENT, ACKED or UNKNOWN | unchanged (SENT becomes UNKNOWN): never taken as proof that it was not delivered |
-| no order with its client id, the intent RESERVED (its SENT mark was never stored) | UNSENT, nothing charged: the one write comes only after that mark |
+| the order (its exact client id), terminal, its fills adding up and matching, and its end proven: a whole fill, or the same count from its own answer or Kalshi's written statement, or a settlement that leaves no room for more (RUNBOOK.md, "An order whose outcome is not proven") | FILLED, PARTIAL or ZERO_FILL; actual cost and fees charged, the rest of the reservation released |
+| the order, terminal, with less than the whole filled and no such proof, whatever its age; or a position (once settled: the settlement's counts) that the account's listed orders do not explain | nothing: it stays open, its reservation held. Until the build of 28 December 2026 this ended as a final ZERO_FILL or PARTIAL |
+| the order, with fills still being published, less than its own answer reported, or a list that could not be read (429, an error) | nothing; look again later |
+| records that contradict the intent or each other (price, side, size, type, subaccount, user id, fees, cost, more filled than its own answer reported, two orders with its client id, the live list against the archive, a fill the record holds that the exchange does not) | nothing, exit 1: the order unchanged, its reservation held |
+| no order with its client id, the intent SENT, ACKED or UNKNOWN | nothing (SENT becomes UNKNOWN): never taken as proof that it was not delivered. Two things close it: the exchange's own documented refusal of it, kept beside it (REJECTED), or Kalshi's written statement that nothing of it filled (RESOLVED_ABSENT) |
+| no order with its client id, the intent RESERVED (its SENT mark was never stored), ten minutes after it was reserved | UNSENT, nothing charged: the one write comes only after that mark |
 
-Every status recovery changes also halts the record ("went from SENT to FILLED on the exchange's records"): an
+An apply that changes the order also halts the record ("went from SENT to FILLED on the exchange's records"): an
 order whose process died after writing it, like one whose answer was lost, counts for Stage B only after you have
 reviewed what recovery found and cleared that halt yourself.
 
-Stage B's proof (`stage_b_proof`) is stored once, by `execute` or by recovery, while the market is open: an
+Stage B's proof (`stage_b_proof`) is stored once, by `execute` or by a recovery's apply, while the market is open: an
 exchange-confirmed fill or partial fill, reconciled, with the position matching the fills. It is kept through
-settlement. A mismatch halts. If the market settled before the position could be compared, the fills and the
-settlement are kept and the proof stays unmade: that one is yours to judge. Stage B counts as passed only with the
-proof, nothing unresolved and no halt; a halt that recovery found or kept is cleared by you alone (`kt clear-halt`),
-after your review. An attempt that filled nothing, was rejected or failed is spent without qualifying, and no second
-attempt is authorized. A reconciled open position in that unrelated market does not block the BTC pilot (the pilot
-checks its own market only).
+settlement. A mismatch halts. If the market settled before the position could be compared, or a partial fill's end
+stands on Kalshi's written statement, the fills and the settlement are kept and the proof stays unmade: that one is
+yours to judge. Stage B counts as passed only with the proof, nothing unresolved and no halt; a halt that recovery found
+or kept is cleared by you alone (`kt clear-halt`), after your review. An attempt that filled nothing, was rejected or
+failed is spent without qualifying, and no second attempt is authorized. A reconciled open position in that unrelated
+market does not block the BTC pilot (the pilot checks its own market only).
 
 Not verified on real records (each fails closed): that an order's `taker_fees_dollars` always equals the sum of its
 fills' `fee_cost` (a difference halts for your review), and where a rebate shows (the fee-rounding page names no
@@ -846,6 +849,7 @@ every order of the execution key's subaccount (the single-order read takes no su
 omitted, and an order naming another subaccount halts). The cutoff's fields are RFC 3339 times (OpenAPI 3.42.0); they
 are reported, never relied on: both tiers are always read. A temporary 404, an order listed as not yet terminal, or
 fills that do not yet add up change nothing and are read again on the next run (`tests/test_stage_b_recovery.py`).
+
 **The proof checked again (P1, Prompt 17).** A stored proof cannot see a later fill by itself, and recovery never reads
 a settled order again. `stage_b_recovery.recheck` does: with the data key it reads the order's lists (live and
 archived), its fills (live and archived), the settlement, and while there is none the position, at most two pages a
@@ -890,9 +894,12 @@ after the emergency stop, each without a reservation (no attempt spent; the used
 the one order, FILLED, proven and passed. `crash`: the exchange holds the order's answer back; meanwhile the script
 checks who can read the command's credential copy and who can start another kt-exec process, then runs
 `sudo kt-emergency-stop`, which stops the command before the answer arrives (its summary counts the sender's unresolved
-order; before this round it read the engine user's ledgers only and showed 0). The intent stays SENT, the money reserved;
-`sudo kt-exec-run prodcheck recover` (Stage B switched off, STOP set, data key only, reads only) settles it as FILLED with
-its proof and halts the record for your review; only after `kt clear-halt` does Stage B count. Both runs end with a
+order; before this round it read the engine user's ledgers only and showed 0). The intent stays SENT, the money reserved.
+`sudo kt-exec-run prodcheck recover` (Stage B switched off, STOP set, data key only, reads only) runs first while the
+exchange's lists still show the order ended with nothing filled: it stays open and nothing changes. Once they show the
+fill it shows a plan, and its separate `--apply` settles the order as FILLED with its proof and halts the record for your
+review; only after `kt clear-halt` does Stage B count. The same script then does this for the pilot's own ledger, and records
+a made-up statement of Kalshi's about an order that no list shows. Both runs end with a
 second preview refused ("no second attempt is authorized") and one order in all at the exchange. Stand-ins (labelled in
 the script): the exchange, the two keys, the server's virtual environment (this checkout under the CI's Python and the
 locked cryptography), `/etc/kt/local.toml` (Stage A and Stage B switched on, one made-up verified fee row) and the

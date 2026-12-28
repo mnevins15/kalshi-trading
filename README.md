@@ -76,7 +76,10 @@ src/kalshi_trading/
   health.py         feed freshness / sequence / warm-up monitor
   feeds.py          venue-independent feed machinery (reconnect, gap resync, drift, sync)
   live_loop.py      per-second event loop shared by shadow and pilot
-  resolution.py     owner resolution of UNKNOWN orders (evidence + reconciliation)
+  finality.py       the one rule for when an order's outcome is final (docs/RUNBOOK.md, "An order
+                    whose outcome is not proven")
+  resolution.py     Kalshi's own written statement about one order, put on record by the owner;
+                    it settles nothing by itself
   sizing.py         sizing interface; only one fixed contract is allowed live
   strategy_a/       Strategy A: isolated worker running the frozen code, live chain wrapper,
                     hole handling, parity, source adapters, socket client, the connection

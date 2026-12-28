@@ -52,32 +52,65 @@ tries again every ten seconds. The switch stays until you remove it. A status th
 heartbeat is a different matter: the beat says `status_error` and the service goes on, because a restart
 would end runs for nothing.
 
-### UNKNOWN orders (never resent)
+### An order whose outcome is not proven
 
-An `UNKNOWN` intent keeps its full reservation and halts the engine. For Stage B's order, run
-`kt --config $CFG prodcheck recover` (after the migration: `sudo kt-exec-run prodcheck recover`): read-only, the data
-key only, with STOP set and Stage B switched off. It settles the order from the exchange's own records or says why it
-cannot, and it never resends, arms or clears the halt (docs/EXECUTION_KEY.md section 10). For the BTC pilot's orders,
-run `sudo kt-exec-run pilot recover` ("Recovering a pilot that ended unresolved" below). Elsewhere, first try plain
-reconciliation (`kt prodcheck status --order-id ...`): if the order turns up it resolves itself.
-If you have established that the order never reached the exchange:
+An order that was sent and whose end is not proven stays open (`SENT`, `ACKED` or `UNKNOWN`): its whole reservation stays
+charged, its ledger halted, its attempt spent, and its P&L is not stated. Nothing here ever sends it again, cancels it or
+arms anything, and no program settles it by itself: a restart leaves it as it was.
 
-```
-kt --config $CFG resolve-unknown --db state/<ledger>.db --intent <INTENT_ID> --by "<name>" \
-   --evidence "<what you checked on the exchange, where, and when; at least 40 characters>"
-kt --config $CFG clear-halt --db state/<ledger>.db --by "<name>"
-```
+One rule says when it is final, for Stage B, the pilot and the process that sends (`finality.py`; the evidence behind it:
+`KALSHI_API_NOTES.md`, "What makes an order's outcome final"):
 
-`resolve-unknown` is refused unless the intent is at least 10 minutes old, the client order id is in neither
-the exchange's live orders nor its archive, every exchange fill on that market (live or archived) belongs to an
-order the ledger knows, a settlement of the market, if one is listed, is exactly what the ledger's own fills
-make, the position matches the ledger and nothing is resting there. It is also refused once the exchange has
-shown the order: when the order's own answer reported a fill, or when the ledger already holds the exchange's
-id for it. Builds up to `7b656aa` read the live lists alone, which drop an ended order after about two weeks,
-and do not make those last checks: do not use the command there on an order that may have arrived.
+| What is on record | It is closed as |
+|---|---|
+| fills, with ids of their own, for the whole order | FILLED |
+| fills for less than the whole order, or none, and the order's own answer reported the same count. Where that answer was lost: Kalshi's written statement about the order (steps 4 and 5) | PARTIAL or ZERO_FILL |
+| some fills, and the market's settlement counts and pays exactly what the listed fills make, with no larger fee | PARTIAL |
+| the order in no list, and the exchange's own answer refused it with a documented code | REJECTED |
+| the order in no list, and Kalshi's written statement that nothing of it filled | RESOLVED_ABSENT |
+| the order in no list, and it was never marked sent (the mark comes before the one write) | UNSENT |
 
-It releases the reservation and journals your evidence. It does not clear the halt and it can never send anything
-(no write permit is bound).
+**These do not end it, alone or together:** the time that has passed, an empty page, a 404, a canceled order that shows
+nothing filled, a position of zero, the archive, and what Kalshi's website shows. Each of them can be a record that is behind.
+
+What to do, with both STOP switches left set. Every command here reads the exchange with the data key only.
+
+1. **Look.** It changes nothing. Exit 0: final, and the exchange agrees. Exit 3: something can be applied, or the order
+   is still open. Exit 1: records contradict each other.
+
+   ```
+   sudo kt-exec-run prodcheck recover      # Stage B's one order
+   sudo kt-exec-run pilot recover          # the BTC pilot's orders
+   ```
+2. **Apply, only if it shows a plan and you agree with it:** the same command with
+   `--apply --plan <the code it showed> --by "<your name>"`. It reads everything again and refuses if anything differs.
+3. **Otherwise hold.** Run step 1 again later, and once more when the market has settled. A record that is behind
+   normally catches up; Kalshi does not say how long that takes, so no number of tries makes an open order a zero.
+4. **If it stays open, ask Kalshi** (support, from your own account) about that exact order: its client order id, the
+   exchange's order id if one is shown, the market and the time it was sent. Ask how many contracts of it were filled,
+   and whether that is final. Keep their written answer off this machine as well.
+5. **Put their answer on record**, in their words. The first command shows what would be recorded and its code; the same
+   command with `--apply --plan <code> --by "<your name>"` records it.
+
+   ```
+   sudo kt-exec-run resolve-unknown --db /var/lib/kt-exec/state/<prodcheck or pilot>.db --key execution --intent <INTENT_ID> \
+        --filled <contracts Kalshi says were filled, 0 included> --answered-at 2027-01-05T14:30:00-05:00 \
+        --statement "<Kalshi's reference and words; it names the order's id; at least 40 characters>"
+   ```
+
+   This settles nothing. The statement stands where the lost answer would have stood; step 1 then judges the order with it.
+   It is refused for an order whose own answer is on record, and when it says less than the exchange's records show now.
+6. **If Kalshi's answer and its records disagree, or no answer comes,** the order stays open for good: the money stays
+   counted as spent, the result unknown, the halt in place. Stage B has then not passed, and no second attempt is
+   authorized. Do not edit, move or delete the ledger.
+
+Ending the halt is a separate decision of yours, possible only once nothing is unresolved (`kt clear-halt`). Before the
+migration the commands are the same with `kt --config $CFG` instead of `sudo kt-exec-run`.
+
+**On builds up to `dd6af04` this was weaker** (`7b656aa` is the build installed on 28 December 2026): `prodcheck recover`
+wrote at once and could book a record that was behind as a final zero fill (`dd6af04` did so after ten minutes), and
+`resolve-unknown` closed an order on what the lists did not show. Do not use either there on an order that may have
+arrived: leave it open, with STOP set, until a newer build is installed.
 
 ### Rotated or replaced credentials
 
@@ -608,16 +641,17 @@ folder or machine restored) is never a second allowance: docs/EXECUTION_KEY.md s
 STOP seen before the reservation spends no attempt, but the approval is used up: preview again.
 
 The result separates three things: `submitted`, `fill_confirmed`, `settlement_reconciled`.
-A zero fill tested only submission and cancellation. If the status is `UNKNOWN`, do not
-re-run execute; use the follow-up below.
+A zero fill tested only submission and cancellation; the result says `ZERO_FILL` only when the exchange's own answer
+reported nothing filled and its records agree. If the status is `UNKNOWN` or `ACKED`, how it ended is not proven, no
+figure is stated, and you do not re-run execute; use the follow-up below.
 
 ## 7. After the order: read-only follow-up and reconciliation
 
 ```
-kt --config $CFG prodcheck recover                         # read-only, data key: an UNKNOWN or unreconciled order, then settlement
-                                                           # (on a build up to 7b656aa: only after ten minutes AND once your
-                                                           # position on Kalshi's own website reads what you expect; that
-                                                           # build books a lagging record as a final zero fill)
+kt --config $CFG prodcheck recover                         # read-only, data key: what became of the order, and its settlement; it changes
+                                                           # nothing until you run it again with --apply and the code it showed
+                                                           # (NOT on a build up to 7b656aa: that one writes at once, and can
+                                                           # book a record that is behind as a final zero fill)
 kt --config $CFG prodcheck status --order-id <ORDER_ID>    # read-only; reports settlement when it happens
 kt --config $CFG prodcheck recheck                         # read-only, data key: the stored proof against the exchange's records now
 kt --config $CFG prodcheck review-proof                    # read-only: after an invalidation, what a reinstatement would write
@@ -810,25 +844,20 @@ sudo kt-exec-run pilot recover --apply --plan <the code step 1 showed> --by "<yo
   the same plan is refused. If it is interrupted, either all of it was written or none: run step 1 again.
 * **When an order becomes final.** Exactly one order at the exchange carries this order's own id, and its account,
   market, side, price and size agree; its record is `executed` or `canceled`; its fills, listed one by one, add up to
-  that record's own count; cost and fees fit the reservation; and nothing shows less than the exchange's first answer
-  reported. Anything short of a whole fill also waits until ten minutes after the order was sent. An empty page, a
-  failed read or a record that lags never makes an order final: the reservation stays, and the net P&L of its market
-  reads NOT STATED.
+  that record's own count; cost and fees fit the reservation. Then the rule of "An order whose outcome is not proven"
+  above decides: a whole fill is final; less than that only with the same count from the order's own answer or Kalshi's
+  written statement, or with a settlement that leaves no room for more. The time that has passed decides nothing. Until
+  then the reservation stays, and the net P&L of its market reads NOT STATED.
 * **The market must add up too.** While it is open, its position must be what all its fills make. Once it settled, the
   settlement's payout, the contracts it counts and its fees must agree with the fills: a contract that lost pays
   nothing, exactly as an order that never filled, so the payout alone would hide it. A settlement with no fill beside it
-  means that the lists are behind. In the hour after the close, until the settlement is listed, nothing short of a whole
-  fill becomes final. In each of these cases the answer is "run it again later", not a zero.
+  means that the lists are behind. In each of these cases the answer is "run it again later", not a zero.
 * **"known so far"** before a figure means that an order is still open, or that a record is missing or contradicts
   another. The net P&L then reads NOT STATED, with the reason.
-* **An order the exchange does not have.** One whose answer was lost stays `UNKNOWN` with its reservation. If you have
-  established that it never arrived, `resolve-unknown` ("UNKNOWN orders (never resent)" above) is the only way to
-  release it, on your written evidence:
-  `sudo kt-exec-run resolve-unknown --db /var/lib/kt-exec/state/pilot.db --key execution --intent <ID> --by … --evidence …`
-  It refuses an order whose own answer reported a fill, one the exchange has shown before (the ledger holds its order
-  id), and one that the live lists, the archive, the position or the market's settlement still shows: that one arrived,
-  and it stays unresolved with its reservation held. While every record is behind at once it cannot tell, so your
-  evidence is what counts then: look at the order history and the balance on Kalshi's own website, not just once.
+* **An order the exchange does not show** stays `UNKNOWN` with its reservation. What to do then, step by step: "An order
+  whose outcome is not proven" above. The one thing that can still close it at nothing filled is the exchange's own word:
+  a documented refusal that was its answer, or Kalshi's written statement about that order; or, beside other fills in the
+  same market, a settlement that counts and pays exactly those.
 * **Ending the halt is a separate decision** and only possible once nothing is unresolved:
   `sudo kt-exec-run clear-halt --db /var/lib/kt-exec/state/pilot.db --by "<your name>"`. It tidies the record. It never
   permits a second run: the initial pilot is over, whatever the recovery shows.
@@ -890,7 +919,7 @@ ends the pilot, `STATUS: RECONCILED`, and the paper pilot identical to the mock 
 | rate limit, exchange pause, outage, unreadable account, foreign activity in the market, lost storage | the engine halts durably and the pilot ends |
 | the market does not read `active` just before an order: `initialized` in the first seconds after the open included | the engine halts and the pilot ends; nothing was sent. Kalshi's answer can be some seconds old, and a late open looks the same (`KALSHI_API_NOTES.md`, "Market status") |
 | the market reads `active` but was just paused or closed early | one order may leave. By Kalshi's documentation it is refused (409); it stays `UNKNOWN` with its money reserved, the engine halts and nothing is sent again |
-| ambiguous send | the order stays `UNKNOWN` with its money reserved; never resent; owner resolution only |
+| ambiguous send | the order stays `UNKNOWN` with its money reserved; never resent; only what proves its outcome ends it, by your own step ("An order whose outcome is not proven") |
 | partial fill | booked at its actual cost; the rest is never chased |
 | the strategy process dies, hangs or answers nonsense | a fault; no decision follows |
 | a source gives up reconnecting, or is refused | feed unhealthy until the process is restarted by you; the pilot ends. A source gives up after 30 attempts in a row without a connection that lasted 60 seconds (waits of 2 s doubling to 30 s, each ×0.7 to 1.3: about 13 minutes). A refusal is never asked again: a sealed window, a blocked host, an ended authorization, a bad key, a rate limit |
@@ -926,8 +955,8 @@ connected to a host.
 
 | Symptom | Meaning | What to do |
 |---|---|---|
-| intent `UNKNOWN` | outcome of a send is ambiguous | never resend; budget stays reserved. Stage B: `prodcheck recover` (read-only). The pilot: `sudo kt-exec-run pilot recover` (read-only; see "Recovering a pilot that ended unresolved"). A never-arrived order: `resolve-unknown` |
-| intent `ACKED`, halted | accepted, and the exchange's records do not yet show a final state that agrees with the order's own answer | never resend; budget stays reserved. Stage B: `prodcheck recover`. The pilot: `sudo kt-exec-run pilot recover` |
+| intent `UNKNOWN` | outcome of a send is ambiguous | never resend; budget stays reserved. Look with `prodcheck recover` (Stage B) or `sudo kt-exec-run pilot recover` (the pilot); both change nothing by themselves. The whole path: "An order whose outcome is not proven" |
+| intent `ACKED`, halted | accepted, and the exchange's records do not yet show a final state that agrees with the order's own answer | the same |
 | `external_activity_or_drift` | exchange position differs from ledger, or a foreign resting order | investigate manually; this engine never cancels anything |
 | `cap` | reservation would exceed an immutable cap | expected end of a pilot; budgets never reset |
 | `fee_schedule_missing` | no `[[fees]]` row for that series | add one after re-checking the schedule |

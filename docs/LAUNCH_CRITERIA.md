@@ -261,36 +261,29 @@ The same principle as "unknown is not a miss", for the actual ledger.
 
 | What happens | What the engine and the sender now do | Test |
 |-|-|-|
-| The order's own answer reports a fill, and the first reads of orders and fills show less | Not final. The answer's count is stored before the order is marked acknowledged; records that show less are behind it (`records_behind_the_acknowledgment`). The reservation stays, the ledger halts, nothing is resent | `tests/test_fill_reconciliation.py` (38); before this build the same case ended as a final zero fill |
-| The fill shows by the sender's closing read | Settled then: charged once, at the venue's price and fee | `tests/test_sender_e2e.py::test_a_fill_the_first_reads_do_not_show_is_never_a_zero_fill_and_the_sender_s_closing_read_settles_it` |
-| No read shows it by the sender's end | The sender reports NOT RECONCILED. The reservation stays charged against both caps, the ledger stays halted, and the run cannot start again | `…::test_a_fill_no_read_shows_by_the_sender_s_end_stays_unresolved_until_a_new_process_settles_it_from_the_records` |
-| It is settled later | `sudo kt-exec-run pilot recover` reads the exchange with the data key and shows what would change; a separate `--apply` with that plan's code writes it once. No order, no halt cleared, no second run | `tests/test_pilot_recovery.py` (137); the same test as above and `…::test_a_lost_acknowledgment_no_read_finds_by_the_end_is_settled_later_even_after_a_recovery_was_killed`; under systemd `tests/systemd/stage_b_operator.sh crash`, sections 9b and 9c |
-| The acknowledgment is lost | One submission, never resent. The order is looked up by its own client id with the data key | `…::test_a_lost_acknowledgment_of_a_partly_filled_no_buy_is_found_by_its_id_and_charged_once` |
+| The order's own answer reports a fill, and the first reads of orders and fills show less | Not final. The answer's count is stored before anything else; records that show less are behind it (`records_behind_the_acknowledgment`). The reservation stays, the ledger halts, nothing is resent | `tests/test_fill_reconciliation.py` |
+| A later read shows it, in the same process or another | Nothing is settled by itself, not at the sender's end and not at a restart: the order stays open, the sender reports NOT RECONCILED, the reservation stays charged against both caps, and the run cannot start again | `tests/test_sender_e2e.py::test_a_fill_the_first_reads_do_not_show_is_never_a_zero_fill_and_the_sender_s_end_leaves_it_open`, `…::test_a_fill_no_read_shows_by_the_sender_s_end_stays_unresolved_until_a_new_process_settles_it_from_the_records` |
+| It is settled | By the owner alone: `sudo kt-exec-run pilot recover` (Stage B: `prodcheck recover`) reads the exchange with the data key and shows what would change; a separate `--apply` with that plan's code reads again and writes it once. No order, no halt cleared, no second run | `tests/test_pilot_recovery.py`, `tests/test_stage_b_recovery.py`; `…::test_a_lost_acknowledgment_no_read_finds_by_the_end_is_settled_later_even_after_a_recovery_was_killed`; under systemd `tests/systemd/stage_b_operator.sh crash`, sections 7, 9b and 9c |
+| The acknowledgment is lost | One submission, never resent. A whole fill can still be proven from the lists. Less than that, or nothing, cannot, whatever the time: the order stays open until Kalshi's own written statement about it is on record | `…::test_a_lost_acknowledgment_of_a_partly_filled_no_buy_waits_for_kalshi_s_own_statement_and_is_charged_once` |
 | A NO buy; a partial IOC fill | One ask at the complemented YES price, charged at the NO price the venue's records show; a partial fill is charged for what filled and the rest is released once the order is terminal, whichever of `executed` and `canceled` the venue reports for it | `…::test_a_no_buy_is_one_ask_…`, `…::test_a_partial_ioc_fill_…` (both sides, both statuses) |
-| Measurement | An unresolved actual order has no figure: not a zero, not a miss. The execution drag of its market and day is NOT STATED | `tests/test_measure_unresolved.py` (8) |
+| Measurement | An unresolved actual order has no figure: not a zero, not a miss. The execution drag of its market and day is NOT STATED, and so is the total P&L of the actual ledger; the orders whose outcome is known are given apart | `tests/test_measure_unresolved.py` |
 
 **Two limits, both fail-closed.**
 
-1. **An order whose records never settle stays open.** `pilot recover` finishes an order only from one uniquely
-   identified record at the exchange that every other record agrees with (docs/RUNBOOK.md, "Recovering a pilot that
-   ended unresolved"). An order the exchange does not show stays `UNKNOWN` with its reservation until the owner
-   resolves it on written evidence; contradicting records are never applied. The market's net P&L is NOT STATED
-   while any of its orders is open, while the exchange disagrees about one the ledger closed, and while its records are
-   not whole.
-2. **With no count in the answer, a read that lags cannot be told from no fill.** If the answer is lost, or carries no
-   usable count, and the first reads show the order terminal with nothing filled, nothing local can tell that a fill
-   is still to appear. During the run, the position check before the next order then halts on the difference;
-   afterwards `pilot recover` waits ten minutes after the send before it calls anything less than a whole fill final,
-   compares it with the position, or once the market settled with the settlement's payout, counts and fees, and corrects
-   an order that was closed too early. Between the close and the settlement, for an hour at most, it waits: a settled
-   market's position reads zero as well. How far the read host can lag behind the trading host is not documented and is
-   unknown until measured live. What stays out of sight: a fill that the order's own record, the list of fills and the
-   position all still miss after that wait, with no settlement listed. No P&L is stated from it (that needs the
-   settlement), and a later `pilot recover` reads closed orders too and puts it right
-   (`tests/test_pilot_recovery_random.py`: 400 random pilots judged by the stand-in's own fills).
+1. **An order whose outcome is not proven stays open.** What proves one, and what does not, is one rule for every
+   process (`finality.py`; docs/RUNBOOK.md, "An order whose outcome is not proven"). Contradicting records are never
+   applied. The market's net P&L is NOT STATED while any of its orders is open, while the exchange disagrees about one
+   the ledger closed, and while its records are not whole.
+2. **With no count in the answer, a read that lags cannot be told from no fill, at any time.** How far the read host can
+   lag behind the trading host is not documented, and no read says that it has caught up. So where the answer is lost, or
+   carries no usable count, an order that shows less than a whole fill is never closed on the lists, on the time that has
+   passed or on a flat position (until 28 December 2026 it was, after ten minutes). It ends only with the market's
+   settlement, when that counts and pays exactly the listed fills, or with Kalshi's own written statement about that order.
+   The price is paid by the harmless case too: an order that truly filled nothing, its answer lost, keeps its money counted
+   as spent until Kalshi answers. Random pilots and Stage B attempts judged by the stand-in's own fills: never closed at
+   anything but the truth (`tests/test_pilot_recovery_random.py`, `tests/test_stage_b_recovery_random.py`).
 
-The shared engine carries the first safeguard for Stage B too. It is strictly more cautious there, and the
-one-attempt rule is unchanged.
+Stage B follows the same rule through its own command and its own record; the one-attempt rule is unchanged.
 
 ## The calendar under these criteria
 

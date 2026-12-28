@@ -10,8 +10,8 @@ not yet exercised against any Kalshi host. **Re-read before launch** (RUNBOOK se
 | Create order | `POST /trade-api/v2/portfolio/events/orders`; required `ticker`, `side` (`bid`/`ask`), `count`, `price`, `time_in_force`, `self_trade_prevention_type`; legacy order endpoints return 410 | `kalshi_client.order_body` |
 | Price | always the YES price; `bid` buys YES, `ask` sells YES which equals buying NO at `1 - price` | `money.to_wire` |
 | IOC | `immediate_or_cancel`; `expiration_time` cannot be combined with it; `post_only` only with GTC | neither field is ever sent |
-| Response | top-level `order_id`, `fill_count`, `remaining_count`, `ts_ms`; 201 means accepted; an unmatched IOC returns 201 with `remaining_count` `0.00` | A fill is never taken from the answer: fills come from reconciliation. The answer's `fill_count` is kept as a check on it: records that show LESS filled than the order's own answer said are not final, and the order stays unresolved (`engine.acknowledged_fill`, since 27 December 2026) |
-| Ambiguity | 408, any 5xx or a dropped connection leaves the outcome unknown; do not resubmit blindly; do not rely on `order_already_exists` for retry detection | intent goes `UNKNOWN`, engine halts, no resend. 409 is also treated as unknown |
+| Response | top-level `order_id`, `fill_count`, `remaining_count`, `ts_ms`; 201 means accepted; an unmatched IOC returns 201 with `remaining_count` `0.00` | No fill, price or fee is ever taken from the answer: those come from the lists. Its `fill_count` is stored before anything else is done with the order, and is what says how much of it filled: the lists must reach it, and less than a whole fill is final only with it ("What makes an order's outcome final" below; `finality.py`, since 28 December 2026) |
+| Ambiguity | 408, any 5xx or a dropped connection leaves the outcome unknown; do not resubmit blindly; do not rely on `order_already_exists` for retry detection | intent goes `UNKNOWN`, engine halts, no resend. A 409 is treated the same; three documented codes of it are kept beside the order for the owner's recovery (`Ledger.refusal`) |
 | Fixed point | prices up to 4 decimals in requests; counts 0-2 decimals; fills may be fractional on markets that support it | `money.fmt_price`, `fmt_count`, Decimal throughout |
 | Ticks | `price_ranges` `[{start,end,step}]` is the source of truth; do not key off `price_level_structure` | `money.TickTable.from_rows` |
 | Fills | `GET /portfolio/fills` with `order_id`, `cursor`; fields `fill_id`, `order_id`, `outcome_side`, `count_fp`, `yes_price_dollars`/`no_price_dollars`, `fee_cost`; no `client_order_id` | `KalshiClient.get_fills` |
@@ -233,9 +233,9 @@ Quotation marks are the documentation's own words; "not stated" means the pages 
 **Reads lag writes.** Get Order: "Order reads are updated asynchronously after the matching engine processes a write, so
 an order created, amended, or cancelled moments ago can briefly return `404 not_found` or its previous state. The
 response of the write itself is the only immediate result". No duration is given; for fills nothing is stated. The
-engine therefore never takes "not found" or "no fill listed" right after an order as its outcome: an order whose
-fills are not yet readable stays unresolved, its reservation is kept and the run halts (`engine.py`, "acknowledged but
-not reconciled"); `kt prodcheck recover` and the sender's own reconciliation read again later, with the data key.
+engine therefore never takes "not found" or "no fill listed" as an order's outcome, however late it is read ("What makes
+an order's outcome final" below): an order whose fills are not yet readable stays unresolved, its reservation is kept and
+the run halts (`engine.py`); `kt prodcheck recover` and `kt pilot recover` read again later, with the data key.
 
 **Live and archived records.** `GET /historical/cutoff` (no authentication declared) gives, as RFC 3339 date-times:
 
@@ -310,7 +310,7 @@ for. So the lag cuts both ways (`tests/test_status_lag.py`; through the actual s
 |---|---|---|
 | a stale `initialized` at a signal after the open | the signal is blocked, the ledger halts, the pilot is over. Nothing was sent. The answer cannot be told from a market that really opens late | the initial pilot, no money |
 | `initialized` after an `active` (a regression), or a current `inactive` or `closed` | the same halt; contracts already bought are held to settlement | the rest of the pilot |
-| **a stale `active`** in a pause or after an early close | **no check before the send can see it: one order leaves.** By the documentation the exchange refuses it with a 409. The engine does not take a 409 as proof of anything: the order stays UNKNOWN, its whole reservation charged, the ledger halts, nothing is sent again | at most one submission; its reservation is held until the owner resolves it (`resolve-unknown`); no contract, if the exchange refuses as documented |
+| **a stale `active`** in a pause or after an early close | **no check before the send can see it: one order leaves.** By the documentation the exchange refuses it with a 409. The engine does not act on that: the order stays UNKNOWN, its whole reservation charged, the ledger halts, nothing is sent again. The documented code is kept beside the order, and with it, once no list shows the order, the owner's `kt pilot recover --apply` closes it as REJECTED | at most one submission; its reservation is held until that step; no contract, if the exchange refuses as documented |
 | the book's stream breaks while the answer still says `active` | the feed's own check comes first: the ledger halts and the market is not even read | the rest of the pilot |
 | the read fails | the ledger halts (`market_unavailable`); the read is not repeated | the rest of the pilot |
 
@@ -355,7 +355,8 @@ not on the pages themselves. No API host was called. What `kt pilot recover` rel
   down) and `value` are deprecated.
 * **`yes_count_fp` and `no_count_fp`** are the contracts of each side "owned at the time of settlement". Whether
   opposing contracts have netted there is not said. The recovery accepts exactly the two shapes its fills can make,
-  gross and netted, and nothing between.
+  gross and netted, and nothing between. Whether every fill was in it when it was made is not said either: that a
+  settlement leaves no room for a missing fill is this build's reading of "owned at the time of settlement".
 * **`fee_cost`** is "the sum of trade fees paid on the settled position". A fill's own `fee_cost` may include its
   rounding fee, so the settlement's figure can be the smaller one: that is shown and blocks nothing. By the documented
   rounding it cannot be the larger one: the rounding remainder is kept per order, so an order's net fees never add up
@@ -363,8 +364,37 @@ not on the pages themselves. No API host was called. What `kt pilot recover` rel
 * **What a settlement adds.** A contract that lost pays nothing, as an order that never filled does. The payout alone
   cannot tell the two apart; the counts, and the record's being there at all, can.
 * **Unverified until a first real settlement is read**: the counts' shape, whether a market whose contracts all netted
-  is listed at all (if not, its P&L stays "not settled yet"), and how long after the close a record appears. The
-  one-hour wait for it (`pilot_recovery.SETTLING_MS`) is a judgment.
+  is listed at all (if not, its P&L stays "not settled yet"), and how long after the close a record appears.
+
+## What makes an order's outcome final (28 December 2026)
+
+Every order here is immediate-or-cancel, so the exchange ends it as it takes it. What follows is how this build can KNOW
+how it ended. The quotations are from the pages read on 24 and 28 December 2026; nothing has been seen on the exchange.
+
+| Evidence | What the docs say | What it proves here |
+|---|---|---|
+| the order's own answer: 201 with `fill_count` and `remaining_count` | `fill_count`: "Number of contracts filled immediately upon placement." `remaining_count`: "For IOC orders, this reflects the final state after unfilled contracts are canceled." "The response of the write itself is the only immediate result" | **how the order ended.** Final once the lists show fills that add up to the same count (they carry the price and the fee). Stored before anything else is done with the order |
+| Get Order, Get Orders | "updated asynchronously after the matching engine processes a write", "can briefly return `404 not_found` or its previous state". Not stated: how long, or any sign that a read has caught up | a whole fill, with its fills listed. Never, by themselves, that less than that was filled: "canceled, 0 filled" can be such a read |
+| Get Fills | nothing about delay, order or caching; no `client_order_id` | the same |
+| the position, the balance | nothing about delay | nothing by themselves. A position that the listed orders do not explain keeps an order open |
+| the archive | records "are copied to the archive before they are removed from the live endpoints"; not stated: that a copy is final or complete | nothing more than the live lists |
+| the market's settlement | the contracts of each side "owned at the time of settlement", the revenue, the fee | that the listed fills are all, when counts and payout are exactly theirs, the fee no larger, and the orders without an answer all on one side. It is listed only where something was held: an account that held nothing shows no record, which is also what a missing record looks like, so it can never prove a zero by itself |
+| 409 `market_inactive`, `trading_is_paused`, `exchange_is_paused` | the exchange did not take the order | not filled, once no list shows the order. A list that shows it after all is a contradiction. Any other 409 says nothing of the kind (one with this client id may exist already) |
+| 408, any 5xx, a timeout, a dropped connection | it "does not tell you whether the exchange processed the request" | nothing |
+| Kalshi, asked about that one order | | what its written answer says. The owner records it (`kt resolve-unknown`), and it stands where the lost answer would have stood |
+
+**So one thing establishes a zero fill: the exchange's own count of zero**, in its direct answer or in writing. No list
+does, at any time, and there is no documented wait after which one would. `finality.py` holds the rule; the engine,
+`prodcheck recover` and `pilot recover` all use it. Reproduced before the change on `dd6af04`: a fill that no read
+showed for ten minutes, and that was listed after a later restart, had been closed as a final zero with its reservation
+released, by both recoveries, by `resolve-unknown` and by the engine's own closing read
+(`tests/test_stage_b_recovery.py`, `tests/test_pilot_recovery.py`, `tests/test_fill_reconciliation.py`).
+
+What it costs: an order whose answer is lost and that truly filled nothing can no longer be closed by reading. It stays
+open, its money counted as spent, until Kalshi answers about it in writing. That is the owner's choice of 28 December 2026.
+
+One more wait of the same kind: fills listed without a fee, where the fee rule expects one, are not final until the fee
+shows, or the market's settlement proves the fills. A fill that is truly free (a rebate, a waiver) waits the same way.
 
 ## Not verified
 
