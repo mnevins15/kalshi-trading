@@ -805,18 +805,26 @@ sudo kt-exec-run pilot recover --apply --plan <the code step 1 showed> --by "<yo
   reported. Anything short of a whole fill also waits until ten minutes after the order was sent. An empty page, a
   failed read or a record that lags never makes an order final: the reservation stays, and the net P&L of its market
   reads NOT STATED.
+* **The market must add up too.** While it is open, its position must be what all its fills make. Once it settled, the
+  settlement's payout, the contracts it counts and its fees must agree with the fills: a contract that lost pays
+  nothing, exactly as an order that never filled, so the payout alone would hide it. A settlement with no fill beside it
+  means that the lists are behind. In the hour after the close, until the settlement is listed, nothing short of a whole
+  fill becomes final. In each of these cases the answer is "run it again later", not a zero.
+* **"known so far"** before a figure means that an order is still open, or that a record is missing or contradicts
+  another. The net P&L then reads NOT STATED, with the reason.
 * **An order the exchange does not have.** One whose answer was lost stays `UNKNOWN` with its reservation. If you have
   established that it never arrived, `resolve-unknown` ("UNKNOWN orders (never resent)" above) is the only way to
   release it, on your written evidence:
   `sudo kt-exec-run resolve-unknown --db /var/lib/kt-exec/state/pilot.db --key execution --intent <ID> --by … --evidence …`
-  (this form has not been rehearsed under systemd).
+  (this form has not been rehearsed under systemd). It refuses an order whose own answer reported a fill: that one
+  arrived, whatever the lists show, and it stays unresolved with its reservation held.
 * **Ending the halt is a separate decision** and only possible once nothing is unresolved:
   `sudo kt-exec-run clear-halt --db /var/lib/kt-exec/state/pilot.db --by "<your name>"`. It tidies the record. It never
   permits a second run: the initial pilot is over, whatever the recovery shows.
-* **What cannot be recovered.** If the exchange's records keep contradicting each other or the ledger, if the ledger is
-  lost, or if you cannot establish what happened to an order, nothing here settles it: the reservation stays charged,
-  the outcome stays unknown and never becomes zero, and the exchange's own order history and your off-machine record
-  stand. Do not edit or delete the ledger.
+* **What cannot be recovered.** If the exchange's records keep contradicting each other or the ledger, if an order whose
+  answer reported a fill never appears in the lists, if the ledger is lost, or if you cannot establish what happened to
+  an order, nothing here settles it: the reservation stays charged, the outcome stays unknown and never becomes zero,
+  and the exchange's own order history and your off-machine record stand. Do not edit or delete the ledger.
 
 What the gates read. These are defaults chosen in the code, kept as PRELIMINARY ENGINEERING SETTINGS on the owner's
 instruction of 21 December 2026 (`MAPPING.md`, section 6a): they hold back a preview, they never change the rule or

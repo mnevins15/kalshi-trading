@@ -24,7 +24,9 @@ silent, so that the engine is shown to work without relying on anything undocume
     cancelled. NOT documented, and so both are offered: whether a partly filled IOC whose rest was cancelled reads as
     `executed` or `canceled` (`partial_status`).
   - the later life of a market and of its records, each OFF by default: `settled` (its settlement is listed, and its
-    position is not any more), `archived` (an order and its fills are in the historical lists, instead of the live ones
+    position is not any more; the record is the exchange's own count, never behind the lists of orders and fills; NOT
+    documented, and so both are offered: whether it counts opposing contracts before or after they net,
+    `settlement_counts`), `archived` (an order and its fills are in the historical lists, instead of the live ones
     or beside them), `page` (so many records a page, each with the cursor to the next) and `view` (a test alters what
     one list shows: a conflict, a gap, a record twice).
   - the reads can be BEHIND the order (`lag`): Get Order "can briefly return 404 not_found or its previous state", and
@@ -95,6 +97,7 @@ class StrictKalshi:
         self.fee_step = Decimal("0.01")          # a fill's fee is rounded up to this; 0.0001 is a direct member's balance precision
         self.partial_status = "executed"         # NOT documented: what a partly filled IOC reads as once its rest is cancelled
         self.answer_fill = None                  # None: the order's answer reports what was filled; a string: that instead; False: nothing
+        self.settlement_counts = "gross"         # NOT documented: "gross" (every contract bought) or "net" (opposing ones netted first)
         self.lag: dict[str, dict] = {}           # order id -> reads still behind it: order_404, order_stale, fills_hidden (a count, or True)
         self.lag_new_orders: dict | None = None  # given to every order made while it is set
         self.lose_ack_after_create = False       # the order is made, its answer never arrives
@@ -307,14 +310,29 @@ class StrictKalshi:
                 rows = [{"ticker": query["ticker"], "position_fp": f"{net:.2f}"}] if net and query["ticker"] not in self.settled else []
                 return self._listed(r, "market_positions", rows, query)
             if r == "/portfolio/settlements":
-                rows = []
-                for ticker, result in self.settled.items():
-                    net = self._net(k, 0 if sub == "all" else sub, ticker)
-                    if ticker == query.get("ticker", ticker) and any(f["ticker"] == ticker for f in self.fills):    # only a market it traded
-                        rows.append({"ticker": ticker, "market_result": result, "settled_time": "2030-01-01T00:20:00Z",
-                                     "revenue_dollars": f"{max(net if result == 'yes' else -net, Decimal(0)):.4f}"})
-                return self._listed(r, "settlements", rows, query)
+                rows = [self._settlement(k, 0 if sub == "all" else sub, ticker, result) for ticker, result in self.settled.items()
+                        if ticker == query.get("ticker", ticker)]
+                return self._listed(r, "settlements", [x for x in rows if x is not None], query)      # only a market it traded
         return 404, {"error": {"code": "not_found"}}
+
+    def _settlement(self, k, sub, ticker, result) -> dict | None:
+        """The account's settlement of `ticker`, with the fields the documentation calls required (docs/KALSHI_API_NOTES.md,
+        "Settlement records"), from every fill it has there, listed yet or not."""
+        by = {o["order_id"]: o for o in self.orders}
+        mine = [f for f in self.fills if f["ticker"] == ticker and by[f["order_id"]]["user"] == k.user and (by[f["order_id"]]["sub"] or 0) == sub]
+        if not mine:
+            return None
+        held, paid = {}, {}
+        for side in ("yes", "no"):
+            rows = [(Decimal(f["count_fp"]), Decimal(f[f"{side}_price_dollars"])) for f in mine if f["outcome_side"] == side]
+            held[side], paid[side] = sum((n for n, _ in rows), Decimal(0)), sum((n * price for n, price in rows), Decimal(0))
+        net = {side: n - min(held.values()) for side, n in held.items()}
+        shown = held if self.settlement_counts == "gross" else net
+        return {"ticker": ticker, "exchange_index": 0, "event_ticker": ticker.rsplit("-", 1)[0], "market_result": result,
+                "yes_count_fp": f"{shown['yes']:.2f}", "yes_total_cost_dollars": f"{paid['yes']:.4f}",
+                "no_count_fp": f"{shown['no']:.2f}", "no_total_cost_dollars": f"{paid['no']:.4f}",
+                "revenue": int(net[result] * 100), "revenue_dollars": f"{net[result]:.4f}", "settled_time": "2030-01-01T00:20:00Z",
+                "fee_cost": f"{sum((Decimal(f['fee_cost']) for f in mine), Decimal(0)):.4f}", "value": 100 if result == "yes" else 0}
 
     def _net(self, k, sub, ticker) -> Decimal:
         """The account's net YES contracts in `ticker`. A fill not listed yet is not in it yet."""

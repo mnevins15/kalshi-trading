@@ -8,6 +8,8 @@ until the owner resolves it here, which requires all of:
   * written evidence from the owner (what they checked, where, when);
   * a minimum age since the send, so a slow exchange read cannot be mistaken
     for absence;
+  * no answer of its own on record that reported a fill (it did arrive then,
+    whatever the lists show);
   * a fresh read-only reconciliation at resolution time showing the client
     order id is not on the exchange, that every exchange fill on the market
     belongs to an order this ledger knows, that the position matches the
@@ -44,6 +46,9 @@ def resolve_unknown_absent(ledger: L.Ledger, api, intent_id: str, *, evidence: s
     age = ledger.now() - (row["send_ts"] or row["created_ts"])
     if age < min_age_ms:
         raise ResolutionRefused(f"intent is only {age} ms old; wait at least {min_age_ms} ms before declaring it absent")
+    told = ledger.acknowledged_fill(intent_id)
+    if told:
+        raise ResolutionRefused(f"its own answer reported {told} filled: the order arrived and was filled, whatever the exchange's lists show")
 
     ticker = row["ticker"]
     found = api.find_order_by_client_id(ticker, row["client_order_id"])

@@ -24,14 +24,21 @@ live and archived, each list to its end: there is no client-id filter); its mark
 are the intent's; the exchange calls it executed or canceled; its fills add up to its filled count, fees and cost, are
 each within the limit, are at least what its own answer reported, and cost no more than its reservation. Anything less
 than a whole fill also needs ten minutes since the send. A zero fill is the order's own terminal record saying zero,
-never an empty page. And the whole market must add up: the position (or, once settled, the payout) must be what all
-its fills make.
+never an empty page, and not a record that calls the order executed (unless its own answer said zero too).
+
+And the whole market must add up, because a contract that lost pays nothing, as an order that never filled does:
+  open       its position must be what all its fills make;
+  settled    its settlement must agree with all its fills: the payout, the contracts held of each side, and no more in
+             fees than theirs. A settlement with no fill at all beside it is a record that is behind, not a zero;
+  between    a settled market's position reads zero too. From the close until the settlement is listed, or for an hour,
+             nothing less than a whole fill is final.
 
 What stays open. An order the lists do not show is never taken as not delivered: it keeps its reservation and stays
 unresolved (one still marked SENT is marked UNKNOWN, so that the owner's documented `kt resolve-unknown` can judge it).
 The one exception was never sent: no SENT mark, which is stored before the one write. A read that failed, or shows an
 earlier state, concludes nothing. Records that contradict each other, or a ledger that disagrees with the pilot's own
-record, block every change: they are only reported. While any order is unresolved the market's net P&L is not stated.
+record, block every change: they are only reported. While any order is unresolved, or the exchange disagrees about one
+the ledger closed, or its records are not whole, the market's net P&L is not stated.
 
 An order the ledger already closed is compared too. If the exchange shows fills it lacks, the plan adds them and
 restates its totals; a fill it holds that the exchange does not show, or shows differently, is a contradiction.
@@ -57,9 +64,11 @@ from .stage_b_recovery import (Incomplete, Inconsistent, Refused, VenueFill, Ven
 
 JOURNAL = "pilot_recover"
 MIN_AGE_MS = 10 * 60 * 1000              # as `resolution.MIN_AGE_MS`: a slow record is never taken for an absent one
+SETTLING_MS = 60 * 60 * 1000             # how long a closed market may be without a listed settlement; a judgment, nothing documents it
 MONEY = ("filled_count", "actual_cost", "actual_fee", "charged")
 FIELDS = ("status", "order_id", *MONEY)
 OPTIONAL = ("fees", "fill_cost")         # an order record may leave these out; its fills carry both
+SETTLEMENT = ("revenue_dollars", "yes_count_fp", "no_count_fp", "fee_cost")      # documented as required in every settlement record
 
 # Verdicts on one order.
 AGREES, SETTLE, CORRECT, MARK, HELD, CONFLICT, UNREAD = "agrees", "settle", "correct", "mark", "held", "conflict", "unread"
@@ -86,7 +95,7 @@ class Records:
     orders: dict
     raw: dict
     fills: dict
-    settlement: dict | None
+    settlement: dict | None                    # result, payout, the contracts it counts (`yes`, `no`), its `fee`, ts, raw
     position: Decimal | None                   # read only while there is no settlement
 
 
@@ -101,11 +110,13 @@ class Plan:
     account: str = ""
     conflicts: list = field(default_factory=list)
     incomplete: list = field(default_factory=list)
+    notes: list = field(default_factory=list)   # worth reading, and no reason to wait
     records: Records | None = None
     settlement: dict | None = None             # the market's settlement an apply would record
     market: dict = field(default_factory=dict)  # `reconcile.economics` before, and after the apply
     code: str | None = None
     requests: int = 0
+    at: int = 0                                 # the moment it was judged at, by the ledger's clock
 
     @property
     def changes(self) -> list:
@@ -196,11 +207,15 @@ def _tiers(read, ticker: str, parse, key: str, same: tuple) -> tuple[dict, dict]
             k = getattr(r, key)
             if k not in out:
                 out[k], raw[k] = r, d
-            elif not all(getattr(r, f) == getattr(out[k], f) or (f in OPTIONAL and None in (getattr(r, f), getattr(out[k], f))) for f in same):
+                continue
+            if not all(getattr(r, f) == getattr(out[k], f) or (f in OPTIONAL and None in (getattr(r, f), getattr(out[k], f))) for f in same):
                 what = f"{key.replace('_id', '')} {k}"
                 if out[k].tier == tier:
                     raise Incomplete(f"{what} was listed twice and reads differently: the list changed while it was read")
                 raise Inconsistent(f"{what} differs between the live list and the archive")
+            lacks = [f for f in OPTIONAL if f in same and getattr(out[k], f) is None]
+            if lacks:                            # what only the second copy says is compared with the fills all the same
+                out[k] = replace(out[k], **{f: getattr(r, f) for f in lacks})
     return out, raw
 
 
@@ -217,11 +232,12 @@ def read(api, ticker: str) -> Records:
     if len(st) > 1:
         raise Inconsistent("the exchange lists two settlements of this market")
     if st:
-        result, revenue = st[0].get("market_result"), st[0].get("revenue_dollars")
-        if result not in ("yes", "no") or revenue is None:
-            raise Incomplete(f"the market's settlement reads result {result!r} with "
-                             f"{'no payout' if revenue is None else 'a payout'}: only a yes or no settlement with its payout is understood")
-        return Records(orders, raw, fills, dict(result=result, payout=_d(revenue, "revenue_dollars"), ts=_ms(st[0].get("settled_time")),
+        result, lacks = st[0].get("market_result"), [k for k in SETTLEMENT if st[0].get(k) is None]
+        if result not in ("yes", "no") or lacks:
+            raise Incomplete(f"the market's settlement reads result {result!r}" + (f" and has no {', '.join(lacks)}" if lacks else "")
+                             + ": only a yes or no settlement with its payout, its counts and its fees is understood")
+        payout, yes, no, fee = (_d(st[0][k], k) for k in SETTLEMENT)
+        return Records(orders, raw, fills, dict(result=result, payout=payout, yes=yes, no=no, fee=fee, ts=_ms(st[0].get("settled_time")),
                                                 raw=st[0]), None)
     rows = [p for p in api.position_records(ticker) if isinstance(p, dict) and p.get("ticker") == ticker]
     if len(rows) > 1 or (rows and rows[0].get("position_fp") is None):
@@ -230,10 +246,12 @@ def read(api, ticker: str) -> Records:
 
 
 # ------------------------------------------------------------------------------------------------------- the judgment
-def _absent(row: dict, age_ms: int) -> Item:
+def _absent(row: dict, age_ms: int, acknowledged: Decimal | None) -> Item:
     """The complete lists hold no order with this client id. Never proof that it was not delivered."""
     st = row["status"]
     if st in (L.UNSENT, L.REJECTED, L.RESOLVED_ABSENT):
+        if acknowledged:
+            raise Inconsistent(f"the ledger closed it as {st} although its own answer reported {acknowledged} filled")
         return Item(row, AGREES)
     if st in L.TERMINAL:
         return Item(row, HELD, "the exchange's lists do not show it now")
@@ -243,7 +261,7 @@ def _absent(row: dict, age_ms: int) -> Item:
         return Item(row, SETTLE, "never marked SENT, a mark stored before the one write, and the exchange lists no such order: it was never sent",
                     after=dict({k: "0" for k in MONEY}, status=L.UNSENT))
     why = ("the exchange's lists, live and archived, do not show it. That does not prove it was never delivered or never filled: it stays "
-           "unresolved, with its whole reservation held")
+           "unresolved, with its whole reservation held") + (f". Its own answer reported {acknowledged} filled" if acknowledged is not None else "")
     if st == L.SENT:
         return Item(row, MARK, why, after=dict(status=L.UNKNOWN))
     return Item(row, HELD, why)
@@ -257,7 +275,7 @@ def _judge(row: dict, held: list, rec: Records, identity: tuple, acknowledged: D
     if not mine:
         if row["order_id"] and row["order_id"] in rec.orders:
             raise Inconsistent("the exchange shows another client id on the order the ledger holds for this intent")
-        return _absent(row, age)
+        return _absent(row, age, acknowledged)
     o = mine[0]
     pinned, shown = identity
     check_order(replace(o, status="canceled"), row, pinned)          # its terms and its account; its status is judged next
@@ -269,6 +287,8 @@ def _judge(row: dict, held: list, rec: Records, identity: tuple, acknowledged: D
     filled, cost, fee = check_fills(fills, o, row, held)
     if acknowledged is not None and filled < acknowledged:
         raise Incomplete(f"its own answer reported {acknowledged} filled and the records show {filled}: they are behind it")
+    if o.status == "executed" and filled == ZERO and acknowledged != ZERO:
+        raise Incomplete("the exchange calls it executed and shows nothing filled: one of the two is behind the other")
     if cost + fee > dec(row["reserved"]):
         raise Inconsistent(f"its fills cost {cost + fee} with fees, more than its reservation of {row['reserved']}")
     if filled < dec(row["count"]) and age < MIN_AGE_MS:
@@ -293,7 +313,15 @@ def _net(fills) -> Decimal:
     return sum((f.count if f.side == "yes" else -f.count for f in fills), ZERO)
 
 
-def _market(plan: Plan, led: L.Ledger) -> None:
+def _held(pairs) -> tuple:
+    """The contracts of each side from (side, count) pairs, in the two ways a settlement may count them: every contract
+    bought, or what is left once opposing ones have netted. The documentation does not say which."""
+    yes, no = (sum((n for side, n in pairs if side == want), ZERO) for want in ("yes", "no"))
+    pair = min(yes, no)
+    return (yes, no), (yes - pair, no - pair)
+
+
+def _market(plan: Plan, led: L.Ledger, now: int) -> None:
     """Does the whole market add up? If not, nothing in it may change. Then: may its settlement be recorded?"""
     rec = plan.records
     fills = list(rec.fills.values())
@@ -318,23 +346,47 @@ def _market(plan: Plan, led: L.Ledger) -> None:
                 plan.incomplete.append(say + ": the market may be settling; its settlement decides")
             else:
                 plan.conflicts.append(say + ": a record is behind, or an order was placed outside the pilot (on the website, for instance)")
+        elif rec.position == ZERO and 0 <= now - int(plan.armed.get("end_ts") or 0) < SETTLING_MS and any(
+                (i.after or i.row)["status"] in (L.ZERO_FILL, L.PARTIAL) for i in plan.items):
+            plan.incomplete.append("the market closed less than an hour ago and its settlement is not listed yet. A settled market's position reads 0 "
+                                   "too, so a fill that the lists still miss would not show: nothing less than a whole fill is final until the "
+                                   "settlement is listed, or an hour after the close")
         return
-    want = _payout([(f.side, f.count) for f in fills], st["result"])
-    if st["payout"] != want:
-        plan.conflicts.append(f"the market settled {st['result']} and paid {st['payout']}; the exchange's own fills make {want}")
     if held is not None and (held["result"], dec(held["payout"])) != (st["result"], st["payout"]):
         plan.conflicts.append(f"the ledger holds a settlement of {held['result']}, {held['payout']}; the exchange shows {st['result']}, {st['payout']}")
+    if not fills:
+        plan.incomplete.append("the exchange lists this market's settlement and not one fill: a settlement is listed for a market something was held "
+                               "in, so its lists of orders and fills are behind it")
+        return
+    pairs = [(f.side, f.count) for f in fills]
+    want = _payout(pairs, st["result"])
+    if st["payout"] != want:
+        plan.conflicts.append(f"the market settled {st['result']} and paid {st['payout']}; the exchange's own fills make {want}")
+    if (st["yes"], st["no"]) not in _held(pairs):
+        (yes, no), _ = _held(pairs)
+        say = f"the market's settlement counts {_n(st['yes'])} YES and {_n(st['no'])} NO held, and the exchange's own fills make {_n(yes)} and {_n(no)}"
+        if (st["yes"], st["no"]) in _held([(o.side, o.filled) for o in rec.orders.values()]):
+            plan.incomplete.append(say + ", while its orders report that many filled: the fills are behind")
+        else:
+            plan.conflicts.append(say + ": an order or a fill is missing from the lists, which may be behind, or an order was placed outside the pilot "
+                                  "(on the website, for instance)")
+    fees = sum((f.fee for f in fills), ZERO)
+    if st["fee"] > fees:
+        plan.incomplete.append(f"the market's settlement reports fees of {_n(st['fee'])}, and its own fills only {_n(fees)}: a fill may be missing from "
+                               "the lists")
+    elif st["fee"] < fees:
+        plan.notes.append(f"the settlement reports fees of {_n(st['fee'])}; its own fills add up to {_n(fees)}, and each fill's own fee is what is booked")
     known = {f["fill_id"] for f in led.fills()} | {f.fill_id for i in plan.items for f in i.add}
     if held is None and set(rec.fills) == known:             # every fill the payout stands on is in the ledger once this is applied
         plan.settlement = dict(result=st["result"], payout=str(st["payout"]), ts=st["ts"], raw=st["raw"])
 
 
-def _plan(led: L.Ledger, base: tuple, rec: Records | None, why: list, now: int) -> Plan:
+def _plan(led: L.Ledger, base: tuple, rec: Records | None, why: list, now: int, contradiction: str | None = None) -> Plan:
     """What the records conclude about every order of the run, and what an apply would change. Writes nothing."""
     armed, preview, rows = base
-    conflicts = _file_conflicts(led, armed, preview, rows)
+    conflicts = _file_conflicts(led, armed, preview, rows) + ([contradiction] if contradiction else [])
     plan = Plan(armed["run_id"], armed["ticker"], armed, led.get_meta("pilot_stopped"), led.halted(), [], records=rec, conflicts=conflicts,
-                incomplete=list(why))
+                incomplete=list(why), at=now)
     identity = (led.get_meta("exchange_user_id"), (preview.get("key_binding") or {}).get("account_identity"))
     for row in rows:
         if rec is None:
@@ -353,8 +405,9 @@ def _plan(led: L.Ledger, base: tuple, rec: Records | None, why: list, now: int) 
         elif item.verdict == HELD and row["status"] in L.TERMINAL:      # closed, and the records no longer show it so: they are behind
             plan.incomplete.append(f"order {n}, which the ledger closed as {row['status']}: {item.why}")
         plan.items.append(item)
+    wrong = any(i.verdict == CORRECT for i in plan.items)            # also when nothing may change below
     if rec is not None:
-        _market(plan, led)
+        _market(plan, led, now)
         if plan.conflicts or plan.incomplete:
             plan.settlement = None
             for i in plan.changes:
@@ -366,8 +419,14 @@ def _plan(led: L.Ledger, base: tuple, rec: Records | None, why: list, now: int) 
     after = fills + [(f.side, f.count, f.paid, f.fee) for i in plan.items for f in i.add]
     plan.market = dict(before=reconcile.economics(plan.ticker, fills, st, unresolved=len(plan.unresolved)),
                        after=reconcile.economics(plan.ticker, after, plan.settlement or st, unresolved=left))
+    doubt = ("the records contradict each other" if plan.conflicts else "the exchange's records are not whole" if plan.incomplete else None)
+    for m, more in ((plan.market["before"], "the exchange disagrees about an order the ledger closed" if wrong else None), (plan.market["after"], None)):
+        m["not_stated"] = f"{m['unresolved_orders']} order(s) unresolved" if m["unresolved_orders"] else doubt or more
+        if m["not_stated"]:
+            m["net_pnl"] = None
     if plan.changes or plan.settlement:
         plan.code = digest(dict(run=plan.run_id, ticker=plan.ticker, settlement=plan.settlement,
+                                ledger=[[r["intent_id"], [r[k] for k in FIELDS]] for r in rows], held=None if st is None else [st["result"], st["payout"]],
                                 changes=[[i.row["intent_id"], i.verdict, {k: i.row[k] for k in FIELDS}, i.after,
                                           [_fill(f) for f in i.add]] for i in plan.changes],
                                 position=rec.position, orders=sorted([o.order_id, o.client_order_id, o.status, o.filled, o.fees, o.fill_cost]
@@ -382,7 +441,7 @@ def _fill(f: VenueFill) -> list:
 
 def _read_and_plan(api, led: L.Ledger, base: tuple) -> Plan:
     how = account_proof(api, base[1])
-    rec, why, conflict = None, [], None
+    rec, why, contradiction = None, [], None
     try:
         rec = read(api, base[0]["ticker"])
     except RateLimited:
@@ -390,10 +449,8 @@ def _read_and_plan(api, led: L.Ledger, base: tuple) -> Plan:
     except (ExchangeError, Incomplete) as e:
         why = [str(e)]
     except Inconsistent as e:
-        conflict = str(e)
-    plan = _plan(led, base, rec, why, led.now())
-    if conflict:
-        plan.conflicts.append(conflict)
+        contradiction = str(e)
+    plan = _plan(led, base, rec, why, led.now(), contradiction)
     plan.account, plan.requests = how, getattr(api, "requests_made", 0)
     return plan
 
@@ -470,8 +527,8 @@ def apply(connect, state_dir: str, *, plan: str, by: str, clock=None) -> tuple[P
 
 
 def _write(db, led: L.Ledger, p: Plan, by: str) -> Plan:
-    """The whole plan inside the caller's transaction, and then its own check: with the same records, the ledger must
-    leave nothing to apply. Anything unexpected raises, and all of it is undone."""
+    """The whole plan inside the caller's transaction, and then its own check: with the same records, at the same moment,
+    the ledger must leave nothing to apply. Anything unexpected raises, and all of it is undone."""
     now = led.now()
     note = f"settled read-only from the exchange's records by `kt pilot recover` (plan {p.code})"
     for i in p.changes:
@@ -494,7 +551,7 @@ def _write(db, led: L.Ledger, p: Plan, by: str) -> Plan:
         dict(intent_id=i.row["intent_id"], what=i.verdict, before=i.row, after=i.after, fills_added=[_fill(f) for f in i.add],
              order=None if i.order is None else _plain_order(p.records.raw[i.order.order_id])) for i in p.changes]))
     base = _run(led)
-    again = _plan(led, base, p.records, [], now)
+    again = _plan(led, base, p.records, [], p.at)
     if again.code is not None or again.conflicts or again.incomplete or led.halted() != p.halted:
         raise L.LedgerError("the ledger would not agree with the exchange's records after this apply: nothing was changed")
     again.account, again.requests = p.account, p.requests
@@ -541,9 +598,8 @@ def _average(filled, cost) -> str:
 
 
 def _money_line(m: dict) -> str:
-    pnl = f"NOT STATED: {m['unresolved_orders']} order(s) unresolved" if m["unresolved_orders"] else (
-        "not settled yet" if m["net_pnl"] is None else f"${_n(m['net_pnl'])}")
-    return (f"cost ${_n(m['purchase_cost'])}, fees ${_n(m['fees'])}, open YES {_n(m['open_yes'])}, open NO {_n(m['open_no'])}, netted pairs "
+    pnl = f"NOT STATED: {m['not_stated']}" if m["not_stated"] else ("not settled yet" if m["net_pnl"] is None else f"${_n(m['net_pnl'])}")
+    return (("known so far: " if m["not_stated"] else "") + f"cost ${_n(m['purchase_cost'])}, fees ${_n(m['fees'])}, open YES {_n(m['open_yes'])}, open NO {_n(m['open_no'])}, netted pairs "
             f"{_n(m['netting_payout'])}, " + (f"settled {m['result']} for ${_n(m['settlement_payout'])}" if m["settled"] else "no settlement recorded")
             + f"; net P&L {pnl}")
 
@@ -552,7 +608,7 @@ def _item_lines(n: int, i: Item) -> list[str]:
     r = i.row
     head = f"{n:>3}. {r['side'].upper()} {_n(r['count'])} at {_n(r['economic_limit'])} or better, " + (
         f"sent {_utc(r['send_ts'])}" if r["send_ts"] else f"reserved {_utc(r['created_ts'])}, never marked sent")
-    totals = f"filled {_n(r['filled_count'])}, average price {_average(r['filled_count'], r['actual_cost'])}, fee {_n(r['actual_fee'])}, charged {_n(r['charged'])}"
+    totals = ("known so far: " if r["status"] in L.NON_TERMINAL else "") + f"filled {_n(r['filled_count'])}, average price {_average(r['filled_count'], r['actual_cost'])}, fee {_n(r['actual_fee'])}, charged {_n(r['charged'])}"
     if i.verdict in (AGREES, UNREAD):
         return [head, f"       {r['status']}: {totals}. " + ("The exchange agrees" if i.verdict == AGREES else "Not compared")]
     out = [head, f"       intent id     {r['intent_id']}", f"       ledger now    {r['status']}: {totals}"
@@ -595,7 +651,7 @@ def render(p: Plan, *, applied: str | None = None, command: str = "sudo kt-exec-
         if p.settlement:
             out.append(f"  to apply           the market's settlement recorded: {p.settlement['result']}, ${_n(p.settlement['payout'])}")
         out.append(f"  after the apply    {_money_line(p.market['after'])}")
-    out += [f"  NOT READ WHOLE     {x}" for x in p.incomplete] + [f"  CONTRADICTION      {x}" for x in p.conflicts] + [""]
+    out += [f"  NOT READ WHOLE     {x}" for x in p.incomplete] + [f"  CONTRADICTION      {x}" for x in p.conflicts] + [f"  NOTE               {x}" for x in p.notes] + [""]
     open_ = [i for i in p.items if (i.after or i.row)["status"] in L.NON_TERMINAL]
     if p.conflicts:
         out.append("RESULT: NOT AGREED (exit 1). Nothing can be applied while this stands, and nothing was changed. A record can be behind: run this "
@@ -605,7 +661,8 @@ def render(p: Plan, *, applied: str | None = None, command: str = "sudo kt-exec-
                 "what is shown above, and only if a fresh read still shows it:", f"  {command} --apply --plan {p.code} --by \"YOUR NAME\"",
                 "It changes the sender's own ledger, in one step, and keeps every value it replaces. It sends nothing."]
     elif exit_code(p):
-        out.append("RESULT: STILL OPEN (exit 3). Nothing can be concluded now, and nothing was changed. Run this again later; no order is ever resent.")
+        out.append("RESULT: STILL OPEN (exit 3). " + ("What the records prove was applied, and nothing more can be concluded now" if applied else
+                                                       "Nothing can be concluded now, and nothing was changed") + ". Run this again later; no order is ever resent.")
     else:
         out.append("RESULT: every order is final and agrees with the exchange (exit 0). There is nothing to apply.")
     if open_ and not p.conflicts:

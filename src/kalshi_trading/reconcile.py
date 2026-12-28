@@ -23,7 +23,8 @@ def economics(ticker: str, fills, settlement=None, *, unresolved: int = 0) -> di
 
     `unresolved`: how many orders of this market have an outcome that is not known. While there is one, the market's
     net P&L is NOT STATED (None), settled or not: an order that may have filled is not a zero, and neither is the sum
-    of the others (`measure.py` keeps the same rule for the comparison of the ledgers)."""
+    of the others (`measure.py` keeps the same rule for the comparison of the ledgers). Its other figures are then only
+    what is known so far (`known_so_far`)."""
     yes = no = cost = fee = netted = ZERO
     for side, count, price, f in fills:
         c = dec(count)
@@ -43,7 +44,7 @@ def economics(ticker: str, fills, settlement=None, *, unresolved: int = 0) -> di
     pnl = (netted + payout - cost - fee) if st and not unresolved else None
     return dict(ticker=ticker, open_yes=yes, open_no=no, purchase_cost=cost, fees=fee, netting_payout=netted,
                 settled=bool(st), result=st["result"] if st else None, settlement_payout=payout,
-                expected_settlement_payout=expected_payout, unresolved_orders=unresolved, net_pnl=pnl)
+                expected_settlement_payout=expected_payout, unresolved_orders=unresolved, known_so_far=bool(unresolved), net_pnl=pnl)
 
 
 def ticker_economics(ledger: L.Ledger, ticker: str) -> dict:
@@ -117,7 +118,7 @@ def render(rep: dict) -> str:
         out.append(f"  {m['ticker']}: cost={_s(m['purchase_cost'])} fees={_s(m['fees'])} netting={_s(m['netting_payout'])} "
                    f"open_yes={_s(m['open_yes'])} open_no={_s(m['open_no'])} result={_s(m['result'])} "
                    f"payout={_s(m['settlement_payout'])} net_pnl="
-                   + (f"NOT STATED ({m['unresolved_orders']} order(s) unresolved)" if m["unresolved_orders"] else _s(m["net_pnl"])))
+                   + (f"NOT STATED ({m['unresolved_orders']} order(s) unresolved): the figures here are what is known so far" if m["unresolved_orders"] else _s(m["net_pnl"])))
     for b in rep["budgets"]:
         out.append(f"  budget {b['scope']}: cap={_s(b['cap'])} charged={_s(b['charged'])} remaining={_s(b['remaining'])}")
     if rep["cash"]:

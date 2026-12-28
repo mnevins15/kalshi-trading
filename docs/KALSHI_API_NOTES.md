@@ -342,6 +342,30 @@ answers to those orders, and the book stream received anyway. No extra read, no 
 What this can never give: how long the lag is, or how often it happens. The halt ends the run at the first such answer,
 so one pilot shows at most one, and a pilot whose first signal comes long after the open shows none.
 
+## Settlement records, and what they say about fills (search summaries, 28 December 2026)
+
+Read as search summaries of the official pages (Get Settlements, the OpenAPI file, the changelog, "Market settlement"),
+not on the pages themselves. No API host was called. What `kt pilot recover` relies on:
+
+* **Every field is documented as required**: `ticker`, `exchange_index`, `event_ticker`, `market_result` (`yes`, `no`
+  or `scalar`), `yes_count_fp`, `no_count_fp`, `yes_total_cost_dollars`, `no_total_cost_dollars`, `revenue`,
+  `settled_time`, `fee_cost`. A record without its result, its payout, its counts or its fee is not understood, and
+  settles nothing.
+* **The payout is `revenue_dollars`.** The changelog says it is on every settlement; `revenue` (whole cents, rounded
+  down) and `value` are deprecated.
+* **`yes_count_fp` and `no_count_fp`** are the contracts of each side "owned at the time of settlement". Whether
+  opposing contracts have netted there is not said. The recovery accepts exactly the two shapes its fills can make,
+  gross and netted, and nothing between.
+* **`fee_cost`** is "the sum of trade fees paid on the settled position". A fill's own `fee_cost` may include its
+  rounding fee, so the settlement's figure can be the smaller one: that is shown and blocks nothing. By the documented
+  rounding it cannot be the larger one: the rounding remainder is kept per order, so an order's net fees never add up
+  to less than its trade fees. A larger figure means that a fill may be missing from the lists, and nothing is settled.
+* **What a settlement adds.** A contract that lost pays nothing, as an order that never filled does. The payout alone
+  cannot tell the two apart; the counts, and the record's being there at all, can.
+* **Unverified until a first real settlement is read**: the counts' shape, whether a market whose contracts all netted
+  is listed at all (if not, its P&L stays "not settled yet"), and how long after the close a record appears. The
+  one-hour wait for it (`pilot_recovery.SETTLING_MS`) is a judgment.
+
 ## Not verified
 
 * **Fee schedule.** `kalshi.com/fee-schedule` returned a bot checkpoint, so the taker rate and
