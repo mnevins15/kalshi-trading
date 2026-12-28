@@ -3,10 +3,11 @@
 The hand-written tests of the recovery had missed that a fill the engine stored while the order was still open was counted
 twice against the position, so that a real partial fill could never be settled. Here the stand-in's own fills judge every
 result, as in test_pilot_recovery_random.py: one order of one to three contracts, filled whole, in part or not at all, its
-answer lost, without a count or whole, and records that lag in every way the stand-in knows and change between the runs
-of the recovery, and between what the owner read and what the apply reads, live or archived, before or after the
-settlement. The order's own fee total is up to $0.0001 away from its fills' fees, as rounding may leave it. The rules,
-without any exception:
+answer lost, without a count or whole, and records that lag in every way the stand-in knows (its last fill without its fee
+is one) and change between the runs of the recovery, and between what the owner read and what the apply reads, live or
+archived, before or after the settlement. The order's own fee total is up to $0.0001 away from its fills' fees, as
+rounding may leave it. Half of the orders fill in many small pieces and pay by the documented fee mechanics of a direct
+member, so that some pieces rightly cost nothing. The rules, without any exception:
 
   1  the record is never final at another figure than the true one, by the engine or by the recovery;
   2  an order that stays open keeps its whole reservation, and an apply that is refused changes nothing;
@@ -20,14 +21,14 @@ import random
 from decimal import Decimal as D
 from types import SimpleNamespace
 
-from kalshi_trading import engine, ledger as L, resolution, stage_b_record as sbr
+from kalshi_trading import engine, finality as F, ledger as L, resolution, stage_b_record as sbr
 from kalshi_trading.modes import stage_b_recovery as rec
 from test_execution_binding import World
 
 LAGS = (None, {"order_stale": True, "fills_hidden": True}, {"fills_hidden": True}, {"fills_hidden": 1}, {"fills_hidden": 2}, {"order_stale": True},
         {"order_stale": 2}, {"order_stale": 1, "fills_hidden": 1}, {"order_404": True}, {"order_404": True, "fills_hidden": True},
-        {"first_fill_only": True}, {"first_fill_only": 1})
-MINUTE, ATTEMPTS = 60_000, 250
+        {"first_fill_only": True}, {"first_fill_only": 1}, {"fee_late": True}, {"fee_late": True, "total_late": True})
+MINUTE, ATTEMPTS = 60_000, 300
 
 
 def _true(w) -> tuple:
@@ -42,8 +43,10 @@ def _booked(r) -> tuple:
 def _attempt(tmp_path, rnd):
     """Stage A, a preview and the one order, as the operator makes them."""
     w = World(tmp_path)
-    prices = ("0.10", "0.11", "0.12")[:rnd.randint(1, 3)] if rnd.random() < 0.85 else ()
-    w.k.asks[w.T] = [(D(p), D(rnd.choice(("0.30", "0.40", "0.60", "1", "2", "5")))) for p in prices]
+    small = rnd.random() < 0.5
+    prices = (("0.05", "0.07", "0.08", "0.10", "0.11", "0.12") if small else ("0.10", "0.11", "0.12")[:rnd.randint(1, 3)]) if rnd.random() < 0.85 else ()
+    counts = ("0.01", "0.02", "0.05", "0.40", "0.99", "2") if small else ("0.30", "0.40", "0.60", "1", "2", "5")
+    w.k.asks[w.T], w.k.fee_unit = [(D(p), D(rnd.choice(counts))) for p in prices], F.FEE_UNIT if small else None
     w.k.partial_status, w.k.page = rnd.choice(("executed", "canceled")), rnd.choice((0, 0, 1))
     w.k.total_off = D(rnd.choice((0, rnd.randint(-99, 99)))) / 1_000_000
     assert w.stage_a()["passed"]
@@ -80,7 +83,8 @@ def _says(w, filled) -> None:
 def test_random_stage_b_orders_are_never_settled_against_what_the_exchange_really_did(tmp_path, monkeypatch):
     monkeypatch.setattr(engine, "time", SimpleNamespace(sleep=lambda s: None))    # the engine's pause between its closing reads
     rnd = random.Random(20261228)
-    seen = dict(by_the_engine=0, whole=0, partial=0, nothing=0, waited=0, proofs=0, refused=0, unproven=0, by_settlement=0)
+    seen = dict(by_the_engine=0, whole=0, partial=0, nothing=0, waited=0, proofs=0, refused=0, unproven=0, by_settlement=0,
+                fee_late=0, fee_late_in_small_pieces=0, free_piece=0)
     for n in range(ATTEMPTS):
         w = _attempt(tmp_path / str(n), rnd)
         [row], true = w.led.intents(), _true(w)
@@ -88,6 +92,9 @@ def test_random_stage_b_orders_are_never_settled_against_what_the_exchange_reall
         told, final = w.led.acknowledged_fill(row["intent_id"]), row["status"] in L.TERMINAL
         where = f"attempt {n}, lag {w.k.lag_new_orders}, answer {told}, true {true}"
         assert not w.led.fills() or final, where                                 # fills are stored with the final outcome, and not before
+        late = any(w.k._listed_fill(f)["fee_cost"] != f["fee_cost"] for f in w.k.fills)
+        for what, is_so in (("fee_late", late), ("fee_late_in_small_pieces", late and w.k.fee_unit), ("free_piece", any(not D(f["fee_cost"]) for f in w.k.fills))):
+            seen[what] += bool(is_so)
         if final:                                                                # settled by the engine's own reads, right after the order
             seen["by_the_engine"] += 1
             assert _booked(row) == true, where

@@ -80,10 +80,15 @@ class FeeSchedule:
     fractional_fills: bool = True    # assume fills can fragment to 0.01 contracts unless verified whole-contract only
     precision: Decimal = PRECISION["direct"]
 
+    @property
+    def rate(self) -> Decimal:
+        """The published rate with its multiplier: a fill's fee, before any rounding, is rate x count x price x (1 - price)."""
+        return self.taker_rate * self.multiplier
+
     def model_fee(self, count: Decimal, price: Decimal) -> Decimal:
         if self.fee_type not in SUPPORTED_FEE_TYPES:
             raise FeeScheduleMissing(f"fee model {self.fee_type!r} is not implemented")
-        return self.taker_rate * self.multiplier * count * price * (1 - price)
+        return self.rate * count * price * (1 - price)
 
     def tracker(self) -> OrderFeeTracker:
         return OrderFeeTracker(self.precision)

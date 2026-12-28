@@ -3,9 +3,11 @@
 An independent review found an accounting fault in the recovery that its hand-written tests had missed: a contract that
 filled and lost could end as a zero fill with a P&L of $0. Here the stand-in's own fills judge every answer. Up to five
 orders on both sides, some with their answer lost or without a count, records that lag in every way the stand-in knows
-(one of them: only an order's first fill shows, in every list alike), any time from the last order to ten hours later,
-settled yes, no or not yet, with either shape of the settlement's counts, and each order's own fee total up to $0.0001
-away from its fills' fees, as rounding may leave it. The rules, without any exception:
+(two of them: only an order's first fill shows, in every list alike; its last fill shows no fee), any time from the last
+order to ten hours later, settled yes, no or not yet, with either shape of the settlement's counts and of its fee, and
+each order's own fee total up to $0.0001 away from its fills' fees, as rounding may leave it. Half of the pilots fill in
+many small pieces and pay by the documented fee mechanics of a direct member, so that some pieces rightly cost nothing.
+The rules, without any exception:
 
   1  no order is offered as final, or called final, at another figure than its true one, by the engine or by the
      recovery, whatever the records show;
@@ -18,13 +20,14 @@ away from its fills' fees, as rounding may leave it. The rules, without any exce
 import random
 from decimal import Decimal as D
 
-from kalshi_trading import engine, ledger as L, reconcile
+from kalshi_trading import engine, finality as F, ledger as L, reconcile
 from kalshi_trading.modes import pilot_recovery as pr
 from test_pilot_recovery import BTC, CLOSE, MINUTE, apply, decide, gone, inspect, ledger, says, started
 
 LAGS = (None, None, {"order_404": True}, {"fills_hidden": True}, {"order_404": True, "fills_hidden": True},
         {"order_stale": True, "fills_hidden": True}, {"first_fill_only": True})
-PILOTS = 400
+LATE_FEES = (None, None, None, {"fee_late": True}, {"fee_late": True, "total_late": True})
+PILOTS = 550
 
 
 def _side(f):
@@ -44,13 +47,20 @@ def _true_pnl(w, result):
 
 
 def _pilot(tmp_path, rnd):
+    small = rnd.random() < 0.5
+    counts = ("0.01", "0.02", "0.05", "0.40", "0.99") if small else ("0.30", "0.60", "1", "1.40", "5")
+
     def book(*prices):
-        return [(D(p), D(rnd.choice(("0.30", "0.60", "1", "1.40", "5")))) for p in prices] if rnd.random() < 0.85 else []
-    w = started(tmp_path, asks=book("0.50", "0.52"), bids=book("0.48", "0.46"))
+        return [(D(p), D(rnd.choice(counts))) for p in prices] if rnd.random() < 0.85 else []
+    asks, bids = (("0.10", "0.11", "0.12", "0.13", "0.15", "0.50"), ("0.90", "0.89", "0.88", "0.87", "0.85", "0.50")) if small else (
+        ("0.50", "0.52"), ("0.48", "0.46"))
+    w = started(tmp_path, asks=book(*asks), bids=book(*bids))
     w.k.consume_depth, w.k.total_off = True, D(rnd.choice((0, rnd.randint(-99, 99)))) / 1_000_000
+    w.k.fee_unit = F.FEE_UNIT if small else None
+    late_fees = rnd.random() < 0.35                                                 # a pilot whose records lack only a fee
     for _ in range(rnd.randint(1, 5)):
-        w.k.lag_new_orders = dict(rnd.choice(LAGS) or {}) or None
-        w.k.answer_fill, w.k.lose_ack_after_create = rnd.choice((None, None, False)), rnd.random() < 0.35
+        w.k.lag_new_orders = dict(rnd.choice(LATE_FEES if late_fees else LAGS) or {}) or None
+        w.k.answer_fill, w.k.lose_ack_after_create = (None, False) if late_fees else (rnd.choice((None, None, False)), rnd.random() < 0.35)
         decide(w, side=rnd.choice(("yes", "no")))
         if w.led.halted() or w.led.unresolved():
             break
@@ -60,10 +70,11 @@ def _pilot(tmp_path, rnd):
 def test_random_pilots_are_never_settled_against_what_the_exchange_really_did(tmp_path, monkeypatch):
     monkeypatch.setattr(engine.time, "sleep", lambda s: None)                    # the engine's pause between its closing reads
     rnd = random.Random(20261228)
-    seen = dict(final=0, open=0, pnl=0, whole=0, unproven=0, by_settlement=0, answered=0, held_by_its_answer=0, first_fill_only=0)
+    seen = dict(final=0, open=0, pnl=0, whole=0, unproven=0, by_settlement=0, answered=0, held_by_its_answer=0, first_fill_only=0,
+                fee_late=0, fee_late_beside_a_settlement_of_both_sides=0, fee_late_in_small_pieces=0, free_piece=0)
     for n in range(PILOTS):
         w = _pilot(tmp_path / str(n), rnd)
-        w.k.settlement_counts = rnd.choice(("gross", "net"))
+        w.k.settlement_counts, w.k.settlement_fees = rnd.choice(("gross", "net")), rnd.choice(("all", "position"))
         result = rnd.choice((None, "yes", "no")) if w.clock.t >= CLOSE else None
         if result:
             w.k.settled[BTC] = result
@@ -79,6 +90,11 @@ def test_random_pilots_are_never_settled_against_what_the_exchange_really_did(tm
             seen["answered"] += told is not None
             seen["held_by_its_answer"] += told is not None and r["status"] not in L.TERMINAL
             seen["first_fill_only"] += (w.k.lag.get(orders.get(r["client_order_id"])) or {}).get("first_fill_only") is True and true(r)[0] == D(r["count"])
+        late = sum(1 for f in w.k.fills if w.k._listed_fill(f)["fee_cost"] != f["fee_cost"])
+        seen["fee_late"] += bool(late)
+        seen["fee_late_in_small_pieces"] += bool(late and w.k.fee_unit)
+        seen["free_piece"] += any(not D(f["fee_cost"]) for f in w.k.fills)
+        seen["fee_late_beside_a_settlement_of_both_sides"] += bool(late and result and len({_side(f) for f in w.k.fills}) == 2)
         for i in p.items:
             end = i.after if i.after and i.after["status"] in L.TERMINAL else i.row if i.verdict == pr.AGREES else None
             if end is None:

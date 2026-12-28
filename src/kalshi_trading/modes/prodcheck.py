@@ -35,7 +35,7 @@ from . import prodread, stage_b_recovery
 from .. import ledger as L
 from ..engine import Engine, PreSendRefused, Signal, WritePermit
 from ..fees import FeeBook
-from ..money import ONE, ZERO, dec, to_wire
+from ..money import ZERO, dec, to_wire
 
 HARD_CEILING = Decimal("5.00")      # total cost including worst-case fees
 SCOPE = "prodcheck-total"
@@ -381,7 +381,7 @@ def outcome(ledger: L.Ledger, run_id: str, *, listed: dict | None = None) -> dic
     if kept is not None:
         raw = json.loads(kept["raw"] or "null") or {}
         st = dict(result=kept["result"], payout=kept["payout"], raw=raw.get("raw") or raw)       # an earlier version kept the client's whole answer
-    exact = filled and stage_b_recovery.pays_for(st, [_Held(f["side"], dec(f["count"]), dec(f["fee"])) for f in fills])
+    exact = filled and bool(stage_b_recovery.pays_for(st, [_Held(f["side"], dec(f["count"]), dec(f["fee"])) for f in fills]))
     econ = reconcile.economics(r["ticker"], [(f["side"], f["count"], f["price"], f["fee"]) for f in fills], st if exact else None)
     open_ = r["status"] in L.NON_TERMINAL           # what it filled, cost and made is not known: no figure, never a zero
     note = {L.ZERO_FILL: "zero fill: this tested only submission and cancellation",
@@ -424,10 +424,10 @@ def follow_up_exchange_only(api, order_id: str) -> dict:
     exact = stage_b_recovery.pays_for(st, fills.values())
     if filled != o.filled or o.status not in ("executed", "canceled"):
         why = f"the order reads {o.status} with {o.filled} filled, and its listed fills add up to {filled}"
-    elif not exact and finality.fees_apart(o.fees, [f.fee for f in fills.values()]):
+    elif finality.fees_apart(o.fees, [f.fee for f in fills.values()]):
         why = f"the order reports fees of {o.fees}, and its listed fills {fee}"
     else:           # no answer of its own to hold the lists against, and no fee rule: a fill without a fee waits for one
-        why = finality.open_because(o.count, filled, fee, told=None, fee_expected=ONE, settled=exact)
+        why = finality.open_because(o.count, fills.values(), told=None, fee_rate=None, settled=exact)
     known = (lambda v: None) if why else str
     return dict(source="the exchange only: this machine's own record of the order was not used", order_id=order_id, ticker=o.ticker,
                 order_status=o.status, submitted=True, fill_confirmed=bool(filled > ZERO and filled == o.filled and o.status != "resting"),

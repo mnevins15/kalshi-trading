@@ -395,17 +395,35 @@ released, by both recoveries, by `resolve-unknown` and by the engine's own closi
 What it costs: an order whose answer is lost and that truly filled nothing can no longer be closed by reading. It stays
 open, its money counted as spent, until Kalshi answers about it in writing. That is the owner's choice of 28 December 2026.
 
-One more wait of the same kind: fills listed without a fee, where the fee rule expects one, are not final until the fee
-shows, or the market's settlement proves the fills. A fill that is truly free (a rebate, a waiver) waits the same way.
+One more wait of the same kind: while a fill of an order shows no fee, the order is not final, unless the fee rule shows
+that the fill owes none. Kalshi rounds each fill's fee up to the account's balance unit and gives back, within the order,
+the whole units that this has added up to. So a very small fill can rightly show no fee, once the others' fees cover it.
+One contract at $0.12, filled as 0.99 and 0.01, pays 0.0074 and nothing. Two things must hold (`finality.fee_missing`):
+
+* the fees that the order's fills show make at least what the rule makes of all of them, before any rounding: its rate x
+  contracts x price x (1 - price);
+* the fill is very small: by the rule its own fee is less than $0.0001 for each fill of the order.
+
+By the documented mechanics a direct member's complete order always meets both. With a fee still missing it does not, except
+where that fee is no more than the rounding had added: $0.0001 for a whole order at whole-cent prices
+(`tests/test_finality.py`). The rate is stored with the order's reservation. For an order of an older build it is worked out
+from the expected fee on record, never too low. A non-direct member's balance moves in whole cents: there such a fill waits.
+
+The wait ends when the fee shows. It also ends with a settlement that proves the fills and shows no larger fee, where
+everything bought in that market was on one side: the settlement's fee is documented as the fees "paid on the settled
+position", so what contracts paid that netted before it may not be in it. A fill that is truly free (a waiver) waits for
+that settlement. Where the fill, the order and the settlement all show no fee, that is taken as the exchange's word.
 
 An order's own fee total (`taker_fees_dollars`, "Fees paid on filled taker contracts, in dollars", with
-`maker_fees_dollars`) is held against its fills' `fee_cost`. Kalshi rounds each fill's fee to the account's balance unit
-and does not say which of its records show the fee before that and which after: one contract at $0.15 costs 0.008925
-before, 0.0090 after. The two count as one fee when they differ, either way, by less than $0.0001 (a direct member's
-unit) for each fill and every fill shows a fee (`finality.fees_apart`). Beyond that, a larger total waits as above, since
-one fill may not show its fee yet, and a smaller one is a contradiction. The market's settlement ends either where it
-proves the fills: it then shows no more in fees than they do. The budget is charged with the larger of the two figures; the
-P&L uses the fees the fills show. (Up to `98bd46e` any difference at all left a normal fill open for good.)
+`maker_fees_dollars`) is held against its fills' `fee_cost`. Kalshi does not say which of its records show the fee before
+its rounding and which after: one contract at $0.15 costs 0.008925 before, 0.0090 after. The two count as one fee when they
+differ, either way, by less than $0.0001 (a direct member's unit) for each fill (`finality.fees_apart`). Beyond that, a
+larger total waits as above, since one fill may not show its fee yet, and a smaller one is a contradiction. The market's
+settlement ends neither, for the reason above. The budget is charged with the larger of the two figures as the order
+closes. A total that shows the other rounding later changes nothing, so the charge can then be too low by less than $0.0001
+for each fill; every reservation holds at least a cent more than its order can cost. The P&L uses the fees the fills show.
+(Up to `98bd46e` any difference at all left a normal fill open for good. `4080921` let the settlement end one, and with it
+could book a fee that was still missing as none.)
 
 ## Not verified
 

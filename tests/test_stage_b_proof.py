@@ -248,6 +248,14 @@ def test_beyond_the_order_s_count_or_beyond_its_reservation_is_never_reinstated(
     assert D(i["reserved"]) <= prodcheck.HARD_CEILING and ex.create_calls == 1
 
 
+def test_a_fill_without_its_fee_is_not_reinstated(tmp_path):
+    ex, led, _, _, _ = attempt(tmp_path, book=((D("0.10"), D("0.5")),))
+    late_fill(ex, only(led)["order_id"], "0.1", fee="0", order_counts=True)
+    assert check(ex, led)["verdict"] == "invalid"
+    r = rec.review(DataKey(ex), led)
+    assert "approval_phrase" not in r and [w[:26] for w in r["cannot_reinstate"]] == ["a fill of it shows no fee,"], r["cannot_reinstate"]
+
+
 # ------------------------------------------------------------------------------------------- the owner's reinstatement
 def _reconcilable(tmp_path):
     """A partial fill of 0.5, then the exchange shows 0.1 more for the same order, consistently: its own count, fees

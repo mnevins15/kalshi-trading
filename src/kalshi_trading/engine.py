@@ -324,7 +324,7 @@ class Engine:
             except Exception as e:  # noqa: BLE001 - recorded once the reservation holds the attempt, below
                 ahead = e
         try:
-            self.ledger.reserve(intent, list(self.scopes))
+            self.ledger.reserve(intent, list(self.scopes), fee_rate=rule.rate)
         except L.CapExceeded as e:
             return self._block(sig, "cap", str(e))
         if ahead is not None:                        # nothing was sent: the attempt is on record, proven unsent, and the ledger halts
@@ -490,7 +490,7 @@ class Engine:
         fee = sum((f.fee for f in fills.values()), ZERO)
         told = self.ledger.acknowledged_fill(intent_id)
         try:
-            wait = finality.open_because(dec(row["count"]), filled, fee, told=told, fee_expected=dec(row["expected_fee"]))
+            wait = finality.open_because(dec(row["count"]), fills.values(), told=told, fee_rate=self.ledger.fee_rate(row))
         except finality.Contradiction as e:
             self.ledger.halt(f"intent {intent_id}: {e}")
             return False

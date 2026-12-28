@@ -244,7 +244,7 @@ def read(api, ticker: str) -> Records:
 
 
 # ------------------------------------------------------------------------------------------------------- the judgment
-def _judge(row: dict, held: list, rec: Records, identity: tuple, led: L.Ledger, now: int, settled: bool) -> Item:
+def _judge(row: dict, held: list, rec: Records, identity: tuple, led: L.Ledger, now: int, settled: frozenset) -> Item:
     """One order, by the one rule (`stage_b_recovery.outcome`), as what an apply would do about it."""
     mine = [o for o in rec.orders.values() if o.client_order_id == row["client_order_id"]]
     if len(mine) > 1:
@@ -269,7 +269,7 @@ def _judge(row: dict, held: list, rec: Records, identity: tuple, led: L.Ledger, 
                 add=add, after=after)
 
 
-def _settled(led: L.Ledger, rows: list, rec: Records, now: int) -> bool:
+def _settled(led: L.Ledger, rows: list, rec: Records, now: int) -> frozenset:
     """`finality.settlement_proves` for the whole market. A fill could still be missing from the lists for every order
     whose listed fills are less than the exchange's own answer said, or, without that answer, less than the order; not
     for one that was never sent or that its answer refused."""
@@ -353,7 +353,7 @@ def _plan(led: L.Ledger, base: tuple, rec: Records | None, why: list, now: int, 
     plan = Plan(armed["run_id"], armed["ticker"], armed, led.get_meta("pilot_stopped"), led.halted(), [], records=rec, conflicts=conflicts,
                 incomplete=list(why), at=now)
     identity = (led.get_meta("exchange_user_id"), (preview.get("key_binding") or {}).get("account_identity"))
-    settled = rec is not None and _settled(led, rows, rec, now)
+    settled = frozenset() if rec is None else _settled(led, rows, rec, now)
     for row in rows:
         if rec is None:
             plan.items.append(Item(row, UNREAD))

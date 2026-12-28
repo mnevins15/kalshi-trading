@@ -19,7 +19,7 @@ import sqlite3
 from contextlib import contextmanager
 from decimal import Decimal
 
-from .money import ZERO, dec
+from .money import ZERO, dec, floor_to
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -59,9 +59,11 @@ RESOLVED_ABSENT = "RESOLVED_ABSENT"      # closed by the owner on evidence from 
 NON_TERMINAL = (RESERVED, SENT, ACKED, UNKNOWN)
 ACK_FILL = "ack_fill:"           # meta key + intent id: the filled count the order's own answer reported, if it reported one
 ACK_REFUSED = "ack_refused:"     # meta key + intent id: the documented code its own answer refused it with, where the engine still halted
+FEE_RATE = "fee_rate:"           # meta key + intent id: the rate of the fee rule it was placed under (`fees.FeeSchedule.rate`)
 STATED_FILL = "stated_fill:"     # meta key + intent id: what the exchange's written statement to the owner says of the order (`resolution.py`)
 ANSWER, STATEMENT = "its own answer", "Kalshi's written statement"      # the two things `answered` can go by
 TERMINAL = (FILLED, PARTIAL, ZERO_FILL, REJECTED, UNSENT, RESOLVED_ABSENT)
+RATE_STEP = Decimal("1e-12")     # a rate worked out from a stored fee is cut here: the division's own rounding never makes it too high
 
 # What makes an SQLite file one of this engine's ledgers. Other SQLite files live in the same state folder (the
 # spot-minute record), so a ledger is known by its tables and never by its name.
@@ -255,8 +257,8 @@ class Ledger:
         return sum((dec(r["charged"]) for r in rows), ZERO)
 
     # ---- intents ---------------------------------------------------------------
-    def reserve(self, intent: dict, scopes: list[str]):
-        """Atomically check every scope's cap and journal the intent with its reservation."""
+    def reserve(self, intent: dict, scopes: list[str], *, fee_rate: Decimal | None = None):
+        """Atomically check every scope's cap and journal the intent with its reservation, and the rate of its fee rule."""
         reserved = dec(intent["reserved"])
         with self.tx() as db:
             for s in scopes:
@@ -272,7 +274,20 @@ class Ledger:
                        [str(v) if isinstance(v, Decimal) else v for v in row.values()])
             for s in scopes:
                 db.execute("INSERT INTO charges(intent_id,scope) VALUES(?,?)", (intent["intent_id"], s))
+            if fee_rate is not None:
+                db.execute("INSERT INTO meta(k,v) VALUES(?,?)", (FEE_RATE + intent["intent_id"], str(fee_rate)))
             self.journal("intent_reserved", {**row, "scopes": scopes})
+
+    def fee_rate(self, row) -> Decimal | None:
+        """The rate of the fee rule an order was placed under (`fees.FeeSchedule.rate`). A row of a build that did not store
+        it gives the highest one its expected fee can come from: that is the fee at the limit, rounded up. None: not known."""
+        v = self.get_meta(FEE_RATE + row["intent_id"])
+        if v is not None:
+            return dec(v)
+        if row["expected_fee"] is None:
+            return None
+        count, cost = dec(row["count"]), dec(row["max_cost"])                 # the cost at the limit
+        return floor_to(dec(row["expected_fee"]) * count / (cost * (count - cost)), RATE_STEP)
 
     def update_intent(self, intent_id: str, *, fills=(), **fields):
         """`fills`: the exchange's fills (`exchange.Fill`) a final outcome stands on, stored with it or not at all."""

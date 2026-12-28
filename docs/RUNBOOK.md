@@ -70,6 +70,10 @@ One rule says when it is final, for Stage B, the pilot and the process that send
 | the order in no list, and Kalshi's written statement that nothing of it filled | RESOLVED_ABSENT |
 | the order in no list, and it was never marked sent (the mark comes before the one write) | UNSENT |
 
+A fill that shows no fee keeps its order open as well, until the fee shows or the market's settlement shows no more fees
+than the fills do. The one exception is a very small fill whose fee the rounding of the others' already covers
+(`KALSHI_API_NOTES.md`).
+
 **These do not end it, alone or together:** the time that has passed, an empty page, a 404, a canceled order that shows
 nothing filled, a position of zero, the archive, and what Kalshi's website shows. Each of them can be a record that is behind.
 

@@ -13,7 +13,7 @@ from decimal import Decimal as D
 import pytest
 
 from conftest import Clock, FakeTerminal, stage_b_on
-from kalshi_trading import cli, keyscope, kalshi_client as kc, ledger as L, resolution, stage_b_record as sbr
+from kalshi_trading import cli, finality, keyscope, kalshi_client as kc, ledger as L, resolution, stage_b_record as sbr
 from kalshi_trading.engine import PermitError
 from kalshi_trading.exchange import AmbiguousSubmit, ExchangeError, Fill, MockExchange, OrderAck, RateLimited
 from kalshi_trading.fees import FeeBook, FeeSchedule
@@ -452,15 +452,17 @@ def test_a_fill_whose_fee_is_not_on_record_yet_waits_for_it(tmp_path):
     assert recover(ex, led)["intents"][0]["now"] == L.FILLED and D(only(led)["actual_fee"]) > 0
 
 
-def test_an_order_whose_record_shows_more_fees_than_its_fills_waits_for_the_missing_fee(tmp_path):
-    """One of two fills shows no fee yet. The order's own record says what they come to: nothing is settled until they
-    agree. (Until this version the difference was called a contradiction here, and the engine closed the order one fee
-    too cheap.)"""
+@pytest.mark.parametrize("total,say", [(None, "a fee is not on record yet"), ("0.01", "a fill of it shows no fee")])
+def test_one_of_two_fills_without_its_fee_waits_for_it(tmp_path, total, say):
+    """The order's own record says what both fees come to, or is behind by as much. Nothing is settled until every fill
+    shows its fee. (Until this version the first was called a contradiction here, and in the second the order closed one
+    fee too cheap.)"""
     ex, led, _, _, _ = attempt(tmp_path, fault="lost_ack", book=((D("0.10"), D("0.40")), (D("0.11"), D("0.60"))))
     before = sbr.digest(led)
-    ex.record_hook = lambda k, r: dict(r, fee_cost="0") if k == "fill" and r["yes_price_dollars"] == "0.11" else r
+    ex.record_hook = lambda k, r: (dict(r, fee_cost="0") if k == "fill" and r["yes_price_dollars"] == "0.11" else
+                                   dict(r, taker_fees_dollars=total) if k == "order" and total else r)
     code, note = shown(ex, led)
-    assert code == 3 and "a fee is not on record yet" in note and not note.startswith("CONTRADICTION") and sbr.digest(led) == before
+    assert code == 3 and say in note and not note.startswith("CONTRADICTION") and sbr.digest(led) == before
     ex.record_hook = None
     assert recover(ex, led)["intents"][0]["now"] == L.FILLED and D(only(led)["actual_fee"]) == sum(f.fee for f in ex._fills)
 
@@ -1316,7 +1318,7 @@ def test_an_order_whose_fee_total_differs_from_its_fragmented_fills_is_a_contrad
 def fees_as(order, fill):
     """Every read, the engine's and the recovery's, shows the order with a fee total of `order` and each fill with `fill`."""
     def before(ex):
-        get_order, get_fills = ex.get_order, ex.get_fills
+        get_order, get_fills = type(ex).get_order.__get__(ex), type(ex).get_fills.__get__(ex)
 
         def shown_fills(**k):
             page, cursor = get_fills(**k)
@@ -1351,23 +1353,111 @@ def test_a_normal_fill_is_closed_and_proven_whichever_record_shows_its_fee_befor
     assert again["verdict"] == "invalid" and "now reports fees of 0.0190" in again["material"][0] and not prodcheck.stage_b_passed(led)
 
 
+def settlement_fee(ex, fee):
+    real = type(ex).get_settlement.__get__(ex)
+    ex.get_settlement = lambda t: (st := real(t)) and dict(st, raw=dict(st["raw"], fee_cost=fee))
+
+
 @pytest.mark.parametrize("order,code", [("0.0300", 3), ("0.0010", 1)])
-def test_a_fee_total_that_rounding_does_not_explain_waits_until_the_markets_settlement_counts_the_same_fill(tmp_path, order, code):
-    """Neither figure is chosen while the market is open. Its settlement, with exactly this fill and no more fees than it
-    shows, ends the wait: the larger figure is charged. Stage B stays unproven, since its position was never compared."""
+def test_a_fee_total_that_rounding_does_not_explain_is_not_settled_by_the_markets_settlement(tmp_path, order, code):
+    """Neither figure is chosen, before the market settled or after it, whatever fee its settlement reports. The order keeps
+    its reservation until the two agree. The follow-up from the exchange alone states no result either."""
     ex, led, _, _, _ = attempt(tmp_path, book=((D("0.15"), D("5")),), fault="lost_ack", before=fees_as(order, "0.0090"))
-    before = sbr.digest(led)
+    before, [oid] = sbr.digest(led), list(ex.orders)
     got, note = shown(ex, led)
     assert got == code and f"reports fees of {order}, its fills 0.0090" in note and sbr.digest(led) == before
-    real = ex.get_settlement
-    ex.get_settlement = lambda t: (st := real(t)) and dict(st, raw=dict(st["raw"], fee_cost="0.0100"))      # more than its fill shows: not yet
     ex.settle(PC, "no")
-    assert shown(ex, led)[0] == code and sbr.digest(led) == before
-    ex.get_settlement = lambda t: (st := real(t)) and dict(st, raw=dict(st["raw"], fee_cost="0.008925"))
+    for fee in ("0.0100", "0.0090", "0.008925", "0"):
+        settlement_fee(ex, fee)
+        assert shown(ex, led)[0] == code and sbr.digest(led) == before, fee
+        alone = prodcheck.follow_up_exchange_only(DataKey(ex), oid)
+        assert (alone["filled"], alone["fee"], alone["net_pnl"]) == (None, None, None) and f"reports fees of {order}, and its listed fills 0.0090" in alone["note"]
+    fees_as("0.0090", "0.0090")(ex)
+    settlement_fee(ex, "0.008925")
     out = recover(ex, led)
     i = only(led)
-    assert (i["status"], D(i["actual_fee"]), D(i["charged"])) == (L.FILLED, D("0.0090"), D("0.15") + max(D(order), D("0.0090")))
+    assert (i["status"], D(i["actual_fee"]), D(i["charged"])) == (L.FILLED, D("0.0090"), D("0.1590"))
     assert out["proof"]["proven"] is False and shown(ex, led)[0] == 0 and not prodcheck.stage_b_passed(led)
+
+
+def test_a_fee_that_the_fill_and_the_settlement_both_lack_is_not_taken_as_none(tmp_path):
+    """The order's own record says 0.0175; its fill shows no fee yet, and nor does the market's settlement. It stays open,
+    and no P&L is stated. (Until this version it closed with a fee of 0, and the P&L was stated too high by it.)"""
+    ex, led, _, _, r = attempt(tmp_path, book=((D("0.50"), D("5")),), limit="0.55", before=fees_as("0.0175", "0"))
+    assert r["status"] == L.ACKED and led.halted()
+    ex.settle(PC, "yes")
+    settlement_fee(ex, "0.0000")
+    before = sbr.digest(led)
+    code, note = shown(ex, led)
+    i = only(led)
+    assert code == 3 and "reports fees of 0.0175, its fills 0: a fee is not on record yet" in note and sbr.digest(led) == before
+    assert prodcheck.outcome(led, i["run_id"])["net_pnl"] is None and prodcheck.follow_up_exchange_only(DataKey(ex), i["order_id"])["net_pnl"] is None
+    fees_as("0.0175", "0.0175")(ex)
+    settlement_fee(ex, "0.0175")
+    assert recover(ex, led)["intents"][0]["now"] == L.FILLED
+    assert D(prodcheck.outcome(led, i["run_id"])["net_pnl"]) == D(1) - D("0.50") - D("0.0175")
+
+
+def direct_member(*then):
+    """The documented rounding and rebates at a direct member's balance unit (the mock's own default is a whole cent)."""
+    def before(ex):
+        ex.precision = finality.FEE_UNIT
+        for change in then:
+            change(ex)
+    return before
+
+
+@pytest.mark.parametrize("book", [[(D("0.50"), D("0.10"))] * 10, [(D("0.95"), D("1"))] * 4])
+def test_an_attempt_filled_below_its_limit_in_small_pieces_waits_for_its_fees(tmp_path, book):
+    """No record shows a fee yet. (Until this version each piece was measured by its share of the fee at the limit: with a
+    limit of 0.99 it was too small to be waited for, and the attempt was closed and proven without any fee.)"""
+    count = str(sum(n for _, n in book))
+    ex, led, _, _, r = attempt(tmp_path, count=count, limit="0.99", book=book, before=direct_member(fees_as("0", "0")))
+    before = sbr.digest(led)
+    code, note = shown(ex, led)
+    assert r["status"] == L.ACKED and rec.proof(led) is None and led.halted()
+    assert code == 3 and "a fill of it shows no fee" in note and sbr.digest(led) == before
+    del ex.get_order, ex.get_fills
+    ex.record_hook = None
+    out, i = recover(ex, led), only(led)
+    cost, fee = sum(p * n for p, n in book), sum(f.fee for f in ex._fills)
+    assert out["proof"]["proven"] and fee > 0 and (i["status"], D(i["actual_cost"]), D(i["actual_fee"])) == (L.FILLED, cost, fee)
+
+
+def test_a_small_fill_that_a_rebate_leaves_without_a_fee_is_closed_and_proven_and_stays_so(tmp_path):
+    """One contract with a limit of 0.20, filled as 0.99 at 0.12 for 0.0074 and 0.01 at 0.13 for nothing: the first fill's fee,
+    rounded up, covers the second's $0.00008. The proof stands whichever rounding the order's own total shows later. The follow-up
+    that has only the exchange to go by knows no fee rule: it states no result until the market's settlement does.
+    (Until this version the attempt stayed open and halted for good.)"""
+    ex, led, _, _, r = attempt(tmp_path, limit="0.20", book=[(D("0.12"), D("0.99")), (D("0.13"), D("0.01"))], before=direct_member())
+    i = only(led)
+    assert r["stage_b_proof"]["proven"] and i["status"] == L.FILLED and [D(f["fee"]) for f in led.fills()] == [D("0.0074"), D(0)]
+    assert D(i["charged"]) == D("0.1275") == D("0.1201") + sum(f.fee for f in ex._fills) and not led.halted()
+    for total in ("0.007399", "0.0074"):
+        ex.record_hook = lambda k, row, total=total: dict(row, taker_fees_dollars=total) if k == "order" else row
+        assert shown(ex, led)[0] == 0 and rec.recheck(DataKey(ex), led, by="test")["verdict"] == "valid" and prodcheck.stage_b_passed(led)
+    alone = prodcheck.follow_up_exchange_only(DataKey(ex), i["order_id"])
+    assert (alone["filled"], alone["net_pnl"]) == (None, None) and "a fill of it shows no fee" in alone["note"]
+    ex.settle(PC, "yes")
+    assert D(prodcheck.follow_up_exchange_only(DataKey(ex), i["order_id"])["net_pnl"]) == 1 - D("0.1275")
+    assert recover(ex, led)["settlements"] == [PC] and D(prodcheck.outcome(led, i["run_id"])["net_pnl"]) == 1 - D("0.1275") and prodcheck.stage_b_passed(led)
+
+
+@pytest.mark.parametrize("first,later", [("0.0090", "0.008925"), ("0.008925", "0.0090")])
+def test_an_order_total_that_shows_the_other_rounding_later_leaves_a_proven_attempt_alone(tmp_path, first, later):
+    """The order's own record shows its fee before the rounding when the attempt reads it and after it later, or the other way
+    round. The record agrees both times: what was charged stands, the proof is valid, and the settlement is offered and
+    stored. (Until this version the recovery called it a contradiction, and never offered the settlement.)"""
+    ex, led, _, _, r = attempt(tmp_path, book=((D("0.15"), D("5")),), before=fees_as(first, "0.008925"))
+    was = only(led)
+    assert r["stage_b_proof"]["proven"] and D(was["charged"]) == D("0.15") + D(first)
+    fees_as(later, "0.008925")(ex)
+    assert shown(ex, led) == (0, "settled in the record, and the exchange agrees")
+    assert rec.recheck(DataKey(ex), led, by="test")["verdict"] == "valid" and prodcheck.stage_b_passed(led)
+    ex.settle(PC, "yes")
+    settlement_fee(ex, "0.008925")
+    assert recover(ex, led)["settlements"] == [PC] and shown(ex, led)[0] == 0 and dict(only(led)) == dict(was)
+    assert D(prodcheck.outcome(led, was["run_id"])["net_pnl"]) == D(1) - D("0.15") - D("0.008925") and prodcheck.stage_b_passed(led)
 
 
 def test_an_extra_fill_after_the_record_settled_is_shown_by_recovery_and_the_follow_up_s_recheck_invalidates(tmp_path):

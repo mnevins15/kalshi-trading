@@ -20,7 +20,7 @@ from decimal import Decimal as D
 
 import pytest
 
-from kalshi_trading import ledger as L, measure
+from kalshi_trading import finality as F, ledger as L, measure
 from kalshi_trading.engine import acknowledged_fill
 from kalshi_trading.modes import pilot
 from kalshi_trading.strategy import Decision
@@ -317,17 +317,61 @@ def test_a_read_that_fails_after_the_answer_leaves_the_order_open_and_halted_and
     assert decide(w).reason == "pilot_stopped:fault" and len(w.k.log) == n and len(posts(w)) == 1
 
 
-def test_one_of_two_fills_without_its_fee_keeps_the_order_open(tmp_path):
-    """Two fills make up the whole order, and one of them shows no fee yet. The exchange's record of the order says what
-    its fills' fees come to, so the order waits for it. (Until this version it closed one fee too cheap.)"""
+@pytest.mark.parametrize("lag,off,say", [
+    ({"fee_late": True}, "0", "a fill of it shows no fee"), ({"fee_late": True, "total_late": True}, "0", "a fill of it shows no fee"),
+    (None, "0.0100", "reports fees of 0.0400, its fills 0.0300: a fee may not be on record yet")])
+def test_a_fee_of_one_of_two_fills_that_is_not_on_record_yet_keeps_the_order_open(tmp_path, lag, off, say):
+    """Two fills make up the whole order, and one of them shows no fee yet, whether the exchange's record of the order says
+    so or is behind by as much; or both show one, and the order's record shows more. (Until this version an order whose
+    record was behind as well closed, and was charged one fee too little.)"""
     w = armed(tmp_path, asks=[(D("0.50"), D("0.40")), (D("0.52"), D("0.60"))])
-    w.k.view = lambda path, rows: [dict(r, fee_cost="0.0000") if i else r for i, r in enumerate(rows)] if path.endswith("/fills") else rows
+    w.k.lag_new_orders, w.k.total_off = lag, D(off)
     out = decide(w)
     r = row(w)
     assert out.status == L.ACKED and D(r["charged"]) == D(r["reserved"]) and w.led.halted() and not w.led.fills()
-    assert "a fee may not be on record yet" in journal(w, "order_not_final_yet")[-1]["why"]
-    w.k.view = None
-    assert len(posts(w)) == 1
+    assert say in journal(w, "order_not_final_yet")[-1]["why"] and len(posts(w)) == 1
+
+
+def in_pieces(tmp_path, pieces, make=armed, price="0.50"):
+    """A direct member's fees, by the documented mechanics, for one contract that fills at one price in these `pieces`."""
+    w = make(tmp_path, asks=[(D(price), D(n)) for n in pieces])
+    w.k.fee_unit = F.FEE_UNIT
+    return w
+
+
+def no_fees(w):
+    """Every record leaves the fees out, until the test puts the stand-in's own answers back."""
+    public = type(w.k)._public.__get__(w.k)
+    w.k._public = lambda o: dict(public(o), taker_fees_dollars="0.0000")
+    w.k.view = lambda path, rows: [dict(r, **({"fee_cost": "0.0000"} if path.endswith("/fills") else {"taker_fees_dollars": "0.0000"})) for r in rows]
+
+
+@pytest.mark.parametrize("pieces,late", [(["0.04"] * 25, no_fees), (["1"], no_fees),
+                                         (["0.96", "0.04"], lambda w: setattr(w.k, "lag_new_orders", {"fee_late": True, "total_late": True}))])
+def test_an_order_filled_far_below_its_limit_waits_for_the_fees_of_its_smallest_fills(tmp_path, pieces, late):
+    """One contract with a limit of 0.97, filled at 0.50 for a fee of $0.0175. No record shows any of it yet, or the last
+    piece's $0.0007 is missing. (Until this version a piece was measured by its share of the fee at the limit: each of these
+    was too small to be waited for, and the order closed without it.)"""
+    w = in_pieces(tmp_path, pieces)
+    late(w)
+    out = decide(w, limit="0.97", fair="0.999")
+    r = row(w)
+    assert out.status == L.ACKED and D(r["charged"]) == D(r["reserved"]) and w.led.halted() and not w.led.fills() and len(posts(w)) == 1
+    assert "a fill of it shows no fee" in journal(w, "order_not_final_yet")[-1]["why"]
+
+
+@pytest.mark.parametrize("total", [None, "0.007393"])
+def test_a_small_fill_that_a_rebate_leaves_without_a_fee_does_not_keep_its_order_open(tmp_path, total):
+    """One contract with a limit of 0.20, filled at 0.12 as 0.99 and 0.01. The first is charged 0.0074, rounded up, and that
+    covers the $0.000074 of the second, which shows no fee for good; the order's own total may show both before the rounding.
+    (Until this version it waited for good, and with that total it was called a contradiction.)"""
+    w = in_pieces(tmp_path, ["0.99", "0.01"], price="0.12")
+    public = w.k._public
+    w.k._public = lambda o: dict(public(o), **({"taker_fees_dollars": total} if total else {}))
+    assert decide(w, limit="0.20").status == L.FILLED and not w.led.halted() and not w.led.unresolved()
+    r = row(w)
+    assert [D(f["fee"]) for f in w.led.fills()] == [D("0.0074"), D(0)] and D(r["charged"]) == D("0.1274") == spent_at_the_venue(w)
+    assert w.led.fee_rate(r) == D("0.07") == D(w.led.get_meta(L.FEE_RATE + r["intent_id"]))       # stored with its reservation
 
 
 @pytest.mark.parametrize("side", ["yes", "no"])

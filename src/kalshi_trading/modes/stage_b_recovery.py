@@ -131,6 +131,10 @@ class VenueFill:
     tier: str
     raw: dict
 
+    @property
+    def price(self) -> Decimal:   # the engine's name for it (`exchange.Fill`), which `finality` reads
+        return self.paid
+
 
 def _d(v, what) -> Decimal:
     try:
@@ -300,7 +304,7 @@ def check_order(o: VenueOrder, row, pinned: str | None) -> None:
         raise Inconsistent(f"order {o.order_id} does not match intent {row['intent_id']}: " + "; ".join(bad))
 
 
-def check_fills(fills: list[VenueFill], o: VenueOrder, row, held, settled: bool) -> tuple[Decimal, Decimal, Decimal]:
+def check_fills(fills: list[VenueFill], o: VenueOrder, row, held) -> tuple[Decimal, Decimal, Decimal]:
     limit = dec(row["economic_limit"])
     for f in fills:
         if f.ticker != row["ticker"] or f.side != row["side"] or f.count <= ZERO or f.fee < ZERO:
@@ -321,7 +325,7 @@ def check_fills(fills: list[VenueFill], o: VenueOrder, row, held, settled: bool)
         raise Inconsistent(f"the fills of order {o.order_id} add up to {filled}, more than its filled count {o.filled}")
     if filled < o.filled:
         raise Incomplete(f"the fills of order {o.order_id} published so far add up to {filled} of {o.filled}: not yet complete")
-    apart = "" if settled else finality.fees_apart(o.fees, [f.fee for f in fills])      # settled: its settlement shows no more fees than these
+    apart = finality.fees_apart(o.fees, [f.fee for f in fills])
     if apart and fee < o.fees:
         raise Incomplete(f"order {o.order_id} {apart}: a fee is not on record yet")
     if apart:
@@ -340,7 +344,7 @@ def never_sent(row, now: int) -> bool:
     return row["status"] == L.RESERVED and now - int(row["created_ts"] or 0) >= MIN_AGE_MS
 
 
-def outcome(ledger: L.Ledger, row, o: VenueOrder | None, fills: list[VenueFill], *, pinned, now: int, settled: bool) -> tuple[dict | None, str]:
+def outcome(ledger: L.Ledger, row, o: VenueOrder | None, fills: list[VenueFill], *, pinned, now: int, settled: frozenset) -> tuple[dict | None, str]:
     """What the exchange's records prove about one order of a ledger, by the one rule (`finality.py`): (the fields its row
     takes, or None when nothing is proven; why). Both recoveries judge every order with it; it writes nothing. `o`: the
     exchange's order with its client id, None when no list, read to its end, shows one; `fills`: all of that order's;
@@ -358,8 +362,11 @@ def outcome(ledger: L.Ledger, row, o: VenueOrder | None, fills: list[VenueFill],
         check_order(replace(o, status="canceled"), row, pinned)      # its terms and its account; its status is judged next
         if o.status not in ("executed", "canceled"):
             raise Incomplete(f"the exchange still shows it {o.status}; an immediate-or-cancel order does not stay so: this reading is behind")
-        filled, cost, fee = check_fills(fills, o, row, ledger.fills("intent_id=?", (row["intent_id"],)), settled)
+        filled, cost, fee = check_fills(fills, o, row, ledger.fills("intent_id=?", (row["intent_id"],)))
         charged = cost + max(fee, o.fees or ZERO)
+        if (row["status"] in L.TERMINAL and (filled, cost, fee) == tuple(dec(row[k]) for k in ("filled_count", "actual_cost", "actual_fee"))
+                and abs(charged - dec(row["charged"])) < finality.FEE_UNIT * len(fills)):
+            charged = dec(row["charged"])                # only its fee total reads another rounding of the same fee now: what was charged stands
         if o.status == "executed" and filled == ZERO and told is None:
             raise Incomplete("the exchange calls it executed and shows nothing filled: one of the two is behind the other")
         if charged > dec(row["reserved"]):
@@ -367,7 +374,7 @@ def outcome(ledger: L.Ledger, row, o: VenueOrder | None, fills: list[VenueFill],
         refused = refused or ("rejected" if row["status"] == L.REJECTED else "")
         if refused and filled < dec(row["count"]):
             raise Inconsistent(f"the exchange's own answer refused it ({refused}), and its lists show it with {filled} of {o.count} filled")
-        wait = finality.open_because(dec(row["count"]), filled, fee, told=told, said=said, fee_expected=dec(row["expected_fee"] or "0"), settled=settled)
+        wait = finality.open_because(dec(row["count"]), fills, told=told, said=said, fee_rate=ledger.fee_rate(row), settled=settled)
     except finality.Contradiction as e:
         raise Inconsistent(str(e)) from None
     if wait:
@@ -470,29 +477,29 @@ def read(api, row) -> dict:
     return dict(cutoff=ev["cutoff"], orders=ev["orders"], order=o, fills=fills, settlement=st, position=None if st else api.get_position(ticker))
 
 
-def settled_exactly(st, fills) -> bool:
+def settled_exactly(st, fills) -> frozenset:
     """`finality.settlement_proves` for the fills of one order (each with its side, count and fee): the market's
     settlement, as the client gives it, says what it counts, and that is exactly these."""
     raw = (st or {}).get("raw") or {}
     if any(raw.get(k) is None for k in ("yes_count_fp", "no_count_fp", "fee_cost")):
-        return False
+        return frozenset()
     says = dict(result=st.get("result"), payout=_d(st.get("payout"), "the settlement's payout"), yes=_d(raw["yes_count_fp"], "yes_count_fp"),
                 no=_d(raw["no_count_fp"], "no_count_fp"), fee=_d(raw["fee_cost"], "fee_cost"))
     return finality.settlement_proves(says, [(f.side, f.count) for f in fills], sum((f.fee for f in fills), ZERO), ())
 
 
-def pays_for(st, fills) -> bool:
+def pays_for(st, fills) -> frozenset:
     """`settled_exactly`, for a P&L to show: a settlement that does not read as one says nothing."""
     try:
         return settled_exactly(st, fills)
     except (Incomplete, Inconsistent):
-        return False
+        return frozenset()
 
 
-def _no_room(rec: dict) -> bool:
+def _no_room(rec: dict) -> frozenset:
     """That, for the attempt: only where the account shows no other order in the market, whose fills would count too."""
     o = rec["order"]
-    return o is not None and set(rec["orders"]) == {o.order_id} and settled_exactly(rec["settlement"], rec["fills"])
+    return settled_exactly(rec["settlement"], rec["fills"]) if o is not None and set(rec["orders"]) == {o.order_id} else frozenset()
 
 
 def _unexplained(rec: dict, ticker: str) -> tuple[str, bool]:
@@ -990,6 +997,8 @@ def _plan(ledger: L.Ledger, row, c: dict) -> tuple[dict | None, list[str]]:
         why.append("the order shows no fill now")
     if (apart := finality.fees_apart(o.fees, [f.fee for f in fills])):
         why.append(f"the order {apart}")
+    if finality.fee_missing(fills, ledger.fee_rate(row)):
+        why.append("a fill of it shows no fee, and nothing shows that it owes none: the fee may not be on record yet")
     if o.fill_cost is not None and o.fill_cost != cost:
         why.append(f"the order reports a fill cost of {o.fill_cost}; its fills {cost}")
     charged = cost + max(fee, o.fees or ZERO)

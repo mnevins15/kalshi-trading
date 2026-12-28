@@ -26,13 +26,15 @@ silent, so that the engine is shown to work without relying on anything undocume
   - the later life of a market and of its records, each OFF by default: `settled` (its settlement is listed, and its
     position is not any more; the record is the exchange's own count, never behind the lists of orders and fills; NOT
     documented, and so both are offered: whether it counts opposing contracts before or after they net,
-    `settlement_counts`), `archived` (an order and its fills are in the historical lists, instead of the live ones
-    or beside them), `page` (so many records a page, each with the cursor to the next) and `view` (a test alters what
-    one list shows: a conflict, a gap, a record twice).
+    `settlement_counts`, and whether its fee holds what the netted ones paid, `settlement_fees`), `archived` (an order
+    and its fills are in the historical lists, instead of the live ones or beside them), `page` (so many records a
+    page, each with the cursor to the next) and `view` (a test alters what one list shows: a conflict, a gap, a record
+    twice).
   - the reads can be BEHIND the order (`lag`): Get Order "can briefly return 404 not_found or its previous state", and
     since 24 December 2026 the reads are served by another host than the order. A test chooses, per order, that it
     answers 404, that its fills are not listed yet, or that it shows without its fill, for a number of reads or until
-    `caught_up`. The order's own answer (`fill_count`) is never behind.
+    `caught_up`; or that its last fill is listed without its fee (`fee_late`), its own fee total being right or behind
+    by as much (`total_late`), until `caught_up`. The order's own answer (`fill_count`) is never behind.
 
 Every request is recorded with the key that signed it, so a test can assert which identity made which request.
 Signatures: an HMAC per key stands in for the key pair (no `cryptography` needed); a key registered with a real
@@ -50,6 +52,7 @@ import urllib.parse
 from decimal import Decimal
 
 from kalshi_trading.exchange import hand_over
+from kalshi_trading.fees import OrderFeeTracker
 
 PREFIX = "/trade-api/v2"
 HOST = "external-api.kalshi.com"               # the trading host: the order (POST), and nothing else here
@@ -95,12 +98,15 @@ class StrictKalshi:
         self.bids: dict[str, list] = {}          # ticker -> [(yes price, count)] the next IOC buy of NO can take, highest first
         self.consume_depth = False               # off: every order is offered the listed levels whole (as before); on: taken once
         self.fee_step = Decimal("0.01")          # a fill's fee is rounded up to this; 0.0001 is a direct member's balance precision
+        self.fee_unit = None                     # instead of that, the documented mechanics with their rebates, at this balance unit (direct: 0.0001)
         self.total_off = Decimal(0)              # what an order's own fee total shows more (or less) than its fills' fees
         self.partial_status = "executed"         # NOT documented: what a partly filled IOC reads as once its rest is cancelled
         self.answer_fill = None                  # None: the order's answer reports what was filled; a string: that instead; False: nothing
         self.answer_remaining = "0.00"           # what it reports as remaining (documented for an IOC: the final state); None: nothing
         self.settlement_counts = "gross"         # NOT documented: "gross" (every contract bought) or "net" (opposing ones netted first)
-        self.lag: dict[str, dict] = {}           # order id -> reads still behind it: order_404, order_stale, fills_hidden, first_fill_only (a count, or True)
+        self.settlement_fees = "all"             # NOT clear from its documentation: every fill's, or "position": of the contracts still held as it settled
+        self.lag: dict[str, dict] = {}           # order id -> reads still behind it: order_404, order_stale, fills_hidden, first_fill_only (a count, or
+                                                 # True), fee_late, total_late (True)
         self.lag_new_orders: dict | None = None  # given to every order made while it is set
         self.lose_ack_after_create = False       # the order is made, its answer never arrives
         self.settled: dict[str, str] = {}        # ticker -> "yes" or "no": settled, for its open net contracts at $1 (made up: how it counts netted pairs)
@@ -211,6 +217,9 @@ class StrictKalshi:
         (`first_fill_only`: its fills and the position then show that one too, so that every record agrees)."""
         if self._behind(o["order_id"], "order_stale", use=use):
             return self._as_before_its_fill(o)
+        if self._behind(o["order_id"], "total_late", use=False):
+            fees = [Decimal(self._listed_fill(f)["fee_cost"]) for f in self.fills if f["order_id"] == o["order_id"]]
+            return dict(o, taker_fees_dollars=f"{sum(fees, Decimal(0)):.4f}")
         f = self._first(o["order_id"])
         if f is None or not self._behind(o["order_id"], "first_fill_only", use=use):
             return o
@@ -222,6 +231,11 @@ class StrictKalshi:
         """Is this fill in the fill lists, and in the position, yet?"""
         oid = f["order_id"]
         return not self._behind(oid, "fills_hidden", use=False) and (f is self._first(oid) or not self._behind(oid, "first_fill_only", use=False))
+
+    def _listed_fill(self, f: dict) -> dict:
+        """The fill as a list shows it: the last one of its order without its fee, while that is late."""
+        late = self._behind(f["order_id"], "fee_late", use=False) and f is [x for x in self.fills if x["order_id"] == f["order_id"]][-1]
+        return dict(f, fee_cost="0.0000") if late else f
 
     def _answer(self, kid, method, route, query, doc, status, payload):
         self.log.append((kid, method, route.removeprefix(PREFIX), query, doc, status))
@@ -293,7 +307,8 @@ class StrictKalshi:
                                               if o["order_id"] in self.archived and o["ticker"] == query.get("ticker", o["ticker"])]
             # none, unless a test archived one; nothing documents an archived record as final, so it can be behind as well
             ids = {o["order_id"] for o in old}
-            rows = [self._public(self._shown(o)) for o in old] if what == "orders" else [f for f in self.fills if f["order_id"] in ids and self._visible(f)]
+            rows = [self._public(self._shown(o)) for o in old] if what == "orders" else [
+                self._listed_fill(f) for f in self.fills if f["order_id"] in ids and self._visible(f)]
             return self._listed(r, what, rows, query)
         if r.startswith("/portfolio/"):
             sub = self._subaccount(k, query, default_all=r in ("/portfolio/orders", "/portfolio/fills", "/portfolio/settlements"))
@@ -323,7 +338,7 @@ class StrictKalshi:
                 return 200, {"order": self._public(self._shown(o, use=True))}
             if r == "/portfolio/fills":
                 mine = {o["order_id"] for o in self._orders_for(k, sub)}
-                rows = [f for f in self.fills if f["order_id"] in mine and f["order_id"] == query.get("order_id", f["order_id"])
+                rows = [self._listed_fill(f) for f in self.fills if f["order_id"] in mine and f["order_id"] == query.get("order_id", f["order_id"])
                         and f["ticker"] == query.get("ticker", f["ticker"]) and self.archived.get(f["order_id"]) != "archive"
                         and self._visible(f)]
                 if "order_id" in query:
@@ -352,11 +367,16 @@ class StrictKalshi:
             held[side], paid[side] = sum((n for n, _ in rows), Decimal(0)), sum((n * price for n, price in rows), Decimal(0))
         net = {side: n - min(held.values()) for side, n in held.items()}
         shown = held if self.settlement_counts == "gross" else net
+        fees, left = Decimal(0), dict(held if self.settlement_fees == "all" else net)      # of so many contracts of each side, the first bought
+        for f in mine:
+            side, count = f["outcome_side"], Decimal(f["count_fp"])
+            take = min(count, left[side])
+            fees, left[side] = fees + Decimal(f["fee_cost"]) * take / count, left[side] - take
         return {"ticker": ticker, "exchange_index": 0, "event_ticker": ticker.rsplit("-", 1)[0], "market_result": result,
                 "yes_count_fp": f"{shown['yes']:.2f}", "yes_total_cost_dollars": f"{paid['yes']:.4f}",
                 "no_count_fp": f"{shown['no']:.2f}", "no_total_cost_dollars": f"{paid['no']:.4f}",
                 "revenue": int(net[result] * 100), "revenue_dollars": f"{net[result]:.4f}", "settled_time": "2030-01-01T00:20:00Z",
-                "fee_cost": f"{sum((Decimal(f['fee_cost']) for f in mine), Decimal(0)):.4f}", "value": 100 if result == "yes" else 0}
+                "fee_cost": f"{fees:.6f}", "value": 100 if result == "yes" else 0}
 
     def _net(self, k, sub, ticker) -> Decimal:
         """The account's net YES contracts in `ticker`. A fill not listed yet is not in it yet."""
@@ -428,7 +448,7 @@ class StrictKalshi:
         # which is buying NO at 1 - the bid. What is not there at the price is cancelled (IOC).
         buys = "yes" if doc["side"] == "bid" else "no"
         levels = (self.asks if buys == "yes" else self.bids).get(doc["ticker"], [])
-        filled, fills = Decimal(0), []
+        filled, fills, tracker = Decimal(0), [], self.fee_unit and OrderFeeTracker(self.fee_unit)
         for i, (price, qty) in enumerate(list(levels)):
             if (price > limit if buys == "yes" else price < limit) or filled == count:
                 break
@@ -437,7 +457,8 @@ class StrictKalshi:
                 continue
             filled += take
             paid = price if buys == "yes" else 1 - price
-            fee = Decimal(math.ceil(Decimal("0.07") * take * paid * (1 - paid) / self.fee_step)) * self.fee_step
+            due = Decimal("0.07") * take * paid * (1 - paid)
+            fee = tracker.fill(take, paid, due)["net_fee"] if tracker else Decimal(math.ceil(due / self.fee_step)) * self.fee_step
             fills.append((take, price, paid, fee))
             if self.consume_depth:
                 levels[i] = (price, qty - take)
