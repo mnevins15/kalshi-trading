@@ -68,7 +68,7 @@ def main(folder: str, data_pem: str, exec_pem: str) -> None:
 
     def write_state():
         st = {"requests": [{"key": ROLES.get(k, k), "method": m, "path": p, "status": s} for k, m, p, _q, _b, s in venue.log],
-              "orders": [StrictKalshi._public(o) for o in venue.orders], "fills": venue.fills,
+              "orders": [venue._public(o) for o in venue.orders], "fills": venue.fills,
               # which host each request named: every GET the read host, the order the trading host; `misrouted` stays empty
               "routes": [{"method": m, "host": h, "path": p} for m, h, p in venue.routes],
               "misrouted": [{"method": m, "host": h, "path": p} for m, h, p in venue.misrouted],
