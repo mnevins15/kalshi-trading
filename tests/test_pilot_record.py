@@ -343,7 +343,7 @@ def test_the_record_is_named_after_its_ledger_so_a_rehearsal_and_the_pilot_never
 def test_the_isolated_sender_keeps_the_record_and_its_deleted_ledger_reopens_no_budget(tmp_path, gates):
     w = World(tmp_path)
     p = w.preview()
-    peer = Peer(w, hold=True)                                     # sent at its decision, the clock held (`test_sender.HeldMono`)
+    peer = Peer(w, hold=True)                                     # sent at its decision, the clock held (`kit.HeldMono`)
     t, box = start(w, p, peer)
     at_open(w, 1.0)
     peer.todo.put(dict(second_s=w.open_s + 1))

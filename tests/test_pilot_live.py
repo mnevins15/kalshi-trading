@@ -26,7 +26,7 @@ from kalshi_trading.modes import backfill, pilot, pilot_keys, pilot_live, prodch
 from kalshi_trading.money import TickTable
 from kalshi_trading.strategy_a import ladder, roll, sources, store
 from kalshi_trading.strategy_a import lookback
-from kit import listing
+from kit import NS, HeldMono, listing
 
 BTC, jan = ts.BTC, ts.jan
 T0 = standin.T0_S
@@ -373,7 +373,8 @@ def _options_route_stood_in(monkeypatch):
 
 class PilotWorld(ts.FakeWorld):
     """Every gate of the pilot met with made-up records, a market that opens five seconds after the timeline begins,
-    and a script that orders in its first seconds."""
+    and a script that orders in its first seconds. The timeline stands still until the run is started (`start`, or the
+    sender's `test_sender.World.run`): `kit.HeldMono`."""
 
     def __init__(self, tmp_path, *, released=True, real_money=True, verified_fee=True, status=pilot.NOT_YET_OPEN):
         super().__init__(tmp_path, released=released)
@@ -404,6 +405,13 @@ class PilotWorld(ts.FakeWorld):
                             membership="direct", membership_confirmed=True)
         self.connected = 0
         self.core = ts.Approved({1: ("yes", "0.55", "0.60"), 2: ("yes", "0.55", "0.60")})
+
+    def timeline(self, begin_s):
+        """Held at `begin_s` until the run starts; its wall clock moves with it, so the machine's clock never seems to step."""
+        self.mono = HeldMono()
+        self.mono.hold()
+        t0 = self.mono()
+        return ts.pump.SteadyClock(wall_ns=lambda: begin_s * NS + self.mono() - t0, mono_ns=self.mono)
 
     def markets_text(self, query, *, control_ledger=None):
         guards.require_release(control_ledger)
@@ -447,6 +455,7 @@ class PilotWorld(ts.FakeWorld):
             threading.Thread(target=loop, daemon=True).start()
         kw.setdefault("run_id", p["run_id"])
         kw.setdefault("approval", p["approval_phrase"])
+        self.mono.go_on()                                                         # the made-up timeline begins with the run
         return pilot_live.start(stop_file=os.path.join(self.state, "STOP"), halt=halt, signals=False, say=lambda line: None, clock=self.clock,
                                 connect=self.connect, get=self.get, core=self.core, view=lambda market: ts.ApprovedView(market, self.core),
                                 sim=series.InlineSim(self.core.worker), on_ready=on_ready, **self.common(**kw))

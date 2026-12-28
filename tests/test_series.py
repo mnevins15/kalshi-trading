@@ -549,8 +549,7 @@ class FakeWorld:
 
     def __init__(self, tmp_path, *, released=True, price_grid=True):
         os.makedirs(tmp_path, exist_ok=True)
-        shift = jan(15, 1) * NS - time.time_ns()
-        self.clock = pump.SteadyClock(wall_ns=lambda: time.time_ns() + shift)
+        self.clock = self.timeline(jan(15, 1))
         self.control = control_file(tmp_path, released=released)
         self.shadow = L.Ledger(str(tmp_path / "shadow.db"), clock=self.clock)
         self.shadow.set_meta("candle_history_from_s", jan(14, 50))
@@ -558,6 +557,11 @@ class FakeWorld:
         self.sockets, self.listings, self.gets, self.headers, self.candles = [], [], [], 0, []
         self.more = {"floor_strike": 97000.5, **({"price_ranges": [{"start": "0.0000", "end": "1.0000", "step": "0.0100"}]} if price_grid else {})}
         self.assembly = self.error = None
+
+    def timeline(self, begin_s: int) -> pump.SteadyClock:
+        """The world's clock: real time, counted from `begin_s`."""
+        shift = begin_s * NS - time.time_ns()
+        return pump.SteadyClock(wall_ns=lambda: time.time_ns() + shift)
 
     # the exchange client's reads
     def ws_headers(self):

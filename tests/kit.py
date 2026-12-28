@@ -2,6 +2,7 @@
 source's thread would hand to the pump. Everything is made up; nothing here opens a connection."""
 import json
 import queue
+import time
 
 from kalshi_trading.modes import standin
 from kalshi_trading.strategy_a import live, pump
@@ -32,6 +33,51 @@ class Hand:
 
     def stepped_ms(self):
         return self.step // MS
+
+
+class HeldMono:
+    """CLOCK_MONOTONIC for one made-up world, which can be held still. Held, it reads the moment it was held at. After
+    `release` it is the real clock again: what passed meanwhile counts, and it never goes back. After `go_on` it
+    continues from where it stood: what passed meanwhile does not count. Every clock of the world reads it: the run's
+    timeline (`w.clock`), the sender's own `mono`, the exchange's and the ledgers' times.
+
+    Why hold it while an instruction is on its way (`test_sender.Peer(hold=True)`, Prompt 22): the sender runs there as
+    a thread of the test process. A pause of that whole process (a full garbage collection of everything the suite has
+    made, measured at hundreds of milliseconds in a long run; a busy CI runner) could make an instruction late, and the
+    sender then refused it, correctly. A test of what one valid instruction DOES therefore holds the clock still from
+    the moment its evaluator would send it until its outcome: every check still runs, the 300 ms deadline included, and
+    the result no longer depends on how this machine schedules threads. The timing is tested where it is the point:
+    deterministically in test_handoff.py and the deadline tests of test_sender.py, and measured, in processes of their
+    own, in test_sender_e2e.py.
+
+    Why hold it until the run starts (`test_pilot_live.PilotWorld`, Prompt 27): these markets open five seconds after
+    their timeline begins, and the arm is refused less than two seconds before the opening (`pilot.ARM_LEAD_MIN_MS`).
+    Building the world and making its preview takes a tenth of a second and about 170 disk syncs. Where that takes three
+    seconds (one pause of the process, or a disk that needs 15 ms a sync: both tried), the sender refuses, correctly, to
+    arm; one CI run failed in the way that looks like. The preparation is not what those tests are about: the timeline
+    goes on when the run is started, with the whole five seconds, and the two-second limit stays in force."""
+
+    def __init__(self):
+        self.held: int | None = None
+        self.holds = 0
+        self.stood = 0                              # nanoseconds that did not count (`go_on`)
+
+    def __call__(self) -> int:
+        h = self.held
+        return time.monotonic_ns() - self.stood if h is None else h
+
+    def hold(self) -> None:
+        self.held = self()
+        self.holds += 1
+
+    def release(self) -> None:
+        self.held = None
+
+    def go_on(self) -> None:
+        h = self.held
+        if h is not None:
+            self.stood = time.monotonic_ns() - h    # before `held`: a reader sees the held moment or the time after it
+            self.held = None
 
 
 class Recorder:

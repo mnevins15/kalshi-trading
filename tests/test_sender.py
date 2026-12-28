@@ -51,44 +51,12 @@ def undumpable_calls(monkeypatch):
     return calls
 
 
-class HeldMono:
-    """CLOCK_MONOTONIC for one made-up world, which its peer can hold still (`Peer(hold=True)`). Held, it reads the
-    moment it was held at; released, the real clock again, so it never goes back. Every clock of the world reads it:
-    the run's timeline (`w.clock`), the sender's own `mono`, the exchange's and the ledgers' times.
-
-    Why (Prompt 22): the sender runs here as a thread of the test process. A pause of that whole process (a full garbage
-    collection of everything the suite has made, measured at hundreds of milliseconds in a long run; a busy CI runner)
-    could make an instruction late, and the sender then refused it, correctly. A test of what one valid instruction
-    DOES therefore holds the clock still from the moment its evaluator would send it until its outcome: every check
-    still runs, the 300 ms deadline included, and the result no longer depends on how this machine schedules threads.
-    The timing is tested where it is the point: deterministically in test_handoff.py and the deadline tests below,
-    and measured, in processes of their own, in test_sender_e2e.py."""
-
-    def __init__(self):
-        self.held: int | None = None
-        self.holds = 0
-
-    def __call__(self) -> int:
-        h = self.held
-        return time.monotonic_ns() if h is None else h
-
-    def hold(self) -> None:
-        self.held = time.monotonic_ns()
-        self.holds += 1
-
-    def release(self) -> None:
-        self.held = None
-
-
 class World(tpl.PilotWorld):
     """`PilotWorld`'s records, and what the feed owner publishes for the sender: the eight markets, the history and
     the evaluator's own coverage of every look-back from hours before the market."""
 
     def __init__(self, tmp_path, **kw):
         super().__init__(tmp_path, **kw)
-        self.mono = HeldMono()                     # read as the real clock until a peer holds it
-        assert getattr(self.clock, "_mono", None) is time.monotonic_ns, "pump.SteadyClock's own monotonic source"
-        self.clock._mono = self.mono
         self.published = os.path.join(self.state, "published")
         self.sock = str(tmp_path / "p.sock")
         self.approval = str(tmp_path / "approval")
@@ -124,6 +92,7 @@ class World(tpl.PilotWorld):
     def run(self, p, *, phrase=None, **kw):
         kw.setdefault("handover_within_s", 10.0)
         kw.setdefault("mono", self.mono)
+        self.mono.go_on()                          # the made-up timeline begins with the sender (`kit.HeldMono`)
         return sender.run(run_id=p["run_id"], approval_file=self.approve(phrase or p["approval_phrase"]), peer_uid=os.getuid(), signals=False,
                           say=lambda line: None, **self.where(**kw))
 
@@ -138,7 +107,7 @@ class Peer(threading.Thread):
     or a callable given this peer). It records every message the sender sends.
 
     `hold=True`: each instruction is sent at the moment its `decided_ms` names, as the evaluator sends it, and the
-    world's clock is held still from then until the sender's outcome for it (`HeldMono`); nothing else is taken from
+    world's clock is held still from then until the sender's outcome for it (`kit.HeldMono`); nothing else is taken from
     `todo` meanwhile. Every instruction gets an outcome (`_Armed._act`, `_record`); a hold ends after 10 s regardless."""
 
     def __init__(self, w: World, *, accept=True, answer=None, health=True, opens=True, hold=False):
@@ -220,9 +189,17 @@ class Peer(threading.Thread):
                 self.holding = None
 
 
+class Box(dict):
+    """What the sender's thread came back with: `out`, or the `error` it raised. A test that reads `out` where the sender
+    refused is told why."""
+
+    def __missing__(self, key):
+        raise AssertionError(f"the sender refused or failed: {self.get('error')!r}") from self.get("error")
+
+
 def start(w: World, p, peer: Peer, **kw):
     """The sender in a thread (`sender.run`, everything as on the server but the transports), its peer in another."""
-    box: dict = {}
+    box = Box()
 
     def go():
         try:
@@ -269,6 +246,7 @@ def test_one_valid_instruction_is_sent_once_by_the_sender_itself_and_the_market_
     w = World(tmp_path)
     p = w.preview()
     assert p["isolated_sender"]["decides"] is False and p["isolated_sender"]["signs_for_others"] is False
+    assert w.open_s * 1000 - w.clock() == 5_000                                   # however long the preparation took (`kit.HeldMono.go_on`)
     peer = Peer(w, hold=True)                                                     # sent at its decision, the clock held (`HeldMono`)
     t, box = start(w, p, peer)
     at_open(w, 1.0)
