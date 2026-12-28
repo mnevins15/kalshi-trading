@@ -224,6 +224,18 @@ this build (the Deribit adapter is disabled, and the observe phase does not open
 be armed. `preview`, `arm` and the run's own start and resume read the same gate. The eight are PROVISIONAL, the
 same number as the pilot's gate. The paper run is a new process: its look-backs start again from its own start.
 
+**From the observe run to the paper run: one clock minute** (`tests/test_hand_over.py`). The warm-up input asks for
+the minute that has just ended, and only a running shadow run records it. A paper preview is refused while the observe
+run is authorized, so `kt disarm` comes first, and from then on no minute is added. The preview, the arm, the removal
+of the STOP switch that `disarm` set and the run's start must therefore all come before the clock's next minute.
+Whatever comes later is refused: `input warmup: ... (10079 of 10080 minutes`.
+
+* A restart of the paper run is asked the same. The service starts again 30 seconds after a crash, so it goes on only
+  if the crash came in the first half of a minute.
+* After a refusal nothing observed is lost. A further observe run of a minute or two fills the record, and the
+  hand-over can be tried again until the eighth market's close is an hour old. After that, eight new markets.
+* The change proposed for this waits for the owner's decision (`docs/WARMUP_EXCEPTION.md`, "30 and 31 December").
+
 `ack-release` is refused before the read's scheduled start (2026-12-30 00:40 UTC, 19:40 on 29 December in New
 York), with any other wording, without the read's completion time (an explicit offset; between that start and now:
 a postponed read is acknowledged after it completes) and without the owner's evidence. There is no wording for a

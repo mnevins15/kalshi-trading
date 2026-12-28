@@ -129,6 +129,19 @@ def account_of(key_id: str) -> str:
 
 
 class Scenario:
+    """The state of one rehearsal and the owner's steps on it. The calendar is the scenario's own: these are the June
+    dates above; tests/test_december_continuous.py runs the same steps on 30 and 31 December 2026."""
+    EARLY, ACK, READ_DONE = EARLY, ACK, "2026-12-30T00:48:00Z"
+    CHECK, OBSERVE, PILOT_OPEN, PILOT, LIVE_FROM = CHECK, OBSERVE, PILOT_OPEN, PILOT, LIVE_FROM
+    OBSERVE_UNTIL, PAPER_UNTIL = "2027-06-15T00:00", "2027-06-15T03:00"      # the windows of the two authorizations
+    LOOK_FROM_S, LOOK_EVERY_S, LOOK_TO_S = 3 * 3600, 30, 4 * 3600   # when the observe record is looked at for every input being ready
+    BACKFILL = False                                                # the candle backfill's switch in the configuration
+    FEES_READ_ON = "2027-06-01"                                     # the made-up fee rules' `as_of`
+    OWNER_STEP_S = 0                                                # made-up time each of the owner's steps before a run takes
+    HAND_OVER_STEP_S = 0                                            # the same for each step from the observe run to the paper run: the paper
+    #                                                                 gate wants them all inside one clock minute (tests/test_hand_over.py)
+    STOP_LIFTED_EARLIER = False                                     # the engine's STOP was lifted before the observe run's own step
+
     def __init__(self, tmp, mp):
         self.tmp, self.mp = str(tmp), mp
         self.state, self.sender_state = os.path.join(self.tmp, "state"), os.path.join(self.tmp, "sender")
@@ -139,12 +152,12 @@ class Scenario:
             os.makedirs(d, exist_ok=True)
         disposable_artifacts(self.art)
         self.real_before = real_tree(ART)
-        self.vt = VTime(EARLY * NS)
+        self.vt = VTime(self.EARLY * NS)
         mp.setattr(time, "time", self.vt.time)
         mp.chdir(ROOT)
         mp.delenv("KT_OFFLINE", raising=False)                      # the runs refuse an offline process; every transport here is a fake
         mp.setattr(shadow_run, "WATCH_EVERY_S", 5)
-        self.world = World(self.vt, cheap={PILOT_OPEN})
+        self.world = World(self.vt, cheap={self.PILOT_OPEN})
         self.world.account = account_of(DATA)                       # the data key's account, as `kt shadow run` names it
         mp.setattr(cli, "_connect", lambda cfg, env, *a, **kw: self.world)   # in-process commands only: preview and arm name the account
         self.procs: list = []
@@ -181,16 +194,16 @@ series = "KXBTC15M"
 taker_rate = "0.07"
 multiplier = "1"
 source = "made up for this offline test"
-as_of = "2027-06-01"
+as_of = "{self.FEES_READ_ON}"
 verified = true
 [[fees]]
 series = "KXHIGHNY"
 taker_rate = "0.07"
 multiplier = "1"
 source = "made up for this offline test"
-as_of = "2027-06-01"
+as_of = "{self.FEES_READ_ON}"
 verified = true
-""")
+""" + ("[backfill]\nenabled = true\n" if self.BACKFILL else ""))
 
     def conf(self) -> dict:
         return cli._read_cfg(self.cfg)
@@ -211,6 +224,13 @@ verified = true
         self.vt.set(s * NS)
         self.note(what)
 
+    def owner(self, what: str, step_s: int | None = None) -> None:
+        """A step of the owner's: it takes the calendar's own allowance of made-up time."""
+        step_s = self.OWNER_STEP_S if step_s is None else step_s
+        if step_s:
+            self.vt.set(self.vt.now_ns() + step_s * NS)
+        self.note(what)
+
     def note(self, what: str) -> None:
         self.trace.append((datetime.fromtimestamp(self.vt.now_ns() / NS, UTC).strftime("%Y-%m-%d %H:%M:%S"), what))
 
@@ -223,7 +243,7 @@ verified = true
         from strict_kalshi import StrictKalshi
         self.venue = StrictKalshi(lambda: self.vt())
         self.venue.asks[self.venue.ticker] = [(D("0.10"), D("5"))]           # Stage B's unrelated market
-        m = self.world.market(PILOT_OPEN, PILOT_OPEN - 3600)                  # the pilot's market as listed ahead of its open
+        m = self.world.market(self.PILOT_OPEN, self.PILOT_OPEN - 3600)                  # the pilot's market as listed ahead of its open
         self.btc = {k: m[k] for k in ("ticker", "event_ticker", "open_time", "close_time", "price_ranges")}
         self.btc.update(status="initialized", title="Bitcoin price up in 15 minutes?")
         self.venue.add_market(self.btc, {"event_ticker": self.btc["event_ticker"], "series_ticker": "KXBTC15M", "title": "Bitcoin in 15 minutes"},
@@ -248,9 +268,9 @@ verified = true
 
     def _serve(self, method, path, headers, body, conn_no):
         h = {k.upper(): v for k, v in headers.items()}
-        if not self.opened and self.vt() >= PILOT_OPEN * 1000:             # the market opens on the exchange's clock
-            self.btc.update(status="active", floor_strike=str(window_average(PILOT_OPEN)))
-            self.venue.asks[PILOT] = [(D("0.30"), D("100")), (D("0.32"), D("40"))]   # the book the feed owner sees (btc_world `cheap`)
+        if not self.opened and self.vt() >= self.PILOT_OPEN * 1000:             # the market opens on the exchange's clock
+            self.btc.update(status="active", floor_strike=str(window_average(self.PILOT_OPEN)))
+            self.venue.asks[self.PILOT] = [(D("0.30"), D("100")), (D("0.32"), D("40"))]   # the book the feed owner sees (btc_world `cheap`)
             self.opened = True
         try:
             status, data = self.venue(method, host_of(headers), path, h, body or None)   # the host the request named
@@ -286,14 +306,14 @@ verified = true
         assert code == 2 and "scheduled for 2026-12-30 00:40 UTC" in out, out
         code, out = self.kt("shadow", "check", "--phase", "observe")
         assert code == 1 and "release: BTC modes are sealed" in out, out
-        self.at(ACK, "release acknowledged (read completed 00:48, made up)")
-        code, out = self.kt("ack-release", "--statement", guards.RELEASE_STATEMENT, "--by", "owner", "--read-completed-at", "2026-12-30T00:48:00Z",
+        self.at(self.ACK, f"release acknowledged (read completed {self.READ_DONE}, made up)")
+        code, out = self.kt("ack-release", "--statement", guards.RELEASE_STATEMENT, "--by", "owner", "--read-completed-at", self.READ_DONE,
                             "--evidence", "made up for an offline test: no read was checked")
         assert code == 0 and "release acknowledgment recorded" in out, out
 
     def grants(self) -> dict:
-        """14 June 2027: a grant per source; the options venue's stock refusal; then the HYPOTHETICAL permitted route."""
-        self.at(CHECK, "data grants")
+        """A grant per source; the options venue's stock refusal; then the HYPOTHETICAL permitted route."""
+        self.at(self.CHECK, "data grants")
         for s in GRANTED:
             code, out = self.kt("data-grant", s, *[x for u in USES for x in ("--use", u)], "--basis", BASIS, "--by", "owner")
             assert code == 0 and "data grant recorded" in out, (s, out)
@@ -340,11 +360,11 @@ verified = true
         """`kt shadow run` on the timeline: `shadow_run.start` with the arguments the command gives it from this
         configuration, the transports and the clock alone being the test's."""
         cfg = self.conf()
-        halt, seen = Halt(self.vt), {}
+        halt, seen, began = Halt(self.vt), {}, time.monotonic()
 
         def on_ready(a):
             attach(self.vt, a)
-            seen["a"] = a
+            seen["a"], seen["start_up_s"] = a, round(time.monotonic() - began, 1)   # measured on this machine: processes started, history handed over
 
             def each(second: int) -> None:
                 if second >= until_s or (ready is not None and ready(second)):
@@ -357,30 +377,37 @@ verified = true
                               say=lambda line: None, clock=self.vt, connect=self.world.connect, get=self.world.get, on_ready=on_ready)
         self.vt.threads.clear()
         self.vt.busy_checks.clear()
-        st["_a"] = seen.get("a")
+        st["_a"], st["_start_up_s"] = seen.get("a"), seen.get("start_up_s")
         return st
 
-    def observe(self) -> dict:
-        self.at(OBSERVE, "observe preview and arm")
-        run_id = self.shadow_arm("observe", "2027-06-15T00:00")
-        code, out = self.kt("shadow", "run")                              # the engine's STOP switch is still set
-        assert code != 0 and "STOP switch is set" in out, out
-        self.write_config(evaluator=False, pilot=False)
-        code, out = self.kt("resume", "--confirm", "REMOVE-STOP")         # the owner's decision: observing needs the engine's STOP lifted
+    def lift_the_engine_s_stop(self) -> None:
+        """The owner's decision: observing, and the candle downloads, need the engine's STOP lifted. The sender's stays."""
+        code, out = self.kt("resume", "--confirm", "REMOVE-STOP")
         assert code == 0 and not os.path.exists(os.path.join(self.state, "STOP")), out
+        assert os.path.exists(os.path.join(self.sender_state, "STOP"))
+
+    def observe(self) -> dict:
+        self.at(self.OBSERVE, "observe preview and arm")
+        run_id = self.shadow_arm("observe", self.OBSERVE_UNTIL)
+        assert os.path.exists(os.path.join(self.state, "STOP")) is not self.STOP_LIFTED_EARLIER
+        if not self.STOP_LIFTED_EARLIER:
+            code, out = self.kt("shadow", "run")                          # the engine's STOP switch is still set
+            assert code != 0 and "STOP switch is set" in out, out
+            self.write_config(evaluator=False, pilot=False)
+            self.lift_the_engine_s_stop()
         assert os.path.exists(os.path.join(self.sender_state, "STOP"))     # the sender's stays set
-        self.note("observe run starts (engine STOP lifted; the sender's set)")
+        self.owner("observe run starts (engine STOP lifted; the sender's set)")
         first_ready = {}
 
         def ready(second: int) -> bool:
-            if second < OBSERVE + 3 * 3600 or second % 30:
+            if second < self.OBSERVE + self.LOOK_FROM_S or second % self.LOOK_EVERY_S:
                 return False
             ob = pilot_live.observed_inputs(self.state, second)
             if all(v[0] for v in ob.values()):
                 first_ready["s"] = second
                 return True
             return False
-        st = self.run_feed_owner(until_s=OBSERVE + 4 * 3600, ready=ready)
+        st = self.run_feed_owner(until_s=self.OBSERVE + self.LOOK_TO_S, ready=ready)
         assert st["ended"] == "stopped" and st["phase"] == "observe" and st["can_send_orders"] is False, st
         assert "s" in first_ready, pilot_live.observed_inputs(self.state, self.vt.now_ns() // NS)
         self.observe_ready_s = first_ready["s"]
@@ -433,30 +460,30 @@ verified = true
     # ---- the paper run, and the pilot inside it ----------------------------------------------------------------
     def paper_and_pilot(self) -> dict:
         self.write_config(evaluator=True, pilot=False)                     # the owner turns on the pilot's evaluator for the paper run
-        code, out = self.kt("shadow", "preview", "--phase", "paper", "--until", "2027-06-15T03:00")
+        code, out = self.kt("shadow", "preview", "--phase", "paper", "--until", self.PAPER_UNTIL)
         assert code != 0 and "already authorized" in out, out             # the observe run's authorization first ends
-        self.note("kt disarm: the observe run's authorization revoked, the engine's STOP set again")
+        self.owner("kt disarm: the observe run's authorization revoked, the engine's STOP set again", self.HAND_OVER_STEP_S)
         code, out = self.kt("disarm")
         assert code == 0 and os.path.exists(os.path.join(self.state, "STOP")) and os.path.exists(os.path.join(self.sender_state, "STOP")), out
         self.disarm_lines = out.strip().splitlines()
-        self.note("paper preview and arm (with the pilot's evaluator)")
-        run_id = self.shadow_arm("paper", "2027-06-15T03:00")
+        self.owner("paper preview and arm (with the pilot's evaluator)", self.HAND_OVER_STEP_S)
+        run_id = self.shadow_arm("paper", self.PAPER_UNTIL)
         code, out = self.kt("resume", "--confirm", "REMOVE-STOP")         # the engine's STOP lifted again; the sender's stays set
         assert code == 0 and not os.path.exists(os.path.join(self.state, "STOP")) and os.path.exists(os.path.join(self.sender_state, "STOP")), out
-        r = self.kt_process("pilot", "preview", "--ticker", PILOT)          # as the sender's user would run it: refused, nothing asked
+        r = self.kt_process("pilot", "preview", "--ticker", self.PILOT)          # as the sender's user would run it: refused, nothing asked
         assert r.returncode != 0 and "disabled" in (r.stdout + r.stderr).lower(), r.stdout + r.stderr
         out_of_pilot: dict = {}
 
         def extra(a, halt):
             def each(second: int) -> None:
-                if second == LIVE_FROM and "thread" not in out_of_pilot:
+                if second == self.LIVE_FROM and "thread" not in out_of_pilot:
                     self.vt.go_live()                                      # from here the clock flows; the owner acts in another thread
                     t = threading.Thread(target=self._owner_pilot, args=(out_of_pilot, halt), name="owner", daemon=True)
                     out_of_pilot["thread"] = t
                     t.start()
             a.run.after.append(each)
-        self.note("paper run starts")
-        st = self.run_feed_owner(until_s=PILOT_OPEN + Q + 300, extra=extra)
+        self.owner("paper run starts", self.HAND_OVER_STEP_S)
+        st = self.run_feed_owner(until_s=self.PILOT_OPEN + Q + 300, extra=extra)
         t = out_of_pilot.get("thread")
         if t is not None:
             t.join(60)
@@ -471,7 +498,7 @@ verified = true
             self.note("timeline flows at the machine's rate (two minutes before the pilot's market opens)")
             self.write_config(evaluator=True, pilot=True)
             env = self.env()
-            r = self.kt_process("pilot", "preview", "--ticker", PILOT)
+            r = self.kt_process("pilot", "preview", "--ticker", self.PILOT)
             out["preview_with_the_sender_stop_set"] = (r.returncode, (r.stdout + r.stderr).strip().splitlines()[-1:])
             r = self.kt_process("resume", "--confirm", "REMOVE-STOP")      # the owner lifts the sender's STOP (the engine's is already off)
             out["resume"] = (r.returncode, not os.path.exists(os.path.join(self.sender_state, "STOP")))
@@ -498,7 +525,7 @@ verified = true
             halt.set()
 
     def preview_on_terminal(self, env: dict) -> dict:
-        argv = [sys.executable, "-B", "-c", CTTY, "-B", "-m", "kalshi_trading.cli", "--config", self.cfg, "pilot", "preview", "--ticker", PILOT]
+        argv = [sys.executable, "-B", "-c", CTTY, "-B", "-m", "kalshi_trading.cli", "--config", self.cfg, "pilot", "preview", "--ticker", self.PILOT]
         master, slave = os.openpty()
         try:
             p = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=slave, env=env, cwd=ROOT, start_new_session=True, close_fds=True)
@@ -548,6 +575,11 @@ verified = true
         return p
 
     # ---- what happened ---------------------------------------------------------------------------------------
+    def judge_the_gates(self, code: int, lines: list[str]) -> None:
+        """What `kt pilot gates`, a process of its own, said from the files two minutes before the pilot's market."""
+        assert code == 0 and lines[0].startswith("PILOT: every gate that can be read from files is met"), lines
+        assert lines[1:] == ["  - account: not reconciled   (judged from the exchange at `kt pilot preview`)"], lines
+
     def posts(self) -> list[tuple]:
         return [(kid, b, s) for kid, m, p, _q, b, s in self.venue.log if m == "POST"]
 
@@ -559,14 +591,17 @@ verified = true
 SCHEDULED = 898                                 # the seconds of a market the frozen rule schedules for scoring (`qualify.schedule`)
 
 
-def what_counted(state: str) -> dict:
+def what_counted(state: str, *, live_from: int = LIVE_FROM, midnight_in: str = "paper") -> dict:
     """The evidence behind each run of eight, read from the shadow runs' own market reports and judged market by market
     by the gates' own functions: `pilot_live._observed_faults` and `_options_faults` for an observed market (what the
     paper phase's gate reads), `pilot_live._market_faults` for a paper market (what the pilot's gate reads). Both
     include the launch criteria (`qualify.faults`) and the earlier requirements beside them, the look-backs received
     unbroken among them. For every market that counted it asserts what docs/LAUNCH_CRITERIA.md names; for every
     reported paper market, that the decisions and the orders given to the frozen code are one population. Nothing here
-    is a quota: how many orders the rule decided, and how many of them filled, is whatever the made-up books gave."""
+    is a quota: how many orders the rule decided, and how many of them filled, is whatever the made-up books gave.
+    `live_from`: the second from which the scenario's timeline flowed at the machine's rate. `midnight_in`: the phase
+    in whose counted markets the UTC day must have rolled over: "paper" (with its neighbours counted too), or "observe"
+    where the first market that can count at all opens at midnight (tests/test_december_continuous.py)."""
     faults = {"observe": lambda m: pilot_live._observed_faults(m) + pilot_live._options_faults(m), "paper": pilot_live._market_faults}
     by_phase: dict = {}
     for f in glob.glob(os.path.join(state, "shadow", "*.markets.jsonl")):
@@ -611,6 +646,9 @@ def what_counted(state: str) -> dict:
                    opens_utc=[datetime.fromtimestamp(m["open_ts"] / 1000, UTC).strftime("%d %H:%M") for m in counted])
         if phase == "observe":                               # observation needs no order and no fill ledger
             assert all("frozen_orders" not in (m.get("qualification") or {}) for m in rows)
+            if midnight_in == "observe":                     # the first market that counts opens at 00:00 UTC: exactly 63 days and the minute before
+                assert counted[0]["open_ts"] // 1000 % 86400 == 0
+                assert counted[0]["qualification"]["history"]["minutes_needed_at_open"] == 63 * 1440 + 1
             out[phase] = tot
             continue
         # ---- paper: one population. A decision with a side is given to the frozen code unless research would have had
@@ -648,19 +686,78 @@ def what_counted(state: str) -> dict:
             assert dec["on_scheduled_seconds"] == SCHEDULED == dec["with_a_side"] + dec["abstained"], dec       # an abstention is a covered second
             assert fo["unavailable"] == fo["closed"] == fo["accepted_unavailable"] == 0 == m["frozen_orders_with_an_unknown_outcome"], fo
             assert fo["attempted"] == dec["with_a_side"] and same["orders_the_frozen_code_could_not_read"] == 0
-            if m["close_ts"] <= LIVE_FROM * 1000:
+            if m["close_ts"] <= live_from * 1000:
                 # Wholly on the stepped timeline: the same order at the same second, on the same book (the stream's own
                 # stamps equal its receipt times there), with nothing taken before it that the other did not take: fill and
                 # price agree on every such order. (Fees are compared apart and reported: research's fee and the account's
                 # are two conventions.) Past this point the timeline flows at the machine's rate; a difference there is
                 # reported with its first case.
                 assert same["first_difference"] is None, same
-        midnight = [m for m in counted if m["open_ts"] // 1000 % 86400 == 0]
-        assert midnight and midnight[0]["qualification"]["history"]["minutes_needed_at_open"] == 63 * 1440 + 1     # the day rolled over in a counted market
-        opens = {m["open_ts"] for m in counted}
-        assert {midnight[0]["open_ts"] - Q * 1000, midnight[0]["open_ts"] + Q * 1000} <= opens                  # and its neighbours counted too
+        if midnight_in == "paper":
+            midnight = [m for m in counted if m["open_ts"] // 1000 % 86400 == 0]
+            assert midnight and midnight[0]["qualification"]["history"]["minutes_needed_at_open"] == 63 * 1440 + 1     # the day rolled over in a counted market
+            opens = {m["open_ts"] for m in counted}
+            assert {midnight[0]["open_ts"] - Q * 1000, midnight[0]["open_ts"] + Q * 1000} <= opens                  # and its neighbours counted too
         out[phase] = dict(tot, **sums)
     return out
+
+
+# ================================================================================================== what the pilot did
+def judge_the_pilot(s: Scenario, paper: dict) -> dict:
+    """The pilot of a finished paper run, from the venue's own log, the sender's ledger and output and the evaluator's
+    report: one sender, one contract a second at most, under the cap, reconciled once, never started twice."""
+    pilot = paper["pilot"]
+    # ---- the pilot: refused while the sender's STOP was set; previewed; one sender; orders; the cap; reconciled
+    assert pilot["preview_with_the_sender_stop_set"][0] != 0 and "STOP" in " ".join(pilot["preview_with_the_sender_stop_set"][1]), pilot
+    s.judge_the_gates(*pilot["gates"])                                   # `kt pilot gates`, asked in a process of its own
+    assert pilot["sender_exit"] == 0, pilot["sender_log"][-4000:]
+    log = pilot["sender_log"]
+    assert '"reconciled": true' in log and "It is stopped for good; nothing is armed" in log, log[-3000:]
+    assert log.count("STATUS: RECONCILED") == 1, log[-3000:]                # reconciled once
+    posts = s.posts()
+    stage_b_posts = [b for kid, b, st in posts if b.get("ticker") == s.venue.ticker]
+    pilot_posts = [(kid, b, st) for kid, b, st in posts if b.get("ticker") == s.PILOT]
+    assert len(stage_b_posts) == 1                                       # Stage B's one IOC, and nothing else before the pilot
+    assert pilot_posts, log[-3000:]
+    for kid, body, st in pilot_posts:
+        assert kid == EXEC and st == 201
+        assert body["side"] == "bid" and body["time_in_force"] == "immediate_or_cancel" and D(body["count"]) == 1
+        assert "post_only" not in body and "expiration_ts" not in body
+    led = s.pilot_ledger()
+    try:
+        rows = [dict(r) for r in led.intents()]
+        fills = [dict(r) for r in led.db.execute("SELECT * FROM fills ORDER BY ts")]
+        timings = [json.loads(b) for (b,) in led.db.execute("SELECT body FROM journal WHERE kind='sender_timing' ORDER BY id")]
+        assert led.unresolved() == [] and led.get_meta("pilot_stopped")
+    finally:
+        led.close()
+    sent = [r for r in rows if r["order_id"]]
+    assert len(sent) == len(pilot_posts), (len(sent), len(pilot_posts))
+    decided = [r["decision_ts"] for r in sent]
+    assert len(set(decided)) == len(decided)                             # at most one order a second
+    assert all(s.PILOT_OPEN * 1000 < t < (s.PILOT_OPEN + Q) * 1000 for t in decided)
+    assert all(D(r["count"]) == 1 for r in rows)
+    spent = sum(D(r["actual_cost"] or 0) + D(r["actual_fee"] or 0) for r in rows)
+    assert D(0) < spent <= D("5.00"), spent                              # the cap: cumulative gross purchases including fees
+    assert len({f["fill_id"] for f in fills}) == len(fills)              # each fill once
+    filled = sum(D(r["filled_count"] or 0) for r in rows)
+    assert sum(D(f["count"]) for f in fills) == filled
+    assert pilot["second_start"][0] != 0 and "already been used" in " ".join(pilot["second_start"][1]), pilot["second_start"]
+    # ---- every instruction answered inside the 300 ms ceiling, measured on this machine (loopback venue, no real network)
+    assert timings and all(t["answered_after_ms"] < 300 for t in timings), timings
+    # ---- the feed owner went on after the pilot: its evaluator reported the market once its result was listed
+    st = paper["status"]
+    assert st["ended"] == "stopped" and st["phase"] == "paper" and st["can_send_orders"] is False, st
+    reports = [json.load(open(f)) for f in glob.glob(os.path.join(s.state, "shadow", "evaluator", "*.report.json"))]
+    mine = [r for r in reports if r.get("ticker") == s.PILOT]
+    assert len(mine) == 1 and mine[0]["result"] in ("yes", "no"), reports
+    actual = mine[0]["measurement"]["actual"]
+    payoff = D(1) if mine[0]["result"] == "yes" else D(0)
+    want = sum(D(r["filled_count"]) * payoff - D(r["actual_cost"]) - D(r["actual_fee"]) for r in rows if r["side"] == "yes" and r["filled_count"])
+    want += sum(D(r["filled_count"]) * (1 - payoff) - D(r["actual_cost"]) - D(r["actual_fee"]) for r in rows if r["side"] == "no" and r["filled_count"])
+    assert D(actual["contracts"]) == filled and D(actual["net_pnl"]) == want, (actual, want)
+    return dict(pilot_orders=len(pilot_posts), spent=spent, gates=pilot.get("gates"), report=actual,
+                answered_after_ms=sorted(t["answered_after_ms"] for t in timings))
 
 
 # =============================================================================================================== the test
@@ -687,65 +784,13 @@ def test_one_continuous_run_from_the_model_check_to_a_capped_pilot_order_reconci
         s.make_venue()
         stage_b = s.stage_a_and_b()
         paper = s.paper_and_pilot()
-        pilot = paper["pilot"]
-        # ---- the pilot: refused while the sender's STOP was set; previewed; one sender; orders; the cap; reconciled
-        assert pilot["preview_with_the_sender_stop_set"][0] != 0 and "STOP" in " ".join(pilot["preview_with_the_sender_stop_set"][1]), pilot
-        code, lines = pilot["gates"]                                         # the files' gates, as the sender's preview reads them
-        assert code == 0 and lines[0].startswith("PILOT: every gate that can be read from files is met"), lines
-        assert lines[1:] == ["  - account: not reconciled   (judged from the exchange at `kt pilot preview`)"], lines
-        assert pilot["sender_exit"] == 0, pilot["sender_log"][-4000:]
-        log = pilot["sender_log"]
-        assert '"reconciled": true' in log and "It is stopped for good; nothing is armed" in log, log[-3000:]
-        assert log.count("STATUS: RECONCILED") == 1, log[-3000:]                # reconciled once
-        posts = s.posts()
-        stage_b_posts = [b for kid, b, st in posts if b.get("ticker") == s.venue.ticker]
-        pilot_posts = [(kid, b, st) for kid, b, st in posts if b.get("ticker") == PILOT]
-        assert len(stage_b_posts) == 1                                       # Stage B's one IOC, and nothing else before the pilot
-        assert pilot_posts, log[-3000:]
-        for kid, body, st in pilot_posts:
-            assert kid == EXEC and st == 201
-            assert body["side"] == "bid" and body["time_in_force"] == "immediate_or_cancel" and D(body["count"]) == 1
-            assert "post_only" not in body and "expiration_ts" not in body
-        led = s.pilot_ledger()
-        try:
-            rows = [dict(r) for r in led.intents()]
-            fills = [dict(r) for r in led.db.execute("SELECT * FROM fills ORDER BY ts")]
-            timings = [json.loads(b) for (b,) in led.db.execute("SELECT body FROM journal WHERE kind='sender_timing' ORDER BY id")]
-            assert led.unresolved() == [] and led.get_meta("pilot_stopped")
-        finally:
-            led.close()
-        sent = [r for r in rows if r["order_id"]]
-        assert len(sent) == len(pilot_posts), (len(sent), len(pilot_posts))
-        decided = [r["decision_ts"] for r in sent]
-        assert len(set(decided)) == len(decided)                             # at most one order a second
-        assert all(PILOT_OPEN * 1000 < t < (PILOT_OPEN + Q) * 1000 for t in decided)
-        assert all(D(r["count"]) == 1 for r in rows)
-        spent = sum(D(r["actual_cost"] or 0) + D(r["actual_fee"] or 0) for r in rows)
-        assert D(0) < spent <= D("5.00"), spent                              # the cap: cumulative gross purchases including fees
-        assert len({f["fill_id"] for f in fills}) == len(fills)              # each fill once
-        filled = sum(D(r["filled_count"] or 0) for r in rows)
-        assert sum(D(f["count"]) for f in fills) == filled
-        assert pilot["second_start"][0] != 0 and "already been used" in " ".join(pilot["second_start"][1]), pilot["second_start"]
-        # ---- every instruction answered inside the 300 ms ceiling, measured on this machine (loopback venue, no real network)
-        assert timings and all(t["answered_after_ms"] < 300 for t in timings), timings
-        # ---- the feed owner went on after the pilot: its evaluator reported the market once its result was listed
-        st = paper["status"]
-        assert st["ended"] == "stopped" and st["phase"] == "paper" and st["can_send_orders"] is False, st
-        reports = [json.load(open(f)) for f in glob.glob(os.path.join(s.state, "shadow", "evaluator", "*.report.json"))]
-        mine = [r for r in reports if r.get("ticker") == PILOT]
-        assert len(mine) == 1 and mine[0]["result"] in ("yes", "no"), reports
-        actual = mine[0]["measurement"]["actual"]
-        payoff = D(1) if mine[0]["result"] == "yes" else D(0)
-        want = sum(D(r["filled_count"]) * payoff - D(r["actual_cost"]) - D(r["actual_fee"]) for r in rows if r["side"] == "yes" and r["filled_count"])
-        want += sum(D(r["filled_count"]) * (1 - payoff) - D(r["actual_cost"]) - D(r["actual_fee"]) for r in rows if r["side"] == "no" and r["filled_count"])
-        assert D(actual["contracts"]) == filled and D(actual["net_pnl"]) == want, (actual, want)
+        did = judge_the_pilot(s, paper)
         # ---- what counted towards each run of eight, and on what evidence (no count is injected, no verdict prewritten)
         counted = what_counted(s.state)
         # ---- the real artifacts folder: untouched
         assert real_tree(ART) == s.real_before
         print("\n" + json.dumps(dict(trace=s.trace, refused=refused, feed_check={k: v["state"] for k, v in diag["source_states"].items()},
                                      observe_ready_at=datetime.fromtimestamp(s.observe_ready_s, UTC).isoformat(), paper_ready=ready.get("ready"),
-                                     stage_b=stage_b, pilot_orders=len(pilot_posts), spent=spent, gates=pilot.get("gates"), counted=counted,
-                                     answered_after_ms=sorted(t["answered_after_ms"] for t in timings), report=actual), default=str, indent=1)[:20000])
+                                     stage_b=stage_b, counted=counted, **did), default=str, indent=1)[:20000])
     finally:
         s.close()

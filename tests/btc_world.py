@@ -134,6 +134,8 @@ class World:
         self.headers_made = 0
         self.down: dict = {}                             # source -> [(from s, to s)]: its messages in these seconds are never sent
         self.refuse_connect: set = set()                 # hosts whose connection attempts fail
+        self.get_fails: dict = {}                        # host -> [(from s, to s)]: its HTTPS GETs in these seconds get no answer
+        self.failed_gets: list = []                      # (host, second) of each of them
         self.env, self.account = "prod", "acct-continuous"
 
     def now_s(self) -> int:
@@ -214,6 +216,10 @@ class World:
 
     # ------------------------------------------------------------------ HTTPS GETs (Coinbase candles, Deribit)
     def get(self, host, path, timeout):
+        if any(a <= self.now_s() < b for a, b in self.get_fails.get(host, ())):
+            with self.lock:
+                self.failed_gets.append((host, self.now_s()))
+            raise OSError("made up: the venue did not answer")
         if host == deribit.HOST:
             return self._deribit_get(path)
         assert host == "api.exchange.coinbase.com" and path.startswith("/products/BTC-USD/candles?"), (host, path)

@@ -337,6 +337,13 @@ A restart of the observe run at 00:40:00 on 4 March moves its first covered mark
 from 02:02:10 to 03:47:10. By the same steps the pilot would open at 07:15 UTC (02:15 New York); that last figure is
 arithmetic, not asserted. A reboot does the same and also ends any warm-up approval. A pilot run is never armed again.
 
+**Between the paper phase's gate and the paper run: one clock minute** (found on 28 December by letting the owner's
+steps take time; `tests/test_hand_over.py`). The gate asks for the spot minute that has just ended, which only a
+running shadow run records, and the observe run must have ended before the paper preview. Preview, arm and start must
+all fall inside the clock minute that follows the newest minute on record; so must a restart of the paper run. The
+calendar above assumes that they do. The gate is unchanged: it fails closed. `docs/RUNBOOK.md` §4 says what to do after
+a refusal, and `docs/WARMUP_EXCEPTION.md` ("30 and 31 December") what is proposed.
+
 **UTC midnight.** At 00:00 the history window moves on a day: the last second of a day needs 92,160 minutes and the
 first second of the next 90,721. The rehearsal's counted paper markets include the one that opens at 00:00.
 

@@ -637,3 +637,115 @@ three separate questions.
   * research policy: research reported no registration conflict (owner, 22 December). Adoption still needs the
     completed, archived evaluation and the owner's release.
   * technical availability: the venue serves historical minutes. This is not verified from Ohio.
+
+## 30 and 31 December, with the work that takes time (Prompt 27)
+
+Tests: `tests/test_december_feasibility.py` and `tests/test_hand_over.py` (CI), `tests/test_december_continuous.py`
+(private: the whole production path with the frozen strategy process). Invented data and times; nothing fetched. The
+stand-in candle venue's 0.3 s an answer and every owner's step are assumptions. New York is UTC−5.
+
+**The build as it is.** Observation is possible on 30 December. No market counts, and there is no pilot on
+31 December.
+
+* First refusal: a Deribit grant for `observe`. Its host is blocked in the build, and "a grant cannot lift it".
+* First failed gate at the 22:45 market: the spot history. 58,966 of the 92,086 minutes its clock reads are held; the
+  first missing one is 7 December 00:00. The model gives no value in any of the 898 scheduled seconds.
+* The options input: not attached. The paper phase refuses for both reasons.
+* Not one candle request touched 7 to 29 December.
+
+**The hypothetical.** Two things that nobody has granted are lifted in the test's process only: an options route
+permitted for observing, paper and the pilot, and this exception adopted with its runtime folder. Then the chain runs
+through the real gates to one capped pilot market at 05:30 UTC on 31 December (00:30 in New York):
+
+| UTC | Step | What sets it |
+|-|-|-|
+| 22:02 | the exception approved (its preview at 22:00) | two minutes for each of the owner's steps |
+| 22:11:44, 22:15:58 | the two candle downloads done (begun 22:04, the engine's STOP lifted first) | 203 and 111 requests, 2 s between them |
+| 22:42 | observe run starts | F = 22:40; look-backs |
+| 31 Dec 00:00:00 | the options input is good for the first time; the first observed market that can count opens | the record begins 30 December 00:00 and its widest window is 24 hours |
+| 02:02:10 to 02:02:20 | the paper phase's gate is met | the eighth's close, its candles 120 s later, the next poll |
+| within the same clock minute | `kt disarm`, paper preview, arm, STOP lifted, paper run started | "One clock minute" below |
+| 03:15 to 05:00 | eight paper markets (opens) | a new process: its look-backs take an hour |
+| 05:17:10 | the pilot's gate can be met (arithmetic; the chain asks at 05:28) | the eighth paper market's close, its candles, the next poll |
+| 05:30:00 | the pilot's market opens | the arm at least 2 s before |
+
+The chain gives no time to the safety check, both Stage A checks and Stage B: it makes them at the paper phase's gate
+while its clock stands still. All three can be made earlier that day (next table).
+
+**The latest start of each step for 05:30** (one step later moves the opening by a quarter-hour or more):
+
+| Step | At the latest (UTC) | Set by |
+|-|-|-|
+| release acknowledged | 22:14 | 45 minutes assumed for grants, a feed check and its reading, the exception, the downloads and the observe run |
+| exception approved | before F; F at the latest 22:59:54 | an approval lapses unused 15 minutes after F; a process started before F is refused the minutes |
+| engine's STOP lifted (a separate decision) | before the first download | the download refuses while it is set, with no request sent |
+| candle downloads begun | about 12 minutes before the observe run; 37 at 5 s an answer | a process is handed the record once, at its start |
+| observe run receiving its feeds | 22:59:54.999 | the index's hour before midnight's market |
+| options start-up load | 23:57:30 even at the 600-request ceiling (149.75 s) | 23 requests were needed. The observe run's own limit comes first |
+| both keys' Stage A checks | made after 05:45:00 on 30 December (00:45 in New York) | younger than 24 hours at the pilot market's close |
+| safety check (`kt safety-check`) | any time after the last code change | bound to the code on disk, not to a time |
+| paper run receiving its feeds | 02:14:54.999 | the index's hour before 03:15 |
+| pilot armed | 05:29:58.000 | the two-second lead |
+
+**What stress does to it.**
+
+| Case | First failed gate | Opening |
+|-|-|-|
+| release a minute later than 22:14 | midnight's market is not covered by the look-backs | 05:45 |
+| release 31 December 06:00; 13:29; 13:30 | | 13:30; 20:45; 1 January 00:15 (the 5 pm markets are in the way) |
+| the options venue silent around midnight's grid | options current in 457 of midnight's 898 seconds | 05:45 |
+| one grid missing in the paper phase, at 04:00 | that market's options input | 06:30 |
+| observe run restarted and up at 22:56; 23:05; 01:10 | the look-backs start again | 05:30 kept; 05:45; 07:45 |
+| paper run restarted at 04:10; 05:15 | the paper gate, unless it is back inside the clock minute it stopped in | 07:30; 08:45 at the best |
+| reboot at 22:50 | the history: the approval is gone for good | 05:45 if by 23:05 the exception is approved again and its 33,120 minutes are downloaded again (111 requests, about 4 minutes); otherwise no market counts |
+| a candle published late | none | one more request, up to a minute |
+| a candle never published | the history of every market whose 63 days hold it | 64 days after that day |
+
+**A minute without a trade cannot be proven.** Coinbase's documentation says that its candle data may be incomplete
+and that no candle is published for an interval without ticks. A lost candle and a quiet minute give the same answer:
+no row. The record notes the minute as absent, and the criteria do not count it. That policy is unchanged.
+
+**What survives.**
+
+| | a service restart | `kt disarm` | a reboot |
+|---|---|---|---|
+| the exception's approval | yes | yes | no, for good |
+| its minutes, handed to a new process | yes (93,530 at 22:56) | yes | no: on disk, read by nothing |
+| an observe run | only if its preview said so (`--resume-after-restart`) | no | as after a restart; without the window's minutes |
+| look-backs and the run of eight | no | no | no |
+| a candle download's authorization | no | no | no |
+
+* **Provisioning `/run/kt-warmup`:** as in "The smallest activation plan" above.
+* **Recovery after a reboot:** the folder is made again, empty. Approve a new forward start, move the old
+  `warmup-exception.db` aside (it is refused, not reused) and download again. The ordinary record is kept.
+
+The folder was rehearsed under systemd on 28 December: a disposable copy of a migrated `7b656aa`, the exception
+patched to adopted in that copy only, a made-up clock and made-up statements, nothing downloaded. The copy was then
+deleted.
+
+| The folder | What happened |
+|-|-|
+| none, as in every installation today | `kt warmup approve` refused: the runtime record "cannot be written" |
+| made by the tmpfiles line, the services' units as they are | approved; at the next restart of `kt.service` its recovery revoked the approval for good: under `ProtectSystem=strict` it could not write the folder |
+| the same, with `ReadWritePaths=/run/kt-warmup` for `kt.service` and `kt-shadow.service` | in force after a restart of `kt.service` and after `kt disarm`, and read as in force inside `kt-shadow.service`'s sandbox |
+| after a reboot | made again by the tmpfiles line; the approval of the earlier boot revoked for good; a new one could be made |
+
+Its limit: the copy was a container. It cannot apply three lines of the units (`ProtectKernelTunables`,
+`ProtectControlGroups`, `ProtectProc`), and with them systemd drops the whole file sandbox without a word, so they
+were switched off there. The lines that decide the folder (`ProtectSystem`, `ReadWritePaths`) were in effect.
+
+**One clock minute from the observe run to the paper run** (`tests/test_hand_over.py`; found by letting the owner's
+steps take two minutes each). The paper gate asks for the spot minute that has just ended. Only a running shadow run
+records it, and the observe run must be ended before the paper preview. At two minutes a step the preview was refused
+with 10,076 of 10,080 minutes. **At a human pace this is the first failed gate of the hypothetical chain**, on
+31 December and on 4 March alike. The gate is not changed. It fails closed, and it does not concern the feed check,
+the observe run or Stage B.
+
+*Proposed, not built; the owner decides.* Put the same question as of the newest minute on record, when that minute
+ended no more than an hour ago (the gate's existing limit for the last reported market). Only the newest minutes,
+which nobody was up to receive, could then be missing. The paper run asks the venue for them first, and each market
+still needs its whole 63 days at its own open. Any older minute missing would be refused as now. A test-only
+comparison of this is in `tests/test_hand_over.py`.
+
+**31 December 05:30 and 4 March 05:30** are the same sequence, exactly 63 days apart. The first needs this exception
+and an options route; the second needs the options route only. Neither is a forecast.
