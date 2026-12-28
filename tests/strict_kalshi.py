@@ -85,7 +85,7 @@ class StrictKalshi:
         self.clock = clock                       # milliseconds, the tests' Clock
         self.keys: dict[str, Key] = {}
         self.log: list[tuple] = []               # (key id, method, path, query, body, status)
-        self.faults: dict[tuple, object] = {}    # (key id or "*", method, path) -> HTTP status, or an exception to raise
+        self.faults: dict[tuple, object] = {}    # (key id or "*", method, path) -> HTTP status, (status, error code), or an exception to raise
         self.orders: list[dict] = []
         self.fills: list[dict] = []
         self.balances: dict[tuple, Decimal] = {(user, 0): Decimal("25.0000")}
@@ -168,8 +168,9 @@ class StrictKalshi:
             if isinstance(fault, BaseException):
                 self.log.append((kid, method, route.removeprefix(PREFIX), query, doc, type(fault).__name__))
                 raise fault
-            if fault is not None:
-                return self._answer(kid, method, route, query, doc, fault, {"error": {"code": "injected"}})
+            if fault is not None:                     # an HTTP status, or one with the error code its answer names
+                status, code = fault if isinstance(fault, tuple) else (fault, "injected")
+                return self._answer(kid, method, route, query, doc, status, {"error": {"code": code}})
         status, payload = self._handle(kid, method, route, query, doc, headers)
         if status == 201 and self.lose_ack_after_create:
             self.log.append((kid, method, route.removeprefix(PREFIX), query, doc, "lost"))

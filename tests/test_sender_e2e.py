@@ -874,6 +874,59 @@ def test_a_lost_acknowledgment_no_read_finds_by_the_end_is_settled_later_even_af
     assert len(rig.posts()) == 1
 
 
+# ------------------------------------------------------------------- the market's status lags the exchange (tests/test_status_lag.py)
+def test_a_market_that_still_reads_not_open_at_the_first_order_ends_the_pilot_and_nothing_is_sent(rig):
+    """Get Market is a cached answer: four seconds after the open it still says `initialized` here. The actual sender
+    blocks the first signal, halts its ledger and ends. It reads `active` when a later signal comes; nothing is left to
+    act on it. The run cannot be started again."""
+    reads = []
+
+    def cached(method, path, _headers):
+        if method == "GET" and path.split("?")[0].endswith("/markets/" + BTC) and rig.opened:
+            rig.btc["status"] = "initialized" if rig.now_ms() < (OPEN_S + 4) * 1000 else "active"
+            reads.append(rig.btc["status"])
+    p, s, log, got = armed(rig, {"orders": [{"at": 1}, {"at": 2}, {"at": 6}], "until_stopped": True, "wait_s": 15}, hooks=[cached])
+    assert rig.posts() == [] and reads and reads[0] == "initialized", (reads, log)
+    told = outcomes(got)
+    assert told and all(o["status"] in NOT_SENT for o in told) and any(o["reason"].startswith("market_not_active") for o in told), told
+    assert [m["why"] for m in got["got"] if m["type"] == "stopped"] == ["the pilot stopped (fault)"]
+    led = rig.ledger()
+    try:
+        assert led.halted() == "market_not_active: initialized" and sent_rows(led) == [] and led.fills() == [] and led.get_meta("pilot_stopped")
+        assert led.charged(f"pilot:{p['run_id']}") == 0
+    finally:
+        led.close()
+    n = len(rig.venue.log)
+    again = rig.kt("pilot", "run", "--run-id", p["run_id"], "--approval-file", rig.approval(p["approval_phrase"], "again"))
+    assert again.returncode != 0 and "already been used" in again.stderr and len(rig.venue.log) == n
+
+
+def test_a_pause_behind_a_stale_active_costs_one_refused_submission_that_stays_unknown_and_is_never_sent_again(rig):
+    """The opposite: trading is paused and the market still reads `active`. No check before the send can see that. One
+    order leaves and is answered 409 `trading_is_paused`. The sender does not take that as proof that nothing happened:
+    UNKNOWN, the whole reservation charged, halted, over. Reading the exchange's records later, with both STOP switches
+    set, finds no such order and does not call that proof either."""
+    rig.venue.faults[("*", "POST", "/portfolio/events/orders")] = (409, "trading_is_paused")
+    p, s, log, got = armed(rig, {"orders": [{"at": 1}, {"at": 2}, {"at": 3}], "until_stopped": True, "wait_s": 15})
+    assert [(who, st) for who, _b, st in rig.posts()] == [(EXEC, 409)], log
+    told = outcomes(got)
+    assert told[-1]["status"] == "UNKNOWN" and {o["status"] for o in told[:-1]} <= set(NOT_SENT), told
+    assert [m["why"] for m in got["got"] if m["type"] == "stopped"] == ["the pilot stopped (fault)"]
+    led = rig.ledger()
+    try:
+        (row,) = sent_rows(led)
+        assert row["status"] == L.UNKNOWN and row["order_id"] is None and D(row["charged"]) == D(row["reserved"]) > 0
+        assert "ambiguous submit" in led.halted() and "never resend" in led.halted() and led.fills() == []
+        assert led.charged(f"pilot:{p['run_id']}") == D(row["reserved"])
+    finally:
+        led.close()
+    assert rig.spent() == 0 and rig.venue_fills() == [] and "STATUS: NOT RECONCILED" in log
+    set_both_stops(rig)
+    text, code = recover(rig)
+    assert code == 3 and "does not prove it was never delivered" in text and "each with its reservation held" in text, text
+    assert len(rig.posts()) == 1
+
+
 def test_a_lost_acknowledgment_of_a_partly_filled_no_buy_is_found_by_its_id_and_charged_once(rig):
     rig.open_asks, rig.open_bids = [], [(D("0.48"), D("0.40"))]                 # 0.40 of a contract of NO on offer at 0.52
     rig.venue.consume_depth = rig.venue.lose_ack_after_create = True

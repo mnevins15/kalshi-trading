@@ -864,6 +864,8 @@ ends the pilot, `STATUS: RECONCILED`, and the paper pilot identical to the mock 
 | the hourly ladder was not read whole at the minute's end (a strike of the rule's ten had no known book: no connection, no snapshot yet, not among the strikes held) | the signals decided on that minute's read are blocked and recorded; **not** a fault. The rule's own numbers are not touched |
 | the rule's ten held a strike that had opened within the minute read | the same: blocked and recorded, **not** a fault (the first-minute convention, `MAPPING.md` 4b) |
 | rate limit, exchange pause, outage, unreadable account, foreign activity in the market, lost storage | the engine halts durably and the pilot ends |
+| the market does not read `active` just before an order: `initialized` in the first seconds after the open included | the engine halts and the pilot ends; nothing was sent. Kalshi's answer can be some seconds old, and a late open looks the same (`KALSHI_API_NOTES.md`, "Market status") |
+| the market reads `active` but was just paused or closed early | one order may leave. By Kalshi's documentation it is refused (409); it stays `UNKNOWN` with its money reserved, the engine halts and nothing is sent again |
 | ambiguous send | the order stays `UNKNOWN` with its money reserved; never resent; owner resolution only |
 | partial fill | booked at its actual cost; the rest is never chased |
 | the strategy process dies, hangs or answers nonsense | a fault; no decision follows |

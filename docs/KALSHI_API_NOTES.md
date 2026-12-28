@@ -16,7 +16,7 @@ not yet exercised against any Kalshi host. **Re-read before launch** (RUNBOOK se
 | Ticks | `price_ranges` `[{start,end,step}]` is the source of truth; do not key off `price_level_structure` | `money.TickTable.from_rows` |
 | Fills | `GET /portfolio/fills` with `order_id`, `cursor`; fields `fill_id`, `order_id`, `outcome_side`, `count_fp`, `yes_price_dollars`/`no_price_dollars`, `fee_cost`; no `client_order_id` | `KalshiClient.get_fills` |
 | Orders | `GET /portfolio/orders/{id}` (a new order can briefly 404); list has no `client_order_id` filter; status `resting`/`canceled`/`executed` | lookup by client id lists the ticker's orders and filters locally |
-| Market | status `active` means tradable; category is on the series (`GET /series/{ticker}`), which also reports `fee_type` and `fee_multiplier` | `KalshiClient.get_market`, unrelated-market check |
+| Market | status `active` means tradable, but a read can lag by seconds (section "Market status" below); category is on the series (`GET /series/{ticker}`), which also reports `fee_type` and `fee_multiplier` | `KalshiClient.get_market`, unrelated-market check |
 | Fee rounding | fees are computed per fill to $0.000001, then a rounding fee aligns the balance ($0.0001 for direct members, $0.01 for FCM-cleared) with a per-order accumulator; rebates are capped so a fill's net fee is never negative | `fees.OrderFeeTracker` implements this for expected fees; the reservation assumes every possible fill keeps a full precision unit; actual `fee_cost` is reconciled |
 | Identity | only order objects carry `user_id`; requests accept a `subaccount` | ledger binding = environment + key fingerprint + subaccount; first `user_id` seen is pinned and a different one halts |
 | Signing | headers `KALSHI-ACCESS-KEY/TIMESTAMP/SIGNATURE`; sign `timestamp_ms + METHOD + path` (with `/trade-api/v2`, without query); RSA-PSS SHA-256 salt = digest length, or Ed25519 | `Credentials.signer` |
@@ -279,6 +279,68 @@ not reconciled"); `kt prodcheck recover` and the sender's own reconciliation rea
   parser: see `LAUNCH_CRITERIA.md` ("Stage B's proof and the archive").
 * The pilot's own market is read within minutes of its close, long before any cutoff; no pre-release BTC request was
   added for any of this.
+
+## Market status: cached reads, scheduled opens and pauses (read 28 December 2026)
+
+Read through a separate read-only helper session (the documentation pages, no API host): Get Market, Get Markets, Market
+Lifecycle, the lifecycle WebSocket page, Create Order V2, Order Errors, Get Order, Get Orders, Get Fills, the changelog.
+Nothing below has been seen on the exchange.
+
+| Topic | What the docs say |
+|---|---|
+| Get Market | "The response is cached for a short time, so prices, sizes, and `status` can lag the exchange by a few seconds; use the WebSocket API when you need current state." |
+| Get Markets | the same, "by several seconds, and filtered listings can lag longer than a read of a single market"; "The filter tests each market's stored status, while the `status` field in the response also accounts for the open and close times at the moment of the read, so the two can disagree." |
+| The scheduled open | "`initialized` → `active`: when `open_time` passes. There is no `activated` WebSocket event for this transition." |
+| A pause of one market | `inactive`: "Temporarily deactivated by the exchange. Trading is paused but the market has not closed." Events `deactivated`, later `activated` |
+| An early close | "`close_time` changes. Event: `close_date_updated`. This can happen when a market is closed ahead of its scheduled close time"; "Once `close_time` passes, all order operations, including cancellations, are rejected." |
+| An order in a market that is not open | 409 `market_inactive`: "The market is not open for trading: it has not opened, it is inactive, or it has closed." |
+| An order in a pause of trading | 409 `trading_is_paused` ("New orders and amends are rejected") or 409 `exchange_is_paused` ("All order requests are rejected, cancels included.") |
+| The lifecycle channel | `market_lifecycle_v2`: every market of the exchange ("`market_ticker` filters are not supported") |
+
+**Not stated:** how long the cache lasts, or a way past it; whether "the moment of the read" is the request or the moment
+the cached copy was made; how soon after `open_time` orders are accepted; which status the exchange's own order check
+uses; whether the lifecycle channel gives a market's state when one subscribes.
+
+**What the engine does with it.** It reads the market before EVERY order and goes on only at `active` (`engine.py`,
+`market_not_active`). It has no other source for the status: no lifecycle channel is subscribed and `GET
+/exchange/status` is not read. The scheduled time is never taken as proof that the market trades, and no event is waited
+for. So the lag cuts both ways (`tests/test_status_lag.py`; through the actual sender: `tests/test_sender_e2e.py`):
+
+| The answer | What happens | What it costs |
+|---|---|---|
+| a stale `initialized` at a signal after the open | the signal is blocked, the ledger halts, the pilot is over. Nothing was sent. The answer cannot be told from a market that really opens late | the initial pilot, no money |
+| `initialized` after an `active` (a regression), or a current `inactive` or `closed` | the same halt; contracts already bought are held to settlement | the rest of the pilot |
+| **a stale `active`** in a pause or after an early close | **no check before the send can see it: one order leaves.** By the documentation the exchange refuses it with a 409. The engine does not take a 409 as proof of anything: the order stays UNKNOWN, its whole reservation charged, the ledger halts, nothing is sent again | at most one submission; its reservation is held until the owner resolves it (`resolve-unknown`); no contract, if the exchange refuses as documented |
+| the book's stream breaks while the answer still says `active` | the feed's own check comes first: the ledger halts and the market is not even read | the rest of the pilot |
+| the read fails | the ledger halts (`market_unavailable`); the read is not repeated | the rest of the pilot |
+
+**The halt stays (the owner, 27 December 2026).** The other rule that was looked at would forgive ONE `initialized`
+answer: only before any `active` was read in the run and before any order existed; the signal is lost, recorded as
+blocked, never queued or sent later; the next signal is decided afresh, on a new read that must say `active`, with every
+other check. It exists in `tests/test_status_lag.py` only, on made-up lags: the build has no such rule and no setting for
+one. What the comparison shows:
+
+* It helps in one case: the lag ends before the run's second signal. Then only the first signal is lost.
+* It does not help when the second signal comes sooner than the lag ends (signals can be one second apart): the second
+  `initialized` halts as now.
+* In every other case (a market that opens late, a pause from the open, a regression, a stale `active`, a failed read)
+  the outcome and the number of orders are those of the installed engine.
+
+**The least evidence that would let the owner judge it.** All of it is a by-product of a pilot the owner has authorized
+for its own sake (none is today): the status the engine's own reads returned before its own orders, the exchange's
+answers to those orders, and the book stream received anyway. No extra read, no polling, no timing of the exchange
+(Developer Agreement 3.5).
+
+1. It happens at all: in a pilot's ledger, a signal decided after the scheduled open and blocked with
+   `market_not_active: initialized`. Without one the change has no purpose.
+2. The market was in fact open at that second: a change in that market's book, stamped after the open and before the
+   read, in the stream the feed owner received. By the documentation an order in a market that has not opened is
+   refused, so a change (not the first snapshot) shows that it had.
+3. No counter-example: no own read that said `initialized` and was right (a market that opened late), and none after an
+   `active`.
+
+What this can never give: how long the lag is, or how often it happens. The halt ends the run at the first such answer,
+so one pilot shows at most one, and a pilot whose first signal comes long after the open shows none.
 
 ## Not verified
 
