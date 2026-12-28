@@ -284,8 +284,10 @@ The same principle as "unknown is not a miss", for the actual ledger.
    compares it with the position, or once the market settled with the settlement's payout, counts and fees, and corrects
    an order that was closed too early. Between the close and the settlement, for an hour at most, it waits: a settled
    market's position reads zero as well. How far the read host can lag behind the trading host is not documented and is
-   unknown until measured live. What stays out of sight: a pair of opposing fills that both stay hidden for longer than
-   that, in a market that lists no settlement.
+   unknown until measured live. What stays out of sight: a fill that the order's own record, the list of fills and the
+   position all still miss after that wait, with no settlement listed. No P&L is stated from it (that needs the
+   settlement), and a later `pilot recover` reads closed orders too and puts it right
+   (`tests/test_pilot_recovery_random.py`: 400 random pilots judged by the stand-in's own fills).
 
 The shared engine carries the first safeguard for Stage B too. It is strictly more cautious there, and the
 one-attempt rule is unchanged.
