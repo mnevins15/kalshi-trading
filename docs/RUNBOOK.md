@@ -68,10 +68,16 @@ kt --config $CFG resolve-unknown --db state/<ledger>.db --intent <INTENT_ID> --b
 kt --config $CFG clear-halt --db state/<ledger>.db --by "<name>"
 ```
 
-`resolve-unknown` is refused unless the intent is at least 10 minutes old, the client order id is absent on
-the exchange, every exchange fill on that market belongs to an order the ledger knows, the position matches
-the ledger and nothing is resting there. It releases the reservation and journals your evidence. It does not
-clear the halt and it can never send anything (no write permit is bound).
+`resolve-unknown` is refused unless the intent is at least 10 minutes old, the client order id is in neither
+the exchange's live orders nor its archive, every exchange fill on that market (live or archived) belongs to an
+order the ledger knows, a settlement of the market, if one is listed, is exactly what the ledger's own fills
+make, the position matches the ledger and nothing is resting there. It is also refused once the exchange has
+shown the order: when the order's own answer reported a fill, or when the ledger already holds the exchange's
+id for it. Builds up to `7b656aa` read the live lists alone, which drop an ended order after about two weeks,
+and do not make those last checks: do not use the command there on an order that may have arrived.
+
+It releases the reservation and journals your evidence. It does not clear the halt and it can never send anything
+(no write permit is bound).
 
 ### Rotated or replaced credentials
 
@@ -819,13 +825,15 @@ sudo kt-exec-run pilot recover --apply --plan <the code step 1 showed> --by "<yo
   established that it never arrived, `resolve-unknown` ("UNKNOWN orders (never resent)" above) is the only way to
   release it, on your written evidence:
   `sudo kt-exec-run resolve-unknown --db /var/lib/kt-exec/state/pilot.db --key execution --intent <ID> --by … --evidence …`
-  (this form has not been rehearsed under systemd). It refuses an order whose own answer reported a fill: that one
-  arrived, whatever the lists show, and it stays unresolved with its reservation held.
+  It refuses an order whose own answer reported a fill, one the exchange has shown before (the ledger holds its order
+  id), and one that the live lists, the archive, the position or the market's settlement still shows: that one arrived,
+  and it stays unresolved with its reservation held. While every record is behind at once it cannot tell, so your
+  evidence is what counts then: look at the order history and the balance on Kalshi's own website, not just once.
 * **Ending the halt is a separate decision** and only possible once nothing is unresolved:
   `sudo kt-exec-run clear-halt --db /var/lib/kt-exec/state/pilot.db --by "<your name>"`. It tidies the record. It never
   permits a second run: the initial pilot is over, whatever the recovery shows.
-* **What cannot be recovered.** If the exchange's records keep contradicting each other or the ledger, if an order whose
-  answer reported a fill never appears in the lists, if the ledger is lost, or if you cannot establish what happened to
+* **What cannot be recovered.** If the exchange's records keep contradicting each other or the ledger, if an order that
+  is known to have arrived never appears in the lists, if the ledger is lost, or if you cannot establish what happened to
   an order, nothing here settles it: the reservation stays charged, the outcome stays unknown and never becomes zero,
   and the exchange's own order history and your off-machine record stand. Do not edit or delete the ledger.
 

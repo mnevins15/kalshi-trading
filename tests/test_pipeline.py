@@ -492,6 +492,7 @@ def test_an_order_that_may_not_have_arrived_stays_unknown_and_only_the_owner_can
     assert budgets(out) == D("0.59") and not out["reconciliation"]["reconciled"]         # the whole reservation stays locked
     with pytest.raises(resolution.ResolutionRefused, match="evidence"):
         resolution.resolve_unknown_absent(r.ledger, r.ex, row["intent_id"], evidence="looks fine", by="owner", account=r.ACCOUNT)
+    del r.ex.settled[TK]                                     # Kalshi lists a settlement only where something was held; this stand-in always does
     rec = resolution.resolve_unknown_absent(r.ledger, r.ex, row["intent_id"], by="owner", account=r.ACCOUNT,
                                             evidence="Order list and fills for the market checked in the web app at 12:40 UTC: no such order.")
     assert rec["released"] == "0.59" and r.ledger.intent(row["intent_id"])["status"] == L.RESOLVED_ABSENT

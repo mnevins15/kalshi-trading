@@ -252,6 +252,8 @@ def _absent(row: dict, age_ms: int, acknowledged: Decimal | None) -> Item:
     if st in (L.UNSENT, L.REJECTED, L.RESOLVED_ABSENT):
         if acknowledged:
             raise Inconsistent(f"the ledger closed it as {st} although its own answer reported {acknowledged} filled")
+        if row["order_id"]:
+            raise Inconsistent(f"the ledger closed it as {st} although it holds the exchange's id for it: the exchange has shown this order")
         return Item(row, AGREES)
     if st in L.TERMINAL:
         return Item(row, HELD, "the exchange's lists do not show it now")

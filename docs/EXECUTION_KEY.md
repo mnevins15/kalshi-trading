@@ -91,7 +91,7 @@ are under `/trade-api/v2`. "Sub 0" means the query names `subaccount=0`; "accoun
 | **Final checks** `kt prodcheck execute`, before the order | `GET /api_keys` again; the terms again; identity account-wide; market, event, series; positions sub 0; resting orders sub 0 and account-wide | `GET /portfolio/balance?subaccount=0` again |
 | **The order** | nothing | `POST /portfolio/events/orders`, once: IOC, taker_at_cross, body `subaccount: 0` |
 | **Reconciliation** | `GET /portfolio/orders/{id}`; fills by order id, sub 0; positions sub 0 | nothing |
-| **Follow-up** `kt prodcheck status --order-id` and **UNKNOWN resolution** `kt resolve-unknown --key execution` | the order, fills, positions, settlement; by client order id for an unknown outcome | nothing; with `--key execution` its id names the ledger's account and its private half is not even loaded |
+| **Follow-up** `kt prodcheck status --order-id` and **UNKNOWN resolution** `kt resolve-unknown --key execution` | the order, fills, positions, settlement; for an unknown outcome by client order id, and the archived orders and fills too | nothing; with `--key execution` its id names the ledger's account and its private half is not even loaded |
 | **Pilot preview** `kt pilot preview` (BTC, after every offline gate) | market, event, series; `GET /api_keys`; identity account-wide; market, event, series; positions sub 0; resting orders sub 0 and account-wide | `GET /portfolio/balance?subaccount=0` (after the list; it is also the account check's balance read) |
 | **Pilot arm** `kt pilot run`, once the strategy process and the sources are ready | `GET /api_keys`; identity account-wide; market, event, series; positions sub 0; resting orders sub 0 and account-wide; then the engine's identity read | `GET /portfolio/balance?subaccount=0`; then the permit is bound and the write gate opened, locally |
 | **Pilot market data**, the whole run | both Kalshi WebSocket openings (signed headers), the 15-minute listing every 15 s, the hourly ladder listing every minute, the ladder's candle check once per market | nothing: the sources are given the data key's client only |
@@ -99,7 +99,6 @@ are under `/trade-api/v2`. "Sub 0" means the query names `subaccount=0`; "accoun
 | **Pilot, every later order** | market, event, series; positions sub 0; resting orders sub 0 and account-wide (no key list) | nothing before the order |
 | **Pilot order** | nothing | `POST /portfolio/events/orders`, at most one a second: IOC at the rule's limit, body `subaccount: 0` |
 | **Pilot reconciliation, settlement, report, follow-up** | the order, fills by order id, positions, settlement, balance; `kt resolve-unknown --db pilot.db --key execution` | nothing |
-
 | **Pilot recovery** `kt pilot recover` (after a run; a client of its own that can only make these reads) | orders, fills, positions and settlements of the pilot's market; the archived orders and fills; `GET /api_keys` only if the data key was replaced since the run's preview | nothing: not loaded, and its settings are not given to the command |
 
 For Stage B the execution key signs its own balance read three times (Stage A, preview, final checks) and the order

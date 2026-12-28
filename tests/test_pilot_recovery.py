@@ -323,6 +323,12 @@ def test_an_order_that_is_not_found_stays_unresolved_and_its_unknown_outcome_nev
     w.k.settled[BTC] = "yes"
     p = inspect(w)                                                         # the settlement agrees with every fill the exchange lists
     assert not p.changes and p.settlement and p.market["after"]["settled"] and p.market["after"]["net_pnl"] is None
+    release = dict(by="The Owner", account=w.api.account, evidence="Order history on the exchange's website, read twice, shows one order in this market")
+    writer = L.Ledger(os.path.join(w.state, "pilot.db"), writer=True, clock=w.clock)
+    writer.db.execute("INSERT INTO meta(k,v) VALUES('binding',?) ON CONFLICT(k) DO NOTHING", (f"prod|{w.api.account}",))
+    with pytest.raises(resolution.ResolutionRefused, match="has not recorded it: run the read-only recovery first"):
+        resolution.resolve_unknown_absent(writer, w.api, lost, **release)
+    writer.close()
     apply(w, p)
     led = ledger(w)
     assert led.intent(lost)["status"] == L.UNKNOWN and D(led.intent(lost)["charged"]) == D(led.intent(lost)["reserved"])
@@ -336,9 +342,7 @@ def test_an_order_that_is_not_found_stays_unresolved_and_its_unknown_outcome_nev
     assert "net P&L NOT STATED: 1 order(s) unresolved" in pr.render(inspect(w)) and "an unknown outcome is never a zero" in pr.render(inspect(w))
     # the owner's own evidence, in the command that exists for it, with the market settled: only now is there a figure
     writer = L.Ledger(os.path.join(w.state, "pilot.db"), writer=True, clock=w.clock)
-    writer.db.execute("INSERT INTO meta(k,v) VALUES('binding',?) ON CONFLICT(k) DO NOTHING", (f"prod|{w.api.account}",))
-    resolution.resolve_unknown_absent(writer, w.api, lost, by="The Owner", account=w.api.account,
-                                      evidence="Order history on the exchange's website, read twice, shows one order in this market")
+    resolution.resolve_unknown_absent(writer, w.api, lost, **release)
     writer.close()
     p = inspect(w)
     assert pr.exit_code(p) == 0 and p.market["before"]["net_pnl"] == D(1) - D("0.52") and "net P&L $0.48" in pr.render(p)
@@ -380,6 +384,66 @@ def test_what_the_orders_own_answer_said_is_shown_and_never_set_aside(tmp_path):
     writer.close()
     p = inspect(w)
     assert (pr.exit_code(p), p.code) == (1, None) and "RESOLVED_ABSENT although its own answer reported 1.00 filled" in pr.render(p)
+
+
+def test_an_order_the_exchange_has_shown_once_is_never_released_as_absent(tmp_path):
+    """Its answer was lost. The engine's own reads then found it by its client id, before its fill was listed, and stored
+    its order id. Later the lists show neither the order nor its fill, and the position reads 0 (another copy of the
+    records answers): the owner's manual release refuses it all the same, for the exchange had it."""
+    w = started(tmp_path, **level("yes"))
+    w.k.lose_ack_after_create, w.k.lag_new_orders = True, {"fills_hidden": True}
+    assert decide(w).status == L.UNKNOWN
+    w.k.lose_ack_after_create = False
+    assert w.session.engine.reconcile() and one(w)["status"] == L.UNKNOWN and one(w)["order_id"] == w.k.orders[-1]["order_id"]
+    w.k.lag[one(w)["order_id"]] = {"order_404": True, "fills_hidden": True}
+    gone(w)
+    writer = L.Ledger(os.path.join(w.state, "pilot.db"), writer=True, clock=w.clock)
+    writer.db.execute("INSERT INTO meta(k,v) VALUES('binding',?) ON CONFLICT(k) DO NOTHING", (f"prod|{w.api.account}",))
+    release = dict(by="The Owner", account=w.api.account, evidence="Order history on the exchange's website, read twice, shows no order in this market")
+    with pytest.raises(resolution.ResolutionRefused, match="the exchange has shown this order"):
+        resolution.resolve_unknown_absent(writer, w.api, one(w)["intent_id"], **release)
+    assert one(w)["status"] == L.UNKNOWN and D(one(w)["charged"]) == D(one(w)["reserved"])
+    writer.db.execute("UPDATE intents SET status=?, charged='0'", (L.RESOLVED_ABSENT,))         # a ledger that says so all the same is no agreement
+    p = inspect(w)
+    assert (pr.exit_code(p), p.code) == (1, None) and "RESOLVED_ABSENT although it holds the exchange's id for it" in pr.render(p)
+    writer.db.execute("UPDATE intents SET status=?, charged=reserved", (L.UNKNOWN,))
+    writer.close()
+    w.k.caught_up()                                                        # the lists have it again: the recovery settles it
+    apply(w, inspect(w))
+    assert figures(one(w)) == (L.FILLED, D(1), D("0.50"), D("0.02"), D("0.52"))
+
+
+@pytest.mark.parametrize("shows, why", [
+    ("the archive's order", "in the exchange's archive as ord-"), ("the archive's fill alone", "which this ledger does not know"),
+    ("the settlement alone", "lists a settlement of this market, and the ledger holds no fill in it"),
+    ("a settlement with one contract more", "counts 2.00 YES and 0.00 NO")])
+def test_the_manual_release_reads_the_archive_and_the_settlement_before_it_calls_an_order_absent(tmp_path, shows, why):
+    """Kalshi keeps an ended order in its live list for about two weeks, and a settled market's position reads 0: weeks
+    later the live lists alone would call an order absent that filled, and its loss would vanish from the P&L."""
+    more = shows == "a settlement with one contract more"
+    w = started(tmp_path, **level("yes"))
+    if more:
+        assert decide(w).status == L.FILLED                                # one order the ledger knows, whole
+    w.k.lose_ack_after_create = True
+    assert decide(w).status == L.UNKNOWN                                   # it filled; nothing came back
+    [lost] = [r["intent_id"] for r in w.led.unresolved()]
+    gone(w, minutes=30 * 24 * 60)
+    w.k.settled[BTC] = "no"                                                # the contract lost: it paid nothing
+    unseen = w.k.orders[-1]["order_id"]
+    if shows.startswith("the archive"):
+        w.k.archived[unseen] = "archive"
+        hidden = {"/portfolio/settlements"} | ({"/historical/orders"} if shows.endswith("alone") else set())     # settlements have no archive
+        w.k.view = lambda path, rows: [] if path in hidden else rows
+    else:
+        w.k.lag[unseen] = {"order_404": True, "fills_hidden": True}
+    writer = L.Ledger(os.path.join(w.state, "pilot.db"), writer=True, clock=w.clock)
+    writer.db.execute("INSERT INTO meta(k,v) VALUES('binding',?) ON CONFLICT(k) DO NOTHING", (f"prod|{w.api.account}",))
+    with pytest.raises(resolution.ResolutionRefused, match=why):
+        resolution.resolve_unknown_absent(writer, w.api, lost, by="The Owner", account=w.api.account,
+                                          evidence="Order history on the exchange's website, read twice, shows no such order in this market")
+    writer.close()
+    r = ledger(w).intent(lost)
+    assert r["status"] == L.UNKNOWN and D(r["charged"]) == D(r["reserved"]) and {m for _k, m, *_ in w.k.log if m != "GET"} == {"POST"}
 
 
 def test_a_plans_code_covers_every_order_of_the_ledger_not_only_those_it_changes(tmp_path):
