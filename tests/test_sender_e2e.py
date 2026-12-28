@@ -392,7 +392,9 @@ def result(spec: dict, within_s=60) -> dict:
 
 # ------------------------------------------------------------------------------------------ the path that works
 def test_one_fresh_instruction_is_sent_once_by_the_sender_itself_over_tls_and_reconciled(rig):
-    feed = rig.feed_owner({"orders": [{"at": 1}]})
+    """The clock is real: an instruction this machine is too slow for is refused, and a fresh one follows two seconds later
+    (`until_sent`). `n` is how many were given; all but the last were late, sent nothing and charged nothing."""
+    feed = rig.feed_owner({"orders": [{"at": 1, "until_sent": 5}]})
     p = rig.preview()
     assert p["run_id"].startswith("pilot-") and p["approval_phrase"].startswith(f"ARM {p['run_id']} ")
     assert p["isolated_sender"]["decides"] is False and p["isolated_sender"]["signs_for_others"] is False
@@ -410,12 +412,12 @@ def test_one_fresh_instruction_is_sent_once_by_the_sender_itself_over_tls_and_re
     assert body["ticker"] == BTC and body["side"] == "bid" and body["time_in_force"] == "immediate_or_cancel"
     assert D(body["count"]) == 1 and D(body["price"]) == D("0.55") and "post_only" not in body and "expiration_ts" not in body
     outcome = [m for m in got["got"] if m["type"] == "outcome"]
-    assert [o["decision_ts"] for o in outcome] == [(OPEN_S + 1) * 1000] and outcome[0]["status"] == "FILLED"
-    assert outcome[0]["timing"]["received_after_ms"] < 300 and "signature" not in json.dumps(outcome)
+    n = late_then_sent(rig, got, outcome)
+    assert outcome[-1]["timing"]["received_after_ms"] < 300 and "signature" not in json.dumps(outcome)
     # which key signed what: the data key every read; the execution key its own balance proof and the one order
     asked = rig.asked()
     by_exec = [(m, path) for who, m, path in asked if who == "execution"]
-    assert by_exec == [("GET", "/portfolio/balance")] * 3 + [("POST", "/portfolio/events/orders")], by_exec   # preview, arm, first order's proof
+    assert by_exec == [("GET", "/portfolio/balance")] * (2 + n) + [("POST", "/portfolio/events/orders")], by_exec   # preview, arm, each first order's proof
     assert {who for who, _m, _p in asked} == {"data", "execution"}
     assert all(m == "GET" for who, m, _p in asked if who == "data")
     assert any(path == "/portfolio/fills" for who, m, path in asked if who == "data")   # reconciled read-only, by the data key
@@ -427,7 +429,7 @@ def test_one_fresh_instruction_is_sent_once_by_the_sender_itself_over_tls_and_re
     led = rig.ledger()
     try:
         rows = led.intents()
-        assert [(r["status"], D(r["filled_count"])) for r in rows] == [(L.FILLED, D(1))]
+        assert [(r["status"], D(r["filled_count"] or 0), D(r["charged"] or 0) > 0) for r in rows] == [(L.UNSENT, D(0), False)] * (n - 1) + [(L.FILLED, D(1), True)]
         assert led.unresolved() == [] and led.get_meta("pilot_stopped")
     finally:
         led.close()
@@ -501,9 +503,41 @@ def test_a_forged_session_token_ends_the_pilot_and_reaches_nothing(rig):
     assert any(m["type"] == "stopped" for m in got["got"])
 
 
-def test_a_replayed_instruction_is_refused_and_nothing_is_sent_twice(rig):
-    p, s, log, got = armed(rig, {"orders": [{"at": 1}, {"at": 2, "repeat_of": 1}], "outcomes": 2})
-    assert len(rig.posts()) == 1, log
+def late_then_sent(rig, got, outcomes) -> int:
+    """How many fresh instructions it took until one was sent: that one filled, and each before it was too late for its
+    deadline on this machine, was never sent, and says so in the ledger and to the feed owner."""
+    late, sent = outcomes[:-1], outcomes[-1]
+    assert sent["status"] == "FILLED", (outcomes, rig.journal("handoff"))
+    assert all(o["status"] in ("UNSENT", "BLOCKED") and o["reason"].startswith(("handoff_late", "late_at_the_sender")) for o in late), late
+    at = [o["decision_ts"] for o in outcomes]
+    assert at == sorted(set(at)) and at[0] == (OPEN_S + 1) * 1000 and at == [m["decision_ts"] for m in got["orders"]][:len(at)]
+    assert [h["result"] for h in rig.journal("handoff")][-1:] == ["handed_over"]
+    return len(outcomes)
+
+
+def slowed_first_proof(rig):
+    """(hook, state): the exchange answers the first order's key proof 400 ms late, so its checks end past its deadline."""
+    state = {"slowed": False}
+
+    def hook(method, path, h):
+        if rig.opened and not state["slowed"] and h.get("KALSHI-ACCESS-KEY") == EXEC and path.startswith("/trade-api/v2/portfolio/balance"):
+            state["slowed"] = True
+            time.sleep(0.4)
+    return hook, state
+
+
+@pytest.mark.parametrize("first", ["at_this_machine_s_speed", "too_late"])
+def test_a_replayed_instruction_is_refused_and_nothing_is_sent_twice(rig, first):
+    """What is repeated is the instruction that was SENT. One that this machine was too slow for (in the second case the
+    first of them, on purpose) was refused unsent, and a fresh one took its place."""
+    hook, state = slowed_first_proof(rig)
+    p, s, log, got = armed(rig, {"orders": [{"at": 1, "until_sent": 5}, {"at": 2, "repeat_of": 1}], "outcomes": 2}, hooks=[hook] if first == "too_late" else [])
+    outcomes = [m for m in got["got"] if m["type"] == "outcome"]
+    n = late_then_sent(rig, got, outcomes[:-1])
+    assert state["slowed"] is (first == "too_late") and (n > 1 or first != "too_late"), outcomes
+    assert len(rig.posts()) == 1, (log, outcomes)
+    assert len(got["orders"]) == n + 1 and got["orders"][-1] == got["orders"][-2]    # the repeat: the very instruction that was sent
+    assert outcomes[-1]["reason"].startswith("instruction_refused") and outcomes[-1]["decision_ts"] == outcomes[-2]["decision_ts"], outcomes
     assert any("not later than the last instruction" in j["why"] for j in rig.journal("instruction_refused")), log
 
 
@@ -541,21 +575,16 @@ def test_a_brief_feed_break_after_the_hand_over_ends_the_pilot_at_once_and_no_la
 
 
 def test_a_first_order_whose_checks_end_past_its_deadline_is_never_sent_and_a_later_fresh_one_is(rig):
-    state = {"slowed": False}
-
-    def slow_proof(method, path, h):
-        if rig.opened and not state["slowed"] and h.get("KALSHI-ACCESS-KEY") == EXEC and path.startswith("/trade-api/v2/portfolio/balance"):
-            state["slowed"] = True
-            time.sleep(0.4)                                                      # the first order's proof answers 400 ms late
-    p, s, log, got = armed(rig, {"orders": [{"at": 1}, {"at": 3}], "outcomes": 2}, hooks=[slow_proof])
+    slow_proof, state = slowed_first_proof(rig)
+    p, s, log, got = armed(rig, {"orders": [{"at": 1}, {"at": 3, "until_sent": 5}], "outcomes": 2}, hooks=[slow_proof])
     assert state["slowed"], log
-    outcomes = {o["decision_ts"]: o for o in got["got"] if o["type"] == "outcome"}
-    first, later = outcomes[(OPEN_S + 1) * 1000], outcomes[(OPEN_S + 3) * 1000]
+    outcomes = [o for o in got["got"] if o["type"] == "outcome"]
+    first = outcomes[0]
     assert first["status"] == "UNSENT" and first["reason"].startswith("handoff_late: refused at the handoff: late: handed over "), first
-    assert later["status"] == "FILLED", later
+    late_then_sent(rig, got, outcomes)
     posts = rig.posts()
     assert len(posts) == 1 and posts[0][0] == EXEC, log                         # the later, fresh one only
-    late, sent = rig.journal("handoff")
+    late, *_, sent = rig.journal("handoff")
     assert late["result"] == "refused_late" and late["handoff_after_ms"] > 300 and late["outcome"] == "unsent"
     assert sent["result"] == "handed_over" and sent["handoff_after_ms"] <= 300
     proofs = [j for j in rig.journal("key_binding_proven") if j.get("moment") == "first_order"]

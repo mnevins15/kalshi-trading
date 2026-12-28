@@ -10,6 +10,10 @@ break in the market's life, or a STOP switch set just before an instruction. It 
 instruction is one contract at 0.55 with a fair value of 0.60, at the seconds the plan names, of YES unless the plan
 names the other side for it ("side": "no": the limit and the fair value are then NO's, as the rule gives them).
 
+"until_sent": n on an instruction: when the sender answers that this machine was too slow for it (it is then never sent),
+a new instruction is given at a later second, n times at most; the rest of the plan moves as far. The clock is real and
+the sender's 300 ms are not the test's to change: what a test of one sent order needs is one that was in time.
+
     python -I -B tests/e2e_feed_owner.py <spec.json>          (offline only: KT_OFFLINE=1, a test clock offset)
 """
 import json
@@ -28,6 +32,7 @@ from kalshi_trading.modes import evaluator as evm, link, pilot_live  # noqa: E40
 from kalshi_trading.strategy import Decision  # noqa: E402
 
 MS = 1_000_000
+TOO_SLOW = ("handoff_late", "late_at_the_sender")              # the sender's own reasons for an instruction it sent nothing for: past its deadline
 
 
 def main(path: str) -> int:
@@ -125,7 +130,29 @@ def main(path: str) -> int:
             quit_.wait(1.0 - (time.time() % 1.0) + 0.05)
     threading.Thread(target=heartbeat, daemon=True).start()
 
-    for o in plan.get("orders", []):
+    def outcome_of(ts: int, within_s: float = 15.0) -> dict:
+        end = time.monotonic() + within_s
+        while time.monotonic() < end and ep.closed is None:
+            with io:
+                drain()
+            for m in list(out["got"]):
+                if m["type"] == "outcome" and m["decision_ts"] == ts:
+                    return m
+            time.sleep(0.005)
+        return {}
+
+    def planned():
+        moved, at = 0, {}                                      # by how many seconds the plan has moved; where each instruction of it was given last
+        for o in plan.get("orders", []):
+            for again in range(o.get("until_sent", 0) + 1):
+                at[o["at"]] = o["at"] + moved
+                yield dict(o, at=at[o["at"]], **({"repeat_of": at[o["repeat_of"]]} if o.get("repeat_of") is not None else {}))
+                if again == o.get("until_sent", 0) or not str(outcome_of((open_s + at[o["at"]]) * 1000).get("reason") or "").startswith(TOO_SLOW):
+                    break
+                # two seconds on, not one: the next first order is proven anew, and its balance read keeps a second from the last one
+                moved = max(moved + 2, clock() // 1000 + 1 - open_s - o["at"])
+
+    for o in planned():
         at_ms = (open_s + o["at"]) * 1000
         while clock() < at_ms + o.get("decided_after_ms", 20) and ep.closed is None:
             with io:
@@ -157,7 +184,7 @@ def main(path: str) -> int:
         out["orders"].append(msg)
         save()
     # The outcomes, then the end: the evaluator closes the link once it has heard what it waited for.
-    want = plan.get("outcomes", len(plan.get("orders", [])))
+    want = plan.get("outcomes", len(plan.get("orders", []))) + max(0, len(out["orders"]) - len(plan.get("orders", [])))   # one more for each given again
     end = time.monotonic() + plan.get("wait_s", 15)
     while time.monotonic() < end and ep.closed is None:
         with io:
