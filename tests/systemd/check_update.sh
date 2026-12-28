@@ -28,8 +28,8 @@
 #      off, the Coinbase exception not adopted and the options adapter disabled in the installed build; no request
 #      leaves the machine, no record changes
 #
-# With KT_UPDATE_VIA (a full hash: Prompt 22 runs it with 3588cc0, the Prompt 21 candidate), 8665c1d is updated to that
-# commit first by its own kt-update (step 3b), and steps 4 to 8 start from THERE: the candidate is installed by VIA's
+# With KT_UPDATE_VIA (a full hash: CI runs it with 3588cc0, and with 7b656aa, which the owner's server runs since
+# December 27), 8665c1d is updated to that commit first by its own kt-update (step 3b), and steps 4 to 8 start from THERE: the candidate is installed by VIA's
 # updater, rolled back to VIA, and interrupted from VIA. Without it they start from 8665c1d, as before.
 #
 # REAL: systemd (PID 1), apt, the users, the commits' own bootstrap.sh, kt-update and kt-server-check, b3e31b9's
@@ -356,6 +356,7 @@ rm -f "$REPO/.git/index.lock"
 systemctl start kt-strategy.socket kt.service
 check "recovered by hand: the lock removed, the services started again (STOP stays set)" test "$(active kt.service)" = active -a -e "$OLD/STOP"
 cp "$W/base.snap" "$W/from.snap"
+makes_key_holders() { at "$1" deploy/admin/kt_layout.py 2>/dev/null | grep -q '^KEY_HOLDERS = "kt-sender"'; }   # does that commit's set-up make the group?
 no_key_holders_group() { ! getent group kt-sender > /dev/null; }
 key_holders_alone() {   # the group kt-sender exists and has no member; kt-exec is not in it
     local g; g=$(getent group kt-sender) || { echo "           (there is no group kt-sender)"; return 1; }
@@ -378,7 +379,11 @@ if [ -n "$VIA" ]; then
     check "both STOP switches set; Stage B off; no approval; no witness" at_rest
     check "the record: the sender's ledger, not halted" the_record
     check "the engine user's ledger: superseded and halted" old_superseded
-    check "  still no group kt-sender (${VIA:0:7} knows none)" no_key_holders_group
+    if makes_key_holders "$VIA"; then
+        check "  the group kt-sender: made by ${VIA:0:7}'s set-up, with no member" key_holders_alone
+    else
+        check "  still no group kt-sender (${VIA:0:7} knows none)" no_key_holders_group
+    fi
     snap > "$W/from.snap"
 fi
 
@@ -410,8 +415,8 @@ WANT=$(expected_changes "$FROM" "$CANDIDATE")
 echo "  the installed files whose sources differ, and the new file: $WANT"
 check "only those changed (owners, modes and contents of everything else, users, units: as on ${FROM:0:7})" \
     is "$(changed_paths "$W/from.snap" "$W/cand.snap")" "$WANT"
-if at "$CANDIDATE" deploy/admin/kt_layout.py | grep -q '^KEY_HOLDERS = "kt-sender"'; then
-    check "  the group kt-sender: made by the update's set-up, with no member (kt-exec's own groups as they were)" key_holders_alone
+if makes_key_holders "$CANDIDATE"; then
+    check "  the group kt-sender: there after the update, with no member (kt-exec's own groups as they were)" key_holders_alone
 fi
 check "  every installed file is the candidate's own" all_from "$CANDIDATE" $MAP $SENDER_FILES "$NEWFILE"
 check "  root's copy of the layout check: 0644 root:root" is "$(stat -c '%a %U:%G' "$LAYOUT_PY")" "644 root:root"
@@ -568,8 +573,8 @@ if [ "$FROM" = "$BASE" ] && [ -n "$(echo "$LEFT" | tr ' ' '\n' | grep -v -x -F "
         is "$(changed_paths "$W/from.snap" <(snap))" "$LAYOUT_PY"
 fi
 check "  every installed file is ${FROM:0:7}'s" all_from "$FROM" $MAP $SENDER_FILES
-if at "$CANDIDATE" deploy/admin/kt_layout.py | grep -q '^KEY_HOLDERS = "kt-sender"'; then
-    check "  the group kt-sender left in place, with no member (nothing of ${FROM:0:7} uses it)" key_holders_alone
+if makes_key_holders "$CANDIDATE"; then
+    check "  the group kt-sender still in place, with no member" key_holders_alone
 fi
 check "  every ledger's records unchanged" is "$(records)" "$(cat "$W/base.records")"
 check "  the journals gained only \"disarm\" lines since 8665c1d (nothing revoked)" only_disarms_since "$W/base.journals"

@@ -236,13 +236,13 @@ jobs:
     # (the December 25 discrepancy reproduced: exit 0 with four failed checks), then the update under test, one broken
     # fixture per path, a failed final check, refusals, an interruption, the recovery and the rollback.
     # tests/systemd/check_update.sh says what is real and what is a stand-in. Nothing leaves this machine.
-    # Two legs (Prompt 22): from 8665c1d itself, and from a migrated 3588cc0 (the Prompt 21 candidate) reached by
-    # 8665c1d's own kt-update first; each installs this commit with the updater of the commit it starts from, and
-    # rolls back to it.
+    # Three legs: from 8665c1d itself, from a migrated 3588cc0, and from a migrated 7b656aa (on the owner's server since
+    # December 27), each of the last two reached by 8665c1d's own kt-update first; each leg installs this commit with the
+    # updater of the commit it starts from, and rolls back to it.
     strategy:
       fail-fast: false
       matrix:
-        via: ["", "3588cc09a98f13d84ea62167367b99bda86d70ba"]
+        via: ["", "3588cc09a98f13d84ea62167367b99bda86d70ba", "7b656aaa180b82da9f00084e61c3b0a94f599600"]
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     steps:
