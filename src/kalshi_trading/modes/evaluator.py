@@ -170,6 +170,7 @@ class Evaluator:
         self.run: pilot_run.MarketRun | None = None
         self.market: dict | None = None
         self.on_handover = None                          # `ticker -> None`: the shadow consumer closes its paper path for it
+        self.held_back = lambda: None                    # why the feed owner hands no market over yet (its paper run still waits), or None
         self.rows: dict = {}
         self.ladder_reads: dict = {}
         self.reports: deque = deque(maxlen=20)
@@ -250,6 +251,8 @@ class Evaluator:
         why = []
         if self.fault:
             why.append(self.fault)
+        if self.held_back() is not None:
+            why.append(self.held_back())
         if self.run is not None:
             why.append("another market is handed over to this evaluator")
         listed = self.series.markets.get(hello["ticker"])

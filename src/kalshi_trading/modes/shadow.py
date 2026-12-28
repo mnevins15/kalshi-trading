@@ -115,7 +115,9 @@ def parity_blocker(artifacts_dir: str, pin: dict | None) -> str | None:
 
 def readiness(control_ledger, artifacts_dir: str, feed_status: dict | None = None, *, phase: str = "paper") -> dict:
     """List every blocker. `feed_status` maps an input's name to (ok, detail) from a check of the real source. For
-    the observe phase an input that is not ready is listed but does not block: observing is how it is checked."""
+    the observe phase an input that is not ready is listed but does not block: observing is how it is checked. The paper
+    process may be let in before its spot minutes are complete (`pilot_live.entry_inputs`): the warm-up's answer then has
+    a third item, shown here as `the_process_waits_for`."""
     if phase not in PHASES:
         raise ShadowBlocked(f"unknown phase {phase!r}")
     blockers = []
@@ -134,11 +136,17 @@ def readiness(control_ledger, artifacts_dir: str, feed_status: dict | None = Non
         blockers.append(why)
     inputs = []
     for name, (carries, default) in INPUTS.items():
-        ok, detail = (feed_status or {}).get(name, (False, default))
-        inputs.append(dict(input=name, carries=carries, ready=bool(ok), detail=detail))
+        ok, detail, *wait = (feed_status or {}).get(name, (False, default))
+        inputs.append(dict(input=name, carries=carries, ready=bool(ok), detail=detail, **({"the_process_waits_for": wait[0]} if wait else {})))
         if not ok and phase == "paper":
             blockers.append(f"input {name}: {detail}")
     return dict(ready=not blockers, blockers=blockers, inputs=inputs, model_pin=pin, approval_scope=list(scope), can_send_orders=False, phase=phase)
+
+
+def waits_for(feed_status: dict | None) -> dict | None:
+    """What a paper process let in on this status has to wait for before it begins a market; None: nothing."""
+    wait = (feed_status or {}).get("warmup", (False, ""))[2:]
+    return dict(wait[0]) if wait else None
 
 
 def require_ready(control_ledger, artifacts_dir: str, feed_status: dict | None = None, *, phase: str = "paper") -> dict:
@@ -161,6 +169,13 @@ EVALUATOR_NOTE = ("a second, independent strategy process on the same received i
                   "user, the only process with the execution key) connects to it, it only observes. Its strategy process is started for "
                   "real-money use and so refuses to start unless the model is approved for real money. It writes the evidence the "
                   "sender's own gates read. The market it is handed is closed to this run's paper pilot for good")
+
+
+WAITING_NOTE = ("the process may start before the newest spot minutes are on record (the last one at most an hour old). It then WAITS: it "
+                "receives every source, asks the spot venue for the minutes since then, and begins no market, so nothing is decided, "
+                "paper-traded, reported or counted, and nothing can be handed to a pilot. The wait ends when every gate of this preview is "
+                "met again with every minute there; a market already open at that moment is left out. The run ends by itself if any gate "
+                "but the missing minutes fails meanwhile, and at the latest when the eighth observed market closed an hour ago")
 
 
 def preview(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, env: str, account: str, end_ts: int,
@@ -188,6 +203,10 @@ def preview(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, env:
              exposure="the observed interval is recorded as exposed for future research; shadow results never feed a registered test",
              five_pm_exclusion=fivepm.scope(now // 1000, int(end_ts) // 1000),
              expires_ts=now + ARM_WITHIN_MS)
+    if phase == "paper":
+        p["how_it_starts"] = WAITING_NOTE
+        if waits_for(feed_status):
+            p["spot_minutes_missing_now"] = waits_for(feed_status)
     if evaluator:
         if phase != "paper":
             raise ShadowBlocked("the pilot's evaluator runs in a paper-phase shadow run only")

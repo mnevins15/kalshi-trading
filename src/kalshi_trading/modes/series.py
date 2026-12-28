@@ -22,6 +22,9 @@ A market begins when the listing first shows it and ends when the listing gives 
 its close without one: then it is reported unsettled, never guessed). A market first listed after its open is
 reported as not seen from its open and the rule's own safeguard blocks its signals.
 
+A paper process that was let in before its newest spot minutes were on record WAITS first (`SeriesRun.hold_back`,
+`pilot_live.entry_inputs`): it receives everything and begins no market until every gate is met (`SeriesRun.begin`).
+
 `assemble` attaches the sources to the connection runner; `live_run` is that assembly on the real sources, and it has
 never met a host. `modes/series_rehearsal.py` plays the whole of this from a scenario, offline.
 """
@@ -52,6 +55,8 @@ class SeriesFault(RuntimeError):
     """The strategy process failed: nothing more can be decided or measured by this process."""
 
 
+WAITING_NOW = ("the paper process waits for its newest spot minutes: no market is begun, so nothing is decided, reported or counted, and "
+               "nothing is handed to a pilot")
 OBSERVE_NOTE = ("OBSERVATION ONLY: counts about the inputs. The model is unarmed; no side, limit, order count or profit and loss is "
                 "recorded, and nothing here may be read as a strategy result.")
 
@@ -305,6 +310,12 @@ class SeriesRun:
         # drained events first, and ticked before anything here. The markets handed over to it: their paper path is closed.
         self.evaluator = None
         self.paper_closed: set = set()
+        # The paper phase's waiting state: what the process waits for (None: it does not), the markets listed meanwhile as
+        # (listing, second first listed, where its part of the recorded stream begins), and the first second a market may
+        # open at to be begun once the wait is over (None: this process never waited).
+        self.waiting: dict | None = None
+        self.held: list = []
+        self.not_before: int | None = None
         if phase == "observe" and hub.options_required:
             raise ValueError("the observe phase records no decision and takes a hub that does not ask for the options input")
         if phase == "paper" and not hub.options_required:
@@ -316,7 +327,7 @@ class SeriesRun:
         if stream == "kalshi":
             e = self.hub.queue[-1]
             self.mirror.hold(e["recv_ns"], e["conn"], raw)
-            if self.sim is not None and self.live:               # with no market begun there is nothing to read: nothing is kept
+            if self.sim is not None and (self.live or self.held):   # with no market begun or held back there is nothing to read: nothing is kept
                 self.record.append([e["recv_ns"], e["wall_ns"], e["conn"], raw])
 
     def on_listing(self, raw: str, stamp: int, number: int = 0) -> None:
@@ -354,6 +365,8 @@ class SeriesRun:
         self.ladder_reads = {} if self.ladder is None else {t: v for t, v in ((t, self.ladder.on_row(r)) for t, r in rows.items()) if v is not None}
         self.mirror.advance(second * MS)
         self._begin_listed(s)
+        if self.waiting is not None:
+            self.counts["seconds_waiting"] += 1
         self.counts["seconds"] += 1
         self.counts["seconds_the_feed_was_unhealthy"] += not health.ok
         short = None if self.look_backs is None else self.look_backs.short(now_ms)
@@ -374,9 +387,42 @@ class SeriesRun:
         for fn in self.after:
             fn(s)
 
+    # ---- the paper phase's waiting state -------------------------------------------------------------
+    def hold_back(self, waits_for: dict) -> None:
+        """The paper process was let in while its newest spot minutes were missing (`pilot_live.entry_inputs`). Until
+        `begin`, no market is begun: nothing is decided, paper-traded, reported or counted. Everything else is as in any
+        run: each source is received from this process's start, so the look-backs are those of a live stream, and the
+        missing minutes are asked of the venue by the run's own catch-up (`store.Backfill`)."""
+        if self.phase != "paper" or self.live or self.counts["markets_begun"]:
+            raise ValueError("only a paper run that has begun no market can wait")
+        self.waiting = dict(waits_for)
+        self.counts.update(seconds_waiting=0, markets_left_out_by_the_wait=0)
+
+    def begin(self, second: int) -> None:
+        """Every gate was met at `second`, the last one decided: markets that open after it are begun. One that opened
+        before is left out for good: this process did not decide its first seconds, and nothing makes them up."""
+        self.waiting, self.not_before = None, second + 1
+
+    def _to_begin(self, s: int) -> list[tuple]:
+        """The markets to begin at second `s`, as (listing, second first listed, where its part of the recorded stream
+        begins). In the waiting state none: those listed are held, with their part of the stream, until they open."""
+        fresh = [(listed, s, self.base + len(self.record)) for listed in self.series.take_fresh()]
+        first_open = s + 1 if self.waiting is not None else self.not_before
+        if first_open is None:                                   # this process never waited
+            return fresh
+        held = self.held + fresh
+        kept = [h for h in held if h[0]["open_s"] >= first_open]
+        self.counts["markets_left_out_by_the_wait"] += sum(h[0]["close_s"] > s for h in held if h[0]["open_s"] < first_open)
+        if self.waiting is None:
+            self.held = []
+            return kept
+        self.held = kept
+        self._trim()
+        return []
+
     # ---- a market's beginning ----------------------------------------------------------------------
     def _begin_listed(self, s: int) -> None:
-        for listed in self.series.take_fresh():
+        for listed, first_listed_s, i0 in self._to_begin(s):
             ticker = listed["ticker"]
             if ticker in self.live or ticker in self.reported:
                 continue
@@ -386,8 +432,8 @@ class SeriesRun:
                 self.counts["markets_listed_after_their_close"] += 1
                 continue
             market = {"ticker": ticker, "open_ts": listed["open_s"] * 1000, "close_ts": listed["close_s"] * 1000}
-            e = {"market": market, "watch": Watch(market), "run": None, "first_listed_s": s, "i0": self.base + len(self.record), "note": None,
-                 "listed_after_open": listed["open_s"] < s}
+            e = {"market": market, "watch": Watch(market), "run": None, "first_listed_s": first_listed_s, "i0": i0, "note": None,
+                 "listed_after_open": listed["open_s"] < first_listed_s}
             self.counts["markets_begun"] += 1
             self.counts["markets_first_listed_after_their_open"] += e["listed_after_open"]
             if self.phase == "paper":
@@ -562,8 +608,8 @@ class SeriesRun:
                 d[name] += Decimal(rep[f"{name}_pnl"])
 
     def _trim(self) -> None:
-        """Drop the part of the recorded stream that no market still running began before."""
-        keep = min((e["i0"] for e in self.live.values()), default=self.base + len(self.record))
+        """Drop the part of the recorded stream that no market still running, or held back, began before."""
+        keep = min([e["i0"] for e in self.live.values()] + [i0 for _, _, i0 in self.held], default=self.base + len(self.record))
         if keep > self.base:
             del self.record[:keep - self.base]
             self.base = keep
@@ -586,6 +632,8 @@ class SeriesRun:
                    contract_check=self.contract, can_send_orders=self.CAN_SEND_ORDERS)
         if self.label:
             out["label"] = self.label
+        if self.waiting is not None:
+            out["waiting"] = dict(self.waiting, what=WAITING_NOW, markets_held_back=len(self.held))
         if self.phase == "observe":
             out["what_this_is"] = OBSERVE_NOTE
         else:
@@ -846,6 +894,7 @@ def _attach_evaluator(run, a, cfg: dict, *, core, view, clock, permit, control, 
                      parity_verified=verified, state_dir=os.path.join(folder, "evaluator"), fees=fees, ticks_of=ticks_from_listing,
                      socket_path=cfg["socket_path"], ladder_cov=a.coverage, ladder_feed=a.ladder_feed, result_wait_s=run.result_wait_s)
     e.on_handover = run.close_paper
+    e.held_back = lambda: None if run.waiting is None else WAITING_NOW
     run.evaluator = e
     owner = {"pid": os.getpid(), "boot_id": _boot_id(), "started_ms": clock(), "run_id": permit.run_id}
     busy = {"job": None}
@@ -853,6 +902,8 @@ def _attach_evaluator(run, a, cfg: dict, *, core, view, clock, permit, control, 
     def job(now_ms: int, snap: dict) -> None:
         try:
             shadow_ev = pilot_live.shadow_evidence(state_dir, now_ms // 1000)
+            if e.held_back() is not None:                        # whatever an earlier run's markets show
+                shadow_ev = dict(shadow_ev, healthy=False, feed_status=None, blockers=[*(shadow_ev.get("blockers") or []), e.held_back()])
             hist = history_evidence(state_dir, now_ms // 1000)
             ev.publish(cfg["publish_dir"], now_ms=now_ms, owner=owner, evaluator=snap, shadow_ev=shadow_ev, history=hist,
                        control_path=os.path.join(state_dir, "control.db"))

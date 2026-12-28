@@ -222,7 +222,8 @@ def first_seen(start_ms: int) -> int:
     return start_ms // 1000 - start_ms // 1000 % Q + Q
 
 
-def sequence(tmp_path, history: History, *, observe_from_ms: int, last_s: int, observe_lacked=None, paper_lacked=None, no_candles=()) -> dict:
+def sequence(tmp_path, history: History, *, observe_from_ms: int, last_s: int, observe_lacked=None, paper_lacked=None, no_candles=(),
+             paper_start_after_s: float = PAPER_START_AFTER_S) -> dict:
     """Observation, the paper phase's gate, the paper run (a new process), the pilot's gate: each read from the
     production gate, in the order the commands enforce, on reports whose evidence the real builders made."""
     first_s = first_seen(observe_from_ms)
@@ -232,7 +233,7 @@ def sequence(tmp_path, history: History, *, observe_from_ms: int, last_s: int, o
                paper_from=None, first_paper_counted=None, pilot_gate=None, pilot=None, observed=obs, paper=[])
     if gate is None:
         return out
-    paper_from = (gate + PAPER_START_AFTER_S) * 1000
+    paper_from = round((gate + paper_start_after_s) * 1000)
     p_first = first_seen(paper_from)
     paper = as_paper(reports(p_first, last_s, start_ms=paper_from), history, paper_lacked)
     p, checked = pilot_gate(tmp_path / "paper", paper, p_first, last_s, feed_from_ms=paper_from, no_candles=no_candles)

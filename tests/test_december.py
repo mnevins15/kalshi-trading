@@ -180,7 +180,7 @@ def test_the_first_pilot_opening_after_the_read_if_every_other_gate_were_met(tmp
 
 
 PAPER_START_AFTER_S = 50     # invented: the paper preview, its phrase typed, its arm and the run's start, once the observe evidence is complete
-#                              (any start inside the same quarter-hour gives the same calendar; what the paper gate leaves for it: tests/test_hand_over.py)
+#                              (any start inside the same quarter-hour gives the same calendar; the owner has an hour for it: tests/test_hand_over.py)
 
 
 def observed(rows: list) -> list:

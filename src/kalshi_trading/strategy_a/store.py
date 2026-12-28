@@ -389,6 +389,11 @@ class MinuteStore:
             out.append((at, b))
         return out
 
+    def not_on_record(self, from_s: int, to_s: int) -> list[int]:
+        """The minutes of [from_s, to_s) that have no candle here, one the venue is known not to have included, oldest first."""
+        have = {r[0] for r in self.db.execute("SELECT t FROM minutes WHERE t >= ? AND t < ?", (from_s, to_s))}
+        return [t for t in range(-(-from_s // 60) * 60, to_s, 60) if t not in have]
+
     def due_again(self, from_s: int, now_s: int) -> list[tuple[int, int]]:
         """Runs of minutes noted as absent that are due to be asked for once more."""
         return _runs(r[0] for r in self.db.execute("SELECT t FROM absent WHERE t >= ? AND again_s <= ? ORDER BY t", (from_s, now_s)))

@@ -1,19 +1,17 @@
-"""From the observe run to the paper run: how long the paper phase's own gate leaves for it (Prompt 27, item 3).
+"""From the observe run to the paper run, on files alone: the paper phase's gate, and what lets the paper PROCESS in
+before it is met (Prompt 27, item 3; Prompt 28, item 3).
 
-The gate asks whether the frozen clock's seven-day window is whole NOW (`pilot_live._seven_days`): the 10,080 minutes
-up to the one that has just ended, and the one before them. Only a running shadow run adds the newest minute to the
-record. The paper preview is refused while the observe run is authorized, so that run has ended by then, and the same
-question is put again at the arm, at the paper run's own start and at every resume after a restart. The hand-over
-therefore has to happen inside ONE clock minute, the one that follows the newest minute on record: from the next
-minute on the window is a minute short and the paper phase is refused.
+THE GATE IS NOT CHANGED. It asks whether the frozen clock's seven-day window is whole NOW (`pilot_live.observed_inputs`):
+the 10,080 minutes up to the one that has just ended, and the one before them. Only a running shadow run adds the newest
+minute to the record, and the paper preview is refused while the observe run is authorized. So between the two runs the
+gate is met inside ONE clock minute, the one that follows the newest minute on record, and at no time after it.
 
-The installed build (7b656aa) behaves the same: the gate dates from Prompt 22 and is NOT changed here. It fails
-closed, and the observed markets stay on record. The rehearsal of June did not show it, because the owner's steps take
-no time there; tests/test_december_continuous.py runs into it on the production path as soon as they do.
+WHAT CHANGED (owner, 28 December 2026). The steps that only let the process in (its preview, arm, start and restart)
+read `pilot_live.entry_inputs`: the same answers, except that the newest spot minutes may still be missing when every one
+of them belongs to the last hour. The process then starts in the WAITING STATE, asks the venue for them, and begins no
+market until the gate above is met. tests/test_paper_waits.py runs that process; here is what lets it in and what does not.
 
-The last two tests are a TEST-ONLY comparison with the smallest change that would leave a person minutes instead of
-seconds. No production file holds it, and whether to make it is the owner's decision. Invented data only; the options
-input is enabled in these tests only.
+Invented data only; the options input is enabled in these tests only.
 """
 from __future__ import annotations
 
@@ -54,12 +52,17 @@ def observed(tmp_path, monkeypatch):
 
 
 def gate(w) -> dict:
-    """As `kt shadow check / preview / arm` and the run's own start read it: from files, at this second."""
+    """The paper phase's gate, from files, at this second: what must be met before anything is decided or counted."""
     return pilot_live.observed_inputs(w.state, w.clock.t // 1000)
 
 
-def lacking(w) -> dict:
-    return {name: why for name, (ok, why) in gate(w).items() if not ok}
+def entry(w) -> dict:
+    """What `kt shadow check / preview / arm` and the run's own start read: whether the process may be let in."""
+    return pilot_live.entry_inputs(w.state, w.clock.t // 1000)
+
+
+def lacking(fs: dict) -> dict:
+    return {name: why for name, (ok, why, *_) in fs.items() if not ok}
 
 
 class Connects(Exception):
@@ -72,94 +75,161 @@ def start(w) -> None:
     shadow_run.start(state_dir=w.state, artifacts_dir=w.art, connect_api=connect, fees=None, stop_file=os.path.join(w.state, "STOP"), signals=False, clock=w.clock)
 
 
-# ------------------------------------------------------------------------------------------ the build as it is
+# ------------------------------------------------------------------------------------------ the gate, as it was
 @pytest.mark.parametrize("after_s, held", ((0, 10_080), (59, 10_080), (60, 10_079), (119, 10_079), (240, 10_076)))
 def test_the_gate_is_met_in_the_clock_minute_after_the_newest_minute_on_record_and_in_no_later_one(observed, after_s, held):
     w = observed
     w.clock.t = (END + after_s) * 1000
     if held == 10_080:
-        assert lacking(w) == {}
+        assert lacking(gate(w)) == {}
     else:                                                                          # nothing else is lacking, and nothing else has changed
-        assert list(lacking(w)) == ["warmup"] and f"is not whole ({held} of 10080 minutes" in lacking(w)["warmup"], lacking(w)
+        assert list(lacking(gate(w))) == ["warmup"] and f"is not whole ({held} of 10080 minutes" in lacking(gate(w))["warmup"], lacking(gate(w))
 
 
-@pytest.mark.parametrize("late", (None, "preview", "arm", "start", "restart"))
-def test_every_step_of_the_hand_over_puts_the_question_again_and_the_one_in_a_later_minute_is_refused(observed, late):
-    """The preview, the arm, the start and a restart of the paper run at 10, 25, 40 and 55 seconds of the one minute: all
-    pass. With one of them in the next minute, that one is refused before anything connects. The arm's own five minutes
-    do not help. A run that was authorized stays authorized and cannot go on: each new start is refused the same way."""
+# ------------------------------------------------------------------------------------------ what lets the process in, waiting
+REFUSED, NOTHING = "refused", "nothing"
+INTERIOR = END - 120                                                              # a minute with newer ones on record after it
+
+
+@pytest.mark.parametrize("after_s, gone, waits", (
+    (0, (), NOTHING), (59, (), NOTHING),                                          # the minute in progress is neither read nor missed
+    (60, (), (END, 60, 1)), (119, (), (END, 119, 1)), (120, (), (END, 120, 2)),
+    (3599, (), (END, 3599, 59)), (3600, (), (END, 3600, 60)), (3601, (), REFUSED),     # an hour, to the second
+    (59, (INTERIOR,), (INTERIOR, 179, 1)), (240, (INTERIOR,), (INTERIOR, 360, 5)),      # counted from the FIRST minute missing, not the newest there
+    (240, (END - 3360,), (END - 3360, 3600, 5)), (241, (END - 3360,), REFUSED), (240, (END - 3420,), REFUSED),
+    (240, (END - WEEK // 2,), REFUSED), (240, (END + 240 - WEEK,), REFUSED), (240, (END + 240 - WEEK - 60,), REFUSED),
+    (240, (END - WEEK,), (END, 240, 4)),                                          # the window has moved past it: not needed now
+), ids=("at-once", "the-minute-in-progress", "one-minute", "still-one", "two", "just-below", "at-the-limit", "just-over", "interior-alone", "interior-and-newest",
+        "interior-at-the-limit", "interior-just-over", "interior-a-minute-over", "mid-week", "the-oldest", "the-one-before", "older-than-the-window"))
+def test_the_process_is_let_in_only_when_every_missing_minute_belongs_to_the_last_hour(tmp_path, after_s, gone, waits):
+    """An interior minute is never filled by assumption: missing within the last hour it is waited for (the venue is asked
+    for it like any other), missing from before it keeps the process out, however new the newest minute is."""
+    state, now = str(tmp_path), END + after_s
+    spot(state, lacking=gone)
+    strict, let_in = pilot_live.observed_inputs(state, now)["warmup"], pilot_live.entry_inputs(state, now)["warmup"]
+    if waits == NOTHING:
+        assert strict[0] is True and let_in == strict and shadow.waits_for({"warmup": let_in}) is None
+        return
+    assert strict[0] is False and len(strict) == 2 and "may not start waiting" not in strict[1]
+    if waits == REFUSED:
+        assert let_in[0] is False and len(let_in) == 2 and let_in[1].startswith(strict[1]) and "may not start waiting for them either" in let_in[1]
+        assert shadow.waits_for({"warmup": let_in}) is None
+        return
+    up_to, age, n = waits
+    assert let_in[0] is True and shadow.waits_for({"warmup": let_in}) == {"on_record_up_to_s": up_to, "age_s": age, "minutes_missing": n}
+    assert f"ended {age} s ago (at most 3600), and {n} since then are missing" in let_in[1] and "and for nothing else" in let_in[1]
+
+
+def test_nothing_but_the_newest_minutes_is_let_through_and_every_other_answer_is_the_gate_s_own(observed, tmp_path):
     w = observed
+    assert pilot_live.ENTER_WITHIN_S == 3600                                       # the owner's hour
+    empty = pilot_live.entry_inputs(str(tmp_path / "nothing"), END)
+    assert empty == pilot_live.observed_inputs(str(tmp_path / "nothing"), END) and empty["warmup"] == (False, empty["warmup"][1])
+    for after_s in (0, 240, LAST_CLOSE + 3600 - END, LAST_CLOSE + 3601 - END):
+        w.clock.t = (END + after_s) * 1000
+        strict, let_in = gate(w), entry(w)
+        assert {k: v for k, v in let_in.items() if k != "warmup"} == {k: v for k, v in strict.items() if k != "warmup"}
+    assert "the last reported market closed 3601 s ago" in lacking(entry(w))["kalshi"] and entry(w)["warmup"][0] is True   # the proof's own hour is over first
+    with open(os.path.join(w.state, "shadow", "obs-1.markets.jsonl")) as fh:
+        rows = [json.loads(x) for x in fh]
+    rows[3]["inputs"]["seconds_the_feed_was_unhealthy"] = 1                        # one unhealthy second in one of the eight
+    on_record(w.state, rows)
+    w.clock.t = (END + 240) * 1000
+    assert set(lacking(entry(w))) == set(shadow.INPUTS) - {"warmup"}
 
-    def moment(step: str) -> None:
-        w.clock.t = (END + (60 if step == late else {"preview": 10, "arm": 25, "start": 40, "restart": 55}[step])) * 1000
-    refused = pytest.raises(shadow.ShadowBlocked, match=r"input warmup: .* \(10079 of 10080 minutes")
-    window = dict(end_ts=(END + 7200) * 1000, resume_after_restart=True)
-    moment("preview")
-    if late == "preview":
-        with refused:
-            w.preview(feed_status=gate(w), **window)
-        assert w.led.db.execute("SELECT COUNT(*) FROM authorizations").fetchone()[0] == 0
-        return
-    p = w.preview(feed_status=gate(w), **window)
-    moment("arm")
-    if late == "arm":
-        with refused:
-            w.arm(p, feed_status=gate(w))
-        assert shadow.active(w.led) is None and p["expires_ts"] - w.clock.t > 4 * 60_000
-        return
-    w.arm(p, feed_status=gate(w))
-    moment("start")
-    for _ in range(2 if late == "start" else 0):
-        with refused:
-            start(w)
-    if late == "start":
-        assert shadow.active(w.led).run_id == p["run_id"] and w.led.get_meta("shadow_started") is None
-        return
+
+@pytest.mark.parametrize("step_s", (120, 850))
+def test_the_hand_over_at_a_person_s_pace_is_let_in_at_every_step(observed, step_s):
+    """The preview, the arm, the start and a restart, two minutes apart; then about fourteen minutes apart, which is the
+    slowest even pace the eighth market's hour leaves. (The arm is due within its own five minutes: at the slow pace a new
+    preview is made just before it.) Before this change the first of these steps was already refused."""
+    w, window = observed, dict(end_ts=(END + 7200) * 1000, resume_after_restart=True)
+    w.clock.t = (END + step_s) * 1000
+    assert list(lacking(gate(w))) == ["warmup"] and lacking(entry(w)) == {}
+    p = w.preview(feed_status=entry(w), **window)
+    assert p["how_it_starts"] == shadow.WAITING_NOTE and p["spot_minutes_missing_now"] == {"on_record_up_to_s": END, "age_s": step_s, "minutes_missing": step_s // 60}
+    if step_s * 1000 > shadow.ARM_WITHIN_MS:
+        w.clock.t = (END + 2 * step_s - 60) * 1000
+        with pytest.raises(shadow.ShadowBlocked, match="expired"):
+            w.arm(p, feed_status=entry(w))
+        p = w.preview(feed_status=entry(w), **window)
+    w.clock.t = (END + 2 * step_s) * 1000
+    w.arm(p, feed_status=entry(w))
+    w.clock.t = (END + 3 * step_s) * 1000
     with pytest.raises(Connects):
         start(w)
     w.led.set_meta("shadow_started", w.clock())                                   # as the run does once its sources are attached
-    moment("restart")
-    if late is None:
-        with pytest.raises(Connects):
-            start(w)
+    w.clock.t = (END + 4 * step_s) * 1000
+    with pytest.raises(Connects):
+        start(w)
+    assert shadow.active(w.led).run_id == p["run_id"] and w.clock.t // 1000 <= LAST_CLOSE + pilot_live.HEALTHY_WITHIN_S
+
+
+@pytest.mark.parametrize("late", ("preview", "arm", "start", "restart"))
+def test_a_step_after_the_eighth_market_s_hour_is_refused_and_a_run_that_was_authorized_stays_so(observed, late):
+    """The observation proof keeps its own validity: an hour after the eighth market's close no step is let in, whatever
+    the spot record holds. Before anything connects."""
+    w = observed
+    over = (LAST_CLOSE + pilot_live.HEALTHY_WITHIN_S + 1) * 1000
+    refused = pytest.raises(shadow.ShadowBlocked, match="the last reported market closed 3601 s ago")
+    window = dict(end_ts=(END + 7200) * 1000, resume_after_restart=True)
+    if late == "preview":
+        w.clock.t = over
+        with refused:
+            w.preview(feed_status=entry(w), **window)
+        assert w.led.db.execute("SELECT COUNT(*) FROM authorizations").fetchone()[0] == 0
         return
+    w.clock.t = over - 120_000
+    p = w.preview(feed_status=entry(w), **window)
+    if late == "arm":
+        w.clock.t = over
+        with refused:
+            w.arm(p, feed_status=entry(w))
+        assert shadow.active(w.led) is None
+        return
+    w.arm(p, feed_status=entry(w))
+    if late == "restart":
+        w.led.set_meta("shadow_started", w.clock())
+    w.clock.t = over
     for _ in range(2):
         with refused:
             start(w)
     assert shadow.active(w.led).run_id == p["run_id"]
 
 
-def test_the_service_s_own_restart_is_in_time_only_after_a_crash_in_the_first_half_of_a_minute(observed):
-    """`kt-shadow.service` starts again 30 seconds after a crash, and exit 2 (a refusal) is not tried again: with every
-    minute on record up to the crash, the paper run goes on only if those 30 seconds and its own start-up end inside the
-    minute it crashed in. Otherwise it is over until an observe run has filled the record."""
+def test_the_service_s_own_restart_after_a_crash_is_let_in_at_any_second_of_a_minute(observed):
+    """`kt-shadow.service` starts again 30 seconds after a crash, and exit 2 (a refusal) is not tried again. A crash in
+    the second half of a minute used to end the paper run for good: the process came back in a later minute than the
+    newest on record. It is now let in, waiting."""
     with open(os.path.join(os.path.dirname(__file__), "..", "deploy", "systemd", "kt-shadow.service")) as fh:
         unit = fh.read().splitlines()
     assert "RestartSec=30" in unit and "RestartPreventExitStatus=2" in unit
     w, starts_up_s = observed, 3                                                  # made up: from the process's start to the gate
-    for crash_s, ok in ((0, True), (26, True), (27, False), (59, False)):
+    for crash_s, met_at_once in ((0, True), (26, True), (27, False), (59, False)):
         w.clock.t = (END + crash_s + 30 + starts_up_s) * 1000
-        assert (lacking(w) == {}) is ok, crash_s
+        assert (lacking(gate(w)) == {}) is met_at_once and lacking(entry(w)) == {}, crash_s
+        assert (shadow.waits_for(entry(w)) is None) is met_at_once
 
 
-def test_the_candle_backfill_cannot_add_the_newest_minutes_and_a_further_observe_run_can_until_the_eighth_is_an_hour_old(observed, tmp_path, online):  # noqa: F811
-    """`kt backfill` asks for no minute that ended less than an hour ago. A further observe run asks the venue for what is
-    missing first (its own catch-up, `store.Backfill`), and from then on the gate is met again, a minute at a time; with
-    no further market reported, that is open until the eighth's close is an hour old. After that, eight new markets."""
+# ------------------------------------------------------------------------------------------ where the missing minutes come from
+def test_the_candle_backfill_cannot_add_the_newest_minutes_and_a_run_s_own_catch_up_can(observed, tmp_path, online):  # noqa: F811
+    """`kt backfill` asks for no minute that ended less than an hour ago. A run (an observe run, or a paper run that
+    waits) asks the venue for what is missing first (`store.Backfill`): complete minutes only, each five seconds after it
+    ended. From then on the gate is met again, a minute at a time."""
     w = observed
     v = test_warmup.World(tmp_path / "backfill", now=END + 300)
     with pytest.raises(backfill.BackfillBlocked, match="only minutes that ended 3600 s ago or more are asked for"):
         v.backfill(warmup_exception=False, permission=SAID, from_s=END, until_s=END + 240)
     assert v.venue.requests == 0
-    now = END + 250
+    now = END + 240
     w.clock.t = now * 1000
-    assert list(lacking(w)) == ["warmup"]
-    asked = catch_up(w.state, now)
-    assert asked == (END, END + 240) and lacking(w) == {}
+    assert list(lacking(gate(w))) == ["warmup"]
+    assert catch_up(w.state, now) == (END, END + 180)                              # the minute that ended this second is not asked for yet
+    assert list(lacking(gate(w))) == ["warmup"] and shadow.waits_for(entry(w)) == {"on_record_up_to_s": END + 180, "age_s": 60, "minutes_missing": 1}
+    w.clock.t = (now + 5) * 1000
+    assert catch_up(w.state, now + 5) == (END + 180, END + 240) and lacking(gate(w)) == {} and shadow.waits_for(entry(w)) is None
     w.clock.t = (END + 300) * 1000
-    assert list(lacking(w)) == ["warmup"]                                         # and the next minute is wanted again
-    w.clock.t = (LAST_CLOSE + pilot_live.HEALTHY_WITHIN_S + 1) * 1000
-    assert "the last reported market closed 3601 s ago" in lacking(w)["kalshi"]
+    assert list(lacking(gate(w))) == ["warmup"]                                   # and the next minute is wanted again
 
 
 def catch_up(state: str, now_s: int) -> tuple[int, int]:
@@ -178,44 +248,8 @@ def catch_up(state: str, now_s: int) -> tuple[int, int]:
         st.close()
 
 
-# --------------------------------------------- TEST ONLY: the smallest change that would leave minutes, and what it still refuses
-NEWEST_MAY_LACK_S = pilot_live.HEALTHY_WITHIN_S   # an hour: the gate already lets the last reported market be that old
-
-
-def as_of_the_newest_minute(state: str, now_s: int) -> tuple:
-    """TEST ONLY, in no production file. The production question, put as of the newest minute on record when that minute
-    ended no more than an hour ago: only the minutes since then, which nobody was up to receive, may be missing."""
-    st = store.MinuteStore(os.path.join(state, "spot-minutes.db"), readonly=True)
-    try:
-        newest = st.db.execute("SELECT MAX(t) FROM minutes WHERE t < ?", (now_s // 60 * 60,)).fetchone()[0]
-    finally:
-        st.close()
-    end = now_s if newest is None else newest + 60
-    return pilot_live._seven_days(state, end if now_s - end <= NEWEST_MAY_LACK_S else now_s)
-
-
-@pytest.mark.parametrize("after_s, gone, ok", (
-    (240, (), True), (3600, (), True), (3601, (), False),                          # the newest minutes, for at most an hour
-    (240, (END - 120,), False), (240, (END - WEEK // 2,), False),                  # any older minute: refused, as now
-    (240, (END - WEEK,), False), (240, (END - WEEK - 60,), False),                 # the oldest one, and the one before the seven days
-), ids=("4-minutes", "an-hour", "over-an-hour", "the-last-but-one", "mid-week", "the-oldest", "the-one-before"))
-def test_only_hypothetically_would_the_newest_minutes_be_allowed_to_lack(tmp_path, after_s, gone, ok):
-    state = str(tmp_path)
-    spot(state, lacking=gone)
-    assert pilot_live._seven_days(state, END + after_s)[0] is False                # the build as it is refuses every one of these
-    assert as_of_the_newest_minute(state, END + after_s)[0] is ok
-
-
-def test_only_hypothetically_the_paper_run_would_ask_for_those_minutes_first_and_no_market_would_count_without_them(tmp_path):
-    """What keeps the comparison honest: the run's first request is for exactly the minutes the gate let pass, after which
-    the production question is answered yes; and a market whose clock lacked them at any scheduled second does not count
-    (the criteria want the 63 days and the minute before them whole at each market's own open, and are not touched)."""
-    state, now = str(tmp_path), END + 600
-    spot(state)
-    assert as_of_the_newest_minute(state, now)[0] is True and pilot_live._seven_days(state, now)[0] is False
-    assert catch_up(state, now) == (END, END + 540)                                # a minute is asked for five seconds after it ended
-    assert catch_up(state, now + 5) == (END + 540, END + 600)
-    assert pilot_live._seven_days(state, now + 5)[0] is True
+def test_a_market_whose_clock_lacked_the_missing_minutes_would_not_count_either():
+    """The criteria are not touched: the 63 days and the minute before them whole at every scheduled second of a market."""
     m = {"ticker": "KXBTC15M-27JAN10-08", "phase": "paper", "open_ts": (LAST_CLOSE + 900) * 1000, "close_ts": (LAST_CLOSE + 1800) * 1000}
     short = qkit.qualified(dict(m), history_short={s: (10, END) for s in range(900)})
     assert {part for part, _ in qualify.judge(short, "paper")} == {"model", "history"} and qualify.judge(qkit.qualified(dict(m)), "paper") == []

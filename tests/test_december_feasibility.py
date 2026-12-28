@@ -16,8 +16,9 @@ THE ORDER THE CODE IMPOSES (UTC; the owner's own steps in brackets)
                   previewed and armed; observe previewed and armed]
   00:00:00        the options record's first grid time; the first observed market that can count opens
   02:02:10        the eighth has closed (02:00) and its published candles are compared (130 s): the paper gate is met
-                  [`kt disarm`, paper previewed and armed, STOP of the engine lifted again, the paper run started: ALL of it
-                  inside one clock minute, or the paper gate refuses what is left of it (tests/test_hand_over.py)]
+                  [`kt disarm`, paper previewed, paper armed, STOP of the engine lifted again, the paper run started: the process is
+                  let in for an hour after the newest spot minute on record, and waits for the minutes nobody received
+                  (tests/test_hand_over.py, tests/test_paper_waits.py)]
   03:15:00        the first paper market the NEW process covers by its look-backs opens
   05:17:10        the eighth has closed (05:15) and is compared: the pilot's gate is met
                   [STOP of the sender lifted, pilot previewed, the sender started with the phrase]
@@ -30,6 +31,7 @@ import pytest
 from test_january import COMPARED_S, Q, reports
 from test_launch_calendar import (NOT_WHOLE, History, as_paper, first_seen, gate_faults, options_route, pilot_gate,  # noqa: F401 - a fixture
                                   sequence, told, utc)
+from test_paper_readiness import on_record, with_options
 from test_warmup import ARCHIVED, OTHER_BOOT, SCOPE, World, adopted, at, online  # noqa: F401 - adopted and online are fixtures
 
 from kalshi_trading import fivepm, keyscope
@@ -107,9 +109,8 @@ def test_what_is_left_for_the_owner_between_a_gate_and_the_step_that_must_follow
     production gate functions; the ends are the boundaries above. If either is missed, the next quarter-hour is the
     next chance, as long as the run goes on cleanly.
 
-    The first is how late the hand-over to the paper run may BEGIN, not how long it may take: from the end of the
-    observe run to the paper run's start the paper gate leaves less than one clock minute (tests/test_hand_over.py). In
-    the second the paper run is up and goes on filling the record: those minutes are the owner's."""
+    Both are the owner's minutes. In the first the observe run has ended and nobody receives the newest spot minutes: the
+    paper process is let in without them and waits (tests/test_hand_over.py). In the second the paper run is up."""
     seq = chain(tmp_path, F, at(2026, 12, 31, 7))
     assert told(seq) == ("12-31 00:00:00", "12-31 02:02:10", "12-31 03:15:00", "12-31 05:30:00")
     paper_window_ms = LATEST["the paper run receives its feeds"][0] - seq["paper_gate"] * MS
@@ -257,7 +258,7 @@ RELEASES = {   # the acknowledgment (UTC), and then: observation begins; first o
 def test_hypothetically_what_a_later_release_costs(tmp_path, options_route, case):
     """The first pilot opening for an acknowledgment at each time, with `AFTER_THE_ACKNOWLEDGMENT_S` of assumed work
     before observation begins and `PAPER_START_AFTER_S` (50 s) between the paper gate and the paper run; any start up to
-    the quarter-hour's own limit gives the same calendar, if the paper gate lets it pass (tests/test_hand_over.py). The
+    the quarter-hour's own limit gives the same calendar (`PAPER_STARTS` below: ten minutes after it, for one). The
     read may run into January: the same arithmetic holds from then, day by day."""
     ack, expected = RELEASES[case]
     begins = ack + AFTER_THE_ACKNOWLEDGMENT_S
@@ -265,6 +266,58 @@ def test_hypothetically_what_a_later_release_costs(tmp_path, options_route, case
     seq = chain(tmp_path, begins, last)
     assert told(seq) == expected, (told(seq), utc(begins))
     assert not fivepm.market_excluded(seq["pilot"] + Q)
+
+
+PAPER_STARTS = {   # the paper run receives its feeds so long after the paper gate (31 December 02:02:10): (first paper market that counts, pilot)
+    "50 seconds, as in the other tables": (50, ("12-31 03:15:00", "12-31 05:30:00")),
+    "ten minutes: five steps of two minutes each": (600, ("12-31 03:15:00", "12-31 05:30:00")),
+    "12 minutes 44.999 s: the last for 05:30": (764.999, ("12-31 03:15:00", "12-31 05:30:00")),
+    "a millisecond more": (765, ("12-31 03:30:00", "12-31 05:45:00")),
+    "half an hour": (1_800, ("12-31 03:45:00", "12-31 06:00:00")),
+    "03:00:00, the last second a process is let in": (3_470, ("12-31 04:15:00", "12-31 06:30:00")),
+}
+
+
+@pytest.mark.parametrize("case", list(PAPER_STARTS))
+def test_hypothetically_what_a_slower_hand_over_costs(tmp_path, options_route, case):
+    """The hand-over may take up to an hour from the eighth market's close. It costs the quarter-hours whose look-backs the new
+    process did not receive, and nothing that was observed. The wait for the newest spot minutes is inside these times: the
+    index's hour runs from the first message received, not from the end of the wait."""
+    after_s, expected = PAPER_STARTS[case]
+    seq = chain(tmp_path, F, at(2026, 12, 31, 8), paper_start_after_s=after_s)
+    assert told(seq)[:2] == ("12-31 00:00:00", "12-31 02:02:10") and told(seq)[2:] == expected, told(seq)
+    # the process is let in: the observed markets' own hour, and the newest minute on record (ended 02:02:00) within one
+    eighth_close, newest_ended = at(2026, 12, 31, 2), at(2026, 12, 31, 2, 2)
+    starts = seq["paper_gate"] + after_s
+    assert starts - eighth_close <= pilot_live.HEALTHY_WITHIN_S == 3600 and starts - newest_ended <= pilot_live.ENTER_WITHIN_S == 3600
+
+
+# ============================================================================================ the minutes, by their endpoints
+def test_58_966_of_92_086_minutes_and_the_33_120_that_are_missing_by_their_endpoints():
+    """The first market a run started at 22:42 on 30 December reports opens at 22:45. Its clock reads from the minute before
+    its 63 whole UTC days (28 October to 29 December) to the last minute before its open. Every end is exclusive.
+
+        [27 Oct 23:59, 7 Dec 00:00)     40 days and a minute      57,601    held
+        [ 7 Dec 00:00, 30 Dec 00:00)    23 days                   33,120    never held under the owner's date policy
+        [30 Dec 00:00, 30 Dec 22:45)    22 hours 45 minutes        1,365    held
+        [27 Oct 23:59, 30 Dec 22:45)    63 days, a minute, 22 h 45 92,086   of which 58,966 held
+
+    tests/test_december_continuous.py finds the same two figures in the frozen strategy process's own account of that market."""
+    opens, first = at(2026, 12, 30, 22, 45), at(2026, 10, 27, 23, 59)
+    assert warmup.needed_from(opens) == first and at(2026, 12, 30) - 63 * 86_400 - 60 == first
+    parts = [(first, W0), (W0, W1), (W1, opens)]
+    minutes = [(b - a) // 60 for a, b in parts]
+    assert minutes == [57_601, 33_120, 1_365] == [40 * 1440 + 1, 23 * 1440, 22 * 60 + 45] and sum(minutes) == 92_086 == 63 * 1440 + 1 + 1_365
+    assert minutes[0] + minutes[2] == 58_966 == 92_086 - 33_120
+    # the production code's own division of that interval, and its own refusal of the middle part
+    iv = warmup.interval(opens)
+    assert iv["minutes_expected"] == 92_086 and iv["held_under_the_exception"]["minutes"] == 33_120 and iv["held_under_the_exception"]["range_s"] == [W0, W1]
+    assert [r["range_s"] for r in iv["fetched_under_the_existing_policy"]["ranges"]] == [[first, W0], [W1, opens]]
+    assert iv["fetched_under_the_existing_policy"]["minutes"] == 58_966
+    assert [store.protected_minute(t) for t in (W0 - 60, W0, W1 - 60, W1)] == [False, True, True, False]
+    # the history as the policy leaves it, asked as the criteria ask it: what is needed, what is held, the first minute missing
+    policy = History([*range(first, W0, 60), *range(W1, opens, 60)])
+    assert policy.at(opens) == (92_086, 58_966, W0)
 
 
 def test_hypothetically_a_missing_options_grid_costs_a_quarter_hour_at_the_start_and_far_more_later(tmp_path, options_route):
@@ -277,21 +330,56 @@ def test_hypothetically_a_missing_options_grid_costs_a_quarter_hour_at_the_start
     assert told(paper) == ("12-31 00:00:00", "12-31 02:02:10", "12-31 03:15:00", "12-31 06:30:00")
 
 
-def test_hypothetically_a_restart_in_either_phase_begins_its_look_backs_and_its_run_of_eight_again(tmp_path, options_route):
+def test_hypothetically_a_restart_of_the_observe_run_begins_its_look_backs_and_its_run_of_eight_again(tmp_path, options_route):
     """The spot record and the approval survive a restart of the service (tests/test_december_continuous.py shows both
     on the production path); what was received does not. Restarted at 22:56 the observe run still covers midnight's
-    market; at 23:05 it does not; at 01:10 it begins again. A restart of the paper run at 04:10 begins the paper
-    phase's eight again, and so does one two minutes before the pilot's gate would have been met: both at the best, that
-    is where the paper gate lets the run go on at all, which it does only inside the clock minute the run stopped in
-    (tests/test_hand_over.py)."""
+    market; at 23:05 it does not; at 01:10 it begins again."""
     assert told(chain(tmp_path / "a", at(2026, 12, 30, 22, 56), at(2026, 12, 31, 7)))[3] == "12-31 05:30:00"
     assert told(chain(tmp_path / "b", at(2026, 12, 30, 23, 5), at(2026, 12, 31, 7))) == ("12-31 00:15:00", "12-31 02:17:10", "12-31 03:30:00", "12-31 05:45:00")
     assert told(chain(tmp_path / "c", at(2026, 12, 31, 1, 10), at(2026, 12, 31, 9))) == ("12-31 02:15:00", "12-31 04:17:10", "12-31 05:30:00", "12-31 07:45:00")
-    last = at(2026, 12, 31, 9)
-    for restarted, first, pilot_opens in ((at(2026, 12, 31, 4, 10), "12-31 05:15:00", "12-31 07:30:00"), (at(2026, 12, 31, 5, 15), "12-31 06:30:00", "12-31 08:45:00")):
-        paper = as_paper(reports(first_seen(restarted * MS), last, start_ms=restarted * MS), whole_history(last))
-        p, _ = pilot_gate(tmp_path / f"r{restarted}", paper, first_seen(restarted * MS), last, feed_from_ms=restarted * MS)
-        assert (utc(next(m["open_ts"] // MS for m in paper if not gate_faults(m))), utc(p)) == (first, pilot_opens)
+
+
+RESTARTS = {   # the paper run, up since 02:03, stops and is back 30 seconds later: (let in?, then the first paper market that counts, the pilot)
+    "02:20, before it has reported a market": (at(2026, 12, 31, 2, 20), True, ("12-31 03:30:00", "12-31 05:45:00")),
+    "02:33, its first market reported": (at(2026, 12, 31, 2, 33), False, ("12-31 07:00:00", "12-31 09:15:00")),
+    "04:10, three of its markets have counted": (at(2026, 12, 31, 4, 10), False, ("12-31 08:45:00", "12-31 11:00:00")),
+    "05:15, two minutes before its eighth is checked": (at(2026, 12, 31, 5, 15), False, ("12-31 09:45:00", "12-31 12:00:00")),
+    "05:18, its own eight on record": (at(2026, 12, 31, 5, 18), True, ("12-31 06:30:00", "12-31 08:45:00")),
+}
+AGAIN_S = 600                 # ASSUMED: ten minutes from a refused restart to a new observe run that receives its feeds
+
+
+@pytest.mark.parametrize("case", list(RESTARTS))
+def test_hypothetically_a_restart_of_the_paper_run_goes_on_only_while_the_last_eight_reported_markets_are_whole(tmp_path, options_route, case):
+    """The paper gate reads the last eight markets REPORTED, by either run, at every start (`pilot_live.observed_inputs`; not
+    changed). The paper run's own first ones never have their look-backs, and the quarter-hour of the hand-over is reported by
+    neither run. So from its first report until eight clean ones of its own a restart is refused, whatever the spot record
+    holds, and observation begins again. Before that report and after those eight it is let in, and only its look-backs and its
+    run of eight begin again.
+
+    (Corrected on 28 December: this file and docs/WARMUP_EXCEPTION.md gave 07:30 and 08:45 "at the best" for a restart at 04:10
+    and at 05:15. The gate refuses both.)"""
+    stopped, let_in, expected = RESTARTS[case]
+    last, back = at(2026, 12, 31, 13), stopped + 30
+    seq = chain(tmp_path / "up", F, last)
+    counts = dict(seconds_with_a_row=900, seconds_the_ladder_read_was_judged=840, seconds_the_ladder_read_was_whole=840, **with_options()["inputs"])
+    paper = [dict(m, inputs={**m["inputs"], **counts}) for m in seq["paper"]]        # the counts of its inputs a run writes in either phase, made up whole
+    record = [m for m in seq["observed"] if m["close_ts"] // MS + COMPARED_S <= seq["paper_gate"]] + paper
+    reported = [m for m in record if m["close_ts"] // MS + COMPARED_S <= stopped]
+    on_record(str(tmp_path / "state"), reported[-10:])
+    gate = {n: v for n, v in pilot_live.observed_inputs(str(tmp_path / "state"), back).items() if n != "warmup"}      # the spot minutes apart
+    assert all(v[0] for v in gate.values()) is let_in, gate
+    if let_in:
+        paper = as_paper(reports(first_seen(back * MS), last, start_ms=back * MS), whole_history(last))
+        p, _ = pilot_gate(tmp_path / "again", paper, first_seen(back * MS), last, feed_from_ms=back * MS)
+        assert (utc(next(m["open_ts"] // MS for m in paper if not gate_faults(m))), utc(p)) == expected
+    else:
+        why = gate["kalshi"][1].removeprefix("not shown by the shadow runs' records: ").split("; ")
+        # two reasons and no other: its first markets have no look-backs, and the quarter-hour of the hand-over is in neither run's record
+        spans = min(m["open_ts"] for m in reported[-8:]) // MS < at(2026, 12, 31, 2)
+        assert any("lacked a look-back received unbroken" in w for w in why) and any("not consecutive quarter-hours" in w for w in why) is spans, why
+        assert all(any(k in w for k in ("lacked a look-back", "not consecutive quarter-hours")) or w.startswith("and ") for w in why), why
+        assert told(chain(tmp_path / "observed again", stopped + AGAIN_S, last))[2:] == expected
 
 
 def test_hypothetically_after_a_reboot_the_exception_is_approved_and_downloaded_again(tmp_path, adopted, online, monkeypatch):

@@ -81,6 +81,9 @@ HEALTHY_MARKETS = 8                         # the paper-phase shadow run's last 
 #                                             (`excluded_since_the_eight`): the excluded hour is a break wherever it falls
 QUARTER_MS = 900_000
 HEALTHY_WITHIN_S = 3600                     # and the latest of them must have closed within the last hour
+ENTER_WITHIN_S = 3600                       # how long ago the last minute before the first one missing from the spot record may have ended for the
+#                                             paper PROCESS to start WAITING for those missing (owner, 28 December 2026). It lets nothing be
+#                                             decided or counted: `entry_inputs`
 INTERVENING_MAX = 1                         # scheduled quarter-hours allowed between the last of the eight and the pilot's market, for the
 #                                             comparison and the hand-over (owner, 22 December 2026; the initial pilot). With the eighth
 #                                             closing at 00:00 and its checks done at 00:02:10, only the market opening at 00:15 can use them
@@ -367,7 +370,8 @@ def observed_inputs(state_dir: str, now_s: int) -> dict:
       for the full 63 days separately (`backfill.history_evidence`).
 
     The paper phase records decisions and paper orders only; it can never send an order, and this opens nothing for
-    the pilot, whose gates read the paper phase's own record."""
+    the pilot, whose gates read the paper phase's own record. Nothing is decided, reported or counted by a paper run
+    before this has answered every input yes; `entry_inputs` only lets its process in earlier."""
     out: dict = {}
     last: list = []
     try:
@@ -407,7 +411,21 @@ def observed_inputs(state_dir: str, now_s: int) -> dict:
     return out
 
 
-def _seven_days(state_dir: str, now_s: int) -> tuple:
+def entry_inputs(state_dir: str, now_s: int) -> dict:
+    """`observed_inputs`, for the steps that only let the paper process IN: its preview, its arm, its start and its
+    restart; and for the wait that follows. One answer can differ, the warm-up's, and only when every minute missing
+    from the seven-day window belongs to the last hour: every one before them is on record, up to a minute that ended at
+    most `ENTER_WITHIN_S` ago (the newest on record, unless one is missing between two that are there). It is then yes
+    with a third item, what the process has to wait for: it starts in the WAITING STATE (`series.SeriesRun.hold_back`),
+    asks the venue for those minutes as every shadow run does, and begins no market until `observed_inputs`, as it stands,
+    answers every input yes (`shadow_run.start`). A minute missing from before is refused here as there."""
+    out = observed_inputs(state_dir, now_s)
+    if not out["warmup"][0]:
+        out["warmup"] = _seven_days(state_dir, now_s, entering=True)
+    return out
+
+
+def _seven_days(state_dir: str, now_s: int, *, entering: bool = False) -> tuple:
     from ..strategy_a import store
     from . import warmup
     path = os.path.join(state_dir, "spot-minutes.db")
@@ -416,13 +434,24 @@ def _seven_days(state_dir: str, now_s: int) -> tuple:
     st, lifted = store.MinuteStore(path, readonly=True), warmup.for_process(state_dir, now_s)
     try:
         c = st.coverage(now_s, lifted=lifted)
+        whole, lacking, end = c["seven_day_window_whole"], [], now_s // 60 * 60   # completed minutes only: the one in progress is neither read nor missed
+        if entering and not whole:                               # the window's own minutes and the one before them, from either record
+            span = (end - (store.WEEK_MIN + 1) * 60, end)
+            lacking = [t for t in st.not_on_record(*span) if lifted is None or t in lifted.not_on_record(t, t + 60)]
     finally:
         st.close()
         if lifted is not None:
             lifted.close()
-    if not c["seven_day_window_whole"]:
+    if lacking and now_s - lacking[0] <= ENTER_WITHIN_S:
+        return (True, f"every minute of the frozen clock's seven-day window is on record up to one that ended {now_s - lacking[0]} s ago (at most "
+                      f"{ENTER_WITHIN_S}), and {len(lacking)} since then are missing: enough for the paper process to start WAITING, and for nothing else. "
+                      "It asks the venue for them and begins no market before the window is whole and every input is shown ready again",
+                dict(on_record_up_to_s=lacking[0], age_s=now_s - lacking[0], minutes_missing=len(lacking)))
+    if not whole:
         return (False, f"the frozen clock's seven-day window is not whole ({c['minutes_in_the_last_seven_days']} of {c['of']} minutes, and the one "
-                       "before them): it has no value yet. Under the owner's date policy it is first whole on 2027-01-06 at 00:01 UTC")
+                       "before them): it has no value yet. Under the owner's date policy it is first whole on 2027-01-06 at 00:01 UTC"
+                + (f". The paper process may not start waiting for them either: the last minute before the first missing one ended more than {ENTER_WITHIN_S} s ago"
+                   if entering else ""))
     return (True, f"the frozen clock's seven-day window is whole; its seasonal profile rests on {c['whole_days_on_hand']} whole day(s) "
                   f"(the frozen clock reads {c['whole_days_the_clock_reads']}; the pilot's own gate asks for all of them)")
 

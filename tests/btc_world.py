@@ -99,7 +99,10 @@ def btc15(close_s: int) -> str:
 
 
 def _ladder_close(ticker: str) -> int:
-    """The close of a ladder strike's hourly event, from its name (New York time)."""
+    """The close of a ladder strike's hourly event, from its name (New York time). An event of the made-up records
+    (tests/test_pilot_live.py `ladder_record`) names its close in seconds."""
+    if ticker.startswith("KXBTCD-H"):
+        return int(ticker[len("KXBTCD-H"):].split("-", 1)[0])
     m = re.match(r"KXBTCD-(\d{2})([A-Z]{3})(\d{2})(\d{2})-T", ticker)
     yy, mon, dd, hh = m.groups()
     ny = datetime(2000 + int(yy), MON.index(mon) + 1, int(dd), int(hh), tzinfo=NY)
@@ -136,6 +139,7 @@ class World:
         self.refuse_connect: set = set()                 # hosts whose connection attempts fail
         self.get_fails: dict = {}                        # host -> [(from s, to s)]: its HTTPS GETs in these seconds get no answer
         self.failed_gets: list = []                      # (host, second) of each of them
+        self.no_candle: set = set()                      # minutes for which Coinbase's history has no candle
         self.env, self.account = "prod", "acct-continuous"
 
     def now_s(self) -> int:
@@ -170,7 +174,10 @@ class World:
         return out
 
     def ladder_quote(self, ticker: str) -> tuple[D, D]:
-        """(YES bid, YES ask) of a ladder strike for its whole hour: a probability falling with the strike."""
+        """(YES bid, YES ask) of a ladder strike for its whole hour: a probability falling with the strike. A strike of the
+        made-up records: the quote those records hold."""
+        if ticker.startswith("KXBTCD-H"):
+            return D("0.4000"), D("0.5000")
         k = int(ticker.rsplit("-T", 1)[1])
         p = min(0.95, max(0.05, 0.5 + (60000 - k) / 1000.0))
         p = round(p, 2)
@@ -229,7 +236,7 @@ class World:
         with self.lock:
             self.coinbase_gets.append((a, b, self.now_s()))
         now_s = self.now_s()
-        rows = [self.candle(m) for m in range(-(-a // 60) * 60, b + 1, 60) if m + 60 <= now_s]
+        rows = [self.candle(m) for m in range(-(-a // 60) * 60, b + 1, 60) if m + 60 <= now_s and m not in self.no_candle]
         return 200, json.dumps(rows[::-1]).encode()                       # newest first, as the venue gives them
 
     @staticmethod

@@ -1644,15 +1644,17 @@ def cmd_shadow(a, cfg):
         if phase != "paper":
             return None
         from .modes import pilot_live
-        return pilot_live.observed_inputs(cfg["state_dir"], int(time.time()))
+        return pilot_live.entry_inputs(cfg["state_dir"], int(time.time()))
     if a.sh_cmd == "check":
-        r = shadow.readiness(control, cfg["artifacts_dir"], observed(a.phase), phase=a.phase)
+        fs = observed(a.phase)
+        r = shadow.readiness(control, cfg["artifacts_dir"], fs, phase=a.phase)
         _p(r)
-        print(f"SHADOW ({a.phase} phase): " + ("ready" if r["ready"] else "BLOCKED, model unarmed") + "   (shadow can never send an order)")
+        say = "BLOCKED, model unarmed" if not r["ready"] else "ready" if shadow.waits_for(fs) is None else "ready to start WAITING, and for nothing else"
+        print(f"SHADOW ({a.phase} phase): {say}   (shadow can never send an order)")
         return 0 if r["ready"] else 1
     # Every gate is checked BEFORE anything connects: while the window is sealed nothing here touches a network. The
     # paper phase reads each input's readiness from the observe phase's own record and the spot record, files only
-    # (`pilot_live.observed_inputs`): the options input is never ready in this build, so the paper phase refuses; the
+    # (`pilot_live.entry_inputs`): the options input is never ready in this build, so the paper phase refuses; the
     # observe phase does not need ready inputs (finding out whether they are is what it is for).
     phase, path = getattr(a, "phase", "paper"), os.path.join(cfg["state_dir"], "shadow.db")
     if a.sh_cmd == "arm" and os.path.exists(path):               # the phase is the stored preview's; an unknown id is refused by `arm` itself

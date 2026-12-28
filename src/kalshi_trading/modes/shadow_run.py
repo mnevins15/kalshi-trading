@@ -8,6 +8,10 @@ beginning. It ends when it is told to (SIGTERM, SIGINT), when the
 STOP switch appears, when `kt disarm` ends the run, or when the authorization's window is over. The exchange client is
 held through `shadow.ReadOnlyApi` and no write permit exists here; nothing in this file can lead to an order.
 
+A paper run let in before its newest spot minutes are on record (`pilot_live.entry_inputs`) starts WAITING: no market is
+begun. Every `WATCH_EVERY_S` seconds the gate it was let in by is asked again, whole: every input ready and nothing left
+to wait for ends the wait; only minutes missing goes on with it; anything else ends the run for good.
+
 NEVER RUN AGAINST A HOST by this engine. Tests call `start` with fake transports (`**fakes` goes on to
 `series.live_run`); with KT_OFFLINE=1 every source refuses.
 """
@@ -33,7 +37,23 @@ def _line(a, second: int) -> str:
     """One line for the journal: that the run is alive, what it has counted and whether its feed is healthy."""
     r, p = a.run.report(), a.pump.report()
     return json.dumps(dict(shadow_run=r["run_id"], phase=r["phase"], at_s=second, counts=r["counts"], markets_running=r["markets_running"], feed=r["feed"],
-                           sources_ended=sorted(p["ended"]), reconnections=p["reconnections"], can_send_orders=False), sort_keys=True, default=str)
+                           sources_ended=sorted(p["ended"]), reconnections=p["reconnections"], can_send_orders=False,
+                           **({"waiting": r["waiting"]} if "waiting" in r else {})), sort_keys=True, default=str)
+
+
+def still_waits(state_dir: str, artifacts_dir: str, now_s: int) -> dict | None:
+    """What a paper run in the waiting state still waits for at `now_s`; None: nothing, every gate is met. Raises
+    `shadow.ShadowBlocked` when any gate is not met for another reason. The whole gate the process was let in by, on
+    files as they are now: the release, the approval, parity, and every input from the shadow runs' own records with
+    their own validity (`pilot_live.HEALTHY_WITHIN_S`)."""
+    from . import pilot_live
+    control = L.Ledger(os.path.join(state_dir, "control.db"), readonly=True)
+    try:
+        inputs = pilot_live.entry_inputs(state_dir, now_s)
+        shadow.require_ready(control, artifacts_dir, inputs, phase="paper")
+        return shadow.waits_for(inputs)
+    finally:
+        control.close()
 
 
 def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: str, repo_root: str | None = None, notify=None,
@@ -75,7 +95,8 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
         observed = None
         if permit.phase == "paper":                              # what the observe phase's own record shows, files only
             from . import pilot_live
-            observed = pilot_live.observed_inputs(state_dir, (fakes["clock"]() // 1000) if fakes.get("clock") is not None else int(time.time()))
+            observed = pilot_live.entry_inputs(state_dir, (fakes["clock"]() // 1000) if fakes.get("clock") is not None else int(time.time()))
+        waits_for = shadow.waits_for(observed)                   # the newest spot minutes, when they are all it lacks: the run starts waiting
         if restart:
             permit = shadow.resume(control, led, artifacts_dir, observed)   # ends the run for good unless its authorization allows resuming
         else:
@@ -95,9 +116,12 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
             # to nothing and read nothing, so it is not the run's one beginning and may be tried again.
             if not restart:
                 led.set_meta("shadow_started", led.now())
-            led.journal("shadow_process_started", {"run_id": permit.run_id, "phase": permit.phase, "restart": restart})
+            waiting = {} if waits_for is None else {"waiting_for": waits_for}
+            if waits_for is not None:
+                a.run.hold_back(waits_for)
+            led.journal("shadow_process_started", {"run_id": permit.run_id, "phase": permit.phase, "restart": restart, **waiting})
             say(json.dumps(dict(shadow_run=permit.run_id, phase=permit.phase, series=permit.series, began="after a restart" if restart else "now",
-                                until_ts=permit.end_ts, can_send_orders=False), sort_keys=True))
+                                until_ts=permit.end_ts, can_send_orders=False, **waiting), sort_keys=True))
 
             def watch(second: int) -> None:                      # in the pump's thread, which is this one
                 if second % LOG_EVERY_S == 0:
@@ -110,8 +134,25 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
                     why["ended"] = "the STOP switch was set"
                 elif now is None or now.run_id != permit.run_id:
                     why["ended"] = "the run was ended (`kt disarm`), or its window is over"
+                elif a.run.waiting is not None:
+                    wait_on(second)
                 if why["ended"]:
                     halt.set()
+
+            def wait_on(second: int) -> None:
+                try:
+                    left = still_waits(state_dir, artifacts_dir, second)
+                except shadow.ShadowBlocked as e:                # for good: what the paper phase rests on does not hold any more
+                    why["ended"] = f"the wait for the newest spot minutes is over: {e}"
+                    shadow.end(led, why["ended"])
+                    return
+                if left is None:
+                    a.run.begin(second)
+                    done = {"run_id": permit.run_id, "every_gate_met_at_s": second, "markets_begin_from_s": a.run.not_before}
+                    led.journal("shadow_wait_over", done)
+                    say(json.dumps(dict(shadow_wait_over=done, can_send_orders=False), sort_keys=True))
+                else:
+                    a.run.waiting = left
             a.run.after.append(watch)
             notify("READY=1")
             if extra is not None:
@@ -181,7 +222,7 @@ def status(state_dir: str, now_s: int) -> dict:
             led.close()
     last = _last_status(state_dir)
     if last is not None:
-        out["last_status_written"] = {k: last.get(k) for k in ("run_id", "phase", "at_s", "stopped", "counts", "feed", "markets_running", "markets_left_unreported",
+        out["last_status_written"] = {k: last.get(k) for k in ("run_id", "phase", "at_s", "stopped", "waiting", "counts", "feed", "markets_running", "markets_left_unreported",
                                                                 "strategy_process", "contract_check", "paper", "what_this_is", "five_pm_exclusion") if k in last}
         p = last.get("pump") or {}
         out["last_status_written"]["connections"] = {k: p.get(k) for k in ("connections", "reconnections", "ended", "late_seconds", "late_handoffs",

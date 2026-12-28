@@ -57,8 +57,7 @@ class December(Scenario):
     LOOK_FROM_S, LOOK_EVERY_S = 3 * 3600 + 20 * 60, 1  # every second from 02:00:00, the eighth observed market's close
     BACKFILL, FEES_READ_ON = True, "2026-12-30"
     OWNER_STEP_S = 120                                 # made up: two minutes for each of the owner's steps before a run
-    HAND_OVER_STEP_S = 10                              # and ten seconds for each of the three from the observe run to the paper run: with
-    #                                                    more the paper gate refuses them (tests/test_hand_over.py)
+    HAND_OVER_S = (120, 120, 120, 120, 120)            # and for each of the five from the observe run to the paper run: ten minutes in all
     STOP_LIFTED_EARLIER = True                         # the candle downloads already needed it
 
     def json_of(self, out: str) -> dict:
@@ -202,6 +201,11 @@ def test_the_build_as_it_is_may_observe_on_30_december_and_no_market_counts_and_
         said = [verdict(m) for m in rows]
         # not one of them counts: every scheduled second lacks the whole history, and the options input was never attached
         assert all(v["launch_criteria"] and v["options"] for v in said), said
+        # the first one seen from its open, 22:45 (the run came up inside the one before it), by the endpoints: 27 October 23:59 to
+        # 30 December 22:45, of which 7 December 00:00 to 30 December 00:00 is never held
+        first = rows[opens.index(utc(2026, 12, 30, 22, 45))]["qualification"]["history"]["at_open"]
+        assert first == {"minutes_needed": 92_086, "minutes_held": 58_966, "first_minute_missing_s": WINDOW[0]}, first
+        assert rows[0]["qualification"]["history"]["at_open"] is None and opens[0] == utc(2026, 12, 30, 22, 30), opens[0]
         midnight = rows[-1]
         assert pilot_live._observed_faults(midnight), said[-1]            # by its look-backs alone it would have been the first
         hist = midnight["qualification"]["history"]
@@ -232,9 +236,9 @@ def test_the_build_as_it_is_may_observe_on_30_december_and_no_market_counts_and_
 # ======================================================================================= the hypothetical, start to end
 def test_hypothetically_with_an_options_route_and_the_exception_the_first_pilot_market_opens_at_05_30_utc_on_31_december(tmp_path, monkeypatch):
     """HYPOTHETICAL (the module's docstring). From the acknowledgment to one capped pilot on the stand-in exchange, in
-    the order and at the pace the code imposes: two minutes for each of the owner's steps before a run, and ten seconds
-    for each of the three between the observe run and the paper run, because the paper phase's gate lets them pass only
-    inside the clock minute that follows the newest minute on record."""
+    the order the code imposes, with two minutes for each of the owner's steps. The five between the observe run and the
+    paper run take ten: at none of them is the paper phase's gate still met (the newest spot minutes are missing), each
+    is let in to wait for them, and the run begins its first market once they are there (Prompt 28, item 3)."""
     s = December(tmp_path, monkeypatch)
     try:
         s.model_and_release()
@@ -280,11 +284,13 @@ def test_hypothetically_with_an_options_route_and_the_exception_the_first_pilot_
         assert a.warm_up_exception_at_start == approval
         # The eighth closed at 02:00; its published candles are due 120 s later and asked for by the next poll of 20 s.
         assert utc(2026, 12, 31, 2, 2) < s.observe_ready_s <= utc(2026, 12, 31, 2, 2, 20), hms(s.observe_ready_s)
-        # The gate wants the minute that has just ended, and with the observe run over nobody receives the next one.
+        # The gate wants the minute that has just ended, and with the observe run over nobody receives the next one: not
+        # changed. What lets the paper PROCESS in accepts that, for an hour, and for the newest spot minutes only.
         minute = s.observe_ready_s // 60 * 60
         assert pilot_live.observed_inputs(s.state, minute + 59)["warmup"][0] is True
         ok, why = pilot_live.observed_inputs(s.state, minute + 60)["warmup"]
         assert ok is False and "(10079 of 10080 minutes" in why, why
+        assert pilot_live.entry_inputs(s.state, minute + 3600)["warmup"][0] is True is not pilot_live.entry_inputs(s.state, minute + 3601)["warmup"][0]
         ready = s.paper_ready()
         s.safety_and_approval()
         s.make_venue()
@@ -294,8 +300,10 @@ def test_hypothetically_with_an_options_route_and_the_exception_the_first_pilot_
         pa = paper["status"].pop("_a")
         assert pa.warm_up_exception_at_start == approval == warmup_in_force(s)      # the same approval, through `kt disarm` and into a new process
         assert not [x for x in s.disarm_lines if "warm-up exception" in x], s.disarm_lines
-        started = datetime.strptime(next(t for t, w in s.trace if w == "paper run starts"), "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC).timestamp()
-        assert s.observe_ready_s < started < minute + 60 < utc(2026, 12, 31, 2, 14, 54), s.trace      # and in time for its first market's look-backs
+        waited = the_wait(s, minute)
+        started = s.hand_over_steps[-1][1]
+        assert started == s.observe_ready_s + 600 and waited["over_s"] < utc(2026, 12, 31, 2, 14, 54), waited      # in time for its first market's look-backs
+        assert paper["status"]["counts"]["markets_left_out_by_the_wait"] == 1                        # 02:00 to 02:15 was open when the gate was met
         did = judge_the_pilot(s, paper)
         counted = what_counted(s.state, live_from=s.LIVE_FROM, midnight_in="observe")
         assert counted["observe"]["opens_utc"][:8] == [f"31 {h:02d}:{m:02d}" for h in (0, 1) for m in (0, 15, 30, 45)], counted["observe"]
@@ -306,9 +314,57 @@ def test_hypothetically_with_an_options_route_and_the_exception_the_first_pilot_
         assert real_tree(ART) == s.real_before
         print("\n" + json.dumps(dict(trace=s.trace, downloads=[dict(requests=d["report"]["requests_sent"], took_s=d["took_s"], ended=hms(d["ended_at"]))
                                                               for d in (first, second)],
-                                     options_warm_up=opts["warm_up"], observe_ready_at=hms(s.observe_ready_s), paper_ready=ready.get("ready"),
+                                     options_warm_up=opts["warm_up"], observe_ready_at=hms(s.observe_ready_s), paper_ready=ready.get("ready"), wait=waited,
                                      start_up_s=dict(observe=obs["status"]["_start_up_s"], paper=paper["status"]["_start_up_s"]),
                                      stage_b=stage_b, counted=counted, coinbase=coinbase, **did), default=str, indent=1)[:24000])
+    finally:
+        s.close()
+
+
+def the_wait(s: December, minute: int) -> dict:
+    """What the five steps met, and what the paper process did until its gate was met. `minute`: the newest spot minute on
+    record ended then."""
+    # the strict gate lacked the newest spot minutes and nothing else at every step; the process was let in at every one
+    assert [x[2:] for x in s.hand_over_steps] == [(["warmup"], [])] * 5, s.hand_over_steps
+    began, over = s.shadow_journal("shadow_process_started")[-1], s.shadow_journal("shadow_wait_over")
+    started = s.hand_over_steps[-1][1]
+    lag = started - minute
+    assert began["phase"] == "paper" and began["waiting_for"] == {"on_record_up_to_s": minute, "age_s": lag, "minutes_missing": lag // 60}, began
+    assert len(over) == 1 and 0 < over[0]["every_gate_met_at_s"] - started <= 10, (over, started)
+    # asked of the venue in one request, only for minutes that had ended; none of the live inputs has a history that was asked
+    asked = [(a, b, at) for a, b, at in s.world.coinbase_gets if started <= at <= over[0]["every_gate_met_at_s"]]
+    assert len(asked) == 1 and asked[0][0] == minute and asked[0][1] < asked[0][2] // 60 * 60, asked
+    return dict(steps=[(w, hms(t)) for w, t, *_ in s.hand_over_steps], newest_minute_ended=hms(minute), lag_s=lag, minutes_missing=lag // 60,
+                over=hms(over[0]["every_gate_met_at_s"]), over_s=over[0]["every_gate_met_at_s"])
+
+
+def test_hypothetically_half_an_hour_away_after_the_disarm_costs_two_quarter_hours_and_nothing_observed(tmp_path, monkeypatch):
+    """HYPOTHETICAL. The owner ends the observe run and is then called away for twenty minutes more: the paper run starts half
+    an hour after the gate was met. It is let in on the record as it was left, asks for the thirty minutes nobody
+    received, and the first market that counts opens at 03:45 instead of 03:15: an hour of the live index is needed again,
+    whatever the history gives. (The pilot's opening then follows at 06:00: tests/test_december_feasibility.py.)"""
+    s = December(tmp_path, monkeypatch)
+    try:
+        s.HAND_OVER_S = (120, 1320, 120, 120, 120)
+        hypothetical_start(s)
+        s.world.cheap.clear()
+        s.observe()["status"].pop("_a")
+        minute = s.observe_ready_s // 60 * 60
+        run_id = s.hand_over(evaluator=False)
+        s.hand_over_step("paper run starts", s.HAND_OVER_S[4])
+        st = s.run_feed_owner(until_s=utc(2026, 12, 31, 4, 2, 30))
+        waited = the_wait(s, minute)
+        assert s.hand_over_steps[-1][1] == s.observe_ready_s + 1800 and waited["minutes_missing"] == 30, waited
+        rows = [m for m in s.market_rows() if m["run_id"] == run_id]
+        opens = [hms(m["open_ts"] // 1000)[:8] for m in rows]
+        assert opens == ["31 02:45", "31 03:00", "31 03:15", "31 03:30", "31 03:45"] and st["counts"]["markets_left_out_by_the_wait"] == 1, opens
+        faults = [pilot_live._market_faults(m) for m in rows]
+        assert all(f and "lacked a look-back received unbroken" in " ".join(f) for f in faults[:4]) and faults[4] == [], faults
+        # on the frozen strategy's own account: a whole 63-day history at every scheduled second, in every one of them
+        assert all(m["qualification"]["history"]["scheduled_seconds_on_a_whole_history"] == 898 for m in rows)
+        assert all(m["paper_vs_frozen_on_the_same_orders"]["orders_the_frozen_code_could_not_read"] == 0 for m in rows)
+        assert real_tree(ART) == s.real_before
+        print("\n" + json.dumps(dict(trace=s.trace, wait=waited, markets=[dict(opens=o, faults=f) for o, f in zip(opens, faults)]), default=str, indent=1)[:12000])
     finally:
         s.close()
 

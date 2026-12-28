@@ -138,8 +138,10 @@ class Scenario:
     BACKFILL = False                                                # the candle backfill's switch in the configuration
     FEES_READ_ON = "2027-06-01"                                     # the made-up fee rules' `as_of`
     OWNER_STEP_S = 0                                                # made-up time each of the owner's steps before a run takes
-    HAND_OVER_STEP_S = 0                                            # the same for each step from the observe run to the paper run: the paper
-    #                                                                 gate wants them all inside one clock minute (tests/test_hand_over.py)
+    # the same before each of the five steps from the observe run to the paper run: its end (`kt disarm`), the paper preview, its arm,
+    # the engine's STOP lifted again, the paper run's start. None here: every one of them meets the paper phase's gate itself, and the
+    # run waits for nothing. tests/test_december_continuous.py gives them a person's time.
+    HAND_OVER_S = (0, 0, 0, 0, 0)
     STOP_LIFTED_EARLIER = False                                     # the engine's STOP was lifted before the observe run's own step
 
     def __init__(self, tmp, mp):
@@ -348,10 +350,13 @@ verified = true
                             "--by", "owner", "--region", "US-OH")
         assert code == 0 and "data grant recorded: deribit" in out, out
 
-    def shadow_arm(self, phase: str, until: str) -> str:
+    def shadow_arm(self, phase: str, until: str, *, step_s: int = 0) -> str:
         code, out = self.kt("shadow", "preview", "--phase", phase, "--until", until)
         assert code == 0, out
         p, _ = json.JSONDecoder().raw_decode(out[out.index("{"):])
+        self.previewed = p
+        if phase == "paper":
+            self.hand_over_step("paper run armed: its phrase typed", step_s)
         code, out = self.kt("shadow", "arm", "--run-id", p["run_id"], "--approve", p["approval_phrase"])
         assert code == 0 and '"can_send_orders": false' in out, out
         return p["run_id"]
@@ -457,19 +462,43 @@ verified = true
         finally:
             led.close()
 
-    # ---- the paper run, and the pilot inside it ----------------------------------------------------------------
-    def paper_and_pilot(self) -> dict:
-        self.write_config(evaluator=True, pilot=False)                     # the owner turns on the pilot's evaluator for the paper run
+    # ---- from the observe run to the paper run -----------------------------------------------------------------
+    def hand_over_step(self, what: str, step_s: int) -> None:
+        """One of the owner's steps, after its allowance of made-up time: whether the paper phase's gate is met at that
+        instant, and whether the process may be let in to wait for the newest spot minutes."""
+        self.owner(what, step_s)
+        now = self.vt.now_ns() // NS
+        asked = [pilot_live.observed_inputs(self.state, now), pilot_live.entry_inputs(self.state, now)]
+        self.hand_over_steps.append((what.split(":")[0], now, *(sorted(n for n, v in a.items() if not v[0]) for a in asked)))
+
+    def hand_over(self, *, evaluator: bool = True) -> str:
+        """The first four of the five steps, as commands. The fifth is the run's start."""
+        disarm_s, preview_s, arm_s, lift_s, _ = self.HAND_OVER_S
+        self.hand_over_steps: list = []                                    # (step, second, inputs its gate lacks, inputs that refuse the process)
+        self.write_config(evaluator=evaluator, pilot=False)                # the owner turns on the pilot's evaluator for the paper run
         code, out = self.kt("shadow", "preview", "--phase", "paper", "--until", self.PAPER_UNTIL)
         assert code != 0 and "already authorized" in out, out             # the observe run's authorization first ends
-        self.owner("kt disarm: the observe run's authorization revoked, the engine's STOP set again", self.HAND_OVER_STEP_S)
+        self.hand_over_step("kt disarm: the observe run's authorization revoked, the engine's STOP set again", disarm_s)
         code, out = self.kt("disarm")
         assert code == 0 and os.path.exists(os.path.join(self.state, "STOP")) and os.path.exists(os.path.join(self.sender_state, "STOP")), out
         self.disarm_lines = out.strip().splitlines()
-        self.owner("paper preview and arm (with the pilot's evaluator)", self.HAND_OVER_STEP_S)
-        run_id = self.shadow_arm("paper", self.PAPER_UNTIL)
-        code, out = self.kt("resume", "--confirm", "REMOVE-STOP")         # the engine's STOP lifted again; the sender's stays set
+        self.hand_over_step("paper preview read", preview_s)
+        run_id = self.shadow_arm("paper", self.PAPER_UNTIL, step_s=arm_s)
+        self.hand_over_step("engine's STOP lifted again: the sender's stays set", lift_s)
+        code, out = self.kt("resume", "--confirm", "REMOVE-STOP")
         assert code == 0 and not os.path.exists(os.path.join(self.state, "STOP")) and os.path.exists(os.path.join(self.sender_state, "STOP")), out
+        return run_id
+
+    def shadow_journal(self, kind: str) -> list[dict]:
+        led = L.Ledger(os.path.join(self.state, "shadow.db"), readonly=True)
+        try:
+            return [json.loads(r["body"]) for r in led.db.execute("SELECT body FROM journal WHERE kind=? ORDER BY id", (kind,))]
+        finally:
+            led.close()
+
+    # ---- the paper run, and the pilot inside it ----------------------------------------------------------------
+    def paper_and_pilot(self) -> dict:
+        run_id = self.hand_over()
         r = self.kt_process("pilot", "preview", "--ticker", self.PILOT)          # as the sender's user would run it: refused, nothing asked
         assert r.returncode != 0 and "disabled" in (r.stdout + r.stderr).lower(), r.stdout + r.stderr
         out_of_pilot: dict = {}
@@ -482,7 +511,7 @@ verified = true
                     out_of_pilot["thread"] = t
                     t.start()
             a.run.after.append(each)
-        self.owner("paper run starts", self.HAND_OVER_STEP_S)
+        self.hand_over_step("paper run starts", self.HAND_OVER_S[4])
         st = self.run_feed_owner(until_s=self.PILOT_OPEN + Q + 300, extra=extra)
         t = out_of_pilot.get("thread")
         if t is not None:
@@ -786,6 +815,9 @@ def test_one_continuous_run_from_the_model_check_to_a_capped_pilot_order_reconci
         s.make_venue()
         stage_b = s.stage_a_and_b()
         paper = s.paper_and_pilot()
+        # every step met the paper phase's gate itself, so the run waited for nothing
+        assert [x[2:] for x in s.hand_over_steps] == [([], [])] * 5, s.hand_over_steps
+        assert "waiting_for" not in s.shadow_journal("shadow_process_started")[-1] and s.shadow_journal("shadow_wait_over") == []
         did = judge_the_pilot(s, paper)
         # ---- what counted towards each run of eight, and on what evidence (no count is injected, no verdict prewritten)
         counted = what_counted(s.state)
