@@ -10,7 +10,7 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-24.04   # the server's release (docs/SERVER_SETUP.md): the unit files are checked by this systemd
-    timeout-minutes: 20     # the suite and the offline end-to-end steps take about nine minutes
+    timeout-minutes: 45     # the suite alone took 16 to 20 minutes on 28 December, by the runner's speed; 20 cut one whole pass off
     env:
       KT_OFFLINE: "1"       # the HTTPS transport refuses to run; tests also block sockets
     steps:
