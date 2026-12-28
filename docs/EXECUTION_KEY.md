@@ -100,6 +100,8 @@ are under `/trade-api/v2`. "Sub 0" means the query names `subaccount=0`; "accoun
 | **Pilot order** | nothing | `POST /portfolio/events/orders`, at most one a second: IOC at the rule's limit, body `subaccount: 0` |
 | **Pilot reconciliation, settlement, report, follow-up** | the order, fills by order id, positions, settlement, balance; `kt resolve-unknown --db pilot.db --key execution` | nothing |
 
+| **Pilot recovery** `kt pilot recover` (after a run; a client of its own that can only make these reads) | orders, fills, positions and settlements of the pilot's market; the archived orders and fills; `GET /api_keys` only if the data key was replaced since the run's preview | nothing: not loaded, and its settings are not given to the command |
+
 For Stage B the execution key signs its own balance read three times (Stage A, preview, final checks) and the order
 once. For the pilot it signs that read at the preview, at the arm and before the market's first order, and the
 market's orders. It signs nothing else, ever. Its client refuses any other request, and a WebSocket login, locally

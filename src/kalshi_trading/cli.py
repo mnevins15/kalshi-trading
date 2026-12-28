@@ -1817,10 +1817,48 @@ def _pilot_rehearsal_through_the_runner(cfg) -> int:
     return 1 if r["problems"] else 0
 
 
+def _pilot_recover(a, cfg, state_dir) -> int:
+    """`kt pilot recover`: read-only on the exchange, with the DATA key alone; both STOP switches may be set and the
+    pilot switched off. Without `--apply` it writes nothing anywhere; with it, exactly the plan whose code is given goes
+    into the sender's own ledger, in one transaction (`modes/pilot_recovery.py`)."""
+    from . import kalshi_client
+    from .modes import pilot_recovery
+    if not cfg["production"].get("read_enabled"):
+        print("REFUSED: production reads are disabled in config (production.read_enabled is false); recovery reads the exchange with the data key")
+        return 2
+    given = [bool(a.apply), bool(a.plan), bool(a.by)]
+    if any(given) and not all(given):
+        print("REFUSED: `pilot recover` alone inspects and writes nothing; to apply the plan it shows, all three are given: "
+              "--apply --plan CODE --by \"YOUR NAME\"")
+        return 2
+    isolated = bool(cfg["pilot"].get("sender_state_dir"))
+    if isolated and not _sender_side(cfg):
+        print("REFUSED: on this server the pilot's ledger is the isolated sender's, and this user cannot read it: sudo kt-exec-run pilot recover")
+        return 2
+    command = "sudo kt-exec-run pilot recover" if isolated else "kt pilot recover"
+    clock, client_clock = _clocks()
+    connect = (lambda: kalshi_client.connect_recovery("prod", subaccount=int(cfg["account"].get("subaccount", 0)), clock=client_clock))
+    try:
+        if a.apply:
+            done, p = pilot_recovery.apply(connect, state_dir, plan=a.plan, by=a.by, clock=clock)
+            print(pilot_recovery.render(p, applied=done.code, command=command))
+        else:
+            p = pilot_recovery.inspect(connect, state_dir, clock=clock)
+            print(pilot_recovery.render(p, command=command))
+    except pilot_recovery.Refused as e:
+        print(f"REFUSED: {e}")
+        return 2
+    except SingleWriterError:
+        print("REFUSED: another kt command holds the pilot's ledger (its writer lock): run this again once it has ended. Nothing was changed")
+        return 2
+    return pilot_recovery.exit_code(p)
+
+
 def _pilot_live(a, cfg) -> int:
-    """`preview`, `run`, `report`: the isolated sender (`modes/sender.py`). The first two are refused while
-    `pilot.enabled` is false and while any gate is unmet, before anything connects; `run` is the only command of this
-    engine that arms Strategy A, and on the server only `sudo kt-pilot-start <run>` starts it."""
+    """`preview`, `run`, `report`, `recover`: the isolated sender (`modes/sender.py`) and its records. The first two are
+    refused while `pilot.enabled` is false and while any gate is unmet, before anything connects; `run` is the only
+    command of this engine that arms Strategy A, and on the server only `sudo kt-pilot-start <run>` starts it. `report`
+    reads files; `recover` reads the exchange with the data key (`_pilot_recover`)."""
     import time
     from .engine import PermitError
     from .modes import pilot, pilot_live, sender
@@ -1828,6 +1866,8 @@ def _pilot_live(a, cfg) -> int:
     if a.pl_cmd == "report":
         _p(pilot_live.report(where["state_dir"], a.run_id))
         return 0
+    if a.pl_cmd == "recover":
+        return _pilot_recover(a, cfg, where["state_dir"])
     enabled = bool(cfg["pilot"].get("enabled"))
     clock, client_clock = _clocks()
     # Both keys: the read-only data key for every read, the execution key for its own balance read and the order alone
@@ -1873,7 +1913,7 @@ def _pilot_live(a, cfg) -> int:
 
 def cmd_pilot(a, cfg):
     from .modes import pilot
-    if a.pl_cmd in ("preview", "run", "report"):
+    if a.pl_cmd in ("preview", "run", "report", "recover"):
         return _pilot_live(a, cfg)
     if a.pl_cmd == "rehearse" and a.through_runner:
         return _pilot_rehearsal_through_the_runner(cfg)
@@ -2124,7 +2164,7 @@ def parser() -> argparse.ArgumentParser:
     o.add_argument("--stand-in", action="store_true", help="use the scripted stand-in (no private handoff needed); NOT Strategy A")
     o.add_argument("--phase", choices=("paper", "observe"), default="paper")
     s.set_defaults(fn=cmd_shadow)
-    s = sub.add_parser("pilot", help="BTC micro-pilot: gates, offline rehearsals, and (DISABLED in config) preview / run / report")
+    s = sub.add_parser("pilot", help="BTC micro-pilot: gates, offline rehearsals, and (DISABLED in config) preview / run / report / recover")
     d = s.add_subparsers(dest="pl_cmd", required=True)
     d.add_parser("gates", help="every unmet precondition of the real pilot (files only)")
     o = d.add_parser("rehearse", help="OFFLINE: the whole pilot path on the in-process MOCK exchange with synthetic input")
@@ -2139,6 +2179,10 @@ def parser() -> argparse.ArgumentParser:
     o.add_argument("--approval-file", required=True, help="the one-time file holding the preview's exact phrase (read, then removed)")
     o = d.add_parser("report", help="the report a pilot process wrote, and what its ledger says (files only)")
     o.add_argument("--run-id", default=None)
+    o = d.add_parser("recover", help="READ-ONLY on the exchange (data key): what became of the pilot's orders; writes nothing unless --apply is given")
+    o.add_argument("--apply", action="store_true", help="store exactly the plan an inspection showed in the sender's own ledger (never an order)")
+    o.add_argument("--plan", default=None, help="with --apply: the code of the plan you read")
+    o.add_argument("--by", default=None, help="with --apply: your name, kept in the ledger's journal")
     s.set_defaults(fn=cmd_pilot)
     s = sub.add_parser("ladder", help="the hourly ladder: live reads against published candles, re-pricing, delay study (files and offline only)")
     d = s.add_subparsers(dest="ld_cmd", required=True)

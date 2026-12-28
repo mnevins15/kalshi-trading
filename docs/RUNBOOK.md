@@ -57,7 +57,8 @@ would end runs for nothing.
 An `UNKNOWN` intent keeps its full reservation and halts the engine. For Stage B's order, run
 `kt --config $CFG prodcheck recover` (after the migration: `sudo kt-exec-run prodcheck recover`): read-only, the data
 key only, with STOP set and Stage B switched off. It settles the order from the exchange's own records or says why it
-cannot, and it never resends, arms or clears the halt (docs/EXECUTION_KEY.md section 10). Elsewhere, first try plain
+cannot, and it never resends, arms or clears the halt (docs/EXECUTION_KEY.md section 10). For the BTC pilot's orders,
+run `sudo kt-exec-run pilot recover` ("Recovering a pilot that ended unresolved" below). Elsewhere, first try plain
 reconciliation (`kt prodcheck status --order-id ...`): if the order turns up it resolves itself.
 If you have established that the order never reached the exchange:
 
@@ -719,6 +720,7 @@ sudo kt-exec-run prod read-check --ticker <an unrelated, non-crypto market> --ke
 sudo kt-exec-run pilot preview --ticker <one listed, NOT YET OPEN KXBTC15M market>     # read-only; both keys; its phrase on your terminal only
 sudo kt-pilot-start <run id>                  # MOVES MONEY: asks for that phrase with echo off, starts the sender, once
 sudo kt-exec-run pilot report                 # files only
+sudo kt-exec-run pilot recover                # after a run that ended unresolved: reads the exchange, writes nothing
 ```
 
 * **One process holds the feeds: the shadow run.** It is not stopped for the pilot: its evaluator observes from
@@ -758,20 +760,46 @@ sudo kt-exec-run pilot report                 # files only
   a new preview. Any 401 or 403 to either key during the run, a newer record of other keys, or one that has grown
   stale ends the pilot for good. Never run `prod read-check` while the pilot runs: it is not needed, and it spends
   requests.
-* **A pilot that ended unresolved** (its report says `NOT RECONCILED`). The order's reservation stays charged against
-  both caps, the ledger stays halted and the run can never be started again. That is the safe state, and it is where
-  this build leaves it:
-  * An order that **never reached the exchange** (its client order id absent there, at least ten minutes on) is
-    resolved by the owner with `resolve-unknown --db <the pilot's ledger> --key execution …` ("UNKNOWN orders (never
-    resent)" above). The engine never loads the execution key's private half for it. After the migration the pilot's
-    ledger belongs to the sender's user, so the command has to go through `sudo kt-exec-run`; that form has not been
-    rehearsed under systemd.
-  * An order that **is at the exchange** but whose fill the records did not show by the sender's end has **no
-    follow-up command in this build**. The sender reads once more as it ends, and nothing reads again later:
-    `reconcile --db` reads the ledger only, `recover` reads no exchange, and `prodcheck recover` is Stage B's
-    record only. A read-only `pilot recover` (data key, no order capability, the halt left in place) is the smallest
-    missing piece; it is listed in `docs/LAUNCH_CRITERIA.md` ("A sent order whose outcome is not known") as open
-    before a real BTC pilot.
+* **A pilot that ended unresolved** (its report says `NOT RECONCILED`, or its process died). The order's reservation
+  stays charged against both caps, the ledger stays halted and the run can never be started again. That is the safe
+  state. "Recovering a pilot that ended unresolved" below settles the record from the exchange's own.
+
+### Recovering a pilot that ended unresolved
+
+Two steps, both read-only at the exchange, both with the data key alone. Neither can send, change or cancel an order,
+clear a halt, lift a STOP switch, arm anything or touch Stage B's record. Both work with both STOP switches set; leave
+them set.
+
+```
+sudo kt-exec-run pilot recover                # 1. inspect: shows what the exchange holds and exactly what would change
+sudo kt-exec-run pilot recover --apply --plan <the code step 1 showed> --by "<your name>"      # 2. only if you agree
+```
+
+* **Step 1 writes nothing.** For each order it shows the ledger's entry, the exchange's, and each value that would
+  change, then the market's totals. Exit 0: every order is final and agrees. Exit 3: something can be applied, or an
+  order is still open. Exit 1: records contradict each other; nothing is applied, and the output is worth keeping. Exit 2:
+  refused, with the reason. (SQLite may leave `pilot.db-wal` and `pilot.db-shm` beside the ledger; they hold no change.)
+* **Step 2 reads everything again** and applies the plan only if it is still the one shown. It changes the sender's own
+  ledger in one transaction and writes one journal line with your name and every value it replaced. A second apply of
+  the same plan is refused. If it is interrupted, either all of it was written or none: run step 1 again.
+* **When an order becomes final.** Exactly one order at the exchange carries this order's own id, and its account,
+  market, side, price and size agree; its record is `executed` or `canceled`; its fills, listed one by one, add up to
+  that record's own count; cost and fees fit the reservation; and nothing shows less than the exchange's first answer
+  reported. Anything short of a whole fill also waits until ten minutes after the order was sent. An empty page, a
+  failed read or a record that lags never makes an order final: the reservation stays, and the net P&L of its market
+  reads NOT STATED.
+* **An order the exchange does not have.** One whose answer was lost stays `UNKNOWN` with its reservation. If you have
+  established that it never arrived, `resolve-unknown` ("UNKNOWN orders (never resent)" above) is the only way to
+  release it, on your written evidence:
+  `sudo kt-exec-run resolve-unknown --db /var/lib/kt-exec/state/pilot.db --key execution --intent <ID> --by … --evidence …`
+  (this form has not been rehearsed under systemd).
+* **Ending the halt is a separate decision** and only possible once nothing is unresolved:
+  `sudo kt-exec-run clear-halt --db /var/lib/kt-exec/state/pilot.db --by "<your name>"`. It tidies the record. It never
+  permits a second run: the initial pilot is over, whatever the recovery shows.
+* **What cannot be recovered.** If the exchange's records keep contradicting each other or the ledger, if the ledger is
+  lost, or if you cannot establish what happened to an order, nothing here settles it: the reservation stays charged,
+  the outcome stays unknown and never becomes zero, and the exchange's own order history and your off-machine record
+  stand. Do not edit or delete the ledger.
 
 What the gates read. These are defaults chosen in the code, kept as PRELIMINARY ENGINEERING SETTINGS on the owner's
 instruction of 21 December 2026 (`MAPPING.md`, section 6a): they hold back a preview, they never change the rule or
@@ -860,8 +888,8 @@ connected to a host.
 
 | Symptom | Meaning | What to do |
 |---|---|---|
-| intent `UNKNOWN` | outcome of a send is ambiguous | never resend; budget stays reserved. Stage B: `prodcheck recover` (read-only). A never-arrived order: `resolve-unknown`. A pilot order that did arrive: no follow-up command in this build (see "A pilot that ended unresolved") |
-| intent `ACKED`, halted | accepted, and the exchange's records do not yet show a final state that agrees with the order's own answer | never resend; budget stays reserved. Stage B: `prodcheck recover`. The pilot's ledger: no follow-up command in this build |
+| intent `UNKNOWN` | outcome of a send is ambiguous | never resend; budget stays reserved. Stage B: `prodcheck recover` (read-only). The pilot: `sudo kt-exec-run pilot recover` (read-only; see "Recovering a pilot that ended unresolved"). A never-arrived order: `resolve-unknown` |
+| intent `ACKED`, halted | accepted, and the exchange's records do not yet show a final state that agrees with the order's own answer | never resend; budget stays reserved. Stage B: `prodcheck recover`. The pilot: `sudo kt-exec-run pilot recover` |
 | `external_activity_or_drift` | exchange position differs from ledger, or a foreign resting order | investigate manually; this engine never cancels anything |
 | `cap` | reservation would exceed an immutable cap | expected end of a pilot; budgets never reset |
 | `fee_schedule_missing` | no `[[fees]]` row for that series | add one after re-checking the schedule |

@@ -23,6 +23,10 @@ silent, so that the engine is shown to work without relying on anything undocume
     them, paying 1 - the bid) can take, best first. An IOC takes what is there at its price or better and the rest is
     cancelled. NOT documented, and so both are offered: whether a partly filled IOC whose rest was cancelled reads as
     `executed` or `canceled` (`partial_status`).
+  - the later life of a market and of its records, each OFF by default: `settled` (its settlement is listed, and its
+    position is not any more), `archived` (an order and its fills are in the historical lists, instead of the live ones
+    or beside them), `page` (so many records a page, each with the cursor to the next) and `view` (a test alters what
+    one list shows: a conflict, a gap, a record twice).
   - the reads can be BEHIND the order (`lag`): Get Order "can briefly return 404 not_found or its previous state", and
     since 24 December 2026 the reads are served by another host than the order. A test chooses, per order, that it
     answers 404, that its fills are not listed yet, or that it shows without its fill, for a number of reads or until
@@ -94,6 +98,10 @@ class StrictKalshi:
         self.lag: dict[str, dict] = {}           # order id -> reads still behind it: order_404, order_stale, fills_hidden (a count, or True)
         self.lag_new_orders: dict | None = None  # given to every order made while it is set
         self.lose_ack_after_create = False       # the order is made, its answer never arrives
+        self.settled: dict[str, str] = {}        # ticker -> "yes" or "no": settled, for its open net contracts at $1 (made up: how it counts netted pairs)
+        self.archived: dict[str, str] = {}       # order id -> "archive": it and its fills are only in /historical/*; "both": in both tiers
+        self.page = 0                            # 0: every list is one page; n: n records a page
+        self.view = None                         # view(path, records) -> what that list shows
         self.restricted_may_list_keys = False    # undocumented; strict: a locked key is refused the key list
         self.ticker, self.user = ticker, user
         self.market = {"ticker": ticker, "event_ticker": "KXHIGHNY-27JAN01", "status": "active",
@@ -255,7 +263,10 @@ class StrictKalshi:
         if r in ("/historical/orders", "/historical/fills"):
             if self._subaccount(k, query, default_all=True) == "bad":
                 return 400, {"error": {"code": "invalid_subaccount"}}
-            return 200, {r.rsplit("/", 1)[1]: [], "cursor": ""}           # nothing is old enough to be archived here
+            what, old = r.rsplit("/", 1)[1], [o for o in self._orders_for(k, "all" if query.get("subaccount") is None else int(query["subaccount"]))
+                                              if o["order_id"] in self.archived and o["ticker"] == query.get("ticker", o["ticker"])]
+            ids = {o["order_id"] for o in old}                             # none, unless a test archived one
+            return self._listed(r, what, [self._public(o) for o in old] if what == "orders" else [f for f in self.fills if f["order_id"] in ids], query)
         if r.startswith("/portfolio/"):
             sub = self._subaccount(k, query, default_all=r in ("/portfolio/orders", "/portfolio/fills", "/portfolio/settlements"))
             if sub == "bad":
@@ -268,12 +279,14 @@ class StrictKalshi:
                 search = "ticker" in query and "status" not in query
                 rows = []
                 for o in self._orders_for(k, sub):
-                    if o["ticker"] != query.get("ticker", o["ticker"]) or self._behind(o["order_id"], "order_404", use=search):
+                    if o["ticker"] != query.get("ticker", o["ticker"]) or self._behind(o["order_id"], "order_404", use=search and not query.get("cursor")):
+                        continue
+                    if self.archived.get(o["order_id"]) == "archive":
                         continue
                     shown = self._as_before_its_fill(o) if self._behind(o["order_id"], "order_stale", use=search) else o
                     if shown["status"] == query.get("status", shown["status"]):
                         rows.append(shown)
-                return 200, {"orders": [self._public(o) for o in rows], "cursor": ""}
+                return self._listed(r, "orders", [self._public(o) for o in rows], query)
             if r.startswith("/portfolio/orders/"):
                 oid = r.rsplit("/", 1)[1]
                 o = next((o for o in self._orders_for(k, "all" if not k.restricted else k.lock) if o["order_id"] == oid), None)
@@ -283,24 +296,39 @@ class StrictKalshi:
             if r == "/portfolio/fills":
                 mine = {o["order_id"] for o in self._orders_for(k, sub)}
                 rows = [f for f in self.fills if f["order_id"] in mine and f["order_id"] == query.get("order_id", f["order_id"])
-                        and f["ticker"] == query.get("ticker", f["ticker"])
+                        and f["ticker"] == query.get("ticker", f["ticker"]) and self.archived.get(f["order_id"]) != "archive"
                         and not self._behind(f["order_id"], "fills_hidden", use=False)]
                 if "order_id" in query:
                     self._behind(query["order_id"], "fills_hidden")          # this read asked for that order: one of its count
-                return 200, {"fills": rows, "cursor": ""}
+                return self._listed(r, "fills", rows, query)
             if r == "/portfolio/positions":
-                net = Decimal(0)
-                for f in self.fills:
-                    if self._behind(f["order_id"], "fills_hidden", use=False):   # a fill not listed yet is not in the position yet
-                        continue
-                    o = next(o for o in self.orders if o["order_id"] == f["order_id"])
-                    if o["user"] == k.user and (o["sub"] if o["sub"] is not None else 0) == sub and f["ticker"] == query.get("ticker"):
-                        net += Decimal(f["count_fp"]) * (1 if f["outcome_side"] == "yes" else -1)
-                rows = [{"ticker": query["ticker"], "position_fp": f"{net:.2f}"}] if net else []
-                return 200, {"market_positions": rows, "cursor": ""}
+                net = self._net(k, sub, query.get("ticker"))
+                rows = [{"ticker": query["ticker"], "position_fp": f"{net:.2f}"}] if net and query["ticker"] not in self.settled else []
+                return self._listed(r, "market_positions", rows, query)
             if r == "/portfolio/settlements":
-                return 200, {"settlements": [], "cursor": ""}
+                rows = []
+                for ticker, result in self.settled.items():
+                    net = self._net(k, 0 if sub == "all" else sub, ticker)
+                    if ticker == query.get("ticker", ticker) and any(f["ticker"] == ticker for f in self.fills):    # only a market it traded
+                        rows.append({"ticker": ticker, "market_result": result, "settled_time": "2030-01-01T00:20:00Z",
+                                     "revenue_dollars": f"{max(net if result == 'yes' else -net, Decimal(0)):.4f}"})
+                return self._listed(r, "settlements", rows, query)
         return 404, {"error": {"code": "not_found"}}
+
+    def _net(self, k, sub, ticker) -> Decimal:
+        """The account's net YES contracts in `ticker`. A fill not listed yet is not in it yet."""
+        by = {o["order_id"]: o for o in self.orders}
+        return sum((Decimal(f["count_fp"]) * (1 if f["outcome_side"] == "yes" else -1) for f in self.fills
+                    if f["ticker"] == ticker and by[f["order_id"]]["user"] == k.user and (by[f["order_id"]]["sub"] or 0) == sub
+                    and not self._behind(f["order_id"], "fills_hidden", use=False)), Decimal(0))
+
+    def _listed(self, route, key, rows, query):
+        """One page of a list: all of it, or `page` records from the cursor on."""
+        if self.view is not None:
+            rows = self.view(route, [dict(x) for x in rows])
+        at = int(query.get("cursor") or 0)
+        end = at + self.page if self.page else len(rows)
+        return 200, {key: rows[at:end], "cursor": str(end) if end < len(rows) else ""}
 
     @staticmethod
     def _subaccount(k, query, *, default_all):

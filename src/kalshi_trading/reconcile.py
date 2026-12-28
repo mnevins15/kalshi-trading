@@ -17,28 +17,40 @@ def sync_settlements(ledger: L.Ledger, api, tickers) -> list[str]:
     return new
 
 
-def ticker_economics(ledger: L.Ledger, ticker: str) -> dict:
-    """Costs, fees, exchange netting and settlement value for one market."""
+def economics(ticker: str, fills, settlement=None, *, unresolved: int = 0) -> dict:
+    """Costs, fees, exchange netting and settlement value of one market, from its fills ((side, count, price, fee), in
+    the order they happened) and its settlement (`result`, `payout`), if there is one.
+
+    `unresolved`: how many orders of this market have an outcome that is not known. While there is one, the market's
+    net P&L is NOT STATED (None), settled or not: an order that may have filled is not a zero, and neither is the sum
+    of the others (`measure.py` keeps the same rule for the comparison of the ledgers)."""
     yes = no = cost = fee = netted = ZERO
-    for f in ledger.fills("ticker=?", (ticker,)):
-        c = dec(f["count"])
-        cost += c * dec(f["price"])
-        fee += dec(f["fee"])
-        if f["side"] == "yes":
+    for side, count, price, f in fills:
+        c = dec(count)
+        cost += c * dec(price)
+        fee += dec(f)
+        if side == "yes":
             yes += c
         else:
             no += c
         n = min(yes, no)            # opposing contracts net out and pay $1 per pair
         yes, no, netted = yes - n, no - n, netted + n
-    st = next((s for s in ledger.settlements() if s["ticker"] == ticker), None)
+    st = settlement
     expected_payout = None
     if st:
         expected_payout = yes if st["result"] == "yes" else no
     payout = dec(st["payout"]) if st else None
-    pnl = (netted + payout - cost - fee) if st else None
+    pnl = (netted + payout - cost - fee) if st and not unresolved else None
     return dict(ticker=ticker, open_yes=yes, open_no=no, purchase_cost=cost, fees=fee, netting_payout=netted,
                 settled=bool(st), result=st["result"] if st else None, settlement_payout=payout,
-                expected_settlement_payout=expected_payout, net_pnl=pnl)
+                expected_settlement_payout=expected_payout, unresolved_orders=unresolved, net_pnl=pnl)
+
+
+def ticker_economics(ledger: L.Ledger, ticker: str) -> dict:
+    """`economics` of one market as this ledger holds it."""
+    st = next((s for s in ledger.settlements() if s["ticker"] == ticker), None)
+    return economics(ticker, [(f["side"], f["count"], f["price"], f["fee"]) for f in ledger.fills("ticker=?", (ticker,))], st,
+                     unresolved=sum(1 for r in ledger.unresolved() if r["ticker"] == ticker))
 
 
 def build_report(ledger: L.Ledger, api=None) -> dict:
@@ -104,7 +116,8 @@ def render(rep: dict) -> str:
     for m in rep["markets"]:
         out.append(f"  {m['ticker']}: cost={_s(m['purchase_cost'])} fees={_s(m['fees'])} netting={_s(m['netting_payout'])} "
                    f"open_yes={_s(m['open_yes'])} open_no={_s(m['open_no'])} result={_s(m['result'])} "
-                   f"payout={_s(m['settlement_payout'])} net_pnl={_s(m['net_pnl'])}")
+                   f"payout={_s(m['settlement_payout'])} net_pnl="
+                   + (f"NOT STATED ({m['unresolved_orders']} order(s) unresolved)" if m["unresolved_orders"] else _s(m["net_pnl"])))
     for b in rep["budgets"]:
         out.append(f"  budget {b['scope']}: cap={_s(b['cap'])} charged={_s(b['charged'])} remaining={_s(b['remaining'])}")
     if rep["cash"]:

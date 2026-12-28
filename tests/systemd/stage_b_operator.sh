@@ -4,7 +4,9 @@
 #
 #   bash tests/systemd/stage_b_operator.sh complete   the one order, uninterrupted
 #   bash tests/systemd/stage_b_operator.sh crash      the one order, its answer held back at the exchange while
-#                                                     sudo kt-emergency-stop runs; then the read-only recovery
+#                                                     sudo kt-emergency-stop runs; then the read-only recovery;
+#                                                     then the BTC pilot's own recovery (sudo kt-exec-run pilot recover)
+#                                                     of an order whose process was killed the same way
 #
 # REAL: systemd (PID 1); the distinct users kt, kt-strategy (key_isolation.sh), kt-deploy (made here, as bootstrap.sh
 # makes it) and kt-exec (the migration); sudo with Ubuntu's own rules (none added: only root may act as kt-exec);
@@ -20,7 +22,8 @@
 # and in /etc/kt/env the offline test-venue settings (KT_OFFLINE=1, KT_TEST_VENUE, KT_TEST_VENUE_CA), which the engine
 # honours only offline and refuses otherwise.
 # NOT HERE: the real exchange or a real key; a settlement (the stand-in settles nothing; the in-process tests do);
-# the BTC pilot's sender and its peer refusal (tests/systemd/sender_isolation.sh); a whole-machine restore.
+# the BTC pilot's sender itself and its peer refusal (tests/systemd/sender_isolation.sh, tests/test_sender_e2e.py; here
+# tests/systemd/pilot_order.py makes the one pilot order, in kt-exec-run's own unit); a whole-machine restore.
 set -uo pipefail
 [ "$(id -u)" = 0 ] || { echo "run it as root, in CI only"; exit 2; }
 [ "${GITHUB_ACTIONS:-}" = true ] || { echo "CI only"; exit 2; }
@@ -429,6 +432,54 @@ since "$n3"
 refused "a review with no invalidated proof to review" sudo kt-exec-run prodcheck review-proof
 check "  both STOP switches still set" test -e "$OLD/STOP" -a -e "$NEW/STOP"
 check "  still one order in all at the exchange" is "$(venue 's["posts"]')" 1
+
+if [ "$SCENARIO" = crash ]; then
+echo "== 9b. the BTC pilot's recovery: its process killed after the exchange took the order; then sudo kt-exec-run pilot recover"
+PILOT=$NEW/pilot.db
+pledger() { RECORD=$PILOT ledger "$1"; }
+intents() { pledger 'sorted(map(tuple, led.db.execute("SELECT * FROM intents")))' | sha256sum; }
+others()  { (cd "$NEW" && sha256sum prodcheck.db prodcheck.db-wal pilot-run.record STOP "$OLD/STOP" 2>/dev/null); }   # Stage B's record, the pilot's own, both switches
+install -m 0644 "$REPO/tests/systemd/pilot_order.py" /opt/kt-ci/pilot_order.py
+exec_key=yes
+eval "$(sed -n "/^# ---- the unit's properties/,/^# ---- end of the unit's properties/p" /usr/local/sbin/kt-exec-run)"    # props: the wrapper's own, for a command that signs
+kt resume --confirm REMOVE-STOP > /dev/null; sudo kt-exec-run resume --confirm REMOVE-STOP > /dev/null
+: > "$V/hold"
+systemd-run --quiet --collect --unit=kt-ci-pilot-order "${props[@]}" "$PY" -I /opt/kt-ci/pilot_order.py "$NEW"
+for _ in $(seq 1 200); do [ "$(venue 's["posts"]')" = 2 ] && break; sleep 0.05; done
+systemctl kill --signal=KILL kt-ci-pilot-order.service
+rm -f "$V/hold"
+kt stop > /dev/null; sudo kt-exec-run stop > /dev/null
+check "the pilot's order reached the exchange and filled; its process was killed before the answer" \
+    is "$(venue '(s["posts"], s["orders"][-1]["ticker"], s["orders"][-1]["status"])')" "(2, 'KXBTC15M-31JAN051515-15', 'executed')"
+[ "$fail" = 0 ] || journalctl --no-pager -o cat -u kt-ci-pilot-order.service | tail -20
+check "  its ledger holds one SENT intent with its whole reservation, and no fill" \
+    is "$(pledger '(len(led.intents()), led.intents()[0]["status"], led.intents()[0]["charged"] == led.intents()[0]["reserved"], len(led.fills()))')" "(1, 'SENT', True, 0)"
+check "  the ledger is the sender's own file" is "$(stat -c '%U %a' "$PILOT")" "kt-exec 600"
+check "both STOP switches set again; Stage B switched off" test -e "$OLD/STOP" -a -e "$NEW/STOP"
+kept=$(intents); before=$(others); n4=$(venue 'len(s["requests"])')
+sudo kt-exec-run pilot recover > "$W/pr1.out" 2>&1
+check "sudo kt-exec-run pilot recover: an inspection, exit 3 (one order can be settled)" is "$?" 3
+show "$W/pr1.out" 40
+check "  it changed nothing" is "$(intents) $(others)" "$kept $before"
+code=$(sed -n 's/^  sudo kt-exec-run pilot recover --apply --plan \([0-9a-f]\{12\}\) --by .*/\1/p' "$W/pr1.out")
+sudo kt-exec-run pilot recover --apply --plan 000000000000 --by "CI: the owner" > "$W/pr2.out" 2>&1
+check "an apply that names another plan: refused, nothing changed" test "$?" = 2 -a "$(intents)" = "$kept"
+sudo kt-exec-run pilot recover --apply --plan "$code" --by "CI: the owner" > "$W/pr3.out" 2>&1
+check "the separate apply of the plan shown: exit 0" is "$?" 0
+show "$W/pr3.out" 20
+check "  the order is final at the exchange's own figures, once" \
+    is "$(pledger '(led.intents()[0]["status"], str(L.dec(led.intents()[0]["charged"]).normalize()), len(led.fills()), len(led.unresolved()))')" "('FILLED', '0.52', 1, 0)"
+sudo kt-exec-run pilot recover > "$W/pr4.out" 2>&1
+check "again: exit 0, nothing to apply" is "$?" 0
+refused "the same apply again" sudo kt-exec-run pilot recover --apply --plan "$code" --by "CI: the owner"
+check "  Stage B's record, the pilot's own record and both STOP switches are as they were" is "$(others)" "$before"
+echo "  what these commands read:"
+since "$n4"
+check "  every request a read, signed by the data key" is "$(venue "sorted({(r['key'], r['method']) for r in s['requests'][$n4:]})")" "[('data', 'GET')]"
+check "  two orders in all at the exchange: Stage B's and the pilot's" is "$(venue 's["posts"]')" 2
+kt pilot recover > "$W/pr5.out" 2>&1
+check "the engine's own user is refused, and told the command" test "$?" = 2 -a "$(grep -c 'sudo kt-exec-run pilot recover' "$W/pr5.out")" = 1
+fi
 
 check "every request of this scenario named its host: each read the READ host, an order the TRADING host; nothing misrouted" routed
 

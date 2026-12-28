@@ -81,6 +81,10 @@ EXECUTION_REQUESTS = frozenset({("GET", BALANCE_PATH), ("POST", ORDERS_PATH)})
 REVIEW_READS = {keyscope.DATA: (API_PREFIX + "/api_keys", API_PREFIX + "/markets/*", API_PREFIX + "/events/*",
                                 API_PREFIX + "/series/*", API_PREFIX + "/portfolio/positions", API_PREFIX + "/portfolio/orders"),
                 keyscope.EXECUTION: (BALANCE_PATH,)}
+# `kt pilot recover` (`RecoveryClient`): the account's own records of the pilot's one market, GET only, the data key
+# alone. No market, event, series, candle, listing or balance is among them.
+RECOVERY_READS = tuple(API_PREFIX + p for p in ("/api_keys", "/portfolio/orders", "/portfolio/fills", "/portfolio/positions",
+                                                "/portfolio/settlements", "/historical/orders", "/historical/fills"))
 WS_PATH = "/trade-api/ws/v2"                                # market data; read only
 SCHEMA_CHECKED_ON = "2026-12-20 (docs read; no host round-trip yet)"
 STAGE_A_MAX_AGE_MS = 24 * 3600 * 1000
@@ -423,8 +427,9 @@ class KalshiClient:
         # Called with (key role, method, path, HTTP status) after every answer. They only look: the pilot's key guard
         # notes a 401 or 403 here, and the next order is then refused before it is reserved (`modes/pilot_keys.py`).
         self.observers: list = []
-        # None: as above. A tuple of paths (`REVIEW_READS`): this client only reads, only these paths, GET only; it
-        # takes no permit, opens no write gate and has no order (`ReviewClient`). Set once, never cleared.
+        # None: as above. A tuple of paths (`REVIEW_READS`, `RECOVERY_READS`): this client only reads, only these
+        # paths, GET only; it takes no permit, opens no write gate and has no order (`ReviewClient`,
+        # `RecoveryClient`). Set once, never cleared.
         self.reads: tuple[str, ...] | None = None
 
     @property
@@ -437,7 +442,7 @@ class KalshiClient:
         EXECUTION key, whose exchange-reported scopes were exactly read and write::trade."""
         now_ms = int(self._clock() * 1000) if now_ms is None else now_ms
         if self.reads is not None:
-            raise PermitError("this client only reads (a review): it opens no write gate")
+            raise PermitError("this client only reads: it opens no write gate")
         if self.key_role != keyscope.EXECUTION:
             raise PermitError("this client holds the data key, which never writes; orders need the execution key")
         if (not stage_a or not stage_a.get("passed") or stage_a.get("env") != self.env
@@ -455,7 +460,7 @@ class KalshiClient:
 
     def bind_permit(self, permit: WritePermit):
         if self.reads is not None:
-            raise PermitError("this client only reads (a review): no permit is ever bound to it")
+            raise PermitError("this client only reads: no permit is ever bound to it")
         if type(permit) is not WritePermit:
             raise PermitError("only a WritePermit can be bound to a client; a shadow permit never can")
         permit.check(self.env, self.account, next(iter(permit.tickers)), count_use=False)
@@ -464,7 +469,7 @@ class KalshiClient:
     # ---- transport -------------------------------------------------------------
     def _call(self, method: str, path: str, query: dict | None = None, body: dict | None = None, *, handoff=None):
         if self.reads is not None and (method != "GET" or not _one_of(path, self.reads)):
-            raise PermitError(f"this client only reads, and only what a review reads: {method} {path} is refused before it is signed")
+            raise PermitError(f"this client only reads, and only what its command needs: {method} {path} is refused before it is signed")
         if method not in ("GET", "POST") or not path.startswith(API_PREFIX + "/"):
             raise PermitError(f"request not allowed: {method} {path}")
         if method == "POST" and path != ORDERS_PATH:
@@ -601,7 +606,7 @@ class KalshiClient:
         """`handoff`: the order's last check, run by the transport after it has connected and before it writes (see
         `https_transport`). Without one (Stage B), the order is written as before."""
         if self.reads is not None:
-            raise PermitError("this client only reads (a review): it has no order")
+            raise PermitError("this client only reads: it has no order")
         if self.key_role != keyscope.EXECUTION:
             raise PermitError("this client holds the data key, which never writes")
         if self._permit is None:
@@ -1039,6 +1044,49 @@ class ReviewClient:
         return self._two.resting_orders(ticker)
 
 
+class RecoveryClient:
+    """What `kt pilot recover` reads with, and all it can do: the DATA key's client, restricted to the account's own
+    records of one market (`RECOVERY_READS`: GET only, those paths only; anything else is refused before it is signed,
+    `KalshiClient.reads`), behind an object that has no write method at all: no order, no permit, no write gate. Every
+    list is read strictly and to its end (`KalshiClient._every`): HTTP 200 with the documented list and its cursor. A
+    404, a missing list or cursor, a cursor that repeats or too many pages is an error, never an empty answer."""
+
+    key_role = keyscope.DATA
+
+    def __init__(self, data: KalshiClient):
+        if data.key_role != keyscope.DATA:
+            raise PermitError(f"recovery reads with the data key only; this client holds the {data.key_role} key")
+        if data._permit is not None or data._write_gate is not None:
+            raise PermitError("recovery needs a client that was never given a permit or an open write gate")
+        data.reads = RECOVERY_READS
+        self._data = data
+        self.env, self.account, self.subaccount = data.env, data.account, data.subaccount
+
+    @property
+    def key_id(self) -> str:
+        return self._data.key_id
+
+    @property
+    def requests_made(self) -> int:
+        return self._data.requests_made
+
+    def list_api_keys(self) -> dict:
+        return self._data.list_api_keys()
+
+    def order_records(self, ticker: str, *, historical: bool = False) -> list[dict]:
+        return self._data.order_records(ticker, historical=historical)
+
+    def fill_records(self, *, ticker: str, historical: bool = False) -> list[dict]:
+        """Every fill of the market, whatever its order: a fill of an order nobody expected must be seen."""
+        return self._data.fill_records(ticker=ticker, historical=historical)
+
+    def position_records(self, ticker: str) -> list[dict]:
+        return self._data._every("/portfolio/positions", {"ticker": ticker, "subaccount": self.subaccount}, "market_positions", pages=5)
+
+    def settlement_records(self, ticker: str) -> list[dict]:
+        return self._data._every("/portfolio/settlements", {"ticker": ticker, "subaccount": self.subaccount}, "settlements", pages=5)
+
+
 def _signs_nothing(message: bytes) -> str:
     raise PermitError("this command only reads: the execution key's private half was not loaded, and it signs nothing here")
 
@@ -1113,6 +1161,12 @@ def connect(env: str, repo_root: str | None = None, subaccount: int = 0, role: s
     creds = Credentials.from_environment(env, repo_root, subaccount, role=role)
     extra = dict({"transport": pooled_transport(env, creds.role)} if pooled else {}, **({"clock": clock} if clock else {}))
     return KalshiClient(env, creds.account, creds.key_id, creds.signer(), subaccount=creds.subaccount, key_role=creds.role, **extra)
+
+
+def connect_recovery(env: str, repo_root: str | None = None, subaccount: int = 0, *, clock=None) -> RecoveryClient:
+    """`kt pilot recover`'s client: the data key alone, as `connect(role="data")` loads it, restricted to the account's
+    own records (`RecoveryClient`). The execution key is not asked for, named or loaded."""
+    return RecoveryClient(connect(env, repo_root, subaccount, role=keyscope.DATA, clock=clock))
 
 
 def connect_review(env: str, repo_root: str | None = None, subaccount: int = 0) -> ReviewClient:

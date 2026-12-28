@@ -710,11 +710,43 @@ def test_a_fill_the_first_reads_do_not_show_is_never_a_zero_fill_and_the_sender_
     assert "STATUS: NOT RECONCILED" in log
 
 
-def test_a_fill_no_read_shows_by_the_sender_s_end_stays_unresolved_with_its_reservation_and_nothing_releases_it(rig):
+def recover(rig, *args, wait=True):
+    """`kt pilot recover` as `sudo kt-exec-run` starts it: a new process, given the data key's settings alone."""
+    env = {k: v for k, v in rig.env(keys=True).items() if "_EXEC_" not in k}
+    p = subprocess.Popen([sys.executable, "-B", "-m", "kalshi_trading.cli", "--config", rig.cfg, "pilot", "recover", *args], env=env,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=str(rig.tmp))
+    rig.procs.append(p)
+    return (p.communicate(timeout=60)[0], p.returncode) if wait else p
+
+
+def plan_code(text: str) -> str:
+    [code] = re.findall(r"^  sudo kt-exec-run pilot recover --apply --plan ([0-9a-f]{12}) --by \"YOUR NAME\"$", text, re.M)
+    return code
+
+
+def everything_else(rig) -> dict:
+    """Every file of the sender's folder but the pilot's ledger, as bytes: Stage B's record and witness, the pilot's own
+    record and report, the STOP switch."""
+    out = {}
+    for d, _sub, names in os.walk(rig.sender_state):
+        for f in names:
+            if not f.startswith("pilot.db") and not f.endswith("-shm"):
+                with open(os.path.join(d, f), "rb") as fh:
+                    out[os.path.join(d, f)] = fh.read()
+    return out
+
+
+def set_both_stops(rig) -> None:
+    for d in (rig.feed_state, rig.sender_state):
+        open(os.path.join(d, "STOP"), "w").close()
+
+
+def test_a_fill_no_read_shows_by_the_sender_s_end_stays_unresolved_until_a_new_process_settles_it_from_the_records(rig):
     """As above, and the reads are still behind when the sender ends. The order is left acknowledged, its whole
     reservation charged against the pilot's budget, the ledger halted; the report says it is not reconciled. The run
     cannot be started again, and the owner's "never arrived" resolution refuses an order that was acknowledged.
-    (This build has no later read-only command that settles the pilot's own ledger: see docs/LAUNCH_CRITERIA.md.)"""
+    Later, with both STOP switches set, `kt pilot recover` (a new process, the data key alone) shows what became of it,
+    and its separate apply settles it once, however many are started."""
     rig.venue.lag_new_orders = {"order_stale": True, "fills_hidden": True}
     p, s, log, got = armed(rig, {"orders": [{"at": 1}, {"at": 2}, {"at": 3}], "until_stopped": True, "wait_s": 25})
     assert len(rig.posts()) == 1, log
@@ -744,6 +776,102 @@ def test_a_fill_no_read_shows_by_the_sender_s_end_stays_unresolved_with_its_rese
     finally:
         led.close()
     assert not [a for a in rig.venue.log[n:] if a[1] == "POST"]
+    # ---- the recovery
+    set_both_stops(rig)
+    others, m = everything_else(rig), len(rig.venue.log)
+    text, code = recover(rig)
+    assert code == 3 and "RESULT: STILL OPEN" in text and "its own answer reported 1.00 filled and the records show 0" in text, text   # still behind
+    rig.venue.caught_up()
+    text, code = recover(rig)
+    assert code == 3 and "status ACKED -> FILLED" in text and "filled 0 -> 1" in text and "net P&L NOT STATED: 1 order(s) unresolved" in text, text
+    led = rig.ledger()
+    try:
+        assert sent_rows(led)[0]["status"] == L.ACKED and led.fills() == []         # an inspection changes nothing
+    finally:
+        led.close()
+    three = [recover(rig, "--apply", "--plan", plan_code(text), "--by", "The Owner", wait=False) for _ in range(3)]
+    said = {p.pid: p.communicate(timeout=60)[0] for p in three}
+    assert sorted(p.returncode for p in three) == [0, 2, 2], said                    # one applied it; the others changed nothing
+    led = rig.ledger()
+    try:
+        (row,) = sent_rows(led)
+        assert (row["status"], D(row["filled_count"]), D(row["actual_cost"]), D(row["actual_fee"])) == (L.FILLED, D(1), D("0.50"), D("0.02"))
+        assert D(row["charged"]) == D("0.52") == rig.spent() == led.charged(f"pilot:{p['run_id']}") == led.charged(f"market:{BTC}")
+        assert [f["fill_id"] for f in led.fills()] == [f["fill_id"] for f in rig.venue_fills()] and led.unresolved() == []
+        assert "acknowledged but not reconciled" in led.halted()                    # the halt is the owner's to clear
+    finally:
+        led.close()
+    assert len(rig.journal("pilot_recover")) == 1 and everything_else(rig) == others
+    asked = rig.venue.log[m:]
+    assert asked and {(kid, meth) for kid, meth, *_ in asked} == {(DATA, "GET")} and not rig.venue.misrouted and len(rig.posts()) == 1
+    text, code = recover(rig)
+    assert code == 0 and "every order is final and agrees with the exchange" in text, text
+    rep = json.loads(rig.kt("pilot", "report").stdout)["pilot_ledger"]
+    assert (rep["unresolved"], rep["market"]["net_pnl"], len(rep["recoveries"])) == (0, None, 1)       # final, and not settled yet
+    n = len(rig.venue.log)
+    for why in ("a STOP switch is set", "already been used"):                       # over, recovered or not, and with the switches lifted too
+        again = rig.kt("pilot", "run", "--run-id", p["run_id"], "--approval-file", rig.approval(p["approval_phrase"], "after"))
+        assert again.returncode != 0 and why in again.stderr and len(rig.venue.log) == n, again.stderr
+        for d in (rig.feed_state, rig.sender_state):
+            if os.path.exists(os.path.join(d, "STOP")):
+                os.remove(os.path.join(d, "STOP"))
+
+
+def test_a_lost_acknowledgment_no_read_finds_by_the_end_is_settled_later_even_after_a_recovery_was_killed(rig):
+    """A partly filled NO buy whose answer never came, and which no list shows before the sender ends: UNKNOWN. A
+    recovery killed while it reads changes nothing. The next one finds the order by its client id, and the market's
+    settlement with it."""
+    rig.open_asks, rig.open_bids = [], [(D("0.48"), D("0.40"))]
+    rig.venue.consume_depth = rig.venue.lose_ack_after_create = True
+    rig.venue.lag_new_orders = {"order_404": True, "fills_hidden": True}
+    p, s, log, got = armed(rig, {"orders": [{"at": k, "side": "no"} for k in (1, 2, 3)], "until_stopped": True, "wait_s": 25})
+    assert len(rig.posts()) == 1 and "STATUS: NOT RECONCILED" in log, log
+    led = rig.ledger()
+    try:
+        (row,) = sent_rows(led)
+        assert row["status"] == L.UNKNOWN and row["order_id"] is None and D(row["charged"]) == D(row["reserved"])
+        kept = [tuple(r) for r in led.db.execute("SELECT * FROM intents")]
+    finally:
+        led.close()
+    set_both_stops(rig)
+    rig.venue.lose_ack_after_create = False
+    text, code = recover(rig)
+    assert code == 3 and "does not prove it was never delivered" in text and "each with its reservation held" in text, text
+    rig.venue.caught_up()
+    text, code = recover(rig)
+    assert code == 3 and "too early to call that final" in text, text                # 0.40 of 1 filled, minutes after the send
+    rig.off += 11 * 60_000                                                         # eleven minutes on, for every process and the stand-in
+    rig.venue.settled[BTC] = "no"
+    text, code = recover(rig)
+    assert code == 3 and "status UNKNOWN -> PARTIAL" in text and "the market's settlement recorded: no, $0.4" in text, text
+    victim = []
+
+    def kill_it(method, path, _headers):
+        if victim and "/historical/fills" in path:
+            os.kill(victim.pop().pid, signal.SIGKILL)
+    rig.hooks.append(kill_it)
+    victim.append(recover(rig, "--apply", "--plan", plan_code(text), "--by", "The Owner", wait=False))
+    q = victim[0]
+    q.communicate(timeout=60)
+    assert q.returncode == -signal.SIGKILL and not victim
+    led = rig.ledger()
+    try:
+        assert [tuple(r) for r in led.db.execute("SELECT * FROM intents")] == kept and led.fills() == led.settlements() == []
+    finally:
+        led.close()
+    done, code = recover(rig, "--apply", "--plan", plan_code(text), "--by", "The Owner")    # the same plan: the records have not moved
+    assert code == 0 and "PILOT RECOVERY: APPLIED plan" in done and "net P&L $0.182" in done, done
+    led = rig.ledger()
+    try:
+        (row,) = sent_rows(led)
+        assert (row["status"], row["side"], D(row["filled_count"]), D(row["actual_cost"]), D(row["actual_fee"])) == (
+            L.PARTIAL, "no", D("0.40"), D("0.208"), D("0.01"))
+        assert D(row["charged"]) == D("0.218") == rig.spent() and len(led.fills()) == len(rig.venue_fills()) == 1
+        [st] = led.settlements()
+        assert (st["result"], D(st["payout"])) == ("no", D("0.40")) and led.halted()
+    finally:
+        led.close()
+    assert len(rig.posts()) == 1
 
 
 def test_a_lost_acknowledgment_of_a_partly_filled_no_buy_is_found_by_its_id_and_charged_once(rig):

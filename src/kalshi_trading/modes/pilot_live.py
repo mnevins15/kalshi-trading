@@ -72,7 +72,7 @@ from .. import ledger as L
 from ..fees import FeeScheduleMissing, exchange_terms
 from ..importer import REAL_MONEY
 from ..strategy_a import ladder, lookback, sources, wsclient
-from . import backfill, handoff, pilot, pilot_keys, pilot_run, prodcheck, series, shadow, shadow_run
+from . import backfill, handoff, pilot, pilot_keys, pilot_recovery, pilot_run, prodcheck, series, shadow, shadow_run
 
 HEALTHY_MARKETS = 8                         # the paper-phase shadow run's last eight reported markets (two hours) must all be clean, and
 #                                             they must be eight CONSECUTIVE quarter-hours: a market not reported, one the 5 pm policy
@@ -904,7 +904,8 @@ def _close(state_dir: str, led: L.Ledger, api, state: dict, run_id: str, ticker:
 
 
 def report(state_dir: str, run_id: str | None = None) -> dict:
-    """`kt pilot report`: the report an armed process wrote, and what its ledger says now. Files only."""
+    """`kt pilot report`: the report an armed process wrote at its end (never rewritten), and what its ledger says now:
+    the market's totals (no net P&L while an order is unresolved) and any `kt pilot recover --apply` since. Files only."""
     folder = os.path.join(state_dir, FOLDER)
     on_disk = sorted(f[:-len(".report.json")] for f in (os.listdir(folder) if os.path.isdir(folder) else []) if f.endswith(".report.json"))
     out: dict = {"reports_on_disk": on_disk, "pilot_ledger": None}
@@ -912,10 +913,13 @@ def report(state_dir: str, run_id: str | None = None) -> dict:
     if os.path.exists(path) and L.is_ledger(path):
         led = L.Ledger(path, readonly=True)
         try:
-            out["pilot_ledger"] = dict(armed=json.loads(led.get_meta("pilot_armed") or "null"), stopped=led.get_meta("pilot_stopped"), halted=led.halted(),
-                                       unresolved=len(led.unresolved()), orders=len(led.intents()), blocked_signals=len(led.blocked()))
-            if run_id is None and out["pilot_ledger"]["armed"]:
-                run_id = out["pilot_ledger"]["armed"]["run_id"]
+            armed = json.loads(led.get_meta("pilot_armed") or "null")
+            out["pilot_ledger"] = dict(armed=armed, stopped=led.get_meta("pilot_stopped"), halted=led.halted(),
+                                       unresolved=len(led.unresolved()), orders=len(led.intents()), blocked_signals=len(led.blocked()),
+                                       market=_plain(reconcile.ticker_economics(led, armed["ticker"])) if armed else None,
+                                       recoveries=pilot_recovery.recoveries(led))
+            if run_id is None and armed:
+                run_id = armed["run_id"]
         finally:
             led.close()
     if run_id is not None:

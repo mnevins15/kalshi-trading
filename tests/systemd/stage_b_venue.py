@@ -6,7 +6,8 @@ It is the strict stand-in for Kalshi's REST API (tests/strict_kalshi.py) served 
 (tests/local_venue.py), with a certificate a throw-away authority made for the exchange's own host name. It verifies
 every request's Ed25519 signature against the public halves of the two disposable keys given: the data key (scope read,
 no subaccount lock) and the execution key (read and write::trade, locked to subaccount 0), in an account with no orders,
-no fills and no position. Its one market is the unrelated KXHIGHNY one, with 5 YES contracts offered at 0.10.
+no fills and no position. Its market is the unrelated KXHIGHNY one, with 5 YES contracts offered at 0.10; a second,
+made-up BTC market (YES offered at 0.50) serves only the pilot's recovery at the end of the operator script.
 
 FOLDER gets `ca.pem` (the authority the engine is told to trust), `port`, and `state.json`, rewritten after every
 request: each request with the key that signed it (by role), its method, path and status, then the orders and fills.
@@ -37,6 +38,7 @@ from local_venue import HOST, READ_HOST, LocalServer, host_of, tls_material  # n
 from strict_kalshi import PREFIX, StrictKalshi  # noqa: E402
 
 ROLES = {"ci-data-key": "data", "ci-exec-key": "execution"}
+BTC = "KXBTC15M-31JAN051515-15"          # made up, far ahead (tests/systemd/pilot_order.py names the same one)
 
 
 def main(folder: str, data_pem: str, exec_pem: str) -> None:
@@ -44,6 +46,12 @@ def main(folder: str, data_pem: str, exec_pem: str) -> None:
     os.chmod(folder, 0o755)
     venue = StrictKalshi(lambda: int(time.time() * 1000))
     venue.asks[venue.ticker] = [(Decimal("0.10"), Decimal("5"))]
+    event = BTC.rsplit("-", 1)[0]
+    venue.add_market({"ticker": BTC, "event_ticker": event, "status": "active", "title": "Bitcoin price up in 15 minutes?",
+                      "close_time": "2031-01-05T20:15:00Z", "price_ranges": [{"start": "0.0000", "end": "1.0000", "step": "0.0100"}]},
+                     {"event_ticker": event, "series_ticker": "KXBTC15M", "title": "Bitcoin in 15 minutes"},
+                     {"ticker": "KXBTC15M", "category": "Crypto", "fee_type": "quadratic", "fee_multiplier": 1})
+    venue.asks[BTC] = [(Decimal("0.50"), Decimal("5"))]
     for kid, pem, name, scopes, lock in (("ci-data-key", data_pem, "kt-data", ("read",), None),
                                          ("ci-exec-key", exec_pem, "kt-exec", ("read", "write::trade"), 0)):
         with open(pem, "rb") as fh:

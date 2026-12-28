@@ -96,6 +96,7 @@ PERMITTED = {
     ("prodcheck", "execute"): True,
     ("pilot", "preview", "--ticker", "T"): True,
     ("status",): False, ("exposure",): False, ("disarm",): False, ("stop",): False, ("pilot", "report"): False,
+    ("pilot", "recover"): False, ("pilot", "recover", "--apply", "--plan", "0123456789ab", "--by", "The Owner"): False,
     ("prodcheck", "on"): False, ("prodcheck", "off"): False,             # Stage B's recorded switch: files only, no key
     ("prodcheck", "status"): False, ("prodcheck", "recover"): False, ("prodcheck", "recheck"): False,
     ("prodcheck", "review-proof"): False, ("prodcheck", "reinstate-proof"): False,
