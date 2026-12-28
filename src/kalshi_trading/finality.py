@@ -8,9 +8,10 @@ or a position of zero, now or an hour from now. None of them proves a zero fill 
 
 What does prove an outcome (`open_because` gives "" for these, and the reason to wait for everything else):
   whole        fills with ids of their own make up the whole order: nothing more of it can fill
-  its answer   the exchange's own direct answer to the order (HTTP 201 with `fill_count`, stored before anything else
-               is done with it) and its lists give the same count. Where that answer was lost, Kalshi's own written
-               statement about the order, which the owner records (`resolution.py`), stands in its place
+  its answer   the exchange's own direct answer to the order (HTTP 201 with its `fill_count` and nothing remaining,
+               `engine.acknowledged_fill`, stored before anything else is done with it) and its lists give the same
+               count. Where that answer was lost, or gave no count that can be used, Kalshi's own written statement
+               about the order, which the owner records (`resolution.py`), stands in its place
   settlement   the market settled, and its settlement counts and pays exactly what the listed fills make: a fill still
                missing would change those figures (`settlement_proves`). It is listed only where something was held, so
                it closes a partial fill, or a zero beside other fills, and never an account that shows nothing at all
@@ -68,8 +69,8 @@ def open_because(count, filled, fee, *, told, said: str = L.ANSWER, fee_expected
     if told is not None and filled < told:
         return f"{said} reported {told} filled, and the exchange's records show {filled}: they are behind it"
     if filled < count and told is None and not settled:
-        return (f"the exchange's records show {filled} of {count} filled, and its own answer to the order is not on record. Records read later "
-                "can be behind, however long ago it was sent: this proves nothing yet")
+        return (f"the exchange's records show {filled} of {count} filled, and its own answer to the order is not on record, or gave no count that "
+                "can be used. Records read later can be behind, however long ago it was sent: this proves nothing yet")
     if filled > ZERO and fee == ZERO and fee_expected > ZERO and not settled:
         return "its fills show no fee, and the fee rule expects one: the fee may not be on record yet"
     return ""

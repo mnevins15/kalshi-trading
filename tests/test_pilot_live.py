@@ -958,8 +958,15 @@ def test_a_reconciliation_failure_in_the_live_pilot_resends_nothing_and_a_restar
 
     def fills_fail(a):
         w.status["data"]["get_fills"] = 503
-    out = w.start(p, lambda a: False, ready=fills_fail, timeout_s=20)
-    assert out["ended"].startswith("fault: ExchangeError") and out["pilot_stopped"] == "fault" and w.ex.create_calls == 1
+
+    def stopped(a):
+        led = w.ledger()
+        try:
+            return led.get_meta("pilot_stopped") is not None
+        finally:
+            led.close()
+    out = w.start(p, stopped, ready=fills_fail, timeout_s=20)
+    assert "acknowledged, and its records could not be read: ExchangeError" in out["halted"] and out["pilot_stopped"] == "fault" and w.ex.create_calls == 1
     assert out["reconciled"] is False and any("1 order(s) without a proven outcome" in n and "P&L is unknown" in n for n in out["notes"])
     assert w.by("execution", since=mark) == ["get_balance", "bind_permit", "open_write_gate", "get_balance", "create_order"]
     led = L.Ledger(os.path.join(w.state, "pilot.db"), writer=True, clock=w.clock)

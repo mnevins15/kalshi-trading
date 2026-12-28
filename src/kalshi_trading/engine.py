@@ -47,16 +47,15 @@ def fee_ceiling_for(fees: FeeBook, market, count, paid_limit, env: str = "mock")
     return fees.rule_for_market(market, env=env).ceiling(count, paid_limit)
 
 
-def acknowledged_fill(raw, count: Decimal) -> Decimal | None:
-    """The filled count the trading host's answer to an order reported (Create Order V2: top-level `fill_count`), if it
-    reported one this order could have: a finite number from 0 to the order's count. Anything else is not used (None).
-    It never ESTABLISHES a fill: fills come from the exchange's order and fill records. It is held against them
-    (`finality.open_because`): records that show less than it are behind it, and without it nothing less than a whole
-    fill is final."""
-    if not isinstance(raw, dict):
-        return None
-    for name in ("fill_count", "fill_count_fp"):
-        v = raw.get(name)
+# The two counts of the answer to an order (Create Order V2), each under its documented name and the older one beside it.
+FILLED_COUNT, REMAINING_COUNT = ("fill_count", "fill_count_fp"), ("remaining_count", "remaining_count_fp")
+
+
+def _answered(raw: dict, names) -> Decimal | None:
+    """The one count an answer gives under these names: a finite number, not negative, and the same under each name that
+    is there. None for anything else."""
+    got = set()
+    for v in (raw.get(n) for n in names):
         if v is None:
             continue
         if isinstance(v, bool) or not isinstance(v, (str, int, Decimal)):
@@ -65,8 +64,24 @@ def acknowledged_fill(raw, count: Decimal) -> Decimal | None:
             d = Decimal(v)
         except Exception:  # noqa: BLE001 - not a number: not used
             return None
-        return d if d.is_finite() and ZERO <= d <= count else None
-    return None
+        if not d.is_finite() or d < ZERO:
+            return None
+        got.add(d)
+    return got.pop() if len(got) == 1 else None
+
+
+def acknowledged_fill(raw, count: Decimal) -> Decimal | None:
+    """The filled count the trading host's answer to an order reported, if the answer is the documented one of an
+    immediate-or-cancel order this size: a `fill_count` from 0 to the order's count, and a `remaining_count` of 0 ("For
+    IOC orders, this reflects the final state after unfilled contracts are canceled"). An answer that gives one of them
+    twice and differently, leaves one out or still has contracts remaining does not say how the order ended, and is not
+    used (None). It never ESTABLISHES a fill: fills come from the exchange's order and fill records. It is held against
+    them (`finality.open_because`): records that show less than it are behind it, and without it nothing less than a
+    whole fill is final."""
+    if not isinstance(raw, dict):
+        return None
+    filled, left = _answered(raw, FILLED_COUNT), _answered(raw, REMAINING_COUNT)
+    return filled if filled is not None and filled <= count and left == ZERO else None
 
 
 class StorageLost(Exception):
@@ -383,15 +398,28 @@ class Engine:
         told = acknowledged_fill(ack.raw, count)
         if told is not None:                         # stored first: a crash before ACKED leaves it for the recovery's reads
             self.ledger.note_acknowledged_fill(intent_id, told)
+        else:                                        # its counts as given, to ask Kalshi about; nothing is concluded from them
+            given = ack.raw if isinstance(ack.raw, dict) else {}
+            self.ledger.journal("answer_without_a_usable_count",
+                                {"intent_id": intent_id, **{n: str(given.get(n))[:40] for n in (*FILLED_COUNT, *REMAINING_COUNT) if n in given}})
         self.ledger.update_intent(intent_id, status=L.ACKED, ack_ts=self.ledger.now(), order_id=ack.order_id,
                                   exchange_ts=ack.exchange_ts)
         self._handed(intent_id, "acknowledged")
         for i in range(self.reconcile_attempts):
-            if self._settle(intent_id):
-                break
+            try:
+                if self._settle(intent_id):
+                    break
+            except sqlite3.Error:
+                raise
+            except Exception as e:  # noqa: BLE001 - a read that failed says nothing about the order: it stays open, and nothing more is read or sent
+                why = f"intent {intent_id} acknowledged, and its records could not be read: {type(e).__name__}: {e}"[:400]
+                self.ledger.halt(f"rate_limited: {why}" if isinstance(e, RateLimited) else why)
+                return Outcome(self.ledger.intent(intent_id)["status"], intent_id, why)
             self.sleep(0.5 * (i + 1))
         else:
-            self.ledger.halt(f"intent {intent_id} acknowledged but not reconciled")
+            why = f"intent {intent_id} acknowledged but not reconciled"
+            self.ledger.halt(why)
+            return Outcome(self.ledger.intent(intent_id)["status"], intent_id, why)
         return Outcome(self.ledger.intent(intent_id)["status"], intent_id)
 
     def _written(self) -> None:
@@ -467,6 +495,8 @@ class Engine:
         except finality.Contradiction as e:
             self.ledger.halt(f"intent {intent_id}: {e}")
             return False
+        if not wait and state.fees is not None and state.fees != fee:      # as both recoveries ask: the one is behind the other
+            wait = f"the exchange's record of the order shows fees of {state.fees}, and its fills {fee}: a fee may not be on record yet"
         if wait:
             kind = "records_behind_the_acknowledgment" if told is not None and filled < told else "order_not_final_yet"
             self.ledger.journal(kind, dict(intent_id=intent_id, acknowledged=None if told is None else str(told),

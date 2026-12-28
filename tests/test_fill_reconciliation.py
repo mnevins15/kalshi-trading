@@ -243,13 +243,27 @@ def test_a_fill_the_answer_reported_and_the_records_never_show_is_never_final_by
 
 @pytest.mark.parametrize("raw,want", [
     ({"fill_count": "1.00"}, D(1)), ({"fill_count": "0.40"}, D("0.40")), ({"fill_count": "0.00"}, D(0)), ({"fill_count": 1}, D(1)),
-    ({"fill_count_fp": "0.40"}, D("0.40")), ({"fill_count": None, "fill_count_fp": "1.00"}, D(1)),
+    ({"fill_count_fp": "0.40"}, D("0.40")), ({"fill_count": None, "fill_count_fp": "1.00"}, D(1)), ({"fill_count": "1", "fill_count_fp": "1.00"}, D(1)),
     ({"fill_count": "2.00"}, None), ({"fill_count": "-0.01"}, None), ({"fill_count": "NaN"}, None), ({"fill_count": "Infinity"}, None),
     ({"fill_count": "one"}, None), ({"fill_count": True}, None), ({"fill_count": 1.0}, None), ({"fill_count": ["1"]}, None),
-    ({}, None), (None, None), ("1.00", None),
+    ({"fill_count": "0.00", "fill_count_fp": "1.00"}, None), ({}, None),
 ])
 def test_the_answers_count_is_used_only_when_it_is_a_count_this_order_could_have(raw, want):
-    assert acknowledged_fill(raw, D(1)) == want
+    assert acknowledged_fill(dict(raw, remaining_count="0.00"), D(1)) == want
+
+
+@pytest.mark.parametrize("remaining,used", [
+    ({"remaining_count": "0.00"}, True), ({"remaining_count": 0}, True), ({"remaining_count_fp": "0.00"}, True),
+    ({"remaining_count": "0", "remaining_count_fp": "0.00"}, True), ({"remaining_count": "1.00"}, False), ({"remaining_count": "0.01"}, False),
+    ({"remaining_count": "0.00", "remaining_count_fp": "1.00"}, False), ({"remaining_count": "-1"}, False), ({"remaining_count": "none"}, False),
+    ({"remaining_count": None}, False), ({"remaining_count": False}, False), ({}, False),
+])
+def test_the_answers_count_is_used_only_when_the_answer_says_that_nothing_remains(remaining, used):
+    """Documented for an immediate-or-cancel order: `remaining_count` "reflects the final state after unfilled contracts
+    are canceled". An answer with contracts still remaining, or without that count, does not say how the order ended."""
+    for filled in ("0.00", "0.40", "1.00"):
+        assert acknowledged_fill({"fill_count": filled, **remaining}, D(1)) == (D(filled) if used else None)
+    assert acknowledged_fill(None, D(1)) is None and acknowledged_fill("1.00", D(1)) is None
 
 
 def test_an_answer_whose_count_cannot_be_this_orders_is_not_used(tmp_path):
@@ -257,6 +271,63 @@ def test_an_answer_whose_count_cannot_be_this_orders_is_not_used(tmp_path):
     w.k.answer_fill = "100"                                                             # not a count of a one-contract order
     out = decide(w)                                                                     # as no answer at all: not final
     assert out.status == L.ACKED and w.led.acknowledged_fill(row(w)["intent_id"]) is None and w.led.halted()
+
+
+@pytest.mark.parametrize("remaining", ["1.00", None])
+def test_an_answer_of_zero_with_contracts_still_remaining_never_closes_the_order(tmp_path, remaining):
+    """The answer says 0 filled, but not that the order ended so, and every list read after it is behind a real fill.
+    (Until this version only its `fill_count` was read: this closed as a zero fill, and its money was released.)"""
+    w = armed(tmp_path, asks=[(D("0.50"), D("10"))])
+    w.k.answer_fill, w.k.answer_remaining = "0.00", remaining
+    w.k.lag_new_orders = {"order_stale": True, "fills_hidden": True}
+    out = decide(w)
+    r = row(w)
+    assert spent_at_the_venue(w) == D("0.52")                                           # it did fill
+    assert out.status == L.ACKED and "not reconciled" in out.reason and D(r["charged"]) == D(r["reserved"]) and w.led.halted()
+    assert w.led.acknowledged_fill(r["intent_id"]) is None and not w.led.fills()
+    given = {"intent_id": r["intent_id"], "fill_count": "0.00", "fill_count_fp": "0.00"}
+    assert journal(w, "answer_without_a_usable_count") == [
+        given if remaining is None else dict(given, remaining_count="1.00", remaining_count_fp="1.00")]      # kept as given, to ask Kalshi about
+    assert decide(w).reason == "pilot_stopped:fault" and len(posts(w)) == 1
+
+
+@pytest.mark.parametrize("status,said", [(503, "ExchangeError"), (429, "RateLimited"), ("transport", "")])
+@pytest.mark.parametrize("which", ["/portfolio/orders/", "/portfolio/fills"])
+def test_a_read_that_fails_after_the_answer_leaves_the_order_open_and_halted_and_asks_nothing_more(tmp_path, which, status, said):
+    """The exchange took the order, and the first look at its records fails. It ends as an outcome, with what is known:
+    acknowledged, not reconciled, its whole reservation held, everything halted. (Until this version the error itself came
+    out here: no receipt was printed, and the ledger was not halted.)"""
+    w = armed(tmp_path, asks=[(D("0.50"), D("10"))])
+    real, asked = w.k._handle, []
+
+    def handle(kid, method, route, *rest):
+        if method == "GET" and which in route:
+            asked.append(route)
+            if status == "transport":
+                raise ConnectionResetError("made up")
+            return status, {"error": {"code": "made_up"}}
+        return real(kid, method, route, *rest)
+    w.k._handle = handle
+    out = decide(w)
+    r = row(w)
+    assert out.status == r["status"] == L.ACKED and "acknowledged, and its records could not be read" in out.reason and said in out.reason
+    assert D(r["charged"]) == D(r["reserved"]) and not w.led.fills() and w.led.acknowledged_fill(r["intent_id"]) == 1
+    assert w.led.halted().startswith("rate_limited: " if status == 429 else "intent ") and w.session.stopped == "fault" and len(asked) == 1
+    n = len(w.k.log)
+    assert decide(w).reason == "pilot_stopped:fault" and len(w.k.log) == n and len(posts(w)) == 1
+
+
+def test_one_of_two_fills_without_its_fee_keeps_the_order_open(tmp_path):
+    """Two fills make up the whole order, and one of them shows no fee yet. The exchange's record of the order says what
+    its fills' fees come to, so the order waits for it. (Until this version it closed one fee too cheap.)"""
+    w = armed(tmp_path, asks=[(D("0.50"), D("0.40")), (D("0.52"), D("0.60"))])
+    w.k.view = lambda path, rows: [dict(r, fee_cost="0.0000") if i else r for i, r in enumerate(rows)] if path.endswith("/fills") else rows
+    out = decide(w)
+    r = row(w)
+    assert out.status == L.ACKED and D(r["charged"]) == D(r["reserved"]) and w.led.halted() and not w.led.fills()
+    assert "a fee may not be on record yet" in journal(w, "order_not_final_yet")[-1]["why"]
+    w.k.view = None
+    assert len(posts(w)) == 1
 
 
 # ------------------------------------------------------------------------------------------------ a lost acknowledgment

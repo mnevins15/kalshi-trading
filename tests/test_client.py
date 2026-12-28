@@ -164,10 +164,11 @@ def test_host_allowlist_and_single_write_path(monkeypatch):
 
 
 @pytest.mark.parametrize("response,exc", [
-    (TimeoutError("t"), AmbiguousSubmit), (ConnectionResetError("r"), AmbiguousSubmit),
-    ((500, b""), AmbiguousSubmit), ((503, b""), AmbiguousSubmit), ((409, b""), AmbiguousSubmit),
-    ((201, b"not json"), AmbiguousSubmit), ((400, b"{}"), Rejected), ((403, b"{}"), Rejected),
-    ((429, b"{}"), RateLimited)])
+    (TimeoutError("t"), AmbiguousSubmit), (ConnectionResetError("r"), AmbiguousSubmit), ((201, b"not json"), AmbiguousSubmit),
+    # the answers the documentation calls a rejection of the order, whatever their code
+    *[((status, b"{}"), Rejected) for status in (400, 401, 403, 404, 410)], ((429, b"{}"), RateLimited),
+    # every other one: whether the exchange took the order is not known (408, 409 and 5xx as documented; the rest it does not name)
+    *[((status, b"{}"), AmbiguousSubmit) for status in (402, 405, 408, 409, 411, 413, 415, 422, 425, 451, 499, 500, 502, 503, 504, 307, 202)]])
 def test_write_is_attempted_exactly_once_whatever_happens(monkeypatch, response, exc):
     c, tr = client("demo", [response, (201, b'{"order_id":"SHOULD-NOT-BE-REACHED"}')])
     with pytest.raises(exc):

@@ -101,6 +101,10 @@ def ledger(w):
     return L.Ledger(os.path.join(w.state, "pilot.db"), readonly=True, clock=w.clock)
 
 
+def broken_disk(*_a, **_k):
+    raise sqlite3.OperationalError("disk I/O error")
+
+
 def one(w) -> dict:
     [r] = ledger(w).intents()
     return dict(r)
@@ -908,7 +912,7 @@ def edit(order=None, fill=None):
     (dict(order={"yes_price_dollars": "0.5400"}), "YES price"), (dict(order={"outcome_side": "no", "side": "no"}), "outcome_side"),
     (dict(order={"book_side": "ask"}), "book_side"), (dict(order={"initial_count_fp": "2.00"}), "size"), (dict(order={"type": "market"}), "type"),
     (dict(order={"subaccount_number": 3}), "subaccount 3"), (dict(order={"user_id": "someone-else"}), "user id|account identity"),
-    (dict(order={"taker_fees_dollars": "0.0300"}), "reports fees"), (dict(order={"taker_fill_cost_dollars": "0.4900"}), "fill cost"),
+    (dict(order={"taker_fees_dollars": "0.0100"}), "reports fees"), (dict(order={"taker_fill_cost_dollars": "0.4900"}), "fill cost"),
     (dict(order={"fill_count_fp": "0.50"}), "more than its filled count"), (dict(order={"ticker": "KXBTC15M-27JAN051530-15"}), "another one"),
     (dict(fill={"yes_price_dollars": "0.5600"}), "beyond the economic limit"), (dict(fill={"outcome_side": "no"}), "does not match"),
     (dict(fill={"ticker": "KXBTC15M-27JAN051530-15"}), "another one"),
@@ -959,9 +963,58 @@ def test_what_only_one_tiers_copy_of_an_order_says_is_compared_all_the_same(tmp_
     """The live copy leaves its fees out; the archived one has them, and they are not what the fills add up to."""
     w = lost_ack(tmp_path)
     w.k.archived = {w.k.orders[-1]["order_id"]: "both"}
-    w.k.view = lambda path, rows: [dict(r, taker_fees_dollars=None if path == "/portfolio/orders" else "0.0300") for r in rows] if path.endswith("/orders") else rows
+    w.k.view = lambda path, rows: [dict(r, taker_fees_dollars=None if path == "/portfolio/orders" else "0.0100") for r in rows] if path.endswith("/orders") else rows
     p = inspect(w)
-    assert (pr.exit_code(p), p.code) == (1, None) and "reports fees of 0.0300, its fills 0.0200" in pr.render(p), pr.render(p)
+    assert (pr.exit_code(p), p.code) == (1, None) and "reports fees of 0.0100, its fills 0.0200" in pr.render(p), pr.render(p)
+
+
+def test_an_order_whose_record_shows_more_fees_than_its_fills_waits_for_the_missing_fee(tmp_path):
+    """The fills are the whole order, and one fee is not on record yet: behind, not a contradiction, and nothing settles."""
+    w = lost_ack(tmp_path)
+    w.k.view = edit(order={"taker_fees_dollars": "0.0300"})
+    was, p = books(w), inspect(w)
+    assert (pr.exit_code(p), p.code) == (3, None) and "reports fees of 0.0300, its fills 0.0200: a fee is not on record yet" in pr.render(p)
+    assert books(w) == was
+    w.k.view = None
+    assert inspect(w).code
+
+
+@pytest.mark.parametrize("listed", [True, False])
+def test_the_final_report_names_the_open_order_of_an_engine_that_lost_its_storage(tmp_path, listed):
+    """The disk failed for a moment, between the exchange's answer and its being stored: the engine is dead, and lists
+    nothing any more. The report reads the ledger itself; where that fails too, the open orders are "not known", never
+    "none". (Until this version the report of such a pilot said that nothing was open.)"""
+    w = started(tmp_path, **level("yes"))
+    real, w.led.note_acknowledged_fill = w.led.note_acknowledged_fill, broken_disk
+    with pytest.raises(Exception, match="disk I/O error"):
+        decide(w)
+    w.led.note_acknowledged_fill = real
+    held = one(w)
+    assert w.session.engine.dead and held["status"] == L.SENT and D(held["charged"]) == D(held["reserved"]) and w.k.fills
+    real = w.led.unresolved
+    if not listed:
+        failing = iter((broken_disk,))                                       # the first look at them fails; the report's own reads do not
+        w.led.unresolved = lambda *a: next(failing, real)(*a)
+    out = pilot_live._close(w.state, w.led, w.api, dict(why="fault: storage", session=w.session, result=None, rep=None), RUN, BTC, {})
+    assert out["unresolved"] == ([held["intent_id"]] if listed else None) and out["halted"] and out["reconciled"] is False
+    assert (f"order(s) without a final outcome: {[held['intent_id']]}" if listed else "could not be listed") in " ".join([out["halted"], *out["notes"]])
+    assert one(w) == held
+
+
+def test_an_order_whose_sender_was_killed_before_an_answer_was_stored_ends_with_kalshis_statement(tmp_path):
+    """SENT, no answer on record, and the exchange lists it ended with 0.40 of 1 filled. (Until this version Kalshi's
+    statement was refused for an order that is still SENT, and it could never end.)"""
+    w = started(tmp_path, **level("yes", count="0.40"))
+    w.k.consume_depth = w.k.lose_ack_after_create = True
+    assert decide(w).status == L.UNKNOWN
+    w.led.update_intent(one(w)["intent_id"], status=L.SENT)
+    gone(w, minutes=24 * 60)
+    p = inspect(w)
+    assert (pr.exit_code(p), p.code) == (3, None) and "this proves nothing yet" in pr.render(p)
+    says(w, one(w)["intent_id"], "0.40")
+    assert one(w)["status"] == L.SENT and D(one(w)["charged"]) == D(one(w)["reserved"])
+    apply(w, inspect(w))
+    assert one(w)["status"] == L.PARTIAL and D(one(w)["filled_count"]) == D("0.40") and pr.exit_code(inspect(w)) == 0
 
 
 @pytest.mark.parametrize("what", ["removed", "changed"])

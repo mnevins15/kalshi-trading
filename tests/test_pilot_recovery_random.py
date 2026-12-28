@@ -2,9 +2,9 @@
 
 An independent review found an accounting fault in the recovery that its hand-written tests had missed: a contract that
 filled and lost could end as a zero fill with a P&L of $0. Here the stand-in's own fills judge every answer. Up to five
-orders on both sides, some with their answer lost or without a count, records that lag in every way the stand-in knows,
-any time from the last order to ten hours later, settled yes, no or not yet, with either shape of the settlement's
-counts. The rules, without any exception:
+orders on both sides, some with their answer lost or without a count, records that lag in every way the stand-in knows
+(one of them: only an order's first fill shows, in every list alike), any time from the last order to ten hours later,
+settled yes, no or not yet, with either shape of the settlement's counts. The rules, without any exception:
 
   1  no order is offered as final, or called final, at another figure than its true one, by the engine or by the
      recovery, whatever the records show;
@@ -22,7 +22,7 @@ from kalshi_trading.modes import pilot_recovery as pr
 from test_pilot_recovery import BTC, CLOSE, MINUTE, apply, decide, gone, inspect, ledger, says, started
 
 LAGS = (None, None, {"order_404": True}, {"fills_hidden": True}, {"order_404": True, "fills_hidden": True},
-        {"order_stale": True, "fills_hidden": True})
+        {"order_stale": True, "fills_hidden": True}, {"first_fill_only": True})
 PILOTS = 400
 
 
@@ -49,7 +49,7 @@ def _pilot(tmp_path, rnd):
     w.k.consume_depth = True
     for _ in range(rnd.randint(1, 5)):
         w.k.lag_new_orders = dict(rnd.choice(LAGS) or {}) or None
-        w.k.answer_fill, w.k.lose_ack_after_create = rnd.random() < 0.5, rnd.random() < 0.35
+        w.k.answer_fill, w.k.lose_ack_after_create = rnd.choice((None, None, False)), rnd.random() < 0.35
         decide(w, side=rnd.choice(("yes", "no")))
         if w.led.halted() or w.led.unresolved():
             break
@@ -58,7 +58,8 @@ def _pilot(tmp_path, rnd):
 
 def test_random_pilots_are_never_settled_against_what_the_exchange_really_did(tmp_path, monkeypatch):
     monkeypatch.setattr(engine.time, "sleep", lambda s: None)                    # the engine's pause between its closing reads
-    rnd, seen = random.Random(20261228), dict(final=0, open=0, pnl=0, whole=0, unproven=0, by_settlement=0)
+    rnd = random.Random(20261228)
+    seen = dict(final=0, open=0, pnl=0, whole=0, unproven=0, by_settlement=0, answered=0, held_by_its_answer=0, first_fill_only=0)
     for n in range(PILOTS):
         w = _pilot(tmp_path / str(n), rnd)
         w.k.settlement_counts = rnd.choice(("gross", "net"))
@@ -73,6 +74,10 @@ def test_random_pilots_are_never_settled_against_what_the_exchange_really_did(tm
             return _true(w, orders[r["client_order_id"]]) if r["client_order_id"] in orders else (D(0), D(0))
         for r in ledger(w).intents():
             assert r["status"] not in L.TERMINAL or (D(r["filled_count"]), D(r["actual_fee"])) == true(r), text        # what the engine closed
+            told = ledger(w).acknowledged_fill(r["intent_id"])
+            seen["answered"] += told is not None
+            seen["held_by_its_answer"] += told is not None and r["status"] not in L.TERMINAL
+            seen["first_fill_only"] += (w.k.lag.get(orders.get(r["client_order_id"])) or {}).get("first_fill_only") is True and true(r)[0] == D(r["count"])
         for i in p.items:
             end = i.after if i.after and i.after["status"] in L.TERMINAL else i.row if i.verdict == pr.AGREES else None
             if end is None:

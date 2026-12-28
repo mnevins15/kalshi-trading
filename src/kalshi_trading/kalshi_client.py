@@ -73,6 +73,9 @@ def host_for(env: str, method: str) -> str:
 
 API_PREFIX = "/trade-api/v2"
 ORDERS_PATH = API_PREFIX + "/portfolio/events/orders"       # the only write path
+# The answers to an order that the documentation calls a rejection of it, whatever their code (docs/KALSHI_API_NOTES.md). 429 is a
+# rejection too and halts besides; of a 409, only the codes of `finality.REFUSALS` are taken as one. Any other status is unknown.
+REFUSED_STATUSES = frozenset({400, 401, 403, 404, 410})
 BALANCE_PATH = API_PREFIX + "/portfolio/balance"
 # Everything the execution key ever signs: its one portfolio read (`keyscope.execution_read`) and the order.
 EXECUTION_REQUESTS = frozenset({("GET", BALANCE_PATH), ("POST", ORDERS_PATH)})
@@ -638,9 +641,9 @@ class KalshiClient:
             raise AmbiguousSubmit(f"transport failure during submit: {type(e).__name__}") from e
         if status == 429:
             raise RateLimited("429 rate limited")
-        if 400 <= status < 500 and status not in (408, 409):
+        if status in REFUSED_STATUSES:
             raise Rejected(f"HTTP {status}")
-        if status not in (200, 201):                      # 5xx/408/409: outcome unknown
+        if status not in (200, 201):                      # 408, 409, any 5xx, and any status the documentation does not name: unknown
             code = _error_code(data) if status == 409 else ""
             raise AmbiguousSubmit(f"HTTP {status} on submit" + (f" ({code})" if code else ""), refused=code if code in REFUSALS else "")
         try:
@@ -656,8 +659,9 @@ class KalshiClient:
     @staticmethod
     def _order(o: dict) -> OrderState:
         count, filled = dec(str(o["initial_count_fp"])), dec(str(o["fill_count_fp"]))
+        fees = [dec(str(o[k])) for k in ("taker_fees_dollars", "maker_fees_dollars") if o.get(k) is not None]
         return OrderState(o["order_id"], o.get("client_order_id", ""), o["ticker"], o["status"], count, filled,
-                          o.get("user_id") or None)
+                          o.get("user_id") or None, sum(fees, Decimal(0)) if fees else None)
 
     def account_identity(self) -> str | None:
         """Exchange-confirmed user id. Only order objects carry one, so this is None until the account has an order.

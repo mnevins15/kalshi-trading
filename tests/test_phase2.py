@@ -265,9 +265,13 @@ def test_a_statement_is_refused_where_the_exchange_shows_more_or_the_orders_own_
     assert rig.ledger.intent(iid)["status"] == L.ACKED
     with pytest.raises(R, match="own answer to this order is on record \\(1 filled\\): no statement stands above it"):
         resolution.propose(rig.ledger, rig.ex, iid, **_given(rig, iid))
-    rig.ledger.update_intent(iid, status=L.SENT)
-    with pytest.raises(R, match="intent is SENT.*Run the read-only recovery first"):
+    rig.ledger.update_intent(iid, status=L.SENT)                          # killed before ACKED was stored: its own answer stands all the same
+    with pytest.raises(R, match="own answer to this order is on record \\(1 filled\\): no statement stands above it"):
         resolution.propose(rig.ledger, rig.ex, iid, **_given(rig, iid))
+    for status, more in ((L.RESERVED, ". Run the read-only recovery first"), (L.ZERO_FILL, "$")):       # never sent, or closed
+        rig.ledger.update_intent(iid, status=status)
+        with pytest.raises(R, match=f"intent is {status}: a statement is for an order that was sent and whose outcome is still open{more}"):
+            resolution.propose(rig.ledger, rig.ex, iid, **_given(rig, iid))
     rig.ledger.close()
 
 

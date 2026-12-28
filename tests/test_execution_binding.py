@@ -350,7 +350,7 @@ def test_an_order_whose_answer_is_lost_is_never_sent_again_and_the_data_key_find
     p = w.preview(count="2")
     w.k.lose_ack_after_create = True
     out = w.execute(p)
-    assert out["status"] == L.UNKNOWN and not out["submitted"] and w.led.halted()
+    assert out["status"] == L.UNKNOWN and out["submitted"] is None and w.led.halted()
     assert [m for _k, m, *_ in w.k.log].count("POST") == 1
     with pytest.raises(prodcheck.CheckRefused):
         w.execute(p)

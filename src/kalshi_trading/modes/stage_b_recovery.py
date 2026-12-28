@@ -35,7 +35,11 @@ account's listed orders explain. The time that has passed, an empty page, a 404,
 nothing. An order that no list shows is closed only where it was never sent (no SENT mark, which is stored before the one
 write), where the exchange's own answer refused it with a documented code, or on Kalshi's statement that nothing of it
 filled. Records that are behind, or could not be read, change nothing: the order stays open and its whole reservation
-held. Records that contradict each other, or the record, change nothing either, and are reported as that.
+held. Records that contradict each other, or the record, change nothing either, and are reported as that; so is a position
+or a settlement that the account's listed orders do not explain, beside an attempt the record closed with nothing filled.
+
+The market's settlement is recorded here only where it counts and pays exactly the attempt's fills; its P&L is stated only
+then. `prodcheck status` reads the settlement and never writes it (the proof's own check, below, keeps the one it read).
 
 Stage B's proof (`stage_b_proof`), stored by an apply here or by `prodcheck.execute`, once: an exchange-confirmed fill or
 partial fill, with the position matching the fills while the market was still open. A partial fill whose end stands on a
@@ -318,7 +322,10 @@ def check_fills(fills: list[VenueFill], o: VenueOrder, row, held) -> tuple[Decim
     if filled < o.filled:
         raise Incomplete(f"the fills of order {o.order_id} published so far add up to {filled} of {o.filled}: not yet complete")
     if o.fees is not None and fee != o.fees:
-        raise Inconsistent(f"order {o.order_id} reports fees of {o.fees}, its fills {fee}")
+        say = f"order {o.order_id} reports fees of {o.fees}, its fills {fee}"
+        if fee < o.fees:
+            raise Incomplete(say + ": a fee is not on record yet")
+        raise Inconsistent(say)
     if o.fill_cost is not None and cost != o.fill_cost:
         raise Inconsistent(f"order {o.order_id} reports a fill cost of {o.fill_cost}, its fills {cost}")
     return filled, cost, fee
@@ -439,9 +446,10 @@ class Look:
     after: dict | None = None                  # the fields an apply would write to its row
     add: list = field(default_factory=list)    # the fills it would add
     settlement: dict | None = None             # the market's settlement it would record
+    unpaid: str = ""                           # why the market's settlement, listed, is not recorded and gives no P&L
     proof: dict | None = None                  # Stage B's proof it would store
     unproven: str = ""                         # why an attempt that filled is not proven
-    mismatch: bool = False                     # ... and the position is why, which a later read can still settle
+    mismatch: bool = False                     # one of the two, and nothing listed explains it: a later read can still settle it
     code: str | None = None
 
 
@@ -462,8 +470,8 @@ def read(api, row) -> dict:
 
 
 def settled_exactly(st, fills) -> bool:
-    """`finality.settlement_proves` for the fills of one order: the market's settlement, as the client gives it, says what
-    it counts, and that is exactly these."""
+    """`finality.settlement_proves` for the fills of one order (each with its side, count and fee): the market's
+    settlement, as the client gives it, says what it counts, and that is exactly these."""
     raw = (st or {}).get("raw") or {}
     if any(raw.get(k) is None for k in ("yes_count_fp", "no_count_fp", "fee_cost")):
         return False
@@ -472,27 +480,40 @@ def settled_exactly(st, fills) -> bool:
     return finality.settlement_proves(says, [(f.side, f.count) for f in fills], sum((f.fee for f in fills), ZERO), ())
 
 
+def pays_for(st, fills) -> bool:
+    """`settled_exactly`, for a P&L to show: a settlement that does not read as one says nothing."""
+    try:
+        return settled_exactly(st, fills)
+    except (Incomplete, Inconsistent):
+        return False
+
+
 def _no_room(rec: dict) -> bool:
     """That, for the attempt: only where the account shows no other order in the market, whose fills would count too."""
     o = rec["order"]
     return o is not None and set(rec["orders"]) == {o.order_id} and settled_exactly(rec["settlement"], rec["fills"])
 
 
-def _unexplained(rec: dict, ticker: str) -> str:
+def _unexplained(rec: dict, ticker: str) -> tuple[str, bool]:
     """Why the market as a whole does not add up: its position or, once settled, what its settlement counts, beside what
-    the account's listed orders filled. It proves nothing about the order; where it differs, less than a whole fill of it
-    stays open, whatever else says that this was all."""
+    the account's listed orders filled ("" when it does); and whether that is a contradiction, not a market that may be
+    settling or a settlement without its counts. It proves nothing about the order; where it differs, less than a whole
+    fill of it stays open, whatever else says that this was all."""
     pairs, st = [(o.side or ("yes" if o.book_side == "bid" else "no"), o.filled) for o in rec["orders"].values()], rec["settlement"]
     gross, net = finality.held(pairs)
     if st is None:
         make = net[0] - net[1]
-        return "" if rec["position"] == make else (f"the position on {ticker} is {rec['position']} and the account's listed orders in it make {make}: a "
-                                                   "fill may be missing from the lists")
+        if rec["position"] == make:
+            return "", False
+        say = f"the position on {ticker} is {rec['position']} and the account's listed orders in it make {make}: "
+        return (say + "the market may be settling, and its settlement decides", False) if rec["position"] == ZERO else (say + "a fill may be missing from the lists", True)
     counts = [(st.get("raw") or {}).get(k) for k in ("yes_count_fp", "no_count_fp")]
-    if None not in counts and tuple(_d(c, "the settlement's count") for c in counts) in (gross, net):
-        return ""
+    if None in counts:
+        return "the market's settlement does not say how many contracts of each side it counts", False
+    if tuple(_d(c, "the settlement's count") for c in counts) in (gross, net):
+        return "", False
     return (f"the market's settlement counts {counts[0]} YES and {counts[1]} NO held, and the account's listed orders in it make {gross[0]} and {gross[1]}: "
-            "a fill may be missing from the lists")
+            "a fill may be missing from the lists"), True
 
 
 def judge(ledger: L.Ledger, row: dict, rec, account: dict, now: int) -> Look:
@@ -501,55 +522,91 @@ def judge(ledger: L.Ledger, row: dict, rec, account: dict, now: int) -> Look:
     try:
         if isinstance(rec, Exception):
             raise rec
+        closed = f"the record closed it as {row['status']} with {row['filled_count']} filled, and "
         if rec["settlement"] and not rec["fills"] and not any(o.filled for o in rec["orders"].values()):
-            raise Incomplete("the market's settlement is listed, which means that something was held in it, and no list shows anything filled: they "
-                             "are behind")
+            say = "the market's settlement is listed, which means that something was held in it, and no list shows anything filled"
+            if row["status"] in (L.ZERO_FILL, L.REJECTED, L.RESOLVED_ABSENT):
+                raise Inconsistent(closed + say)
+            raise Incomplete(say + ": they are behind")
         after, look.note = outcome(ledger, row, rec["order"], rec["fills"], pinned=ledger.get_meta("exchange_user_id"), now=now,
                                    settled=_no_room(rec))
         look.final = after is not None and after["status"] != L.UNKNOWN
         if look.final:
             held = {h["fill_id"] for h in ledger.fills("intent_id=?", (row["intent_id"],))}
             look.add = [f for f in rec["fills"] if f.fill_id not in held]
+        odd, sure = _unexplained(rec, row["ticker"]) if look.final and after["status"] != L.UNSENT else ("", False)     # never sent: not its doing
         if after is not None and (look.add or changed(row, after)):
-            if look.final and after["status"] not in (L.FILLED, L.UNSENT) and (why := _unexplained(rec, row["ticker"])):
-                raise Incomplete(why)
+            if odd and after["status"] != L.FILLED:
+                raise Incomplete(odd)
             if have and have.get("intent_id") == row["intent_id"]:
                 raise Inconsistent(f"the record closed it as {row['status']} with {row['filled_count']} filled, and Stage B's proof stands on that; the "
                                    f"exchange now shows {after['filled_count']} filled. `prodcheck recheck` judges a proof, not this")
             look.after = after
             look.note = look.note or ("the exchange's records prove how it ended" if row["status"] in L.NON_TERMINAL else
                                       f"the record closed it as {row['status']}, and the exchange's complete records say otherwise")
-        look.note = look.note or "settled in the record, and the exchange agrees"
+        elif odd and (have or row["status"] not in (L.FILLED, L.PARTIAL)):       # one that filled and is not proven: `_market` says so
+            if not (rec["settlement"] is None and rec["position"] == ZERO and _kept(ledger, row["ticker"])):       # settled, and listed no more
+                raise (Inconsistent if sure else Incomplete)(closed + odd + (". `prodcheck recheck` judges the proof" if have and sure else ""))
         end = dict(row, **(look.after or {}))
         if look.final and end["status"] in (L.FILLED, L.PARTIAL):
-            _market(ledger, look, end, have)
+            _market(ledger, look, end, have, odd)
+        look.note = look.note or ("settled in the record, and the exchange agrees" if not look.mismatch else
+                                  "settled in the record, and the exchange agrees about the order; its market does not add up")
     except Inconsistent as e:
         look.final, look.after, look.add, look.contradiction, look.note = False, None, [], True, str(e)
     except (Incomplete, RateLimited, ExchangeError) as e:
         look.final, look.note = False, str(e) if isinstance(e, Incomplete) else f"{type(e).__name__}: {e}"
     if look.after or look.settlement or look.proof:
-        look.code = digest(dict(row=[row[k] for k in FIELDS], after=look.after, add=[_fill(f) for f in look.add], settlement=look.settlement,
-                                proof=look.proof is not None, position=rec["position"], fills=sorted(_fill(f) for f in rec["fills"]),
+        look.code = digest(dict(intent=row["intent_id"], row=[row[k] for k in FIELDS], after=look.after, add=[_fill(f) for f in look.add],
+                                settlement=look.settlement, proof=look.proof is not None, position=rec["position"], fills=sorted(_fill(f) for f in rec["fills"]),
                                 orders=sorted([o.order_id, o.status, str(o.filled)] for o in rec["orders"].values())))[:12]
     return look
 
 
-def _market(ledger: L.Ledger, look: Look, end: dict, have: dict | None) -> None:
-    """For an attempt that filled: its market's settlement, once listed, and Stage B's proof, while it still can be made."""
+def _kept(ledger: L.Ledger, ticker: str):
+    """The market's settlement as the record holds it, or None."""
+    return next((s for s in ledger.settlements() if s["ticker"] == ticker), None)
+
+
+def _unpaid(rec: dict, odd: str) -> tuple[str, bool]:
+    """Why the market's settlement is not the attempt's alone, so that no P&L of the attempt can be read from it ("" when it
+    is), and whether the account's other listed orders explain that whole."""
+    st = rec["settlement"]
+    if settled_exactly(st, rec["fills"]):
+        return "", True
+    raw, everyone = st.get("raw") or {}, [(o.side or ("yes" if o.book_side == "bid" else "no"), o.filled) for o in rec["orders"].values()]
+    others = (not odd and len([1 for _, n in everyone if n]) > 1 and st["result"] in ("yes", "no")
+              and dec(st["payout"]) == finality.payout(everyone, st["result"]))
+    return (f"the market's settlement (result {st['result']}, {raw.get('yes_count_fp')} YES and {raw.get('no_count_fp')} NO held, paid {st['payout']}, "
+            f"fees {raw.get('fee_cost')}) is not exactly what this attempt's own fills make: "
+            + ("the account's other orders in this market are in it as well" if others else odd or "nothing listed explains the difference")
+            + ". It is not recorded, and no P&L is stated"), others
+
+
+def _market(ledger: L.Ledger, look: Look, end: dict, have: dict | None, odd: str) -> None:
+    """For an attempt that filled: its market's settlement, once listed, and Stage B's proof, while it still can be made.
+    `odd`: `_unexplained`."""
     ticker, rec = look.row["ticker"], look.records
     st, filled = rec["settlement"], dec(end["filled_count"])
-    held = any(s["ticker"] == ticker for s in ledger.settlements())
-    if st and not held:
-        look.settlement = dict(result=st["result"], payout=str(dec(st["payout"])), ts=st.get("ts"), raw=st.get("raw") or st)
+    kept = _kept(ledger, ticker)
+    if st:
+        if kept is not None and (kept["result"], dec(kept["payout"])) != (st["result"], dec(st["payout"])):
+            raise Inconsistent(f"the record holds a settlement of {kept['result']}, {kept['payout']}; the exchange shows {st['result']}, {st['payout']}")
+        look.unpaid, explained = _unpaid(rec, odd)
+        look.mismatch = not explained
+        if kept is None and not look.unpaid:
+            look.settlement = dict(result=st["result"], payout=str(dec(st["payout"])), ts=st.get("ts"), raw=st.get("raw") or st)
     if have:
         return
     want = filled if end["side"] == "yes" else -filled
-    if st or held:
+    if st or kept is not None:
         look.unproven = SETTLED_FIRST
     elif end["status"] == L.PARTIAL and ledger.answered(end["intent_id"])[1] == L.STATEMENT:
         look.unproven = "its outcome stands on Kalshi's written statement, and only the exchange's own records are Stage B's proof"
     elif rec["position"] != want:
         look.unproven, look.mismatch = f"position mismatch: {rec['position']} on the exchange, {want} from the fills", True
+    elif odd:
+        look.unproven, look.mismatch = odd, True
     else:
         look.proof = _proof(end, rec["position"], look.at)
 
@@ -611,7 +668,7 @@ def _write(db, ledger: L.Ledger, look: Look, by: str) -> Look:
         if o is not None and o.user_id:
             db.execute("INSERT INTO meta(k,v) VALUES('exchange_user_id',?) ON CONFLICT(k) DO NOTHING", (o.user_id,))
         reason = (f"recover: intent {row['intent_id']} went from {row['status']} to {new['status']} on the exchange's records; nothing was sent"
-                  + (f". {look.unproven}" if look.mismatch else "") + ". Review it, then clear this halt yourself (kt clear-halt)")[:500]
+                  + (f". {look.unpaid or look.unproven}" if look.mismatch else "") + ". Review it, then clear this halt yourself (kt clear-halt)")[:500]
         db.execute("INSERT INTO meta(k,v) VALUES('halt',?) ON CONFLICT(k) DO NOTHING", (reason,))
         ledger.journal("halt", {"reason": reason})
     if look.settlement:
@@ -632,7 +689,7 @@ def _write(db, ledger: L.Ledger, look: Look, by: str) -> Look:
 
 def exit_code(look: Look | None) -> int:
     """0: the attempt is final, the exchange agrees, and nothing more can come of it (or there was none). 3: something
-    can be applied, or is still open. 1: a contradiction."""
+    can be applied, is still open, or does not add up yet. 1: a contradiction."""
     if look is None:
         return 0
     return 1 if look.contradiction else 0 if look.final and look.code is None and not look.mismatch else 3
@@ -655,6 +712,8 @@ def report(ledger: L.Ledger, look: Look | None, applied: Look | None = None) -> 
         x["archive_cutoff"] = look.records["cutoff"]
     if out["proof"] is None and look.unproven:
         out["proof"] = dict(proven=False, reason=look.unproven)
+    if look.unpaid:
+        out["settlement_not_recorded"] = look.unpaid
     out.update(intents=[x], account=look.account, settlements=[row["ticker"]] if applied and applied.settlement else [], plan=look.code)
     if look.after:
         a = dict(row, **look.after)

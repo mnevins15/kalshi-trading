@@ -6,10 +6,10 @@ feeds (tests/test_prodcheck.py enforces the import list). Its ledger is a
 separate file and its results are excluded from every strategy metric.
 
 Three different outcomes are reported and never conflated:
-  submitted           the exchange accepted the request
+  submitted           the exchange accepted the request (null: not known)
   fill_confirmed      authenticated fill records add up on a terminal order
-  settlement_reconciled   the market settled and the payout matched the ledger
-An unfilled order tests only submission and cancellation.
+  settlement_reconciled   the market settled, and its settlement counts and pays exactly the recorded fills
+An unfilled order tests only submission and cancellation. What is not proven is given as null, never as a zero.
 
 The keys: Stage B's one order is signed by the EXECUTION key only (exactly read and write::trade, locked to the
 configured subaccount, `keyscope.py`); every read around it by the account-wide, read-only DATA key (`TwoKeyClient`).
@@ -28,13 +28,14 @@ import json
 import os
 import uuid
 from decimal import Decimal
+from typing import NamedTuple
 
-from .. import guards, keyscope, reconcile, stage_b_record, stage_b_switch
+from .. import finality, guards, keyscope, reconcile, stage_b_record, stage_b_switch
 from . import prodread, stage_b_recovery
 from .. import ledger as L
 from ..engine import Engine, PreSendRefused, Signal, WritePermit
 from ..fees import FeeBook
-from ..money import ZERO, dec, to_wire
+from ..money import ONE, ZERO, dec, to_wire
 
 HARD_CEILING = Decimal("5.00")      # total cost including worst-case fees
 SCOPE = "prodcheck-total"
@@ -43,6 +44,13 @@ KIND = "prodcheck"
 
 class CheckRefused(Exception):
     pass
+
+
+class _Held(NamedTuple):
+    """A fill of the record, as `stage_b_recovery.pays_for` reads one."""
+    side: str
+    count: Decimal
+    fee: Decimal
 
 
 def _terms(api, fees: FeeBook, ticker: str, side: str, count, limit) -> dict:  # noqa: C901
@@ -338,40 +346,65 @@ def execute(api, ledger: L.Ledger, fees: FeeBook, *, run_id: str, approval: str,
             # Stored once and kept through settlement; a mismatch halts this record (`stage_b_recovery.prove`).
             proof = stage_b_recovery.prove(api, ledger, row, settled=any(s["ticker"] == row["ticker"] for s in ledger.settlements()))
             res["position_reconciled"], res["stage_b_proof"] = bool(proof.get("proven")), proof
+        elif row is not None and row["status"] in L.NON_TERMINAL:
+            # No reading of the position proves how it ended, a zero least of all, so none is made to stand beside it.
+            res["position_reconciled"], res["position_note"] = None, "not compared: how the order ended is not proven yet"
         else:
-            res["position_reconciled"] = api.get_position(stored["ticker"]) == engine.expected_position(stored["ticker"])
+            at, want = api.get_position(stored["ticker"]), engine.expected_position(stored["ticker"])
+            res["position_reconciled"] = at == want
+            if at != want:
+                res["position_note"] = f"the position on {stored['ticker']} is {at} and this record's fills make {want}"
+                if row is not None:                 # closed with nothing filled, and something is held there all the same
+                    ledger.halt(f"stage B: {res['position_note']}")
     except Exception as e:  # noqa: BLE001
         res["position_reconciled"] = False
         res["position_note"] = f"could not read position: {type(e).__name__}"
     return res
 
 
-def outcome(ledger: L.Ledger, run_id: str) -> dict:
+def outcome(ledger: L.Ledger, run_id: str, *, listed: dict | None = None) -> dict:
+    """What the record says of this run's order. Its net P&L is stated, and its settlement called reconciled, only where
+    the market's settlement counts and pays exactly the order's own fills (`stage_b_recovery.pays_for`): the one the
+    record holds or, where it holds none, the one the exchange lists now (`listed`), which is not written here."""
     rows = ledger.intents("run_id=?", (run_id,))
     if not rows:
         return dict(run_id=run_id, submitted=False, fill_confirmed=False, settlement_reconciled=False,
                     note="no order was sent")
     r = rows[0]
-    submitted = r["status"] in (L.ACKED, L.FILLED, L.PARTIAL, L.ZERO_FILL)
+    # Whether the exchange took it: yes where it answered so, no where it was refused or never sent, else not known.
+    submitted = True if r["status"] in (L.ACKED, L.FILLED, L.PARTIAL, L.ZERO_FILL) else (
+        False if r["status"] in (L.RESERVED, L.UNSENT, L.REJECTED) else None)
     filled = r["status"] in (L.FILLED, L.PARTIAL)
-    econ = reconcile.ticker_economics(ledger, r["ticker"])
-    settled_ok = bool(filled and econ["settled"] and econ["settlement_payout"] == econ["expected_settlement_payout"])
+    fills = ledger.fills("ticker=?", (r["ticker"],))
+    kept = next((s for s in ledger.settlements() if s["ticker"] == r["ticker"]), None)
+    st = listed
+    if kept is not None:
+        raw = json.loads(kept["raw"] or "null") or {}
+        st = dict(result=kept["result"], payout=kept["payout"], raw=raw.get("raw") or raw)       # an earlier version kept the client's whole answer
+    exact = filled and stage_b_recovery.pays_for(st, [_Held(f["side"], dec(f["count"]), dec(f["fee"])) for f in fills])
+    econ = reconcile.economics(r["ticker"], [(f["side"], f["count"], f["price"], f["fee"]) for f in fills], st if exact else None)
     open_ = r["status"] in L.NON_TERMINAL           # what it filled, cost and made is not known: no figure, never a zero
     note = {L.ZERO_FILL: "zero fill: this tested only submission and cancellation",
             L.REJECTED: "rejected by the exchange; nothing was bought"}.get(r["status"], "" if not open_ else (
                 "how it ended is not proven: what it filled, cost and made is unknown, and its whole reservation stays held. `prodcheck recover` shows "
                 "what the exchange's records prove about it, read-only; it is never sent again"))
+    if filled and st:
+        note = ("the market's settlement counts and pays exactly these fills" + ("" if kept is not None else
+                "; it is not in Stage B's record: `prodcheck recover` shows the plan that puts it there")) if exact else (
+                "the market has settled, and its settlement does not count and pay exactly these fills: the P&L is not stated. `prodcheck recover` "
+                "shows what the exchange's records say")
     return dict(run_id=run_id, order_id=r["order_id"], client_order_id=r["client_order_id"], status=r["status"],
-                submitted=submitted, fill_confirmed=filled, settlement_reconciled=settled_ok,
+                submitted=submitted, fill_confirmed=filled, settled=bool(st), settlement_reconciled=exact,
                 filled=None if open_ else r["filled_count"], cost=None if open_ else r["actual_cost"], fee=None if open_ else r["actual_fee"],
                 net_pnl=econ["net_pnl"], note=note,
                 excluded_from_strategy_metrics=True)
 
 
 def follow_up_exchange_only(api, order_id: str) -> dict:
-    """Read-only follow-up when the local ledger is gone (e.g. an ephemeral machine was reclaimed). The exchange's own
-    answer to the order went with it, and its lists can be behind: the P&L is stated only where the market's settlement
-    counts and pays exactly the fills they show (`finality`)."""
+    """Read-only follow-up that does not use this machine's record: it is gone (an ephemeral machine was reclaimed), or
+    Stage B is off here. The exchange's own answer to the order is in that record alone, and its lists can be behind. So
+    what they show is given as that (`listed_now`), and `filled`, `cost` and `fee` only where the lists prove the outcome
+    by themselves: the whole order, or fills that the market's settlement counts and pays exactly (`finality`)."""
     o = api.get_order(order_id)
     if o is None:
         raise CheckRefused("order not found on the exchange")
@@ -388,17 +421,22 @@ def follow_up_exchange_only(api, order_id: str) -> dict:
     cost = sum((f.count * f.price for f in fills.values()), ZERO)
     fee = sum((f.fee for f in fills.values()), ZERO)
     st = api.get_settlement(o.ticker)
-    try:
-        exact = stage_b_recovery.settled_exactly(st, fills.values())
-    except (stage_b_recovery.Incomplete, stage_b_recovery.Inconsistent):
-        exact = False
-    return dict(source="exchange only (no local ledger)", order_id=order_id, ticker=o.ticker, order_status=o.status,
-                submitted=True, fill_confirmed=bool(filled > ZERO and filled == o.filled and o.status != "resting"),
-                filled=str(filled), cost=str(cost), fee=str(fee), settled=bool(st),
+    exact = stage_b_recovery.pays_for(st, fills.values())
+    if filled != o.filled or o.status not in ("executed", "canceled"):
+        why = f"the order reads {o.status} with {o.filled} filled, and its listed fills add up to {filled}"
+    elif not exact and o.fees is not None and o.fees != fee:
+        why = f"the order reports fees of {o.fees}, and its listed fills {fee}"
+    else:           # no answer of its own to hold the lists against, and no fee rule: a fill without a fee waits for one
+        why = finality.open_because(o.count, filled, fee, told=None, fee_expected=ONE, settled=exact)
+    known = (lambda v: None) if why else str
+    return dict(source="the exchange only: this machine's own record of the order was not used", order_id=order_id, ticker=o.ticker,
+                order_status=o.status, submitted=True, fill_confirmed=bool(filled > ZERO and filled == o.filled and o.status != "resting"),
+                filled=known(filled), cost=known(cost), fee=known(fee), listed_now=dict(filled=str(filled), cost=str(cost), fee=str(fee)), settled=bool(st),
                 result=st["result"] if st else None, payout=str(st["payout"]) if st else None,
-                net_pnl=str(dec(st["payout"]) - cost - fee) if exact else None,
+                net_pnl=str(dec(st["payout"]) - cost - fee) if exact and not why else None,
                 settlement_reconciled=False, excluded_from_strategy_metrics=True,
-                note="settlement_reconciled needs the local ledger; fills and payout shown are the exchange's figures as listed now" + (
+                note="settlement_reconciled needs this machine's record. " + ("What is listed now is the whole outcome" if not why else
+                     f"The outcome is not stated: {why}. `listed_now` is only what the exchange's lists show at this moment") + (
                     "" if exact or not st else ". The P&L is not stated: the market's settlement does not count and pay exactly these fills, so one may "
                                                "be missing from the list, or the account held something else in this market"))
 
@@ -453,19 +491,19 @@ def recheck_before_pilot(api, state_dir: str, *, moment: str, clock=None) -> dic
 
 
 def follow_up(api, ledger: L.Ledger, order_id: str) -> dict:
-    """Read-only on the exchange: refresh settlement for a previously submitted check order; and, when the record
-    holds Stage B's proof and this is the data key, check the proof again (`stage_b_recovery.recheck`): a fill or a
-    settlement that contradicts the record invalidates it here."""
+    """Read-only on the exchange: the market's settlement for a previously submitted check order, shown beside the record
+    and not written into it (that is `prodcheck recover --apply`, with its plan and the owner's name). When the record
+    holds Stage B's proof and this is the data key, the proof is checked again (`stage_b_recovery.recheck`): a fill or a
+    settlement that contradicts the record invalidates it here, and that check keeps the settlement it read."""
     rows = ledger.intents("order_id=?", (order_id,))
     if not rows:
         raise CheckRefused("order id not found in the check ledger")
-    reconcile.sync_settlements(ledger, api, [rows[0]["ticker"]])
-    out = outcome(ledger, rows[0]["run_id"])
+    listed, more = api.get_settlement(rows[0]["ticker"]), {}
     if stage_b_recovery.proof(ledger) and getattr(api, "key_role", None) == keyscope.DATA:
         try:
             r = stage_b_recovery.recheck(api, ledger, by="follow-up")
-            out["proof_recheck"] = {k: r.get(k) for k in ("verdict", "material", "incomplete", "why", "note")}
+            more["proof_recheck"] = {k: r.get(k) for k in ("verdict", "material", "incomplete", "why", "note")}
         except stage_b_recovery.Refused as e:
-            out["proof_recheck"] = dict(verdict="refused", why=[str(e)])
-        out["stage_b_passed"] = stage_b_passed(ledger)
-    return out
+            more["proof_recheck"] = dict(verdict="refused", why=[str(e)])
+        more["stage_b_passed"] = stage_b_passed(ledger)
+    return dict(outcome(ledger, rows[0]["run_id"], listed=listed), **more)

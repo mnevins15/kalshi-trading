@@ -10,6 +10,10 @@ Recording it settles nothing. The statement stands where the exchange's own answ
 recover` (Stage B) or `kt pilot recover` then judges the order with it and shows what it would write; those two alone
 write an outcome, each into its own ledger. Refused here: an order whose own answer is on record, or that is not open; a
 statement that does not name the order, that is older than it, or that gives less than the exchange's records show now.
+An order still marked SENT (its process was killed before an answer was stored) is open too: while that process ran, the
+ledger's writer lock would keep this one out.
+
+A zero is a count as well. "We cannot find it" and "our systems do not show it" say what an empty list says, and are not one.
 
 Read-only on the exchange. Nothing is sent, no reservation is released and no halt is cleared.
 """
@@ -62,7 +66,7 @@ def propose(ledger: L.Ledger, api, intent_id: str, *, filled, answered_at: str, 
     row, now, text = ledger.intent(intent_id), ledger.now(), " ".join(str(statement).split())
     if row is None:
         raise ResolutionRefused("no such intent")
-    if row["status"] not in (L.UNKNOWN, L.ACKED):
+    if row["status"] not in (L.SENT, L.UNKNOWN, L.ACKED):
         raise ResolutionRefused(f"intent is {row['status']}: a statement is for an order that was sent and whose outcome is still open" + (
             ". Run the read-only recovery first" if row["status"] in L.NON_TERMINAL else ""))
     if ledger.get_meta("binding") != f"{api.env}|{account}":

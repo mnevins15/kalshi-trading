@@ -24,7 +24,8 @@ def economics(ticker: str, fills, settlement=None, *, unresolved: int = 0) -> di
     `unresolved`: how many orders of this market have an outcome that is not known. While there is one, the market's
     net P&L is NOT STATED (None), settled or not: an order that may have filled is not a zero, and neither is the sum
     of the others (`measure.py` keeps the same rule for the comparison of the ledgers). Its other figures are then only
-    what is known so far (`known_so_far`)."""
+    what is known so far (`known_so_far`). Nor is it stated where the settlement paid anything but what these fills
+    make: the two are not of the same contracts."""
     yes = no = cost = fee = netted = ZERO
     for side, count, price, f in fills:
         c = dec(count)
@@ -41,10 +42,19 @@ def economics(ticker: str, fills, settlement=None, *, unresolved: int = 0) -> di
     if st:
         expected_payout = yes if st["result"] == "yes" else no
     payout = dec(st["payout"]) if st else None
-    pnl = (netted + payout - cost - fee) if st and not unresolved else None
+    pnl = (netted + payout - cost - fee) if st and not unresolved and payout == expected_payout else None
     return dict(ticker=ticker, open_yes=yes, open_no=no, purchase_cost=cost, fees=fee, netting_payout=netted,
                 settled=bool(st), result=st["result"] if st else None, settlement_payout=payout,
                 expected_settlement_payout=expected_payout, unresolved_orders=unresolved, known_so_far=bool(unresolved), net_pnl=pnl)
+
+
+def not_stated(m: dict) -> str:
+    """Why `economics` states no net P&L of a market that has settled or holds an open order; "" otherwise."""
+    if m["unresolved_orders"]:
+        return f"{m['unresolved_orders']} order(s) unresolved"
+    if m["settled"] and m["settlement_payout"] != m["expected_settlement_payout"]:
+        return f"the settlement paid {_s(m['settlement_payout'])}, and these fills make {_s(m['expected_settlement_payout'])}"
+    return ""
 
 
 def ticker_economics(ledger: L.Ledger, ticker: str) -> dict:
@@ -118,7 +128,7 @@ def render(rep: dict) -> str:
         out.append(f"  {m['ticker']}: cost={_s(m['purchase_cost'])} fees={_s(m['fees'])} netting={_s(m['netting_payout'])} "
                    f"open_yes={_s(m['open_yes'])} open_no={_s(m['open_no'])} result={_s(m['result'])} "
                    f"payout={_s(m['settlement_payout'])} net_pnl="
-                   + (f"NOT STATED ({m['unresolved_orders']} order(s) unresolved): the figures here are what is known so far" if m["unresolved_orders"] else _s(m["net_pnl"])))
+                   + (f"NOT STATED ({why}): the figures here are what is known so far" if (why := not_stated(m)) else _s(m["net_pnl"])))
     for b in rep["budgets"]:
         out.append(f"  budget {b['scope']}: cap={_s(b['cap'])} charged={_s(b['charged'])} remaining={_s(b['remaining'])}")
     if rep["cash"]:

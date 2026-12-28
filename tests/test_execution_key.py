@@ -535,7 +535,8 @@ def test_an_uncertain_outcome_on_the_execution_key_is_never_resent_and_its_budge
     p = preview(ex, led, book, count="2")
     ex.inject.append("lost_ack")                                # the order filled; its answer never arrived
     r = execute(ex, led, book, p, tmp_path)
-    assert ex.create_calls == 1 and r["status"] == L.UNKNOWN and r["submitted"] is False and r["fill_confirmed"] is False
+    assert ex.create_calls == 1 and r["status"] == L.UNKNOWN and r["submitted"] is None and r["fill_confirmed"] is False
+    assert r["position_reconciled"] is None and "how the order ended is not proven yet" in r["position_note"]
     assert "it is never sent again" in r["note"] and led.halted() and len(led.unresolved()) == 1
     assert (r["filled"], r["cost"], r["fee"], r["net_pnl"]) == (None, None, None, None)      # it did fill, and nothing here knows: no figure, not a zero
     held = led.charged(prodcheck.SCOPE)

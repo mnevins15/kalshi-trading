@@ -20,7 +20,8 @@ import sys
 from . import guards, importer, owner_terminal, qualify, reconcile, stage_b_record, stage_b_switch
 from .engine import PermitError
 from .fees import FeeBook
-from .ledger import TERMINAL, Ledger, LedgerError, SingleWriterError, is_ledger
+from .ledger import NON_TERMINAL, TERMINAL, Ledger, LedgerError, SingleWriterError, is_ledger
+from .money import dec
 
 DEFAULT_FIXTURE = os.path.join(os.path.dirname(__file__), "..", "..", "fixtures", "synthetic", "basic.json")
 
@@ -673,7 +674,10 @@ def cmd_resolve_unknown(a, cfg):
     _refuse_if_not_record(cfg, a.db)
     clock, client_clock = _clocks()
     led = Ledger(a.db, writer=True, clock=clock) if a.apply else Ledger(a.db, readonly=True, clock=clock)
+    lock = None
     try:
+        if not a.apply:                            # as the writer above: the process that sent the order has ended, and none starts meanwhile
+            lock = _record_read_lock(a.db, "look at a statement", whose="this ledger")
         env = (led.get_meta("binding") or "").split("|")[0]
         if env != "prod":
             print(f"refused: ledger is bound to {env!r}; only the pilot's and Stage B's production ledgers have a recovery that reads a statement")
@@ -689,10 +693,16 @@ def cmd_resolve_unknown(a, cfg):
         else:
             r = resolution.propose(led, api, a.intent, **given)
             _p(r)
+            if dec(r["statement"]["filled"]) == 0:
+                print("\nREAD THIS FIRST. 0 says that Kalshi gave a count of zero for this exact order. \"We cannot find it\" or \"our systems do not "
+                      "show it\" is not a count: their lists can be behind, as they are here. Do not record that as 0. Ask how many contracts of this "
+                      "order were filled.")
             print(f"\nNOTHING WAS RECORDED. To record exactly this, give the same options again with: --apply --plan {r['plan']} --by \"YOUR NAME\"")
         return 0
     finally:
         led.close()
+        if lock is not None:
+            os.close(lock)
 
 
 def cmd_stage_b_record(a, cfg):
@@ -1243,8 +1253,8 @@ class _HeldByAnother(Exception):
     pass
 
 
-def _record_read_lock(record: str, what: str = "review"):
-    """Stage B's record's writer lock, held SHARED for `what`, a command that only reads it: no command that writes the record (a preview, an execute,
+def _record_read_lock(record: str, what: str = "review", whose: str = "Stage B's record"):
+    """A ledger's (Stage B's record's) writer lock, held SHARED for `what`, a command that only reads it: no command that writes it (a preview, an execute,
     either key's Stage A, a recovery, a migration step) can start while it is held, and none is under way when it is
     taken. `kt disarm` and the emergency stop take no lock and are never held up. The lock file is opened read-only and
     never made here: without one, it does not run. Returns the open descriptor; closing it releases the lock."""
@@ -1252,13 +1262,13 @@ def _record_read_lock(record: str, what: str = "review"):
     try:
         fd = os.open(record + ".lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except FileNotFoundError:
-        raise _HeldByAnother(f"Stage B's record has no writer lock file ({record}.lock): a {what} makes none. Both keys' Stage A "
-                             "make it; run them first") from None
+        raise _HeldByAnother(f"{whose} has no writer lock file ({record}.lock): a {what} makes none" +
+                             (". Both keys' Stage A make it; run them first" if whose == "Stage B's record" else "")) from None
     try:
         fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
     except OSError:
         os.close(fd)
-        raise _HeldByAnother(f"another kt command holds Stage B's record (its writer lock): run the {what} again once it has ended") from None
+        raise _HeldByAnother(f"another kt command holds {whose} (its writer lock): run the {what} again once it has ended") from None
     return fd
 
 
@@ -1583,6 +1593,10 @@ def cmd_prodcheck(a, cfg):
                   "exchange's records, read-only: kt --config <cfg> prodcheck recover. It is never sent again.")
         else:
             print(f"\nNo order was sent ({r.get('reason')}): there is nothing to keep, and this approval is used up.")
+        if r.get("status") in NON_TERMINAL:
+            print("\nHOW THIS ORDER ENDED IS NOT PROVEN YET. Its whole reservation stays held, the record is halted and the one attempt is spent. "
+                  "Nothing is sent again. Read docs/RUNBOOK.md, \"An order whose outcome is not proven\".")
+            return 3
     else:
         try:
             led = _db(cfg, "prodcheck.db", writer=True)      # its check of the proof may record an invalidation
@@ -1952,7 +1966,7 @@ def _pilot_live(a, cfg) -> int:
                                "reconciled", "unresolved", "notes", "ledger")})
     print(out["reconciliation"])
     print(f"pilot ended: {out['ended']}. It is stopped for good; nothing is armed. Report: kt --config <cfg> pilot report   (at {int(time.time())})")
-    return 0 if out["reconciled"] and not out["unresolved"] else 1
+    return 0 if out["reconciled"] and out["unresolved"] == [] else 1            # None: they could not be listed
 
 
 def cmd_pilot(a, cfg):
@@ -2079,7 +2093,7 @@ def parser() -> argparse.ArgumentParser:
                                                "ended (settles nothing itself; never resends; writes nothing unless --apply is given)")
     s.add_argument("--db", required=True)
     s.add_argument("--intent", required=True)
-    s.add_argument("--filled", required=True, help="how many contracts Kalshi says were filled (0 if none)")
+    s.add_argument("--filled", required=True, help="how many contracts Kalshi says were filled (0 only where it said that none was)")
     s.add_argument("--answered-at", required=True, help="when Kalshi said so, with its time zone, e.g. 2027-01-05T14:30:00-05:00")
     s.add_argument("--statement", required=True, help="its reference and its words, naming the order's client id or order id")
     s.add_argument("--key", choices=("data", "execution"), default="data",

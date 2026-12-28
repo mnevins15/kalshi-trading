@@ -95,6 +95,7 @@ class OrderState:
     count: Decimal
     filled: Decimal
     user_id: str | None = None     # exchange-confirmed account identity, when the venue reports it
+    fees: Decimal | None = None    # the fees of its fills in all, when the venue reports them
 
 
 @dataclass(frozen=True)

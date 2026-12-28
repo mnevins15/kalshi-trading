@@ -897,15 +897,15 @@ def _close(state_dir: str, led: L.Ledger, api, state: dict, run_id: str, ticker:
     without a final outcome stays as it is, with its reservation: `kt pilot recover` reads the exchange's records later."""
     _stop(led, "fault" if (state["why"] or "").startswith("fault") else "process_ended")
     led.revoke_authorizations()
-    session, notes = state["session"], []
-    unresolved: list = []
-    if session is not None and not session.engine.dead:
-        try:
-            unresolved = session.engine.unsettled()
-        except Exception as e:  # noqa: BLE001
-            notes.append(f"the open orders could not be listed: {type(e).__name__}: {e}"[:300])
-            led.halt("the pilot's open orders could not be listed when it ended")
+    notes: list = []
+    try:                      # from the ledger itself: an engine that lost its storage for a moment lists nothing any more
+        unresolved = [r["intent_id"] for r in led.unresolved()]
+    except Exception as e:  # noqa: BLE001 - not known, which is not "none"
+        unresolved = None
+        notes.append(f"the open orders could not be listed: {type(e).__name__}: {e}"[:300])
+        led.halt("the pilot's open orders could not be listed when it ended")
     if unresolved:
+        led.halt(f"order(s) without a final outcome: {unresolved}")
         notes.append(f"{len(unresolved)} order(s) without a proven outcome: their whole reservation stays held and their P&L is unknown. "
                      "`pilot recover` shows what the exchange's records prove about them")
     try:
@@ -1017,7 +1017,7 @@ def rehearse_standin(state_dir: str, *, n_markets: int = 2, hook=None, script: d
         _stop(led, "process_ended")
         led.revoke_authorizations()
         session = state["session"]
-        unresolved = session.engine.unsettled() if session is not None and not session.engine.dead else []
+        unresolved = [i["intent_id"] for i in led.unresolved()] if session is None or session.engine.dead else session.engine.unsettled()
         recon = reconcile.build_report(led, ex)
         res = details.get(ticker)
         problems = []

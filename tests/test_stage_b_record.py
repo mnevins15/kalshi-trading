@@ -133,7 +133,7 @@ class Server:
         if rc != 0:
             return rc, p
         rc, out, err = self.execute(user, p["approval_phrase"])
-        return rc, (out if rc == 0 else err)
+        return rc, (out if rc in (0, 3) else err)                       # 3: sent, and how it ended is not proven yet
 
     def unstop(self):
         for d in (self.old_dir, self.new_dir):

@@ -34,13 +34,12 @@ And the whole market must add up, because a contract that lost pays nothing, as 
              fees than theirs. A settlement with no fill at all beside it is a record that is behind, not a zero.
 
 What stays open. An order the lists do not show is not taken as not delivered: it keeps its reservation and stays
-unresolved (one still marked SENT is marked UNKNOWN: `kt resolve-unknown` records Kalshi's statement only beside such
-an order). It can end four ways: it was never sent (no SENT mark, which is stored before the one write); the exchange's
-own answer refused it with a documented code; the market's settlement leaves no room for a fill of it; or Kalshi's
-written statement says that nothing of it filled. A read that failed, or shows an earlier state, concludes nothing.
-Records that contradict each other, or a ledger that disagrees with the pilot's own record, block every change: they
-are only reported. While any order is unresolved, or the exchange disagrees about one the ledger closed, or its records
-are not whole, the market's net P&L is not stated.
+unresolved (one still marked SENT is marked UNKNOWN). It can end four ways: it was never sent (no SENT mark, which is
+stored before the one write); the exchange's own answer refused it with a documented code; the market's settlement
+leaves no room for a fill of it; or Kalshi's written statement says that nothing of it filled. A read that failed, or
+shows an earlier state, concludes nothing. Records that contradict each other, or a ledger that disagrees with the
+pilot's own record, block every change: they are only reported. While any order is unresolved, or the exchange disagrees
+about one the ledger closed, or its records are not whole, the market's net P&L is not stated.
 
 An order the ledger already closed is compared too, by the same rule. If the exchange shows fills it lacks, the plan
 adds them and restates its totals; a fill it holds that the exchange does not show, or shows differently, is a
@@ -388,7 +387,7 @@ def _plan(led: L.Ledger, base: tuple, rec: Records | None, why: list, now: int, 
                        after=reconcile.economics(plan.ticker, after, plan.settlement or st, unresolved=left))
     doubt = ("the records contradict each other" if plan.conflicts else "the exchange's records are not whole" if plan.incomplete else None)
     for m, more in ((plan.market["before"], "the exchange disagrees about an order the ledger closed" if wrong else None), (plan.market["after"], None)):
-        m["not_stated"] = f"{m['unresolved_orders']} order(s) unresolved" if m["unresolved_orders"] else doubt or more
+        m["not_stated"] = (reconcile.not_stated(m) if m["unresolved_orders"] else doubt or more or reconcile.not_stated(m)) or None
         if m["not_stated"]:
             m["net_pnl"] = None
     if plan.changes or plan.settlement:

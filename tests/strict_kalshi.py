@@ -97,8 +97,9 @@ class StrictKalshi:
         self.fee_step = Decimal("0.01")          # a fill's fee is rounded up to this; 0.0001 is a direct member's balance precision
         self.partial_status = "executed"         # NOT documented: what a partly filled IOC reads as once its rest is cancelled
         self.answer_fill = None                  # None: the order's answer reports what was filled; a string: that instead; False: nothing
+        self.answer_remaining = "0.00"           # what it reports as remaining (documented for an IOC: the final state); None: nothing
         self.settlement_counts = "gross"         # NOT documented: "gross" (every contract bought) or "net" (opposing ones netted first)
-        self.lag: dict[str, dict] = {}           # order id -> reads still behind it: order_404, order_stale, fills_hidden (a count, or True)
+        self.lag: dict[str, dict] = {}           # order id -> reads still behind it: order_404, order_stale, fills_hidden, first_fill_only (a count, or True)
         self.lag_new_orders: dict | None = None  # given to every order made while it is set
         self.lose_ack_after_create = False       # the order is made, its answer never arrives
         self.settled: dict[str, str] = {}        # ticker -> "yes" or "no": settled, for its open net contracts at $1 (made up: how it counts netted pairs)
@@ -201,6 +202,26 @@ class StrictKalshi:
         return dict(o, status="canceled", fill_count_fp="0.00", remaining_count_fp="0.00", taker_fees_dollars="0.0000",
                     taker_fill_cost_dollars="0.0000")
 
+    def _first(self, oid) -> dict | None:
+        return next((f for f in self.fills if f["order_id"] == oid), None)
+
+    def _shown(self, o: dict, *, use=False) -> dict:
+        """The order as a read shows it: as it is, as before its fills (`order_stale`), or as after the first of them alone
+        (`first_fill_only`: its fills and the position then show that one too, so that every record agrees)."""
+        if self._behind(o["order_id"], "order_stale", use=use):
+            return self._as_before_its_fill(o)
+        f = self._first(o["order_id"])
+        if f is None or not self._behind(o["order_id"], "first_fill_only", use=use):
+            return o
+        paid = Decimal(f["yes_price_dollars" if f["outcome_side"] == "yes" else "no_price_dollars"])
+        return dict(o, status="canceled", fill_count_fp=f["count_fp"], remaining_count_fp="0.00", taker_fees_dollars=f["fee_cost"],
+                    taker_fill_cost_dollars=f"{Decimal(f['count_fp']) * paid:.4f}")
+
+    def _visible(self, f: dict) -> bool:
+        """Is this fill in the fill lists, and in the position, yet?"""
+        oid = f["order_id"]
+        return not self._behind(oid, "fills_hidden", use=False) and (f is self._first(oid) or not self._behind(oid, "first_fill_only", use=False))
+
     def _answer(self, kid, method, route, query, doc, status, payload):
         self.log.append((kid, method, route.removeprefix(PREFIX), query, doc, status))
         return status, json.dumps(payload).encode()
@@ -270,9 +291,9 @@ class StrictKalshi:
             what, old = r.rsplit("/", 1)[1], [o for o in self._orders_for(k, "all" if query.get("subaccount") is None else int(query["subaccount"]))
                                               if o["order_id"] in self.archived and o["ticker"] == query.get("ticker", o["ticker"])]
             # none, unless a test archived one; nothing documents an archived record as final, so it can be behind as well
-            ids = {o["order_id"] for o in old if not self._behind(o["order_id"], "fills_hidden", use=False)}
-            shown = [self._as_before_its_fill(o) if self._behind(o["order_id"], "order_stale", use=False) else o for o in old]
-            return self._listed(r, what, [self._public(o) for o in shown] if what == "orders" else [f for f in self.fills if f["order_id"] in ids], query)
+            ids = {o["order_id"] for o in old}
+            rows = [self._public(self._shown(o)) for o in old] if what == "orders" else [f for f in self.fills if f["order_id"] in ids and self._visible(f)]
+            return self._listed(r, what, rows, query)
         if r.startswith("/portfolio/"):
             sub = self._subaccount(k, query, default_all=r in ("/portfolio/orders", "/portfolio/fills", "/portfolio/settlements"))
             if sub == "bad":
@@ -289,7 +310,7 @@ class StrictKalshi:
                         continue
                     if self.archived.get(o["order_id"]) == "archive":
                         continue
-                    shown = self._as_before_its_fill(o) if self._behind(o["order_id"], "order_stale", use=search) else o
+                    shown = self._shown(o, use=search)
                     if shown["status"] == query.get("status", shown["status"]):
                         rows.append(shown)
                 return self._listed(r, "orders", [self._public(o) for o in rows], query)
@@ -298,12 +319,12 @@ class StrictKalshi:
                 o = next((o for o in self._orders_for(k, "all" if not k.restricted else k.lock) if o["order_id"] == oid), None)
                 if o is None or self._behind(oid, "order_404"):
                     return 404, {"error": {"code": "not_found"}}
-                return 200, {"order": self._public(self._as_before_its_fill(o) if self._behind(oid, "order_stale") else o)}
+                return 200, {"order": self._public(self._shown(o, use=True))}
             if r == "/portfolio/fills":
                 mine = {o["order_id"] for o in self._orders_for(k, sub)}
                 rows = [f for f in self.fills if f["order_id"] in mine and f["order_id"] == query.get("order_id", f["order_id"])
                         and f["ticker"] == query.get("ticker", f["ticker"]) and self.archived.get(f["order_id"]) != "archive"
-                        and not self._behind(f["order_id"], "fills_hidden", use=False)]
+                        and self._visible(f)]
                 if "order_id" in query:
                     self._behind(query["order_id"], "fills_hidden")          # this read asked for that order: one of its count
                 return self._listed(r, "fills", rows, query)
@@ -341,7 +362,7 @@ class StrictKalshi:
         by = {o["order_id"]: o for o in self.orders}
         return sum((Decimal(f["count_fp"]) * (1 if f["outcome_side"] == "yes" else -1) for f in self.fills
                     if f["ticker"] == ticker and by[f["order_id"]]["user"] == k.user and (by[f["order_id"]]["sub"] or 0) == sub
-                    and not self._behind(f["order_id"], "fills_hidden", use=False)), Decimal(0))
+                    and self._visible(f)), Decimal(0))
 
     def _listed(self, route, key, rows, query):
         """One page of a list: all of it, or `page` records from the cursor on."""
@@ -433,10 +454,6 @@ class StrictKalshi:
             self.lag[o["order_id"]] = dict(self.lag_new_orders)
         # The answer as documented (Create Order V2): `order_id`, `fill_count`, `remaining_count`, `ts_ms`. The two `_fp`
         # names are what this stand-in answered before the documentation was re-read; they are kept beside them.
-        answer = {"order_id": o["order_id"], "client_order_id": o["client_order_id"], "remaining_count": "0.00", "ts_ms": int(self.clock()),
-                  "fill_count_fp": o["fill_count_fp"], "remaining_count_fp": "0.00"}
-        if self.answer_fill is not False:
-            answer["fill_count"] = o["fill_count_fp"] if self.answer_fill is None else self.answer_fill
-        else:
-            del answer["fill_count_fp"]
-        return 201, answer
+        counts = {"fill_count": o["fill_count_fp"] if self.answer_fill is None else self.answer_fill or None, "remaining_count": self.answer_remaining}
+        return 201, {"order_id": o["order_id"], "client_order_id": o["client_order_id"], "ts_ms": int(self.clock()),
+                     **{name + fp: v for name, v in counts.items() if v is not None for fp in ("", "_fp")}}

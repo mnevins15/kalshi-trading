@@ -24,7 +24,8 @@ from kalshi_trading.modes import stage_b_recovery as rec
 from test_execution_binding import World
 
 LAGS = (None, {"order_stale": True, "fills_hidden": True}, {"fills_hidden": True}, {"fills_hidden": 1}, {"fills_hidden": 2}, {"order_stale": True},
-        {"order_stale": 2}, {"order_stale": 1, "fills_hidden": 1}, {"order_404": True}, {"order_404": True, "fills_hidden": True})
+        {"order_stale": 2}, {"order_stale": 1, "fills_hidden": 1}, {"order_404": True}, {"order_404": True, "fills_hidden": True},
+        {"first_fill_only": True}, {"first_fill_only": 1})
 MINUTE, ATTEMPTS = 60_000, 250
 
 

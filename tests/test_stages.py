@@ -1,5 +1,6 @@
 """Production stages A (read-only) and B (one real order), exercised on the mock and a fake transport only."""
 import ast
+import dataclasses
 import json
 import os
 from decimal import Decimal as D
@@ -151,10 +152,36 @@ def test_follow_up_without_a_local_ledger_reads_the_exchange_only(tmp_path):
     # its fills not listed yet, beside the settlement: what the settlement paid is no profit, and no figure is made of it
     ex.hide_fills_for = 1
     f = prodcheck.follow_up_exchange_only(ex, r["order_id"])
-    assert (D(f["filled"]), f["fill_confirmed"], f["settled"], f["net_pnl"]) == (0, False, True, None) and "The P&L is not stated" in f["note"]
+    assert (f["filled"], f["cost"], f["fee"], f["net_pnl"]) == (None,) * 4 and {k: D(v) for k, v in f["listed_now"].items()} == dict(filled=0, cost=0, fee=0)
+    assert (f["fill_confirmed"], f["settled"]) == (False, True) and "The P&L is not stated" in f["note"]
+    assert "The outcome is not stated: the order reads executed with 2 filled, and its listed fills add up to 0" in f["note"]
     with pytest.raises(prodcheck.CheckRefused):
         prodcheck.follow_up_exchange_only(ex, "no-such-order")
     assert ex.create_calls == before
+
+
+def test_the_exchanges_lists_alone_never_show_a_zero_as_an_outcome(tmp_path):
+    """The order really filled; every list is behind it: canceled, nothing filled, no fill, no position. Read without this
+    machine's record, that is only what is listed now. (Until this version it was printed as `filled 0`.)"""
+    ex, led, book, _ = rig(tmp_path, env="prod")
+    stage_a(ex, led, book)
+    p = prodcheck.preview(ex, led, book, ticker=PC, side="yes", count="2", limit="0.15", account="acct")
+    r = prodcheck.execute(ex, led, book, run_id=p["run_id"], approval=p["approval_phrase"], account="acct", stop_file=str(tmp_path / "STOP"))
+    real, fills = ex.get_order, ex.get_fills
+    ex.get_order, ex.get_fills = (lambda oid: dataclasses.replace(real(oid), status="canceled", filled=D(0))), (lambda **k: ([], None))
+    f = prodcheck.follow_up_exchange_only(ex, r["order_id"])
+    assert (f["order_status"], f["filled"], f["cost"], f["fee"], f["net_pnl"], f["fill_confirmed"]) == ("canceled", None, None, None, None, False)
+    assert D(f["listed_now"]["filled"]) == 0 and "Records read later can be behind" in f["note"] and "record of the order was not used" in f["source"]
+    # one fill of the two, consistently: still no outcome; and the whole order, but one of its fees is not listed yet
+    ex.get_order = lambda oid: dataclasses.replace(real(oid), status="canceled", filled=D(1))
+    ex.get_fills = lambda **k: ([dataclasses.replace(x, count=D(1)) for x in fills(**k)[0]], None)
+    f = prodcheck.follow_up_exchange_only(ex, r["order_id"])
+    assert f["filled"] is None and D(f["listed_now"]["filled"]) == 1 and "show 1 of 2 filled" in f["note"]
+    ex.get_order, ex.get_fills = (lambda oid: dataclasses.replace(real(oid), fees=D("0.05"))), fills
+    f = prodcheck.follow_up_exchange_only(ex, r["order_id"])
+    assert f["filled"] is None and "the order reports fees of 0.05, and its listed fills" in f["note"]
+    ex.get_order = real
+    assert D(prodcheck.follow_up_exchange_only(ex, r["order_id"])["filled"]) == 2
 
 
 def test_real_client_stage_a_then_gate_binding(tmp_path):

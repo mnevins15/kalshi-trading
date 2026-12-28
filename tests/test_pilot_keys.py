@@ -429,13 +429,13 @@ def test_a_failure_while_the_orders_records_are_read_resends_nothing_and_leaves_
     w = ready(tmp_path)
     w.arm()
     w.k.faults[(DATA, "GET", "/portfolio/fills")] = 503
-    with pytest.raises(ExchangeError):
-        w.decide()                                                                     # the order was acknowledged; its fills could not be read
+    out = w.decide()                                                                   # the order was acknowledged; its fills could not be read
     row = w.led.intents()[0]
-    assert row["status"] == L.ACKED and row["order_id"]
+    assert out.status == row["status"] == L.ACKED and row["order_id"] and "its records could not be read: ExchangeError" in out.reason
+    assert w.led.halted() == out.reason and w.session.stopped == "fault"
     n = len(w.k.log)
     out = w.decide()
-    assert out.status == "BLOCKED" and out.reason == "unresolved_state" and len(w.k.log) == n   # an unresolved order blocks, asking nothing
+    assert out.status == "BLOCKED" and out.reason == "pilot_stopped:fault" and len(w.k.log) == n   # the pilot is over, and asks nothing
     del w.k.faults[(DATA, "GET", "/portfolio/fills")]
     assert w.session.engine.unsettled() == [row["intent_id"]] and len(w.k.log) == n   # readable again: still the owner's recovery to settle
     row = w.led.intents()[0]
