@@ -260,20 +260,40 @@ the paper run's own) are consecutive quarter-hours, the latest closed within the
 priced, healthy every second, its ladder read whole, its look-backs received unbroken and its ladder comparison
 clean; the warm-up is ready once the frozen clock's seven-day window is whole; the options input is never ready in
 this build (the Deribit adapter is disabled, and the observe phase does not open it), so the paper phase cannot
-be armed. `preview`, `arm` and the run's own start and resume read the same gate. The eight are PROVISIONAL, the
-same number as the pilot's gate. The paper run is a new process: its look-backs start again from its own start.
+be armed. No market of a paper run begins before this gate is met. `check`, `preview`, `arm` and the run's own start
+and restart ask the same of every input, with the one allowance below. The eight are PROVISIONAL, the same number as
+the pilot's gate. The paper run is a new process: its look-backs start again from its own start.
 
-**From the observe run to the paper run: one clock minute** (`tests/test_hand_over.py`). The warm-up input asks for
-the minute that has just ended, and only a running shadow run records it. A paper preview is refused while the observe
-run is authorized, so `kt disarm` comes first, and from then on no minute is added. The preview, the arm, the removal
-of the STOP switch that `disarm` set and the run's start must therefore all come before the clock's next minute.
-Whatever comes later is refused: `input warmup: ... (10079 of 10080 minutes`.
+**From the observe run to the paper run: the waiting state** (owner, 28 December 2026; `tests/test_hand_over.py`,
+`tests/test_paper_waits.py`). There are five steps: end the observe run (`kt disarm`), paper preview, arm, lift the STOP
+switch that `disarm` set, start. From the first of them on nobody records the newest spot minutes, and the paper gate
+asks for the one that has just ended. The gate is unchanged. What changed is only when the paper *process* is let in:
 
-* A restart of the paper run is asked the same. The service starts again 30 seconds after a crash, so it goes on only
-  if the crash came in the first half of a minute.
-* After a refusal nothing observed is lost. A further observe run of a minute or two fills the record, and the
-  hand-over can be tried again until the eighth market's close is an hour old. After that, eight new markets.
-* The change proposed for this waits for the owner's decision (`docs/WARMUP_EXCEPTION.md`, "30 and 31 December").
+* **Let in** when every spot minute missing from the seven-day window belongs to the last hour: the last minute before
+  the first missing one ended at most 3,600 seconds ago. An older hole is refused, and so is any other input that is not
+  ready. The preview says how many minutes are missing now (`spot_minutes_missing_now`).
+* **Waiting.** The process receives every source and asks Coinbase for the missing minutes, as every shadow run does. It
+  begins no market: nothing is decided, paper-traded, reported or counted, and nothing can be handed to a pilot.
+  `kt shadow status` shows it (`last_status_written.waiting`), and the service's log has it at the start and at the end.
+* **The wait ends** when the whole paper gate answers yes, with every minute there. It is asked every five seconds, and
+  with the venue answering this takes a few seconds. The first market begun is the first that opens after that. One that
+  is already open is left out.
+* **It ends the run for good** if any other gate fails meanwhile, or when the eighth observed market closed an hour ago.
+  A minute the venue never gives is never filled in: the run then ends the same way. A STOP switch and `kt disarm` act on
+  it as on any shadow run.
+* **What it does not give back:** the look-backs. They start at the paper process's own start, so the first market that
+  can count opens more than an hour after it.
+
+How long you have, from the eighth observed market's close: a little over two minutes for its checks, then the rest of
+the hour for the five steps. If the paper run receives its feeds within 14 minutes 54 seconds of that close, nothing is
+lost. Each quarter-hour after that moves everything by a quarter-hour. **If you cannot do all five steps, do not end the
+observe run:** while it goes on cleanly the gate stays met, and the hour begins again with each market it reports.
+
+**A restart of the paper run** (the service starts it again 30 seconds after a crash, if its preview allowed it) is asked
+the same question, so it is let in at any second of a minute. One limit is older and has not changed: the gate reads the
+last eight markets *reported*, the paper run's own included. Its first ones never have their look-backs, and neither run
+reports the quarter-hour of the hand-over. So a restart is let in until the paper run has reported its first market, and
+again once it has eight clean ones of its own. In between it is refused, and observation starts again from the beginning.
 
 `ack-release` is refused before the read's scheduled start (2026-12-30 00:40 UTC, 19:40 on 29 December in New
 York), with any other wording, without the read's completion time (an explicit offset; between that start and now:

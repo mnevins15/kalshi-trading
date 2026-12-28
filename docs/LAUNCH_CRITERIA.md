@@ -32,7 +32,7 @@ These all ask that one function, so they cannot disagree:
 
 | Consumer | Where | Phase asked |
 |-|-|-|
-| Paper phase readiness (`kt shadow check`, the paper authorization) | `pilot_live.observed_inputs` | observe |
+| Paper phase readiness (`kt shadow check`, the paper authorization, the paper run's start, the end of its wait) | `pilot_live.observed_inputs` (its process is let in by `pilot_live.entry_inputs`, the same but for the last hour's spot minutes) | observe |
 | Pilot shadow gate (`kt status`, `kt pilot gates`, preview, arm) | `pilot_live.shadow_evidence` | paper |
 | The isolated sender, at preview and at arm | `sender.evidence` (reads what the feed owner published) | paper |
 | The rehearsals' own pass/fail | `series_rehearsal.rehearsal_problems`, `pilot_live.rehearse_standin`, `kt pilot rehearse` | paper |
@@ -336,12 +336,23 @@ A restart of the observe run at 00:40:00 on 4 March moves its first covered mark
 from 02:02:10 to 03:47:10. By the same steps the pilot would open at 07:15 UTC (02:15 New York); that last figure is
 arithmetic, not asserted. A reboot does the same and also ends any warm-up approval. A pilot run is never armed again.
 
-**Between the paper phase's gate and the paper run: one clock minute** (found on 28 December by letting the owner's
-steps take time; `tests/test_hand_over.py`). The gate asks for the spot minute that has just ended, which only a
-running shadow run records, and the observe run must have ended before the paper preview. Preview, arm and start must
-all fall inside the clock minute that follows the newest minute on record; so must a restart of the paper run. The
-calendar above assumes that they do. The gate is unchanged: it fails closed. `docs/RUNBOOK.md` §4 says what to do after
-a refusal, and `docs/WARMUP_EXCEPTION.md` ("30 and 31 December") what is proposed.
+A restart of the paper run is let in only while the last eight markets reported, by either run, are whole: until it has
+reported its first market, and again once it has eight clean ones of its own. In between it is refused, and the observe
+phase starts again (`tests/test_december_feasibility.py`).
+
+**From the observe run to the paper run: the waiting state** (owner, 28 December 2026). The gate asks for the spot
+minute that has just ended, and between the two runs nobody records it. No criterion was changed for this. The paper
+process alone may start with its newest spot minutes missing, all of them from the last hour, and it then waits:
+
+| | The process is let in (`pilot_live.entry_inputs`) | A market is begun (`pilot_live.observed_inputs`, unchanged) |
+|-|-|-|
+| spot minutes of the seven days | the missing ones all belong to the last hour | every one there |
+| the eight observed markets, the ladder's comparison, the options input | as in the next column | whole; the eighth closed within the hour |
+| decided, paper-traded, reported, counted, handed to a pilot | nothing | as before |
+
+What counts is judged on each market's own report, as before: 63 whole UTC days and the minute before them at its open,
+every look-back received by this process, a value in every scheduled second, a readable book. A wait earns none of it.
+How it runs and what ends it: `docs/RUNBOOK.md` §4. What a slow hand-over costs: `docs/WARMUP_EXCEPTION.md`.
 
 **UTC midnight.** At 00:00 the history window moves on a day: the last second of a day needs 92,160 minutes and the
 first second of the next 90,721. The rehearsal's counted paper markets include the one that opens at 00:00.

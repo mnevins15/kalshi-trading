@@ -640,16 +640,27 @@ three separate questions.
 
 ## 30 and 31 December, with the work that takes time (Prompt 27)
 
-Tests: `tests/test_december_feasibility.py` and `tests/test_hand_over.py` (CI), `tests/test_december_continuous.py`
-(private: the whole production path with the frozen strategy process). Invented data and times; nothing fetched. The
-stand-in candle venue's 0.3 s an answer and every owner's step are assumptions. New York is UTC−5.
+Tests: `tests/test_december_feasibility.py`, `tests/test_hand_over.py` and `tests/test_paper_waits.py` (CI),
+`tests/test_december_continuous.py` (private: the whole production path with the frozen strategy process). Invented data
+and times; nothing fetched. The stand-in candle venue's 0.3 s an answer and the two minutes given to each of the owner's
+steps are assumptions. New York is UTC−5.
 
 **The build as it is.** Observation is possible on 30 December. No market counts, and there is no pilot on
 31 December.
 
 * First refusal: a Deribit grant for `observe`. Its host is blocked in the build, and "a grant cannot lift it".
 * First failed gate at the 22:45 market: the spot history. 58,966 of the 92,086 minutes its clock reads are held; the
-  first missing one is 7 December 00:00. The model gives no value in any of the 898 scheduled seconds.
+  first missing one is 7 December 00:00. The model gives no value in any of the 898 scheduled seconds. The three figures
+  by their endpoints (UTC, the end not included):
+
+  | From | To | Minutes | |
+  |-|-|-|-|
+  | 27 October 23:59 | 7 December 00:00 | 57,601 | held: one minute and 40 days |
+  | 7 December 00:00 | 30 December 00:00 | 33,120 | never held under the date policy: 23 days |
+  | 30 December 00:00 | 30 December 22:45 | 1,365 | held |
+  | 27 October 23:59 | 30 December 22:45 | 92,086 | needed: 63 days, the minute before them, and the day so far |
+
+  57,601 + 1,365 = 58,966, and 92,086 − 33,120 = 58,966.
 * The options input: not attached. The paper phase refuses for both reasons.
 * Not one candle request touched 7 to 29 December.
 
@@ -664,8 +675,9 @@ through the real gates to one capped pilot market at 05:30 UTC on 31 December (0
 | 22:42 | observe run starts | F = 22:40; look-backs |
 | 31 Dec 00:00:00 | the options input is good for the first time; the first observed market that can count opens | the record begins 30 December 00:00 and its widest window is 24 hours |
 | 02:02:10 to 02:02:20 | the paper phase's gate is met | the eighth's close, its candles 120 s later, the next poll |
-| within the same clock minute | `kt disarm`, paper preview, arm, STOP lifted, paper run started | "One clock minute" below |
-| 03:15 to 05:00 | eight paper markets (opens) | a new process: its look-backs take an hour |
+| 02:04 to 02:12 | `kt disarm`, paper preview, arm, STOP lifted, paper run started | two minutes for each. The process waits a few seconds for the ten spot minutes nobody received |
+| 02:15 | the first paper market begun; it cannot count | the 02:00 market was open when the wait ended: left out |
+| 03:15 to 05:00 | eight paper markets that count (opens) | a new process: its look-backs take an hour |
 | 05:17:10 | the pilot's gate can be met (arithmetic; the chain asks at 05:28) | the eighth paper market's close, its candles, the next poll |
 | 05:30:00 | the pilot's market opens | the arm at least 2 s before |
 
@@ -696,10 +708,15 @@ while its clock stands still. All three can be made earlier that day (next table
 | the options venue silent around midnight's grid | options current in 457 of midnight's 898 seconds | 05:45 |
 | one grid missing in the paper phase, at 04:00 | that market's options input | 06:30 |
 | observe run restarted and up at 22:56; 23:05; 01:10 | the look-backs start again | 05:30 kept; 05:45; 07:45 |
-| paper run restarted at 04:10; 05:15 | the paper gate, unless it is back inside the clock minute it stopped in | 07:30; 08:45 at the best |
+| paper run restarted at 02:20, before its first report | none: let in, look-backs again | 05:45 |
+| paper run restarted at 02:33; 04:10; 05:15 | the paper gate: refused, observation starts again (10 minutes assumed) | 09:15; 11:00; 12:00 |
+| paper run restarted at 05:18, its own eight on record | none: let in, look-backs and the eight again | 08:45 |
 | reboot at 22:50 | the history: the approval is gone for good | 05:45 if by 23:05 the exception is approved again and its 33,120 minutes are downloaded again (111 requests, about 4 minutes); otherwise no market counts |
 | a candle published late | none | one more request, up to a minute |
 | a candle never published | the history of every market whose 63 days hold it | 64 days after that day |
+
+*Corrected on 28 December.* This table gave 07:30 and 08:45 "at the best" for a paper run restarted at 04:10 and 05:15.
+The paper gate refuses both: the last eight markets reported then include some without their look-backs.
 
 **A minute without a trade cannot be proven.** Coinbase's documentation says that its candle data may be incomplete
 and that no candle is published for an interval without ticks. A lost candle and a quiet minute give the same answer:
@@ -734,18 +751,31 @@ Its limit: the copy was a container. It cannot apply three lines of the units (`
 `ProtectControlGroups`, `ProtectProc`), and with them systemd drops the whole file sandbox without a word, so they
 were switched off there. The lines that decide the folder (`ProtectSystem`, `ReadWritePaths`) were in effect.
 
-**One clock minute from the observe run to the paper run** (`tests/test_hand_over.py`; found by letting the owner's
-steps take two minutes each). The paper gate asks for the spot minute that has just ended. Only a running shadow run
-records it, and the observe run must be ended before the paper preview. At two minutes a step the preview was refused
-with 10,076 of 10,080 minutes. **At a human pace this is the first failed gate of the hypothetical chain**, on
-31 December and on 4 March alike. The gate is not changed. It fails closed, and it does not concern the feed check,
-the observe run or Stage B.
+**From the observe run to the paper run.** The paper gate asks for the spot minute that has just ended, and nobody
+records it between the two runs. At a human pace that was the first failed gate of this chain. The owner authorized a
+waiting state on 28 December: the paper *process* may start with minutes of the last hour missing, and it begins no
+market until the unchanged gate is met (`docs/RUNBOOK.md` §4). What the hand-over's length costs here, from 02:02:10:
 
-*Proposed, not built; the owner decides.* Put the same question as of the newest minute on record, when that minute
-ended no more than an hour ago (the gate's existing limit for the last reported market). Only the newest minutes,
-which nobody was up to receive, could then be missing. The paper run asks the venue for them first, and each market
-still needs its whole 63 days at its own open. Any older minute missing would be refused as now. A test-only
-comparison of this is in `tests/test_hand_over.py`.
+| The paper run receives its feeds | First paper market that counts | Opening |
+|-|-|-|
+| 50 seconds later; ten minutes later; at 02:14:54.999 | 03:15 | 05:30 |
+| at 02:14:55.000 | 03:30 | 05:45 |
+| half an hour later | 03:45 | 06:00 |
+| at 03:00:00, the last second a process is let in | 04:15 | 06:30 |
 
-**31 December 05:30 and 4 March 05:30** are the same sequence, exactly 63 days apart. The first needs this exception
-and an options route; the second needs the options route only. Neither is a forecast.
+*Compared with one confirmed hand-over under the old timing.* The preview is refused while the observe run is
+authorized, so ending it, preview, phrase, arm, the STOP switch and the start would all have to fall inside one clock
+minute. No person can do that in steps. One command for all of it would need a preview beside a running run, an arm that
+replaces it and a script allowed to lift a STOP switch, and a crash 30 seconds later would still be refused half the
+time. The waiting state needs none of that.
+
+**A calendar bound is not a date to plan for.** 31 December 05:30 and 4 March 05:30 are the same sequence, exactly
+63 days apart: the earliest the gates could open if every condition held and nothing went wrong. The first needs this
+exception and an options route; the second needs the options route only. Neither exists, so neither is an executable
+date. Buffers if they ever do:
+
+* Finish the two downloads an hour before the observe run starts. They take about 12 minutes at 0.3 s an answer.
+* Have the safety check, both Stage A checks and Stage B done before the observe run's eighth market closes.
+* Allow for one failed market in each phase. In either, it costs between a quarter-hour (the first of the eight) and two
+  hours (the last).
+* Allow for one restart of the paper run. Between its first report and its eighth clean market it costs the observation.
