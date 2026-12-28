@@ -508,20 +508,20 @@ def test_an_invalidation_recorded_while_the_pilot_runs_stops_it_before_its_next_
     instruction is not sent, the pilot stops for good, and no request is made to learn it."""
     w = ts.World(tmp_path)
     p = w.preview()
-    peer = ts.Peer(w)
+    peer = ts.Peer(w, hold=True)                                        # sent at its decision, the clock held (`kit.HeldMono`)
     t, box = ts.start(w, p, peer)
-    ts.at_open(w, 1.2)
+    ts.at_open(w, 1.0)
     peer.todo.put(dict(second_s=w.open_s + 1))
     end = time.monotonic() + 10
     while not peer.outcomes() and time.monotonic() < end:
         time.sleep(0.02)
-    assert w.ex.create_calls == 1                                       # one order sent while the proof stood
+    assert w.ex.create_calls == 1, (peer.outcomes(), ts.blocks(w))      # one order sent while the proof stood
     led = L.Ledger(os.path.join(w.state, "prodcheck.db"), writer=True)
     try:
         rec.invalidate(led, ["made up: a fill the record lacks"], {}, by="test")
     finally:
         led.close()
-    ts.at_open(w, 2.2)
+    ts.at_open(w, 2.0)
     peer.todo.put(dict(second_s=w.open_s + 2))
     box = ts.finish(w, t, box, peer)
     out = box.get("out") or {}
