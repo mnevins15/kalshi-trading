@@ -15,12 +15,15 @@ import glob
 import json
 import os
 import re
+import signal
 import sys
+import threading
+from contextlib import contextmanager
 
 from . import guards, importer, owner_terminal, qualify, reconcile, stage_b_record, stage_b_switch
 from .engine import PermitError
 from .fees import FeeBook
-from .ledger import NON_TERMINAL, TERMINAL, Ledger, LedgerError, SingleWriterError, is_ledger
+from .ledger import NON_TERMINAL, TERMINAL, UNSENT, Ledger, LedgerError, SingleWriterError, is_ledger
 from .money import dec
 
 DEFAULT_FIXTURE = os.path.join(os.path.dirname(__file__), "..", "..", "fixtures", "synthetic", "basic.json")
@@ -578,7 +581,6 @@ def cmd_service(a, cfg, *, sleep=None, beats: int | None = None):
     for the journal and the systemd watchdog. It reads no feed and sends no order; shadow and the pilot attach here
     only after their own gates and authorizations."""
     import fcntl
-    import signal
     import time
     lock = open(os.path.join(cfg["state_dir"], "service.lock"), "a+")
     try:
@@ -1504,6 +1506,79 @@ def _show_approval(term, p: dict) -> None:
               "void it now: `prodcheck off`, or `disarm`.\n")
 
 
+def _attempt_since(led, before: int) -> str | None:
+    """After an execute that stopped: None where the record holds no attempt but those of `before`, so that nothing was sent;
+    else the client order id of the one it put there, or "" where the record cannot be read now."""
+    try:
+        rows = led.intents()
+    except Exception:  # noqa: BLE001 - it cannot say, so an order may be on it
+        return ""
+    return rows[-1]["client_order_id"] if len(rows) > before else None
+
+
+@contextmanager
+def _one_interrupt():
+    """Inside it the first Ctrl-C, SIGTERM (`kt-emergency-stop`) or SIGHUP (the terminal went away) is a KeyboardInterrupt, and
+    any later one is ignored, so that nothing cuts short what is done about the first. (Killed by one of them, the command
+    would leave no exit code of its own, and systemd, under `kt-exec-run`, calls that a clean end: 0.) What it yields ignores
+    them all from then on."""
+    seen, old = [], {}
+
+    def first(signum, _frame):
+        if not seen:
+            seen.append(signum)
+            raise KeyboardInterrupt(signal.Signals(signum).name)
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            old[sig] = signal.signal(sig, first)
+    try:
+        yield lambda: seen.append(0)
+    finally:
+        for sig, h in old.items():
+            signal.signal(sig, signal.SIG_DFL if h is None else h)
+
+
+def _say(text: str) -> None:
+    """Printed if that still can be: the exit code must not depend on it."""
+    try:
+        print(text, flush=True)
+    except (OSError, ValueError):
+        sys.stdout = open(os.devnull, "w")         # what is still in its buffer would fail once more at the end, and change the code
+
+
+def _prodcheck_execute(a, cfg) -> int:
+    """`prodcheck execute`, whose exit code holds however it ends. 2 is only for an order never put on record: nothing was
+    sent. Whatever stops the command once one was (a fault, a signal, a result that cannot be printed): 3, never the 2 of a
+    refusal, nor a 0."""
+    attempt = {}                                   # set as the order is about to be made: the record, and how many it holds
+
+    def stopped(e) -> int | None:
+        kept = _attempt_since(**attempt) if attempt else None
+        if kept is None:
+            return None
+        _say(f"\nTHIS COMMAND STOPPED AFTER ITS ORDER WAS PUT ON RECORD ({type(e).__name__}: {e}). It may have been sent, and nothing shown here "
+             "proves how it ended. The one attempt is spent, and nothing is sent again."
+             + (f" Keep the attempt's client order id: {kept}." if kept else "") + " Look, read-only: this same command with "
+             "`prodcheck recover`. Read docs/RUNBOOK.md, \"An order whose outcome is not proven\".")
+        return 3
+    with _one_interrupt() as ignore:
+        try:
+            try:
+                code = _prodcheck(a, cfg, attempt)
+                sys.stdout.flush()                 # a result that did not reach its reader is no result
+                ignore()
+                return code
+            except Exception as e:
+                if (code := stopped(e)) is None:
+                    raise
+                return code
+        except KeyboardInterrupt as e:             # raised once at most, wherever in the above it came
+            if (code := stopped(e)) is None:
+                _say(f"\nStopped ({e}) before any order was put on record: no order was sent.")
+                return 2
+            return code
+
+
 def _refuse_phrase_arguments(a) -> bool:
     """`prodcheck execute` or `reinstate-proof` given anything at all: refused before the configuration, a ledger or a
     key is read (`main`), and what was given is never repeated (it may be a phrase)."""
@@ -1516,9 +1591,13 @@ def _refuse_phrase_arguments(a) -> bool:
 
 
 def cmd_prodcheck(a, cfg):
-    from .modes import prodcheck
     if _refuse_phrase_arguments(a):                    # (main refuses it first; here for a caller that skips main)
         return 2
+    return _prodcheck_execute(a, cfg) if a.pc_cmd == "execute" else _prodcheck(a, cfg)
+
+
+def _prodcheck(a, cfg, attempt: dict | None = None):
+    from .modes import prodcheck
     if a.pc_cmd in ("on", "off"):
         return _prodcheck_switch(a, cfg)
     if a.pc_cmd == "review":
@@ -1580,6 +1659,7 @@ def cmd_prodcheck(a, cfg):
                 raise prodcheck.CheckRefused("its approval phrase could not be shown on your terminal, so the approval was "
                                              "revoked at once: nothing can be sent with it; run a new preview") from None
     elif a.pc_cmd == "execute":
+        attempt.update(led=led, before=len(led.intents()))
         with term:
             r = prodcheck.execute(api, led, fees, run_id=run_id, approval=typed, account=api.account,
                                   stop_file=_stop_file(cfg), stop_files=_stop_files(cfg))
@@ -1588,12 +1668,13 @@ def cmd_prodcheck(a, cfg):
         if r.get("order_id"):
             print("\nRECEIPT: keep this order id. If this machine is lost, settlement can still be read with\n"
                   f"  kt --config <cfg> prodcheck status --order-id {r['order_id']}")
+        elif r.get("status") == UNSENT:
+            print(f"\nNo order was sent ({r.get('reason')}). It was already on record by then, so the one attempt is spent. There is nothing to keep.")
         elif r.get("client_order_id"):
-            print(f"\nRECEIPT: no order id came back. The attempt's client order id is {r['client_order_id']}: settle it from the\n"
-                  "exchange's records, read-only: kt --config <cfg> prodcheck recover. It is never sent again.")
+            print(f"\nRECEIPT: no order id came back. Keep the attempt's client order id: {r['client_order_id']}. What became of it is read\n"
+                  "from the exchange's records, read-only: kt --config <cfg> prodcheck recover. It is never sent again.")
         else:
             print(f"\nNo order was sent ({r.get('reason')}): there is nothing to keep, and this approval is used up.")
-            return 2
         if r.get("status") in NON_TERMINAL:
             print("\nHOW THIS ORDER ENDED IS NOT PROVEN YET. Its whole reservation stays held, the record is halted and the one attempt is spent. "
                   "Nothing is sent again. Read docs/RUNBOOK.md, \"An order whose outcome is not proven\".")
@@ -1602,6 +1683,8 @@ def cmd_prodcheck(a, cfg):
             print(f"\nSTAGE B'S RECORD IS HALTED: {halt}\nThis is no finished check, whatever the order's own status above says, and Stage B is not "
                   "passed. Nothing is sent again. Look first, read-only: this same command with `prodcheck recover`")
             return 1
+        if r.get("status") == UNSENT or not r.get("client_order_id"):          # nothing was sent
+            return 2
         if r.get("position_reconciled") is False:
             print("\nSTAGE B IS NOT PROVEN: the position does not match this record's fills, or could not be read (\"position_note\" or "
                   "\"stage_b_proof\" above says which). Nothing is sent again. Look again, read-only: this same command with `prodcheck recover`")

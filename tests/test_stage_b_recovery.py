@@ -5,8 +5,13 @@ modes/stage_b_recovery.py and finality.py."""
 import dataclasses
 import datetime as dt
 import gc
+import io
 import json
+import os
+import signal
 import sqlite3
+import subprocess
+import sys
 import time
 from decimal import Decimal as D
 
@@ -628,7 +633,8 @@ def no_position(ex):
 
 @pytest.mark.parametrize("limit,fault,then,code,line", [
     ("0.15", None, None, 0, None), ("0.15", "reject", None, 0, None), ("0.05", None, None, 0, None),        # filled and proven; refused; nothing filled
-    ("0.15", "STOP", None, 2, "No order was sent"), ("0.15", "lost_ack", None, 3, "HOW THIS ORDER ENDED IS NOT PROVEN YET"),
+    ("0.15", "STOP before it", None, 2, "No order was sent"), ("0.15", "STOP after its reservation", None, 2, "No order was sent"),
+    ("0.15", "lost_ack", None, 3, "HOW THIS ORDER ENDED IS NOT PROVEN YET"),
     ("0.15", None, outside_fill, 1, "STAGE B'S RECORD IS HALTED: stage B proof: the position on"),
     ("0.05", None, outside_fill, 1, "STAGE B'S RECORD IS HALTED: stage B: the position on"),
     ("0.15", "rate_limit", None, 1, "STAGE B'S RECORD IS HALTED: rate_limited"),
@@ -636,6 +642,167 @@ def no_position(ex):
 def test_execute_exits_zero_only_where_its_order_and_its_position_leave_nothing_to_look_at(tmp_path, monkeypatch, capsys, limit, fault, then, code, line):
     """`prodcheck execute` as the owner runs it, on the in-process mock. (Until this version it exited 0 beside a record
     that it had just halted, and after sending nothing at all.)"""
+    ex, state, run = ready_to_execute(tmp_path, monkeypatch, limit)
+    if fault == "STOP before it":
+        (state / "STOP").touch()
+    elif fault == "STOP after its reservation":
+        witness = sbr.witness
+        monkeypatch.setattr(sbr, "witness", lambda *a, **k: (witness(*a, **k), (state / "STOP").touch())[0])
+    elif fault:
+        ex.inject.append(fault)
+    if then:
+        after_the_order(ex, lambda: then(ex))
+    capsys.readouterr()
+    assert cli.main([*run, "execute"]) == code and ex.create_calls == (0 if code == 2 else 1)
+    out = capsys.readouterr().out
+    assert (line is None or line in out) and sum(map(out.count, ("STAGE B", "HOW THIS ORDER ENDED", "No order was sent"))) == (0 if line is None else 1), out
+
+
+def after_the_order(ex, then):
+    real = ex.create_order
+
+    def create(req, **kw):
+        try:
+            return real(req, **kw)
+        finally:
+            then()
+    ex.create_order = create
+
+
+def test_an_attempt_that_could_not_be_witnessed_ends_with_1_since_the_record_is_halted(tmp_path, monkeypatch, capsys):
+    ex, _, run = ready_to_execute(tmp_path, monkeypatch, "0.15")
+    monkeypatch.setattr(sbr, "witness", lambda *_a, **_k: (_ for _ in ()).throw(OSError("made up: a read-only disk")))
+    capsys.readouterr()
+    assert cli.main([*run, "execute"]) == 1 and ex.create_calls == 0
+    out = capsys.readouterr().out
+    assert "No order was sent" in out and "STAGE B'S RECORD IS HALTED: " in out
+
+
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)       # Ctrl-C, kt-emergency-stop, and the terminal that went away
+
+
+class Screen(io.StringIO):
+    """What `execute` prints. `when(text)` runs before each piece is shown; `gone`: nobody reads it any more."""
+    when, gone, stuck = staticmethod(lambda text: None), False, False
+
+    def write(self, text):
+        self.when(text)
+        if self.gone:
+            raise BrokenPipeError("made up")
+        return super().write(text)
+
+    def flush(self):
+        if self.stuck:
+            raise BrokenPipeError("made up")
+
+
+STOPS = {"the answer is not stored": L.SENT, "the outcome is not stored": L.ACKED, "the record cannot be read either": L.ACKED,
+         "SIGINT": L.ACKED, "SIGTERM": L.ACKED, "SIGHUP": L.ACKED, "SIGINT, and again as it says so": L.ACKED, "the approvals are not revoked": L.FILLED,
+         "the terminal does not close": L.FILLED, "the result cannot be printed": L.FILLED, "the result stays in its buffer": L.FILLED,
+         "SIGINT as the result prints": L.FILLED, "the halt cannot be read": L.FILLED}
+
+
+@pytest.mark.parametrize("fault", STOPS)
+def test_execute_never_ends_as_if_nothing_was_sent_once_its_order_is_on_record(tmp_path, monkeypatch, fault):
+    """The order filled, and then the disk failed, a signal came, or what the command prints could not be shown. It ends with
+    3 and, where it still can, says what to keep and where to look; no second attempt is possible, and the recovery finds
+    the fill. (Until this version it ended with 2, "nothing was sent", with the code of a bare interrupt, or with a 0.)"""
+    ex, state, run = ready_to_execute(tmp_path, monkeypatch, "0.15")
+    store, show, screen, handlers = L.Ledger.update_intent, cli._p, Screen(), [signal.getsignal(x) for x in SIGNALS]
+    disk = sqlite3.OperationalError("disk I/O error")
+
+    def fail(*_a, **_k):
+        raise disk
+
+    def stop_now(*_a):
+        os.kill(os.getpid(), getattr(signal, fault[:7].strip(", a")))
+
+    def once_shown(text, then):
+        def when(shown):
+            if text in shown:
+                del screen.when
+                then()
+        screen.when = when
+    with monkeypatch.context() as broken:
+        broken.setattr("sys.stdout", screen)
+        if fault.startswith("SIG") and "result" not in fault:
+            after_the_order(ex, lambda: setattr(ex, "get_order", stop_now))
+            if "again" in fault:
+                once_shown("THIS COMMAND STOPPED", stop_now)
+        elif fault == "SIGINT as the result prints":
+            once_shown("order_id", stop_now)
+        elif fault == "the approvals are not revoked":
+            broken.setattr(L.Ledger, "revoke_authorizations", fail)
+        elif fault == "the terminal does not close":
+            broken.setattr(FakeTerminal, "__exit__", lambda *_a: fail())
+        elif fault == "the halt cannot be read":
+            broken.setattr(cli, "_p", lambda r: (show(r), broken.setattr(L.Ledger, "halted", fail)))
+        elif fault.startswith("the result"):
+            after_the_order(ex, lambda: setattr(screen, "gone" if "printed" in fault else "stuck", True))
+        else:
+            broken.setattr(L.Ledger, "update_intent", lambda self, i, **k: fail() if k.get("status") == (
+                L.ACKED if fault == "the answer is not stored" else L.FILLED) else store(self, i, **k))
+            if fault == "the record cannot be read either":
+                after_the_order(ex, lambda: broken.setattr(L.Ledger, "intents", fail))
+        assert cli.main([*run, "execute"]) == 3 and ex.create_calls == 1
+    assert [signal.getsignal(x) for x in SIGNALS] == handlers
+    disk.__traceback__ = disk.__context__ = None                                 # they hold that command's ledger open; the command's own process has ended
+    gc.collect()
+    led, out = L.Ledger(str(state / "prodcheck.db"), readonly=True), screen.getvalue()
+    row = only(led)
+    assert row["status"] == STOPS[fault] and D(row["charged"]) > 0 and ex._fills and "No order was sent" not in out
+    if fault != "the result cannot be printed":
+        assert "THIS COMMAND STOPPED AFTER ITS ORDER WAS PUT ON RECORD" in out and "prodcheck recover" in out
+        assert (f"client order id: {row['client_order_id']}." in out) is (fault != "the record cannot be read either"), out
+    led.close()
+    ex.__dict__.pop("get_order", None)
+    assert cli.main([*run, "preview", "--ticker", PC, "--side", "yes", "--count", "1", "--limit", "0.15"]) == 2 and ex.create_calls == 1
+    led = L.Ledger(str(state / "prodcheck.db"), writer=True)
+    ends = recover(ex, led)
+    assert only(led)["status"] == L.FILLED and ends["proof"]["proven"] and shown(ex, led)[0] == 0
+    led.close()
+
+
+@pytest.mark.parametrize("sig", SIGNALS)
+def test_a_signal_before_the_order_is_on_record_ends_execute_with_2_and_nothing_is_sent(tmp_path, monkeypatch, capsys, sig):
+    """(Until this version Ctrl-C ended it with a bare interrupt; of a signal it died of, systemd says 0 under kt-exec-run.)"""
+    ex, state, run = ready_to_execute(tmp_path, monkeypatch, "0.15")
+    monkeypatch.setattr(L.Ledger, "reserve", lambda *_a, **_k: os.kill(os.getpid(), sig))
+    capsys.readouterr()
+    assert cli.main([*run, "execute"]) == 2 and ex.create_calls == 0
+    assert f"Stopped ({sig.name}) before any order was put on record: no order was sent." in capsys.readouterr().out
+    gc.collect()
+    led = L.Ledger(str(state / "prodcheck.db"), readonly=True)
+    assert led.intents() == [] and signal.getsignal(sig) is not None
+    led.close()
+
+
+def test_a_result_that_nobody_can_read_any_more_does_not_end_as_a_finished_check():
+    """In a process of its own, as kt-exec-run starts it: what it prints goes into a pipe whose other end is closed. That
+    shows only as the buffer is written out, and once more as Python ends, which would then turn the code into 120."""
+    command = """
+from types import SimpleNamespace
+from kalshi_trading import cli
+rows = []
+def finished(a, cfg, attempt):
+    attempt.update(led=SimpleNamespace(intents=lambda: rows), before=0)
+    rows.append({"client_order_id": "made-up"})
+    print("a result")
+    return 0
+cli._prodcheck = finished
+raise SystemExit(cli._prodcheck_execute(None, {}))
+"""
+    r, w = os.pipe()
+    os.close(r)
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"} | {"PYTHONPATH": os.path.dirname(os.path.dirname(cli.__file__))}
+    done = subprocess.run([sys.executable, "-c", command], stdout=w, stderr=subprocess.PIPE, text=True, timeout=60, env=env)
+    os.close(w)
+    assert (done.returncode, done.stderr) == (3, "")
+
+
+def ready_to_execute(tmp_path, monkeypatch, limit):
+    """The owner's commands on the in-process mock, up to the approval phrase typed at `execute`'s prompt: the exchange, the
+    record's folder and the start of each command line."""
     ex = MockExchange(clock=lambda: int(time.time() * 1000))
     ex.env, ex.account, state = "prod", "acct", tmp_path / "state"
     ex.add_market(PC, category="Climate and Weather", title="Highest temperature in NYC today?")
@@ -655,23 +822,7 @@ def test_execute_exits_zero_only_where_its_order_and_its_position_leave_nothing_
     led.close()
     assert cli.main([*run, "preview", "--ticker", PC, "--side", "yes", "--count", "1", "--limit", limit]) == 0
     term.typed = [term.phrase()]
-    if fault == "STOP":
-        (state / "STOP").touch()
-    elif fault:
-        ex.inject.append(fault)
-    if then:
-        real = ex.create_order
-
-        def create(req, **kw):
-            try:
-                return real(req, **kw)
-            finally:
-                then(ex)
-        ex.create_order = create
-    capsys.readouterr()
-    assert cli.main([*run, "execute"]) == code and ex.create_calls == (0 if code == 2 else 1)
-    out = capsys.readouterr().out
-    assert (line is None or line in out) and sum(map(out.count, ("STAGE B", "HOW THIS ORDER ENDED", "No order was sent"))) == (0 if line is None else 1), out
+    return ex, state, run
 
 
 def test_a_rejection_spends_the_attempt_without_qualifying_and_recovery_changes_nothing(tmp_path):
