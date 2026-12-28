@@ -277,7 +277,8 @@ asks for the one that has just ended. The gate is unchanged. What changed is onl
   the first missing one ended at most 3,600 seconds ago. An older hole is refused, and so is any other input that is not
   ready. The preview says how many minutes are missing now (`spot_minutes_missing_now`).
 * **Waiting.** The process receives every source and asks Coinbase for the missing minutes, as every shadow run does. It
-  begins no market: nothing is decided, paper-traded, reported or counted, and nothing can be handed to a pilot.
+  begins no market: nothing is decided, paper-traded, reported or counted, and nothing can be handed to a pilot. The
+  strategy process prices the open market anyway; what it answers is dropped, and no record keeps it.
   `kt shadow status` shows it (`last_status_written.waiting`), and the service's log has it at the start and at the end.
 * **The wait ends** when the whole paper gate answers yes, with every minute there. It is asked every five seconds, and
   with the venue answering this takes a few seconds. The first market begun is the first that opens after that. One that
@@ -289,15 +290,29 @@ asks for the one that has just ended. The gate is unchanged. What changed is onl
   can count opens more than an hour after it.
 
 How long you have, from the eighth observed market's close: a little over two minutes for its checks, then the rest of
-the hour for the five steps. If the paper run receives its feeds within 14 minutes 54 seconds of that close, nothing is
-lost. Each quarter-hour after that moves everything by a quarter-hour. **If you cannot do all five steps, do not end the
-observe run:** while it goes on cleanly the gate stays met, and the hour begins again with each market it reports.
+the hour for the five steps **and for the wait**, which has to end inside the same hour. A start in the hour's last
+seconds is let in and then ended for good, so have at least five minutes left when you start. If the paper run receives
+its feeds within 14 minutes 54 seconds of that close, nothing is lost. Each quarter-hour after that moves everything by a
+quarter-hour. **If you cannot do all five steps, do not end the observe run:** while it goes on cleanly the gate stays
+met, and the hour begins again with each market it reports. There is one exception, every day:
+
+**Not between 22:00 and 00:02 UTC (17:00 and 19:02 in New York) while the 5 pm exclusion applies**, on New York dates
+from 16 December to 9 March. The markets that close from 21:15 to 22:00 UTC are left out on those days. The last one
+before them closed at 21:00, so its hour is over at 22:00, and the gate is met again when eight in a row after them have
+been reported, at 00:02:10 at the earliest. An observe run ended in between cannot be followed by a paper run: its
+preview is refused, and observation starts again. Of a hand-over begun shortly before 22:00 only the rest of that hour
+is left.
 
 **A restart of the paper run** (the service starts it again 30 seconds after a crash, if its preview allowed it) is asked
-the same question, so it is let in at any second of a minute. One limit is older and has not changed: the gate reads the
-last eight markets *reported*, the paper run's own included. Its first ones never have their look-backs, and neither run
-reports the quarter-hour of the hand-over. So a restart is let in until the paper run has reported its first market, and
-again once it has eight clean ones of its own. In between it is refused, and observation starts again from the beginning.
+the same question, so it is let in at any second of a minute. Three limits are older and have not changed. A refused
+restart is not tried again, and observation starts again from the beginning.
+
+* The gate reads the last eight markets *reported*, the paper run's own included. Its first ones never have their
+  look-backs, and neither run reports the quarter-hour of the hand-over. So from the paper run's first report until it
+  has eight clean markets of its own, every restart is refused.
+* Before its first report the last eight are the observed ones, and the eighth's hour goes on running: a paper run that
+  started late in it and stops after it is refused too.
+* From 22:00 to 00:02 UTC on a day with the 5 pm exclusion every restart is refused, eight clean markets or not.
 
 `ack-release` is refused before the read's scheduled start (2026-12-30 00:40 UTC, 19:40 on 29 December in New
 York), with any other wording, without the read's completion time (an explicit offset; between that start and now:

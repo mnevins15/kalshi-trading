@@ -362,9 +362,12 @@ class SeriesRun:
             raise SeriesFault(f"the strategy process failed: {self.core.fault}")
         late_ms = max(int(now_ms), int(self.clock())) - second   # how long after the second its rows were in hand: evidence only
         health = self.last_health = self.hub.status(now_ms)
-        self.ladder_reads = {} if self.ladder is None else {t: v for t, v in ((t, self.ladder.on_row(r)) for t, r in rows.items()) if v is not None}
         self.mirror.advance(second * MS)
         self._begin_listed(s)
+        # The ladder's verdicts, counts and record are of the markets this run has begun: none while a paper process waits, and
+        # none of a market its wait left out. The rule prices those too, and what it answered for them is kept nowhere.
+        self.ladder_reads = {} if self.ladder is None else {
+            t: v for t, v in ((t, self.ladder.on_row(r)) for t, r in rows.items() if t in self.live) if v is not None}
         if self.waiting is not None:
             self.counts["seconds_waiting"] += 1
         self.counts["seconds"] += 1

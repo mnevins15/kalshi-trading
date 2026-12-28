@@ -14,6 +14,7 @@ import collections
 import glob
 import json
 import os
+import sqlite3
 import time
 
 import pytest
@@ -26,9 +27,9 @@ from vtime import NS, Halt, VTime, attach
 
 from kalshi_trading import guards
 from kalshi_trading import ledger as L
-from kalshi_trading.modes import pilot_live, series, shadow, shadow_run
+from kalshi_trading.modes import feed_check, pilot_live, series, shadow, shadow_run
 from kalshi_trading.modes import series_rehearsal as sr
-from kalshi_trading.strategy_a import client, store
+from kalshi_trading.strategy_a import client, ladder, store
 
 COINBASE = "api.exchange.coinbase.com"
 EIGHTH = utc(2027, 6, 14, 20, 0)                   # the eighth observed market closed here: a made-up Monday, after the 5 pm block
@@ -274,6 +275,96 @@ def test_a_download_that_never_answers_ends_the_run_for_good_when_the_eighth_mar
         w.preview()
 
 
+@pytest.mark.parametrize("before_s, gets_through", ((60, True), (7, True), (6, False), (1, False), (0, False)))
+def test_the_wait_has_to_end_inside_the_eighth_market_s_hour_too(tmp_path, monkeypatch, before_s, gets_through):
+    """The gate that lets the process in is met up to the hour's last second, and a start in its last six is let in and then ended
+    for good, with nothing begun: the last question that can be answered yes is asked at 20:59:55, because at 21:00:00 the
+    minute that has just ended is asked for as well. Seven seconds are enough HERE, where the process starts at once and the
+    venue answers at once; a real one needs more, so the documents ask for minutes, not seconds."""
+    start = EIGHTH + 3600 - before_s
+    w = AfterObserving(tmp_path, monkeypatch)
+    w.hand_over(start)                                                                  # its preview and its arm were let in as well
+    st = w.run(start + 40)
+    assert w.journal("shadow_process_started")[0]["waiting_for"]["on_record_up_to_s"] == SPOT_END and w.reported() == []
+    if gets_through:
+        (over,) = w.journal("shadow_wait_over")
+        assert start < over["every_gate_met_at_s"] <= EIGHTH + 3595 and st["ended"] == "stopped" and shadow.active(w.led) is not None
+        assert set(w.decided) == ({ticker(hm(21, 0))} if start + 40 >= hm(21, 0) else set())            # the first to open after the wait
+    else:
+        assert w.journal("shadow_wait_over") == [] and "closed 3605 s ago (more than 3600)" in st["ended"] and shadow.active(w.led) is None
+        assert w.waited()[-1] == EIGHTH + 3605 and w.decided == {}
+
+
+def test_the_first_reason_a_waiting_run_ended_for_is_the_one_on_record(tmp_path, monkeypatch):
+    """The process is 12 seconds behind when the eighth market's hour ends: it still works through those seconds, and asks its
+    questions again. By then the run is over in its record, which `kt disarm` would explain too; it is not what happened."""
+    w = AfterObserving(tmp_path, monkeypatch)
+    w.world.get_fails[COINBASE] = [(0, 10**12)]
+    w.hand_over(hm(20, 59, 30))
+    behind = []
+
+    def each(a, second):
+        if second == hm(21, 0, 3) and not behind:
+            behind.append(second)
+            w.vt.advance_to((second + 12) * NS)
+    st = w.run(hm(21, 5), each=each)
+    assert behind and w.seconds[-1][0] >= hm(21, 0, 10)                                  # it did work through a later question
+    whys = {st["ended"], w.journal("shadow_process_stopped")[0]["why"], w.journal("shadow_ended")[-1]["why"], w.led.get_meta("shadow_ended")}
+    assert len(whys) == 1 and "the last reported market closed 3605 s ago (more than 3600)" in whys.pop() and w.decided == {}
+
+
+# ================================================================================================== what is kept of a market left out
+class Priced(Approved):
+    """The scripted rule with the three fields the real one names in every row: the hour, the minute read and the strike."""
+
+    def step(self, ts):
+        rows = super().step(ts)
+        for r in (rows or {}).values():
+            r.update(hourly_close_s=-(-(r["t_s"] + 1) // 3600) * 3600, minute_read_end_s=r["t_s"] // 60 * 60, strike_from_the_frame=59955.0)
+        return rows
+
+
+def test_what_the_rule_answers_for_a_market_that_is_not_begun_is_kept_nowhere(tmp_path, monkeypatch):
+    """The strategy process prices every open market each second, one the wait leaves out included. The hourly ladder's record
+    kept those answers, side, limit and quantity among them, beside the ones of the markets the run did begin. Nothing read
+    them; now they are not written, neither during the wait nor after it."""
+    monkeypatch.setitem(globals(), "Approved", Priced)
+    w = AfterObserving(tmp_path, monkeypatch)
+    w.world.get_fails[COINBASE] = [(0, hm(20, 32))]
+    w.hand_over(hm(20, 10, 30))
+    judged = {}
+
+    def each(a, second):
+        judged[second] = a.run.ladder.counts["market_minutes_judged"]
+    w.run(hm(20, 46, 10), each=each)
+    (over,) = w.journal("shadow_wait_over")
+    assert hm(20, 32) <= over["every_gate_met_at_s"] < hm(20, 33) and set(w.decided) == {ticker(hm(20, 45))}
+    db = sqlite3.connect(os.path.join(w.state, "shadow", "ladder.db"))
+    try:
+        rows = db.execute("SELECT market, COUNT(*), MIN(t_s) FROM seconds WHERE t_s >= ? GROUP BY market", (hm(20, 10),)).fetchall()
+        reads = db.execute("SELECT DISTINCT market FROM reads WHERE end_s >= ?", (hm(20, 10),)).fetchall()
+        kept = [dict(zip(ladder.SECOND_KEYS, json.loads(r))) for r, in db.execute("SELECT row FROM seconds WHERE market = ?", (ticker(hm(20, 45)),))]
+    finally:
+        db.close()
+    begun = ticker(hm(20, 45))
+    assert rows == [(begun, 71, hm(20, 45))] and reads == [(begun,)]                     # 20:45:00 to 20:46:10, from its first second on
+    assert any(r["side"] for r in kept) and judged[hm(20, 44, 59)] == 0 < judged[hm(20, 46, 10)]
+
+
+def test_the_feed_check_names_what_a_paper_process_would_only_wait_for(tmp_path, monkeypatch):
+    """`paper_phase_blockers` in the diagnostic's report was empty when all that was missing were the newest spot minutes: a
+    process would be let in then, and no market begun. While the gate is met it is empty; with an older hole it is the refusal."""
+    w = AfterObserving(tmp_path, monkeypatch)
+    assert w.strict() == [] and feed_check.paper_phase_blockers(w.state, w.art, w.now()) == []
+    w.at(hm(20, 30))
+    (line,) = feed_check.paper_phase_blockers(w.state, w.art, w.now())
+    assert w.strict() == ["warmup"] and line.startswith("input warmup: every minute of the frozen clock's seven-day window is on record up to one that ended 1680 s ago")
+    assert "enough for the paper process to start WAITING, and for nothing else" in line
+    w.at(hm(21, 0, 1))
+    lines = feed_check.paper_phase_blockers(w.state, w.art, w.now())
+    assert "closed 3601 s ago" in lines[0] and sum(x.startswith("input warmup: ") for x in lines) == 1    # refused now, and the wait still named
+
+
 @pytest.mark.parametrize("the_venue", ["has_it_later", "never_has_it"])
 def test_an_interior_minute_without_a_candle_is_never_made_up(tmp_path, monkeypatch, the_venue):
     """20:31 is missing between minutes that are there, and the venue's history has no candle for it. Its answer cannot show that
@@ -393,6 +484,24 @@ def test_a_restart_while_it_waits_waits_again_and_one_afterwards_leaves_out_the_
     w.run(hm(20, 30, 5))
     assert w.journal("shadow_process_started")[-1]["waiting_for"]["minutes_missing"] == 1 and len(w.journal("shadow_wait_over")) == 2
     assert w.decided[ticker(hm(20, 15))] == cut < 900 and w.decided[ticker(hm(20, 30))] == 6 and w.reported() == []
+
+
+@pytest.mark.parametrize("crashed, let_in", ((hm(20, 58, 40), True), (hm(21, 5), False)))
+def test_before_its_first_report_a_restart_is_let_in_only_inside_the_eighth_market_s_hour(tmp_path, monkeypatch, crashed, let_in):
+    """A hand-over late in the hour (20:50:30), and a crash before the paper run has reported anything. The last eight markets on
+    record are still the observed ones, all whole; what ends is their hour, at 21:00:00. The restart comes 30 seconds after."""
+    w = AfterObserving(tmp_path, monkeypatch)
+    w.hand_over(hm(20, 50, 30), resume_after_restart=True)
+    w.run(crashed)
+    assert len(w.journal("shadow_wait_over")) == 1 and w.reported() == []
+    w.at(crashed + 30)
+    if let_in:
+        w.run(crashed + 45)
+        assert len(w.journal("shadow_wait_over")) == 2 and shadow.active(w.led) is not None
+    else:
+        with pytest.raises(shadow.ShadowBlocked, match="the last reported market closed 3930 s ago"):   # exit 2: the service does not try again
+            w.run(crashed + 45)
+        assert w.reported() == [] and len(w.journal("shadow_process_started")) == 1      # nothing ran, and observation starts again
 
 
 def test_the_wait_goes_over_midnight_utc(tmp_path, monkeypatch):

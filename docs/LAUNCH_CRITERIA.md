@@ -336,9 +336,11 @@ A restart of the observe run at 00:40:00 on 4 March moves its first covered mark
 from 02:02:10 to 03:47:10. By the same steps the pilot would open at 07:15 UTC (02:15 New York); that last figure is
 arithmetic, not asserted. A reboot does the same and also ends any warm-up approval. A pilot run is never armed again.
 
-A restart of the paper run is let in only while the last eight markets reported, by either run, are whole: until it has
-reported its first market, and again once it has eight clean ones of its own. In between it is refused, and the observe
-phase starts again (`tests/test_december_feasibility.py`).
+A restart of the paper run is let in only while the last eight markets reported, by either run, are whole and the last of
+them closed within the hour. So it is refused from the run's first report until it has eight clean markets of its own
+(`tests/test_december_feasibility.py`); before that report, once the eighth observed market's hour is over
+(`tests/test_paper_waits.py`); and from 22:00 to 00:02 UTC on every day with the 5 pm exclusion, whatever it has reported
+(`tests/test_hand_over.py`). The observe phase then starts again.
 
 **From the observe run to the paper run: the waiting state** (owner, 28 December 2026). The gate asks for the spot
 minute that has just ended, and between the two runs nobody records it. No criterion was changed for this. The paper

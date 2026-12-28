@@ -274,15 +274,16 @@ PAPER_STARTS = {   # the paper run receives its feeds so long after the paper ga
     "12 minutes 44.999 s: the last for 05:30": (764.999, ("12-31 03:15:00", "12-31 05:30:00")),
     "a millisecond more": (765, ("12-31 03:30:00", "12-31 05:45:00")),
     "half an hour": (1_800, ("12-31 03:45:00", "12-31 06:00:00")),
-    "03:00:00, the last second a process is let in": (3_470, ("12-31 04:15:00", "12-31 06:30:00")),
+    "02:59:53: the last start whose wait still ended inside the hour, with nothing slower than a test's venue": (3_463, ("12-31 04:00:00", "12-31 06:15:00")),
 }
 
 
 @pytest.mark.parametrize("case", list(PAPER_STARTS))
 def test_hypothetically_what_a_slower_hand_over_costs(tmp_path, options_route, case):
-    """The hand-over may take up to an hour from the eighth market's close. It costs the quarter-hours whose look-backs the new
-    process did not receive, and nothing that was observed. The wait for the newest spot minutes is inside these times: the
-    index's hour runs from the first message received, not from the end of the wait."""
+    """The hand-over may take most of an hour from the eighth market's close; the wait has to end inside that hour too (the last row;
+    tests/test_paper_waits.py runs it, and a start a second later). It costs the quarter-hours whose look-backs the new process
+    did not receive, and nothing that was observed. The wait for the newest spot minutes is inside these times: the index's
+    hour runs from the first message received, not from the end of the wait."""
     after_s, expected = PAPER_STARTS[case]
     seq = chain(tmp_path, F, at(2026, 12, 31, 8), paper_start_after_s=after_s)
     assert told(seq)[:2] == ("12-31 00:00:00", "12-31 02:02:10") and told(seq)[2:] == expected, told(seq)

@@ -761,7 +761,11 @@ market until the unchanged gate is met (`docs/RUNBOOK.md` §4). What the hand-ov
 | 50 seconds later; ten minutes later; at 02:14:54.999 | 03:15 | 05:30 |
 | at 02:14:55.000 | 03:30 | 05:45 |
 | half an hour later | 03:45 | 06:00 |
-| at 03:00:00, the last second a process is let in | 04:15 | 06:30 |
+| at 02:59:53, the last start in the tests whose wait still ended inside the hour | 04:00 | 06:15 |
+
+The process is let in until 03:00:00, but a start in the hour's last seconds is ended for good while it waits: the wait
+has to end before the eighth market has been closed for an hour. The tests' process and venue answer at once. A real
+start takes longer, so the last useful one is earlier by that much: plan with minutes, not seconds.
 
 *Compared with one confirmed hand-over under the old timing.* The preview is refused while the observe run is
 authorized, so ending it, preview, phrase, arm, the STOP switch and the start would all have to fall inside one clock
@@ -778,4 +782,6 @@ date. Buffers if they ever do:
 * Have the safety check, both Stage A checks and Stage B done before the observe run's eighth market closes.
 * Allow for one failed market in each phase. In either, it costs between a quarter-hour (the first of the eight) and two
   hours (the last).
-* Allow for one restart of the paper run. Between its first report and its eighth clean market it costs the observation.
+* Allow for one restart of the paper run. Between its first report and its eighth clean market it costs the observation,
+  and so does one from 22:00 to 00:02 UTC on a day with the 5 pm exclusion (`docs/RUNBOOK.md` §4 has all three limits).
+* Do the hand-over well before 22:00 UTC or after 00:02 UTC: in between the paper phase's gate is not met on those days.

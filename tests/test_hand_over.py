@@ -20,7 +20,7 @@ import os
 
 import pytest
 
-from kalshi_trading import qualify
+from kalshi_trading import fivepm, qualify
 from kalshi_trading.modes import backfill, pilot_live, shadow, shadow_run
 from kalshi_trading.strategy_a import store
 import qkit
@@ -63,6 +63,31 @@ def entry(w) -> dict:
 
 def lacking(fs: dict) -> dict:
     return {name: why for name, (ok, why, *_) in fs.items() if not ok}
+
+
+@pytest.mark.parametrize("phase", ("observe", "paper"))
+def test_with_the_5_pm_exclusion_the_gate_of_a_run_that_goes_on_cleanly_is_not_met_from_22_00_to_00_02_utc(tmp_path, monkeypatch, phase):
+    """A day on which nothing goes wrong (11 January 2027). The four markets that close from 21:15 to 22:00 UTC are left out, so
+    the last eight reported stay those up to 21:00, whose hour ends at 22:00:00, and the next eight in a row are reported by
+    00:02:10. In between no paper process is let in: neither after an observe run ended then, nor at a restart of a paper run
+    that has eight clean markets of its own."""
+    unblocked(monkeypatch)
+    state = str(tmp_path)
+    day = at(2027, 1, 11)
+    closes = [c for c in range(day + 18 * 3600, day + 25 * 3600, 900) if not fivepm.market_excluded(c)]
+    assert [c - day for c in closes if 21 * 3600 <= c - day <= 22 * 3600 + 900] == [21 * 3600, 22 * 3600 + 900]
+    st = store.MinuteStore(os.path.join(state, "spot-minutes.db"))
+    st.put(flat(day + 18 * 3600 - WEEK - 60, day + 25 * 3600), "rest", day + 25 * 3600)
+    st.close()
+
+    def met(asked, now_s) -> bool:
+        reported = [c for c in closes if c + 130 <= now_s]       # each is reported 130 seconds after its close
+        on_record(state, [seen(i, c, phase=phase, **with_options()) for i, c in enumerate(reported)])
+        return all(v[0] for v in asked(state, now_s).values())
+    at_ = {hms: day + s for hms, s in (("21:59:59", 79_199), ("22:00:00", 79_200), ("22:00:01", 79_201), ("22:17:10", 80_230), ("23:59:59", 86_399),
+                                       ("00:02:09", 86_529), ("00:02:10", 86_530))}
+    assert {k: met(pilot_live.observed_inputs, s) for k, s in at_.items()} == {k: met(pilot_live.entry_inputs, s) for k, s in at_.items()} == {
+        "21:59:59": True, "22:00:00": True, "22:00:01": False, "22:17:10": False, "23:59:59": False, "00:02:09": False, "00:02:10": True}
 
 
 class Connects(Exception):

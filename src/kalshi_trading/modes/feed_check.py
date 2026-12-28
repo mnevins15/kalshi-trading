@@ -800,11 +800,13 @@ def _coverage(path: str, now_s: int) -> dict | None:
 
 def paper_phase_blockers(state_dir: str, artifacts_dir: str, now_s: int) -> list[str]:
     """What keeps a qualified shadow run (the paper phase) blocked now: the paper phase's own gate, on the shadow runs'
-    own records (`pilot_live.entry_inputs`, files only). This check's observations are not among them."""
+    own records (`pilot_live.entry_inputs`, files only). This check's observations are not among them. An input the paper
+    process could be let in without, to wait for it, is named last: until it is there no market is begun either."""
     from . import pilot_live
     control = Ledger(os.path.join(state_dir, "control.db"), readonly=True)
     try:
-        return [redact(b) for b in shadow.readiness(control, artifacts_dir, pilot_live.entry_inputs(state_dir, now_s), phase="paper")["blockers"]]
+        r = shadow.readiness(control, artifacts_dir, pilot_live.entry_inputs(state_dir, now_s), phase="paper")
+        return [redact(b) for b in r["blockers"] + [f"input {i['input']}: {i['detail']}" for i in r["inputs"] if "the_process_waits_for" in i]]
     finally:
         control.close()
 

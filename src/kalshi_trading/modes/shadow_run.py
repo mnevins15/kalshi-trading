@@ -129,6 +129,8 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
                 if second % WATCH_EVERY_S:
                     return
                 notify("WATCHDOG=1")
+                if why["ended"]:                                 # a process some seconds behind still works through them: the first reason stays
+                    return
                 now = shadow.active(led)
                 if os.path.exists(stop_file):
                     why["ended"] = "the STOP switch was set"
