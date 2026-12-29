@@ -691,11 +691,13 @@ reported nothing filled and its records agree. How the command ends:
 |---|---|
 | 0, with its result printed above | the order ended and its position agrees with the record. That alone is no fill: read `fill_confirmed` and `stage_b_proof` |
 | 1 | `STAGE B'S RECORD IS HALTED`, with the reason, whatever the order's own status says: the position does not match the fills, for example, or the exchange refused the order for its rate limit, or the connection failed before the order left |
-| 2 | nothing was sent, with the reason (Ctrl-C or the emergency stop before the order was put on record is one). With the status `UNSENT` it was stopped after it was put on record: the one attempt is spent all the same |
+| 2 | nothing was sent, with the reason (Ctrl-C or the emergency stop before the order was put on record is one). With the status `UNSENT` it was stopped after it was put on record: the one attempt is spent all the same. So it is where the command says that the attempt's line in the witness file stays |
 | 3 | not proven. With the status `UNKNOWN` or `ACKED`, how the order ended: the receipt is printed, every figure that is not known is `null` and the record is halted. With `STAGE B IS NOT PROVEN`, the order ended and its position could not be compared. With `THIS COMMAND STOPPED AFTER ITS ORDER WAS PUT ON RECORD`, an error, Ctrl-C, the emergency stop or a lost terminal ended it before it could say |
 
-With no result on your screen no code says anything, 0 included: a command that is killed outright leaves none of its own,
-and `kt-exec-run` can then show 0. You never re-run execute; after 1 or 3, or without a result, use the follow-up below.
+After the first Ctrl-C, or the emergency stop, the command has five seconds to say how it ends. If your terminal takes no
+text (Ctrl-S holds it, Ctrl-Q lets it go on), it then ends with its code and without its words. With no result on your
+screen no code says anything, 0 included: a command that is killed outright, or in its first instant, leaves none of its
+own, and `kt-exec-run` can then show 0. You never re-run execute; after 1 or 3, or without a result, use the follow-up below.
 
 ## 7. After the order: read-only follow-up and reconciliation
 

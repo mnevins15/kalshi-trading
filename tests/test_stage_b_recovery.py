@@ -697,6 +697,7 @@ class Screen(io.StringIO):
 
 
 STOPS = {"the answer is not stored": L.SENT, "the outcome is not stored": L.ACKED, "the record cannot be read either": L.ACKED,
+         "something ends the process with a 0": L.FILLED,
          "SIGINT": L.ACKED, "SIGTERM": L.ACKED, "SIGHUP": L.ACKED, "SIGINT, and again as it says so": L.ACKED, "the approvals are not revoked": L.FILLED,
          "the terminal does not close": L.FILLED, "the result cannot be printed": L.FILLED, "the result stays in its buffer": L.FILLED,
          "SIGINT as the result prints": L.FILLED, "the halt cannot be read": L.FILLED}
@@ -735,6 +736,8 @@ def test_execute_never_ends_as_if_nothing_was_sent_once_its_order_is_on_record(t
             broken.setattr(L.Ledger, "revoke_authorizations", fail)
         elif fault == "the terminal does not close":
             broken.setattr(FakeTerminal, "__exit__", lambda *_a: fail())
+        elif fault == "something ends the process with a 0":
+            broken.setattr(cli, "_p", lambda _r: sys.exit(0))
         elif fault == "the halt cannot be read":
             broken.setattr(cli, "_p", lambda r: (show(r), broken.setattr(L.Ledger, "halted", fail)))
         elif fault.startswith("the result"):
@@ -763,18 +766,150 @@ def test_execute_never_ends_as_if_nothing_was_sent_once_its_order_is_on_record(t
     led.close()
 
 
-@pytest.mark.parametrize("sig", SIGNALS)
-def test_a_signal_before_the_order_is_on_record_ends_execute_with_2_and_nothing_is_sent(tmp_path, monkeypatch, capsys, sig):
-    """(Until this version Ctrl-C ended it with a bare interrupt; of a signal it died of, systemd says 0 under kt-exec-run.)"""
+def disk_error():
+    raise sqlite3.OperationalError("disk I/O error")
+
+
+@pytest.mark.parametrize("spent", [False, True])
+@pytest.mark.parametrize("stop", [*SIGNALS, None])
+def test_what_stops_execute_before_its_order_is_on_record_ends_it_with_2_and_nothing_is_sent(tmp_path, monkeypatch, capsys, stop, spent):
+    """A signal, or a fault of the disk: before the attempt's line is in the witness file, or after it, and then the one
+    attempt is spent, which the command says. (Until this version it did not. Earlier Ctrl-C ended it with a bare interrupt;
+    of a signal it died of, systemd says 0 under kt-exec-run.)"""
     ex, state, run = ready_to_execute(tmp_path, monkeypatch, "0.15")
-    monkeypatch.setattr(L.Ledger, "reserve", lambda *_a, **_k: os.kill(os.getpid(), sig))
-    capsys.readouterr()
-    assert cli.main([*run, "execute"]) == 2 and ex.create_calls == 0
-    assert f"Stopped ({sig.name}) before any order was put on record: no order was sent." in capsys.readouterr().out
+    then = (lambda *_a, **_k: os.kill(os.getpid(), stop)) if stop else (lambda *_a, **_k: disk_error())
+    with monkeypatch.context() as broken:
+        broken.setattr(L.Ledger, *("reserve", then) if spent else ("consume_authorization", then))
+        capsys.readouterr()
+        assert cli.main([*run, "execute"]) == 2 and ex.create_calls == 0
+    out, err = capsys.readouterr()
+    assert (f"Stopped ({stop.name}) before any order was put on record: no order was sent." in out if stop else "disk I/O error" in err)
+    assert ("The one attempt is spent all the same" in out) is spent and "THIS COMMAND STOPPED" not in out
     gc.collect()
     led = L.Ledger(str(state / "prodcheck.db"), readonly=True)
-    assert led.intents() == [] and signal.getsignal(sig) is not None
+    assert led.intents() == [] and bool(sbr.lost(led)) is spent and signal.getitimer(signal.ITIMER_REAL) == (0, 0)
     led.close()
+    assert cli.main([*run, "preview", "--ticker", PC, "--side", "yes", "--count", "1", "--limit", "0.15"]) == (2 if spent else 0) and ex.create_calls == 0
+
+
+OWN_PROCESS = """
+import atexit, os, signal, sys
+from types import SimpleNamespace
+from kalshi_trading import cli
+how, stage = sys.argv[1], sys.argv[2]
+sig = 0 if stage == "at each step" else int(sys.argv[3])
+sys.argv = ["kt", "--config", sys.argv[4], "prodcheck", "execute"]
+rows = []
+hit = lambda: os.kill(os.getpid(), sig)
+steps, ended = [], []
+while stage == "at each step":                  # a process for each step: the next one is hit there
+    r, w = os.pipe()
+    if (pid := os.fork()) == 0:
+        sig = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)[len(ended) % 3]
+        break
+    os.close(w)
+    there = os.read(r, 1)
+    ended.append(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+    if not there:                               # it was over before it came to that step
+        print("ENDED", *ended)
+        sys.exit()
+def step(_frame, _event, _arg):
+    steps.append(0)
+    if len(steps) == len(ended) + 1:
+        os.write(w, b"x")
+        hit()
+    return step
+def made_up(a, cfg, attempt):
+    if how != "refused":
+        attempt.update(led=SimpleNamespace(intents=lambda: rows, path=cfg["state_dir"] + "/x.db"), before=0)
+        rows.append({"intent_id": "made-up", "client_order_id": "made-up"})
+    if stage == "a held terminal":              # it takes no more text, as after Ctrl-S
+        r, w = os.pipe()
+        os.set_blocking(w, False)
+        try:
+            while True:
+                os.write(w, b"x" * 4096)
+        except BlockingIOError:
+            os.set_blocking(w, True)
+        sys.stdout, cli.LAST_WORDS_S = open(w, "w"), 0.3
+        hit()
+    if stage == "an interrupt that Python drops":
+        cli.LAST_WORDS_S = 0.3
+        type("Gone", (), {"__del__": lambda self: hit()})()
+        signal.pause()
+    if stage == "at each step":
+        sys.settrace(step)                      # every line from here to the process's end, in the frames there are as well
+        frame = sys._getframe()
+        while frame:
+            frame.f_trace, frame = step, frame.f_back
+    if how != "finished":
+        raise RuntimeError("made up")
+    return 0
+real, cli._prodcheck = cli._prodcheck_execute, made_up
+def over(a, cfg):
+    try:
+        return real(a, cfg)
+    finally:
+        hit()
+if stage == "after it":
+    cli._prodcheck_execute = over
+    atexit.register(hit)
+sys.exit(cli.main())
+"""
+
+
+def own_process(tmp_path, *args):
+    cfg = tmp_path / "c.toml"
+    cfg.write_text(f'state_dir = "{tmp_path}/state"\n')
+    env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(cli.__file__)))
+    return subprocess.run([sys.executable, "-c", OWN_PROCESS, *args, str(cfg)], capture_output=True, text=True, timeout=60, env=env)
+
+
+@pytest.mark.parametrize("how,codes", [("finished", {0, 3}), ("stopped after its order", {3}), ("refused", {2})])
+def test_a_first_signal_at_any_step_of_executes_end_leaves_a_code_of_its_own(tmp_path, how, codes):
+    """At every line from the moment the check is over to the process's end, each in a process of its own: one that finished
+    ends with 3 until its result is out and with 0 from then on, one that stopped always with 3, a refused one with 2."""
+    done = own_process(tmp_path, how, "at each step", "")
+    ended = [int(c) for c in done.stdout.splitlines()[-1].removeprefix("ENDED ").split()]
+    assert len(ended) > 15 and set(ended) == codes and ended == sorted(ended, reverse=True), done
+
+
+@pytest.mark.parametrize("stage", ["after it", "a held terminal", "an interrupt that Python drops"])
+@pytest.mark.parametrize("how,code", [("finished", 0), ("stopped after its order", 3), ("refused", 2)])
+def test_no_signal_changes_the_code_that_execute_ends_with_and_nothing_makes_it_wait(tmp_path, how, code, stage):
+    """`kt` in a process of its own, as kt-exec-run starts it: a signal comes after the command is over and before the process
+    is, or the terminal takes no more text while the command says how it ends, or Python drops the interrupt. (Until this
+    version the first gave the 0 that systemd makes of a signal, and the others waited for systemd's forced kill.)"""
+    if how == "finished" and stage != "after it":
+        code = 3                                                                 # stopped before it could say so
+    for sig in SIGNALS:
+        done = own_process(tmp_path, how, stage, str(int(sig)))
+        assert done.returncode == code, (sig.name, done)
+
+
+def test_a_process_that_goes_on_after_execute_takes_its_signals_as_before(tmp_path, monkeypatch):
+    """Only where `kt` is the whole process do they stay ignored."""
+    cfg = tmp_path / "c.toml"
+    cfg.write_text(f'state_dir = "{tmp_path}/state"\n')
+    monkeypatch.setattr(cli, "_prodcheck", lambda *_a: 0)
+    mine = lambda *_a: None  # noqa: E731
+    old = {s: signal.signal(s, mine) for s in (*SIGNALS, signal.SIGALRM)}
+    try:
+        assert cli.main(["--config", str(cfg), "prodcheck", "execute"]) == 0
+        assert {signal.getsignal(s) for s in old} == {mine}
+    finally:
+        for s, h in old.items():
+            signal.signal(s, h)
+
+
+def test_a_refusal_that_nobody_can_read_still_ends_with_2(tmp_path):
+    r, w = os.pipe()
+    os.close(r)
+    env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(cli.__file__)))
+    done = subprocess.run([sys.executable, "-m", "kalshi_trading.cli", "--config", str(tmp_path / "none.toml"), "prodcheck", "execute"], stdout=w, stderr=w,
+                          timeout=30, env=env)
+    os.close(w)
+    assert done.returncode == 2
 
 
 def test_a_result_that_nobody_can_read_any_more_does_not_end_as_a_finished_check():

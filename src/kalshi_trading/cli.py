@@ -1516,34 +1516,51 @@ def _attempt_since(led, before: int) -> str | None:
     return rows[-1]["client_order_id"] if len(rows) > before else None
 
 
+def _witnessed(led) -> bool:
+    """Whether Stage B's witness holds an attempt that this record does not: one that stopped between the two."""
+    try:
+        return bool(stage_b_record.lost(led))
+    except Exception:  # noqa: BLE001 - it cannot say; the next preview refuses, and says why
+        return False
+
+
+LAST_WORDS_S = 5          # after a first signal: how long the command may take to say how it ends
+
+
 @contextmanager
-def _one_interrupt():
+def _one_interrupt(code, *, to_the_end: bool):
     """Inside it the first Ctrl-C, SIGTERM (`kt-emergency-stop`) or SIGHUP (the terminal went away) is a KeyboardInterrupt, and
     any later one is ignored, so that nothing cuts short what is done about the first. (Killed by one of them, the command
-    would leave no exit code of its own, and systemd, under `kt-exec-run`, calls that a clean end: 0.) What it yields ignores
-    them all from then on."""
+    would leave no exit code of its own, and systemd, under `kt-exec-run`, calls that a clean end: 0.) What is not done
+    `LAST_WORDS_S` later (a terminal held by Ctrl-S takes no more text) is left, and the process ends with `code()`. What it
+    yields ignores every signal from then on, and with `to_the_end` they stay ignored: the process ends with this command,
+    and Python takes a moment to end."""
     seen, old = [], {}
 
     def first(signum, _frame):
         if not seen:
             seen.append(signum)
+            signal.setitimer(signal.ITIMER_REAL, LAST_WORDS_S)
             raise KeyboardInterrupt(signal.Signals(signum).name)
     if threading.current_thread() is threading.main_thread():
+        old[signal.SIGALRM] = signal.signal(signal.SIGALRM, lambda *_: os._exit(code()))
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             old[sig] = signal.signal(sig, first)
     try:
         yield lambda: seen.append(0)
     finally:
+        if old:
+            signal.setitimer(signal.ITIMER_REAL, 0)
         for sig, h in old.items():
-            signal.signal(sig, signal.SIG_DFL if h is None else h)
+            signal.signal(sig, signal.SIG_IGN if to_the_end else signal.SIG_DFL if h is None else h)
 
 
-def _say(text: str) -> None:
+def _say(text: str, stream: str = "stdout") -> None:
     """Printed if that still can be: the exit code must not depend on it."""
     try:
-        print(text, flush=True)
+        print(text, file=getattr(sys, stream), flush=True)
     except (OSError, ValueError):
-        sys.stdout = open(os.devnull, "w")         # what is still in its buffer would fail once more at the end, and change the code
+        setattr(sys, stream, open(os.devnull, "w"))         # what is still in its buffer would fail once more at the end, and change the code
 
 
 def _prodcheck_execute(a, cfg) -> int:
@@ -1552,31 +1569,37 @@ def _prodcheck_execute(a, cfg) -> int:
     refusal, nor a 0."""
     attempt = {}                                   # set as the order is about to be made: the record, and how many it holds
 
-    def stopped(e) -> int | None:
-        kept = _attempt_since(**attempt) if attempt else None
+    def on_record() -> str | None:
+        return _attempt_since(**attempt) if attempt else None
+
+    def stopped(e) -> int:
+        kept = on_record()
         if kept is None:
-            return None
+            if isinstance(e, KeyboardInterrupt):
+                _say(f"\nStopped ({e}) before any order was put on record: no order was sent.")
+            if attempt and _witnessed(attempt["led"]):
+                _say("\nThe one attempt is spent all the same: its line in the witness file, which is written first, stays.")
+            return 2
         _say(f"\nTHIS COMMAND STOPPED AFTER ITS ORDER WAS PUT ON RECORD ({type(e).__name__}: {e}). It may have been sent, and nothing shown here "
              "proves how it ended. The one attempt is spent, and nothing is sent again."
              + (f" Keep the attempt's client order id: {kept}." if kept else "") + " Look, read-only: this same command with "
              "`prodcheck recover`. Read docs/RUNBOOK.md, \"An order whose outcome is not proven\".")
         return 3
-    with _one_interrupt() as ignore:
+    # Every way out of the `try` below has the signals ignored: one that comes later has nothing left to stop.
+    with _one_interrupt(lambda: 2 if on_record() is None else 3, to_the_end=getattr(a, "whole_process", False)) as ignore:
         try:
             try:
                 code = _prodcheck(a, cfg, attempt)
                 sys.stdout.flush()                 # a result that did not reach its reader is no result
                 ignore()
-                return code
-            except Exception as e:
-                if (code := stopped(e)) is None:
-                    raise
-                return code
+            except (Exception, SystemExit) as e:
+                code = stopped(e)
+                ignore()
+                if code == 2:
+                    raise                          # `main` says why, and ends with 2
         except KeyboardInterrupt as e:             # raised once at most, wherever in the above it came
-            if (code := stopped(e)) is None:
-                _say(f"\nStopped ({e}) before any order was put on record: no order was sent.")
-                return 2
-            return code
+            code = stopped(e)
+        return code
 
 
 def _refuse_phrase_arguments(a) -> bool:
@@ -2491,9 +2514,10 @@ def main(argv=None):
         if cfg.get("strategy_socket"):                 # the server: the strategy runs in its own sandboxed unit
             from .strategy_a import client
             client.STRATEGY_SOCKET = str(cfg["strategy_socket"])
+        a.whole_process = argv is None                 # `kt` itself: the process ends with this command
         return a.fn(a, cfg)
     except Exception as e:  # noqa: BLE001 - operator-facing: message only, never a secret-bearing traceback
-        print(f"REFUSED/ERROR: {type(e).__name__}: {e}", file=sys.stderr)
+        _say(f"REFUSED/ERROR: {type(e).__name__}: {e}", "stderr")
         return 2
 
 
