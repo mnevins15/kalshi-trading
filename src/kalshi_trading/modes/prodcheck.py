@@ -381,7 +381,7 @@ def outcome(ledger: L.Ledger, run_id: str, *, listed: dict | None = None) -> dic
     if kept is not None:
         raw = json.loads(kept["raw"] or "null") or {}
         st = dict(result=kept["result"], payout=kept["payout"], raw=raw.get("raw") or raw)       # an earlier version kept the client's whole answer
-    exact = filled and bool(stage_b_recovery.pays_for(st, [_Held(f["side"], dec(f["count"]), dec(f["fee"])) for f in fills]))
+    exact = filled and stage_b_recovery.pays_for(st, [_Held(f["side"], dec(f["count"]), dec(f["fee"])) for f in fills])
     econ = reconcile.economics(r["ticker"], [(f["side"], f["count"], f["price"], f["fee"]) for f in fills], st if exact else None)
     open_ = r["status"] in L.NON_TERMINAL           # what it filled, cost and made is not known: no figure, never a zero
     note = {L.ZERO_FILL: "zero fill: this tested only submission and cancellation",

@@ -770,7 +770,8 @@ for no series.
    Stop if the schedule does not name the series, or if two statements disagree: that is missing evidence, and
    nothing should be marked verified.
 2. Confirm the membership: "direct" means an account opened with Kalshi itself, with a balance precision of $0.0001.
-   Set `membership_confirmed = true` only once you have confirmed it.
+   Set `membership_confirmed = true` only once you have confirmed it. No order is placed for a `non_direct` one: its fees
+   are rounded to whole cents, in which a missing fee could hide.
 3. Write one `[[fees]]` row for series KXBTC15M, with `fee_type` as the schedule names it, and `source` and `as_of`
    set to the day you read the schedule. Add an event row for each event exception. For a scheduled change, write one row up to the change (`effective_to`)
    and one from it (`effective_from`). Leave `verified = false` until step 1 is complete.
@@ -804,7 +805,7 @@ refuses:
 * a series rule naming another series than the exchange's;
 * two equally specific rules that disagree;
 * an instant whose New York and UTC days fall on two sides of a scheduled change;
-* an unverified rule or an unconfirmed membership.
+* an unverified rule, or a membership that is unconfirmed or not direct.
 
 The arm reads the scheduled changes again (a change listed after the preview refuses it, and nothing is armed). Every
 order checks the same rule again, against the terms read for it, at its own instant. No separate read-only fee
@@ -906,7 +907,8 @@ sudo kt-exec-run pilot recover --apply --plan <the code step 1 showed> --by "<yo
   written statement, or with a settlement that leaves no room for more. The time that has passed decides nothing. Until
   then the reservation stays, and the net P&L of its market reads NOT STATED.
 * **The market must add up too.** While it is open, its position must be what all its fills make. Once it settled, the
-  settlement's payout, the contracts it counts and its fees (but for rounding) must agree with the fills: a contract that lost pays
+  settlement's payout and the contracts it counts must agree with the fills, and its fees must be no more than theirs
+  (rounding aside; smaller ones are noted, and each fill's own fee is what is booked). A contract that lost pays
   nothing, exactly as an order that never filled, so the payout alone would hide it. A settlement with no fill beside it
   means that the lists are behind. In each of these cases the answer is "run it again later", not a zero.
 * **"known so far"** before a figure means that an order is still open, or that a record is missing or contradicts

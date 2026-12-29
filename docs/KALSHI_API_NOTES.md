@@ -416,10 +416,9 @@ market's settlement included: every one of them can be behind, as the lists are.
 against its own published rule, would keep the order open for good. Nothing here records a statement about a fee, so that
 would need a change to this program. A published rate of zero is no such case: the rule then makes nothing of the fill.
 
-The second condition alone can be met another way: by a settlement that proves the fills and shows no larger fee, where
-everything bought in that market was on one side. (Its fee is documented as the fees "paid on the settled position", so what
-contracts paid that netted before it may not be in it.) That matters only for a non-direct member, whose balance moves in
-whole cents: there a larger fill can rightly show no fee.
+All of this holds for a direct member, whose balance moves in steps of $0.0001. A non-direct member's moves in whole cents. A
+missing fee could hide in such a rounding, and a larger fill could rightly show none. So production takes no order for one:
+every preview refuses it (`fees.FeeBook.rule_for_market`).
 
 An order's own fee total (`taker_fees_dollars`, "Fees paid on filled taker contracts, in dollars", with
 `maker_fees_dollars`) is held against its fills' `fee_cost`. Kalshi does not say which of its records show the fee before
@@ -429,8 +428,10 @@ larger total waits as above, since one fill may not show its fee yet, and a smal
 settlement ends neither, for the reason above. The budget is charged with the larger of the two figures as the order
 closes. A total that shows the other rounding later changes nothing, so the charge can then be too low by less than $0.0001
 for each fill; every reservation holds at least a cent more than its order can cost. The P&L uses the fees the fills show.
-(Up to `98bd46e` any difference at all left a normal fill open for good. `4080921` let the settlement end one, and with it
-could book a fee that was still missing as none. `3c2304d` still did so where the settlement was behind as well.)
+Later readings are held to the same measure: where a fill's fee, or all of the order's together, has changed by $0.0001 for
+each fill or more, that is a contradiction. (Up to `98bd46e` any difference at all left a normal fill open for good. `4080921`
+let the settlement end one, and with it could book a fee that was still missing as none. `3c2304d` still did so where the
+settlement was behind as well. `30dc8e9` measured such a change fill by fill, and not all of them together.)
 
 ## Not verified
 
@@ -444,8 +445,7 @@ could book a fee that was still missing as none. `3c2304d` still did so where th
 * Whether `fee_cost` on a fill is the net fee after rounding fee and rebate is not stated.
 * Whether an order's fee total is exactly the sum of its fills' `fee_cost` is not stated. A difference that rounding
   explains is accepted (above). If the fills turn out to show the fee before rounding, the P&L stated here is too high, by
-  less than $0.0001 for each fill of a direct member. A non-direct member's one-cent unit is not allowed for: there such a
-  difference would leave the order open, its money held, for the owner's review.
+  less than $0.0001 for each fill.
 * How `fee_multiplier` maps onto the published rate is not stated.
 * Nothing here has round-tripped against the demo host.
 

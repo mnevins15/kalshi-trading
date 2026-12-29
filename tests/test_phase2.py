@@ -123,6 +123,11 @@ def test_rule_must_agree_with_exchange_and_be_verified_for_production():
         unconfirmed.rule_for_market(_market(), env="prod")
     ok = FeeBook.from_config([dict(rule, verified=True)], dict(membership_confirmed=True))
     assert ok.rule_for_market(_market(), env="prod").verified
+    for confirmed in (True, False):                 # the rules on a missing fee hold at a direct member's unit alone (`finality.fee_missing`)
+        other = FeeBook.from_config([dict(rule, verified=True)], dict(membership="non_direct", membership_confirmed=confirmed))
+        assert other.rule_for_market(_market(), env="demo").precision == D("0.01")
+        with pytest.raises(FeeScheduleMissing, match="non-direct"):
+            other.rule_for_market(_market(), env="prod")
 
 
 def test_no_fee_rule_is_built_in_for_kxbtc15m():

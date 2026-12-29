@@ -21,7 +21,7 @@ from conftest import Clock, FakeTerminal, stage_b_on
 from kalshi_trading import cli, finality, keyscope, kalshi_client as kc, ledger as L, resolution, stage_b_record as sbr
 from kalshi_trading.engine import PermitError
 from kalshi_trading.exchange import AmbiguousSubmit, ExchangeError, Fill, MockExchange, OrderAck, RateLimited
-from kalshi_trading.fees import FeeBook, FeeSchedule
+from kalshi_trading.fees import FeeBook, FeeSchedule, FeeScheduleMissing
 from kalshi_trading.modes import pilot, prodcheck, prodread, stage_b_recovery as rec
 from test_stage_b_record import Server
 
@@ -1550,13 +1550,13 @@ def _documented_fee(count, price, precision, acc):
     return trade + rounding - rebate, acc - rebate
 
 
-@pytest.mark.parametrize("membership, precision", [("direct", D("0.0001")), ("non_direct", D("0.01"))])
 @pytest.mark.parametrize("path", ["the engine's own read", "recovery after a lost acknowledgement"])
-def test_fee_rounding_on_a_fragmented_ioc_fill_is_reconciled_fill_by_fill(tmp_path, membership, precision, path):
+def test_fee_rounding_on_a_fragmented_ioc_fill_is_reconciled_fill_by_fill(tmp_path, path):
     """One contract at a limit of 0.15 fills in three fragments (0.37 at 0.10, 0.33 at 0.11, 0.30 at 0.12). Each fill's
-    fee follows the documented per-order rounding at the account's precision; the record keeps each fill's own
-    `fee_cost`, their sum must equal the order's fee total, and it stays inside the order's fee reservation."""
-    levels = ((D("0.10"), D("0.37")), (D("0.11"), D("0.33")), (D("0.12"), D("0.30")))
+    fee follows the documented per-order rounding at a direct member's precision; the record keeps each fill's own
+    `fee_cost`, their sum must equal the order's fee total, and it stays inside the order's fee reservation. (Production
+    takes no order for a non-direct member, the next test. The engine's own arithmetic at whole cents: test_engine_safety.py.)"""
+    levels, precision = ((D("0.10"), D("0.37")), (D("0.11"), D("0.33")), (D("0.12"), D("0.30"))), D("0.0001")
     clock = Clock()
     ex = MockExchange(clock=clock, precision=precision)
     ex.env = "prod"
@@ -1564,8 +1564,7 @@ def test_fee_rounding_on_a_fragmented_ioc_fill_is_reconciled_fill_by_fill(tmp_pa
     ex.set_book(PC, yes_asks=list(levels))
     led = L.Ledger(str(tmp_path / "prodcheck.db"), writer=True, clock=clock)
     stage_b_on(led, tmp_path)
-    fees = FeeBook([FeeSchedule("KXHIGHNY", D("0.07"), "t", "n/a", verified=True, precision=precision)],
-                   membership=membership, membership_confirmed=True)
+    fees = FeeBook([FeeSchedule("KXHIGHNY", D("0.07"), "t", "n/a", verified=True, precision=precision)], membership_confirmed=True)
     assert prodread.read_check(ex, led, fees, account="acct", ticker=PC, sleep=lambda s: None)["passed"]
     p = prodcheck.preview(ex, led, fees, ticker=PC, side="yes", count="1", limit="0.15", account="acct")
     if path.startswith("recovery"):
@@ -1586,7 +1585,18 @@ def test_fee_rounding_on_a_fragmented_ioc_fill_is_reconciled_fill_by_fill(tmp_pa
     assert D(i["actual_fee"]) <= D(i["fee_ceiling"]) and D(i["charged"]) <= D(i["reserved"]) <= prodcheck.HARD_CEILING
     cash_out = D(i["actual_cost"]) + D(i["actual_fee"])
     assert all(((-(s * px) - f) / precision) % 1 == 0 for (px, s), f in zip(levels, want))   # each balance change is whole units
-    assert cash_out == {"direct": D("0.1162"), "non_direct": D("0.1200")}[membership]
+    assert cash_out == D("0.1162")
+
+
+def test_no_attempt_is_made_for_a_non_direct_member(tmp_path):
+    """Its fees are rounded to whole cents. A missing fee could hide in that rounding, and the order would close without it.
+    (Until this version it could be placed: 0.99 at 0.50 and 0.01 at 0.51, the second fee still missing, closed and proven.)"""
+    ex, led, _, _ = rig(tmp_path)
+    fees = FeeBook([FeeSchedule("KXHIGHNY", D("0.07"), "t", "n/a", verified=True)], membership="non_direct", membership_confirmed=True)
+    assert prodread.read_check(ex, led, fees, account="acct", ticker=PC, sleep=lambda s: None)["passed"]
+    with pytest.raises(FeeScheduleMissing, match="no order is placed for a non-direct member"):
+        prodcheck.preview(ex, led, fees, ticker=PC, side="yes", count="1", limit="0.15", account="acct")
+    assert led.intents() == [] and ex.create_calls == 0 and not led.db.execute("SELECT 1 FROM authorizations").fetchall()
 
 
 def test_an_order_whose_fee_total_differs_from_its_fragmented_fills_is_a_contradiction(tmp_path):
@@ -1789,6 +1799,22 @@ def test_a_least_fee_that_the_rule_does_not_miss_may_show_later_and_the_proof_st
     ex.record_hook = lambda k, raw: dict(raw, fee_cost="0.0002") if k == "fill" and D(raw["yes_price_dollars"]) == D("0.98") else raw
     again = rec.recheck(DataKey(ex), led, by="test")                       # a unit for each of its fills: no rounding explains it
     assert again["verdict"] == "invalid" and "reads differently now" in again["material"][0] and not prodcheck.stage_b_passed(led)
+
+
+@pytest.mark.parametrize("each,verdict", [("0.00009", "valid"), ("0.0001", "invalid"), ("0.0009", "invalid")])
+def test_small_changes_of_many_fees_are_no_rounding_once_they_add_up_to_a_unit_for_each_fill(tmp_path, each, verdict):
+    """One contract in ten fills. Every fill's fee shows a little more later, and the order's own total does not. Less than
+    $0.0010 in all is a rounding: what was booked stands. (At 30dc8e9 each fill was held against that limit by itself, so
+    that ten times as much passed: a proof stood beside fees of 0.0275 where 0.0175 had been booked.)"""
+    ex, led, _, _, r = attempt(tmp_path, limit="0.55", book=[(D("0.50"), D("0.10"))] * 10, before=direct_member())
+    was, paid = only(led), sum(f.fee for f in ex._fills)
+    assert r["stage_b_proof"]["proven"] and D(was["actual_fee"]) == paid
+    ex.record_hook = lambda k, row: (dict(row, fee_cost=str(D(row["fee_cost"]) + D(each))) if k == "fill" else
+                                     dict(row, taker_fees_dollars=str(paid)) if k == "order" else row)
+    code, _ = shown(ex, led)
+    again = rec.recheck(DataKey(ex), led, by="test")["verdict"]
+    assert (code, again) == ((0, "valid") if verdict == "valid" else (1, "invalid"))
+    assert prodcheck.stage_b_passed(led) is (verdict == "valid") and dict(only(led)) == dict(was)
 
 
 @pytest.mark.parametrize("settlement", ["0.008925", "0.0090"])

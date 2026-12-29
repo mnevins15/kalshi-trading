@@ -57,7 +57,7 @@ enabled = false                # the spot-minute history (`kt backfill preview` 
 [fee_schedule]
 version = "example-not-for-trading"
 membership = "direct"          # "direct": balance precision $0.0001 (account opened with Kalshi itself)
-                               # "non_direct": FCM-cleared, balance precision $0.01
+                               # "non_direct": FCM-cleared, balance precision $0.01; production places no order for one
 membership_confirmed = false   # production refuses to trade until you confirm this
 
 # One [[fees]] row per rule. A market with no applicable rule cannot be traded.

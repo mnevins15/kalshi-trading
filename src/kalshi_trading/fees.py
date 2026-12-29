@@ -253,6 +253,9 @@ class FeeBook:
                 raise FeeScheduleMissing(f"fee rule for {rule.series} is not marked verified by the owner")
             if not self.membership_confirmed:
                 raise FeeScheduleMissing("account membership type (direct / non-direct) is not confirmed")
+            if self.membership != "direct":
+                raise FeeScheduleMissing("no order is placed for a non-direct member: its fees are rounded to whole cents, and this program "
+                                         "could not tell that from a fee that is not on record yet (`finality.fee_missing`)")
         return rule
 
 

@@ -14,7 +14,6 @@ from kalshi_trading.fees import PRECISION, FeeSchedule, OrderFeeTracker
 
 ONE, ZERO, RATE = D("1"), D("0"), D("0.07")
 ANSWER, STATEMENT = L.ANSWER, L.STATEMENT
-NOTHING, FILLS, FILLS_AND_FEES = frozenset(), frozenset({F.FILLS}), frozenset({F.FILLS, F.FEES})      # what a settlement proves
 NO_FEE = "a fill of it shows no fee, and nothing shows that it owes none: the fee may not be on record yet"
 
 
@@ -35,12 +34,12 @@ def test_a_whole_fill_is_final_with_or_without_its_own_answer():
 @pytest.mark.parametrize("filled", ["0", "0.40", "0.99"])
 def test_less_than_a_whole_fill_needs_the_same_count_from_its_own_answer_or_a_settlement_without_room(filled):
     assert f"show {filled} of 1 filled" in why(filled) and "this proves nothing yet" in why(filled)
-    assert why(filled, told=D(filled)) == why(filled, told=D(filled), said=STATEMENT) == why(filled, settled=FILLS) == ""
+    assert why(filled, told=D(filled)) == why(filled, told=D(filled), said=STATEMENT) == why(filled, settled=True) == ""
 
 
 @pytest.mark.parametrize("told", ["0.40", "1"])
 def test_records_that_show_less_than_the_answer_are_behind_even_beside_a_settlement(told):
-    for settled in (NOTHING, FILLS_AND_FEES):
+    for settled in (False, True):
         assert "they are behind it" in why("0", told=D(told), settled=settled)
     assert "they are behind it" in why("0.39", told=D(told))
 
@@ -51,17 +50,17 @@ def test_records_that_show_more_than_the_answer_contradict_it_a_whole_fill_too(s
         with pytest.raises(F.Contradiction, match=f"reported {told} filled, and the exchange's records show {filled}"):
             why(filled, told=D(told), said=said)
         with pytest.raises(F.Contradiction):
-            why(filled, told=D(told), said=said, settled=FILLS_AND_FEES)
+            why(filled, told=D(told), said=said, settled=True)
 
 
 def test_an_order_that_shows_no_fee_waits_for_it_where_the_rule_expects_one():
-    """Whatever the market's settlement shows: its fee can be behind as well. (Until this version a settlement that showed no
-    more of a fee than the fills closed the order without it.)"""
+    """Whatever the market's settlement shows: its fee can be behind as well. (Up to 3c2304d a settlement that showed no more of
+    a fee than the fills closed the order without it.)"""
     for rate in (RATE, None):                                                  # None: no rule known, and every fill must show one
-        for settled in (NOTHING, FILLS, FILLS_AND_FEES):
+        for settled in (False, True):
             assert why("1", fee=ZERO, settled=settled, fee_rate=rate) == why("0.4", fee=ZERO, told=D("0.4"), settled=settled, fee_rate=rate) == NO_FEE
         assert why("1", fee_rate=rate) == ""
-    assert why("1", fee=ZERO, fee_rate=ZERO) == why("0.4", fee=ZERO, fee_rate=ZERO, settled=FILLS) == ""       # a market whose rule expects none
+    assert why("1", fee=ZERO, fee_rate=ZERO) == why("0.4", fee=ZERO, fee_rate=ZERO, settled=True) == ""        # a market whose rule expects none
     assert why("0", fee=ZERO, told=ZERO) == ""                                 # nothing filled: nothing to pay
 
 
@@ -69,13 +68,13 @@ def test_an_order_that_shows_no_fee_waits_for_it_where_the_rule_expects_one():
 def test_a_small_fill_may_show_no_fee_only_where_the_fee_of_the_others_covers_it(price, waits):
     """One contract, filled as 0.99 and 0.01, whose second fill shows no fee. By the documented rounding it costs $0.0001 at
     0.15, so that its fee is still missing. At 0.12 the first fill has paid for it: that is all there is to come. The limit
-    says nothing about it, and nor does its share of the order. (Until this version its share of the fee at the limit decided:
-    the first closed, and the second waited wherever it was filled below a limit of 0.17.)"""
+    says nothing about it, and nor does its share of the order. (At 4080921 its share of the fee at the limit decided: the
+    first closed, and the second waited wherever it was filled below a limit of 0.17.)"""
     tracker, price = OrderFeeTracker(F.FEE_UNIT), D(price)
     first, second = (tracker.fill(D(n), price, RATE * D(n) * price * (1 - price))["net_fee"] for n in ("0.99", "0.01"))
     assert (second > ZERO) is waits
     shown = [fill("0.99", first, price), fill("0.01", ZERO, price)]
-    for settled in (NOTHING, FILLS_AND_FEES):
+    for settled in (False, True):
         for told, fills in ((None, shown), (ONE, shown), (ONE, shown[::-1])):
             assert F.open_because(ONE, fills, told=told, fee_rate=RATE, settled=settled) == (NO_FEE if waits else "")
 
@@ -104,13 +103,12 @@ def test_fees_that_are_late_are_seen_however_small_the_fills_and_whatever_the_li
 
 
 def test_a_fee_that_is_missing_is_seen_even_where_the_others_were_rounded_up_to_cover_it():
-    """0.40 at 0.10 and 0.60 at 0.11: the first fill's fee, if it were rounded up to a whole cent, would cover both. The second
-    is no small fill, and a direct member's rebate never leaves such a one without a fee. A rebate of whole cents could: so
-    the settlement may still say that this was all."""
+    """0.40 at 0.10 and 0.60 at 0.11: the first fill's fee, higher than the rule makes of it, would cover both. The second is no
+    small fill, and a direct member's rebate never leaves such a one without a fee. (Until this version the market's
+    settlement could close it all the same, for a non-direct member's whole cents. Production takes no order for one now.)"""
     fills = [fill("0.40", "0.01", "0.10"), fill("0.60", ZERO, "0.11")]
     assert sum(f.fee for f in fills) > sum(RATE * f.count * f.price * (1 - f.price) for f in fills)
-    assert F.open_because(ONE, fills, told=ONE, fee_rate=RATE) == F.open_because(ONE, fills, told=ONE, fee_rate=RATE, settled=FILLS) == NO_FEE
-    assert F.open_because(ONE, fills, told=ONE, fee_rate=RATE, settled=FILLS_AND_FEES) == ""
+    assert F.open_because(ONE, fills, told=ONE, fee_rate=RATE) == F.open_because(ONE, fills, told=ONE, fee_rate=RATE, settled=True) == NO_FEE
     assert F.open_because(ONE, [fills[0], fill("0.60", "0.0042", "0.11")], told=ONE, fee_rate=RATE) == ""
 
 
@@ -148,8 +146,8 @@ def old_row(count, limit, rate):
 
 
 def test_the_rate_comes_from_the_reservation_and_of_an_older_one_it_is_never_too_high(tmp_path):
-    """Too high, it would keep a complete order waiting for good, for a fee that it does not owe. (Until this version it was
-    the highest that the stored fee can come from, and did: 0.99 at 0.12 and 0.01 at 0.13 at 75 of the 87 limits.)"""
+    """Too high, it would keep a complete order waiting for good, for a fee that it does not owe. (At 3c2304d it was the highest
+    that the stored fee can come from, and did: 0.99 at 0.12 and 0.01 at 0.13 at 75 of the 87 limits.)"""
     led, rnd, free = L.Ledger(str(tmp_path / "l.db"), writer=True), random.Random(30), 0
     for _ in range(1500):
         count, limit, rate = D(rnd.randint(1, 5)), D(rnd.randint(1, 99)) / 100, rnd.choice((RATE, D("0.035"), D("0.0175")))
@@ -209,37 +207,37 @@ YES, PAID = [("yes", D("0.40"))], D("0.01")
 
 def test_a_settlement_proves_only_exactly_the_listed_fills():
     good = says(yes="0.40", payout="0.40", fee="0.01")
-    assert F.settlement_proves(good, YES, PAID, ["yes"]) == FILLS_AND_FEES
-    assert F.settlement_proves(dict(good, fee=D("0")), YES, PAID, ["yes"]) == FILLS_AND_FEES           # less than the fills' fees: a rebate later, or behind
+    assert F.settlement_proves(good, YES, PAID, ["yes"]) is True
+    assert F.settlement_proves(dict(good, fee=D("0")), YES, PAID, ["yes"]) is True         # less than the fills' fees: a rebate later, or behind
     lost = says(yes="0.40", result="no", payout="0", fee="0.01")
-    assert F.settlement_proves(lost, YES, PAID, ["yes"]) == FILLS_AND_FEES                             # it lost, and its count still proves it
+    assert F.settlement_proves(lost, YES, PAID, ["yes"]) is True                           # it lost, and its count still proves it
     for wrong in (dict(yes=D("1")), dict(yes=D("0.41")), dict(no=D("0.10")), dict(payout=D("1")), dict(payout=D("0")), dict(fee=D("0.02")),
                   dict(result="void"), dict(result=None)):
-        assert F.settlement_proves(dict(good, **wrong), YES, PAID, ["yes"]) == NOTHING, wrong
+        assert F.settlement_proves(dict(good, **wrong), YES, PAID, ["yes"]) is False, wrong
 
 
 @pytest.mark.parametrize("fee,fees,fills,proves", [
-    ("0.0090", "0.008925", 1, FILLS), ("0.008925", "0.0090", 1, FILLS_AND_FEES),       # one fee, before its rounding and after it
-    ("0.0091", "0.0090", 1, NOTHING), ("0.0091", "0.0090", 2, FILLS), ("0.0092", "0.0090", 2, NOTHING),         # a unit for each fill: no rounding
-    ("0", "0", 1, FILLS_AND_FEES), ("0.0090", "0", 1, NOTHING)])               # no fee in either; one that only the settlement shows
+    ("0.0090", "0.008925", 1, True), ("0.008925", "0.0090", 1, True),          # one fee, before its rounding and after it
+    ("0.0091", "0.0090", 1, False), ("0.0091", "0.0090", 2, True), ("0.0092", "0.0090", 2, False),              # a unit for each fill: no rounding
+    ("0", "0", 1, True), ("0.0090", "0", 1, False)])                           # no fee in either; one that only the settlement shows
 def test_a_settlements_fee_may_differ_from_its_fills_fees_by_their_rounding_and_no_more(fee, fees, fills, proves):
-    """(Until this version a settlement that shows the fee after its rounding, of fills that show it before, proved nothing:
-    a complete order without an answer of its own stayed open, and the market's P&L was never stated.)"""
+    """(At 3c2304d a settlement that shows the fee after its rounding, of fills that show it before, proved nothing: a complete
+    order without an answer of its own stayed open, and the market's P&L was never stated.)"""
     pairs = [("yes", D("0.40"))] + [("yes", ONE)] * (fills - 1)
     n = str(sum(n for _, n in pairs))
-    assert F.settlement_proves(says(yes=n, payout=n, fee=fee), pairs, D(fees), ["yes"]) == proves
+    assert F.settlement_proves(says(yes=n, payout=n, fee=fee), pairs, D(fees), ["yes"]) is proves
 
 
 def test_no_settlement_or_no_listed_fill_proves_nothing():
-    assert F.settlement_proves(None, YES, ZERO, []) == NOTHING
+    assert F.settlement_proves(None, YES, ZERO, []) is False
     # nothing held, nothing paid, no fee: exactly what a market looks like whose one fill is in no list yet
-    assert F.settlement_proves(says(), [], ZERO, ["yes"]) == NOTHING
+    assert F.settlement_proves(says(), [], ZERO, ["yes"]) is False
 
 
 def test_two_unanswered_orders_on_opposite_sides_prove_nothing_because_two_missing_fills_could_cancel_out():
     net = says(yes="0.40", payout="0.40")                                       # what is left once opposing contracts have netted
-    assert F.settlement_proves(net, YES, ZERO, ["yes", "yes"]) == FILLS_AND_FEES
-    assert F.settlement_proves(net, YES, ZERO, ["yes", "no"]) == NOTHING
+    assert F.settlement_proves(net, YES, ZERO, ["yes", "yes"]) is True
+    assert F.settlement_proves(net, YES, ZERO, ["yes", "no"]) is False
     hidden = YES + [("yes", ONE), ("no", ONE)]                                  # why: with these two missing fills it would read the same
     assert net["yes"] == F.held(hidden)[1][0] and net["no"] == F.held(hidden)[1][1] and net["payout"] == F.payout(hidden, "yes")
 
@@ -247,24 +245,23 @@ def test_two_unanswered_orders_on_opposite_sides_prove_nothing_because_two_missi
 def test_a_settlement_may_count_what_was_bought_or_what_was_left_after_netting():
     pairs = [("yes", D("3")), ("no", ONE)]
     for yes, no in (("3", "1"), ("2", "0")):
-        assert F.settlement_proves(says(yes=yes, no=no, payout="2"), pairs, D("0.08"), ["yes"]) == FILLS
-    assert F.settlement_proves(says(yes="3", no="0", payout="2"), pairs, D("0.08"), ["yes"]) == NOTHING
+        assert F.settlement_proves(says(yes=yes, no=no, payout="2"), pairs, D("0.08"), ["yes"]) is True
+    assert F.settlement_proves(says(yes="3", no="0", payout="2"), pairs, D("0.08"), ["yes"]) is False
 
 
-def test_a_settlement_of_contracts_of_both_sides_proves_the_fills_and_never_that_no_fee_is_missing():
-    """Its fee is documented as the fees "paid on the settled position". What the netted contracts paid may not be in it, so
-    it does not show that a missing fee is none. Of one side only, all of it was held as the market settled: its fee is
-    every fill's."""
+def test_a_settlement_with_a_smaller_fee_proves_the_fills_and_one_with_a_larger_fee_nothing():
+    """Its fee is documented as the fees "paid on the settled position". What the netted contracts paid may not be in it, so a
+    smaller one says nothing against the fills. A larger one is of something that the lists do not show."""
     both, one = [("yes", D("3")), ("no", ONE)], [("yes", D("2")), ("yes", ONE)]
-    for fee, listed, proves in (("0", "0", FILLS), ("0.04", "0.06", FILLS), ("0.06", "0.06", FILLS), ("0.08", "0.06", NOTHING)):
-        assert F.settlement_proves(says(yes="3", no="1", payout="2", fee=fee), both, D(listed), []) == proves
-    for fee, proves in (("0.04", FILLS_AND_FEES), ("0.06", NOTHING)):
-        assert F.settlement_proves(says(yes="3", payout="3", fee=fee), one, D("0.04"), []) == proves
+    for fee, listed, proves in (("0", "0", True), ("0.04", "0.06", True), ("0.06", "0.06", True), ("0.08", "0.06", False)):
+        assert F.settlement_proves(says(yes="3", no="1", payout="2", fee=fee), both, D(listed), []) is proves
+    for fee, proves in (("0", True), ("0.04", True), ("0.06", False)):
+        assert F.settlement_proves(says(yes="3", payout="3", fee=fee), one, D("0.04"), []) is proves
 
 
 # ------------------------------------------------------------------------------------------- an order that no list shows
 def gone(status=L.UNKNOWN, **kw):
-    return F.unlisted(status, **dict(dict(never_sent=False, order_id=None, told=None, said="", refused=None, settled=NOTHING), **kw))
+    return F.unlisted(status, **dict(dict(never_sent=False, order_id=None, told=None, said="", refused=None, settled=False), **kw))
 
 
 def test_an_order_no_list_shows_is_not_taken_as_never_delivered():
@@ -278,7 +275,7 @@ def test_an_order_no_list_shows_is_not_taken_as_never_delivered():
 @pytest.mark.parametrize("told", [None, ZERO, ONE])
 def test_its_own_answer_with_an_id_keeps_it_open_whatever_the_lists_leave_out(told):
     assert gone(L.ACKED, order_id="O-1", told=told, said=ANSWER)[0] == ""         # accepted: it exists, so the lists are behind
-    assert gone(L.UNKNOWN, order_id="O-1", settled=FILLS_AND_FEES)[0] == ""                 # shown once: the settlement of others proves nothing about it
+    assert gone(L.UNKNOWN, order_id="O-1", settled=True)[0] == ""                 # shown once: the settlement of others proves nothing about it
 
 
 def test_what_does_close_an_order_no_list_shows():
@@ -287,7 +284,7 @@ def test_what_does_close_an_order_no_list_shows():
     assert gone(told=ZERO, said=STATEMENT)[0] == L.RESOLVED_ABSENT                # Kalshi's written statement, and only a zero
     assert gone(told=ZERO, said=STATEMENT, order_id="O-1")[0] == L.RESOLVED_ABSENT   # about an order it once showed, too
     assert gone(told=D("0.4"), said=STATEMENT)[0] == ""
-    assert gone(settled=FILLS)[0] == L.RESOLVED_ABSENT                             # beside other fills that the settlement matches exactly
+    assert gone(settled=True)[0] == L.RESOLVED_ABSENT                              # beside other fills that the settlement matches exactly
 
 
 def test_a_refusal_does_not_outvote_an_answer_or_an_id():

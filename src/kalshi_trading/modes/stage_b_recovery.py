@@ -305,11 +305,15 @@ def check_order(o: VenueOrder, row, pinned: str | None) -> None:
 
 
 def _as_held(fills: list[VenueFill], held) -> list[VenueFill]:
-    """One order's fills as listed now, each with the fee the ledger holds for it (`held`: its rows) where the two are less
-    than a unit for each fill apart. So little is a rounding, or a fee that `finality.fee_missing` did not wait for, on
-    record since: the ledger's stands, and it is no contradiction. A larger difference is left to be seen."""
+    """One order's fills as listed now, each with the fee the ledger holds for it (`held`: its rows) where none of these fees,
+    nor all of them together, have changed by a unit for each fill of the order. So little is a rounding, or a fee that
+    `finality.fee_missing` did not wait for, on record since: the ledger's stand, and it is no contradiction. A larger
+    change is left to be seen."""
     kept, near = {h["fill_id"]: dec(h["fee"]) for h in held}, finality.FEE_UNIT * len(fills)
-    return [replace(f, fee=kept[f.fill_id]) if f.fill_id in kept and abs(f.fee - kept[f.fill_id]) < near else f for f in fills]
+    moved = [f.fee - kept.get(f.fill_id, f.fee) for f in fills]
+    if any(abs(m) >= near for m in (*moved, sum(moved, ZERO))):
+        return fills
+    return [replace(f, fee=f.fee - m) for f, m in zip(fills, moved)]
 
 
 def check_fills(fills: list[VenueFill], o: VenueOrder, row, held) -> tuple[Decimal, Decimal, Decimal]:
@@ -487,29 +491,29 @@ def read(api, row) -> dict:
     return dict(cutoff=ev["cutoff"], orders=ev["orders"], order=o, fills=fills, settlement=st, position=None if st else api.get_position(ticker))
 
 
-def settled_exactly(st, fills) -> frozenset:
+def settled_exactly(st, fills) -> bool:
     """`finality.settlement_proves` for the fills of one order (each with its side, count and fee): the market's
     settlement, as the client gives it, says what it counts, and that is exactly these."""
     raw = (st or {}).get("raw") or {}
     if any(raw.get(k) is None for k in ("yes_count_fp", "no_count_fp", "fee_cost")):
-        return frozenset()
+        return False
     says = dict(result=st.get("result"), payout=_d(st.get("payout"), "the settlement's payout"), yes=_d(raw["yes_count_fp"], "yes_count_fp"),
                 no=_d(raw["no_count_fp"], "no_count_fp"), fee=_d(raw["fee_cost"], "fee_cost"))
     return finality.settlement_proves(says, [(f.side, f.count) for f in fills], sum((f.fee for f in fills), ZERO), ())
 
 
-def pays_for(st, fills) -> frozenset:
+def pays_for(st, fills) -> bool:
     """`settled_exactly`, for a P&L to show: a settlement that does not read as one says nothing."""
     try:
         return settled_exactly(st, fills)
     except (Incomplete, Inconsistent):
-        return frozenset()
+        return False
 
 
-def _no_room(rec: dict) -> frozenset:
+def _no_room(rec: dict) -> bool:
     """That, for the attempt: only where the account shows no other order in the market, whose fills would count too."""
     o = rec["order"]
-    return settled_exactly(rec["settlement"], rec["fills"]) if o is not None and set(rec["orders"]) == {o.order_id} else frozenset()
+    return o is not None and set(rec["orders"]) == {o.order_id} and settled_exactly(rec["settlement"], rec["fills"])
 
 
 def _unexplained(rec: dict, ticker: str) -> tuple[str, bool]:
