@@ -19,6 +19,7 @@ import sqlite3
 from contextlib import contextmanager
 from decimal import Decimal
 
+from .fees import PRECISION
 from .money import ZERO, dec, floor_to
 
 SCHEMA = """
@@ -280,14 +281,15 @@ class Ledger:
 
     def fee_rate(self, row) -> Decimal | None:
         """The rate of the fee rule an order was placed under (`fees.FeeSchedule.rate`). A row of a build that did not store
-        it gives the highest one its expected fee can come from: that is the fee at the limit, rounded up. None: not known."""
+        it gives the lowest one its expected fee can come from, so that no complete order waits for a fee it does not owe:
+        that is the fee at the limit, rounded up to a direct member's balance unit. None: not known."""
         v = self.get_meta(FEE_RATE + row["intent_id"])
         if v is not None:
             return dec(v)
         if row["expected_fee"] is None:
             return None
         count, cost = dec(row["count"]), dec(row["max_cost"])                 # the cost at the limit
-        return floor_to(dec(row["expected_fee"]) * count / (cost * (count - cost)), RATE_STEP)
+        return max(ZERO, floor_to((dec(row["expected_fee"]) - PRECISION["direct"]) * count / (cost * (count - cost)), RATE_STEP))
 
     def update_intent(self, intent_id: str, *, fills=(), **fields):
         """`fills`: the exchange's fills (`exchange.Fill`) a final outcome stands on, stored with it or not at all."""

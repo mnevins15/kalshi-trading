@@ -55,11 +55,13 @@ def test_records_that_show_more_than_the_answer_contradict_it_a_whole_fill_too(s
 
 
 def test_an_order_that_shows_no_fee_waits_for_it_where_the_rule_expects_one():
-    for settled in (NOTHING, FILLS):
-        assert why("1", fee=ZERO, settled=settled) == why("0.4", fee=ZERO, told=D("0.4"), settled=settled) == NO_FEE
-    assert why("1", fee=ZERO, settled=FILLS_AND_FEES) == ""                    # the market's settlement shows no more of a fee either: it was free
+    """Whatever the market's settlement shows: its fee can be behind as well. (Until this version a settlement that showed no
+    more of a fee than the fills closed the order without it.)"""
+    for rate in (RATE, None):                                                  # None: no rule known, and every fill must show one
+        for settled in (NOTHING, FILLS, FILLS_AND_FEES):
+            assert why("1", fee=ZERO, settled=settled, fee_rate=rate) == why("0.4", fee=ZERO, told=D("0.4"), settled=settled, fee_rate=rate) == NO_FEE
+        assert why("1", fee_rate=rate) == ""
     assert why("1", fee=ZERO, fee_rate=ZERO) == why("0.4", fee=ZERO, fee_rate=ZERO, settled=FILLS) == ""       # a market whose rule expects none
-    assert why("1", fee=ZERO, fee_rate=None) == NO_FEE and why("1", fee_rate=None) == ""        # no rule known: every fill must show one
     assert why("0", fee=ZERO, told=ZERO) == ""                                 # nothing filled: nothing to pay
 
 
@@ -73,10 +75,20 @@ def test_a_small_fill_may_show_no_fee_only_where_the_fee_of_the_others_covers_it
     first, second = (tracker.fill(D(n), price, RATE * D(n) * price * (1 - price))["net_fee"] for n in ("0.99", "0.01"))
     assert (second > ZERO) is waits
     shown = [fill("0.99", first, price), fill("0.01", ZERO, price)]
-    for told in (None, ONE):
-        for fills in (shown, shown[::-1]):
-            assert F.open_because(ONE, fills, told=told, fee_rate=RATE) == (NO_FEE if waits else "")
-            assert F.open_because(ONE, fills, told=told, fee_rate=RATE, settled=FILLS_AND_FEES) == ""
+    for settled in (NOTHING, FILLS_AND_FEES):
+        for told, fills in ((None, shown), (ONE, shown), (ONE, shown[::-1])):
+            assert F.open_because(ONE, fills, told=told, fee_rate=RATE, settled=settled) == (NO_FEE if waits else "")
+
+
+def test_what_several_others_were_rounded_up_may_leave_a_fill_of_more_than_one_unit_without_a_fee():
+    """The third of these four fills costs $0.000116 by the rule, and by the documented rounding it shows no fee. It is less
+    than a unit for each fill of the order, and the others' fees cover it: the order is complete."""
+    tracker, fills = OrderFeeTracker(F.FEE_UNIT), []
+    for n, price in (("0.10", "0.0668"), ("0.03", "0.9912"), ("0.01", "0.2100"), ("0.86", "0.6628")):
+        due = RATE * D(n) * D(price) * (1 - D(price))
+        fills.append(fill(n, tracker.fill(D(n), D(price), due)["net_fee"], price))
+    assert [bool(f.fee) for f in fills] == [True, True, False, True] and RATE * D("0.01") * D("0.21") * D("0.79") > F.FEE_UNIT
+    assert F.open_because(ONE, fills, told=ONE, fee_rate=RATE) == ""
 
 
 @pytest.mark.parametrize("fills", [
@@ -93,10 +105,12 @@ def test_fees_that_are_late_are_seen_however_small_the_fills_and_whatever_the_li
 
 def test_a_fee_that_is_missing_is_seen_even_where_the_others_were_rounded_up_to_cover_it():
     """0.40 at 0.10 and 0.60 at 0.11: the first fill's fee, if it were rounded up to a whole cent, would cover both. The second
-    is no small fill, and a rebate never leaves such a one without a fee."""
+    is no small fill, and a direct member's rebate never leaves such a one without a fee. A rebate of whole cents could: so
+    the settlement may still say that this was all."""
     fills = [fill("0.40", "0.01", "0.10"), fill("0.60", ZERO, "0.11")]
     assert sum(f.fee for f in fills) > sum(RATE * f.count * f.price * (1 - f.price) for f in fills)
-    assert F.open_because(ONE, fills, told=ONE, fee_rate=RATE) == NO_FEE
+    assert F.open_because(ONE, fills, told=ONE, fee_rate=RATE) == F.open_because(ONE, fills, told=ONE, fee_rate=RATE, settled=FILLS) == NO_FEE
+    assert F.open_because(ONE, fills, told=ONE, fee_rate=RATE, settled=FILLS_AND_FEES) == ""
     assert F.open_because(ONE, [fills[0], fill("0.60", "0.0042", "0.11")], told=ONE, fee_rate=RATE) == ""
 
 
@@ -133,17 +147,25 @@ def old_row(count, limit, rate):
     return dict(intent_id="i", count=str(count), max_cost=str(count * limit), expected_fee=str(rule.expected(count, limit)))
 
 
-def test_the_rate_comes_from_the_reservation_and_of_an_older_one_it_is_never_too_low(tmp_path):
-    led, rnd = L.Ledger(str(tmp_path / "l.db"), writer=True), random.Random(30)
-    for _ in range(500):
+def test_the_rate_comes_from_the_reservation_and_of_an_older_one_it_is_never_too_high(tmp_path):
+    """Too high, it would keep a complete order waiting for good, for a fee that it does not owe. (Until this version it was
+    the highest that the stored fee can come from, and did: 0.99 at 0.12 and 0.01 at 0.13 at 75 of the 87 limits.)"""
+    led, rnd, free = L.Ledger(str(tmp_path / "l.db"), writer=True), random.Random(30), 0
+    for _ in range(1500):
         count, limit, rate = D(rnd.randint(1, 5)), D(rnd.randint(1, 99)) / 100, rnd.choice((RATE, D("0.035"), D("0.0175")))
         row, tracker, fills, left = old_row(count, limit, rate), OrderFeeTracker(F.FEE_UNIT), [], count
-        assert rate <= led.fee_rate(row) < rate + D("0.0001011") / (count * limit * (1 - limit))
-        while left:                                                            # filled at its limit: a rebate alone does not keep it waiting
-            n = min(left, D(rnd.choice((1, 2, 40, 99))) / 100)
-            fills.append(fill(n, tracker.fill(n, limit, rate * n * limit * (1 - limit))["net_fee"], limit))
+        assert rate - D("0.0001011") / (count * limit * (1 - limit)) < led.fee_rate(row) <= rate
+        while left:                                                            # at its limit, and below it
+            n, price = min(left, D(rnd.choice((1, 2, 40, 99))) / 100), D(rnd.randint(1, int(limit * 100))) / 100
+            fills.append(fill(n, tracker.fill(n, price, rate * n * price * (1 - price))["net_fee"], price))
             left -= n
+        free += any(not f.fee for f in fills)
         assert F.open_because(count, fills, told=count, fee_rate=led.fee_rate(row)) == ""
+        for f in fills:
+            f.fee = ZERO                                                       # and with none on record yet it waits for them
+        assert F.open_because(count, fills, told=count, fee_rate=led.fee_rate(row)) == NO_FEE
+    book = [fill("0.99", "0.0074", "0.12"), fill("0.01", ZERO, "0.13")]
+    assert free > 100 and not any(F.open_because(ONE, book, told=ONE, fee_rate=led.fee_rate(old_row(ONE, D(c) / 100, RATE))) for c in range(13, 100))
     assert led.fee_rate(old_row(ONE, D("0.15"), ZERO)) == ZERO and led.fee_rate(dict(row, expected_fee=None)) is None
     led.set_meta(L.FEE_RATE + "i", RATE)
     assert led.fee_rate(row) == RATE
@@ -188,12 +210,24 @@ YES, PAID = [("yes", D("0.40"))], D("0.01")
 def test_a_settlement_proves_only_exactly_the_listed_fills():
     good = says(yes="0.40", payout="0.40", fee="0.01")
     assert F.settlement_proves(good, YES, PAID, ["yes"]) == FILLS_AND_FEES
-    assert F.settlement_proves(dict(good, fee=D("0")), YES, PAID, ["yes"]) == FILLS_AND_FEES           # a rebate later: less than the fills' fees
+    assert F.settlement_proves(dict(good, fee=D("0")), YES, PAID, ["yes"]) == FILLS_AND_FEES           # less than the fills' fees: a rebate later, or behind
     lost = says(yes="0.40", result="no", payout="0", fee="0.01")
     assert F.settlement_proves(lost, YES, PAID, ["yes"]) == FILLS_AND_FEES                             # it lost, and its count still proves it
     for wrong in (dict(yes=D("1")), dict(yes=D("0.41")), dict(no=D("0.10")), dict(payout=D("1")), dict(payout=D("0")), dict(fee=D("0.02")),
                   dict(result="void"), dict(result=None)):
         assert F.settlement_proves(dict(good, **wrong), YES, PAID, ["yes"]) == NOTHING, wrong
+
+
+@pytest.mark.parametrize("fee,fees,fills,proves", [
+    ("0.0090", "0.008925", 1, FILLS), ("0.008925", "0.0090", 1, FILLS_AND_FEES),       # one fee, before its rounding and after it
+    ("0.0091", "0.0090", 1, NOTHING), ("0.0091", "0.0090", 2, FILLS), ("0.0092", "0.0090", 2, NOTHING),         # a unit for each fill: no rounding
+    ("0", "0", 1, FILLS_AND_FEES), ("0.0090", "0", 1, NOTHING)])               # no fee in either; one that only the settlement shows
+def test_a_settlements_fee_may_differ_from_its_fills_fees_by_their_rounding_and_no_more(fee, fees, fills, proves):
+    """(Until this version a settlement that shows the fee after its rounding, of fills that show it before, proved nothing:
+    a complete order without an answer of its own stayed open, and the market's P&L was never stated.)"""
+    pairs = [("yes", D("0.40"))] + [("yes", ONE)] * (fills - 1)
+    n = str(sum(n for _, n in pairs))
+    assert F.settlement_proves(says(yes=n, payout=n, fee=fee), pairs, D(fees), ["yes"]) == proves
 
 
 def test_no_settlement_or_no_listed_fill_proves_nothing():

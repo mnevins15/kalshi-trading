@@ -359,9 +359,10 @@ not on the pages themselves. No API host was called. What `kt pilot recover` rel
   gross and netted, and nothing between. Whether every fill was in it when it was made is not said either: that a
   settlement leaves no room for a missing fill is this build's reading of "owned at the time of settlement".
 * **`fee_cost`** is "the sum of trade fees paid on the settled position". A fill's own `fee_cost` may include its
-  rounding fee, so the settlement's figure can be the smaller one: that is shown and blocks nothing. By the documented
-  rounding it cannot be the larger one: the rounding remainder is kept per order, so an order's net fees never add up
-  to less than its trade fees. A larger figure means that a fill may be missing from the lists, and nothing is settled.
+  rounding fee, so the settlement's figure can be the smaller one: that is shown and blocks nothing. It can be the larger
+  one only if the fills show their fees before that rounding and the settlement after it, and then by less than $0.0001
+  for each fill of the market: that is shown and blocks nothing either. A figure larger by more means that a fill, or the
+  fee of one, may be missing from the lists, and nothing is settled.
 * **What a settlement adds.** A contract that lost pays nothing, as an order that never filled does. The payout alone
   cannot tell the two apart; the counts, and the record's being there at all, can.
 * **Unverified until a first real settlement is read**: the counts' shape, whether a market whose contracts all netted
@@ -379,7 +380,7 @@ how it ended. The quotations are from the pages read on 24 and 28 December 2026;
 | Get Fills | nothing about delay, order or caching; no `client_order_id` | the same |
 | the position, the balance | nothing about delay | nothing by themselves. A position that the listed orders do not explain keeps an order open |
 | the archive | records "are copied to the archive before they are removed from the live endpoints"; not stated: that a copy is final or complete | nothing more than the live lists |
-| the market's settlement | the contracts of each side "owned at the time of settlement", the revenue, the fee | that the listed fills are all, when counts and payout are exactly theirs, the fee no larger, and the orders without an answer all on one side. It is listed only where something was held: an account that held nothing shows no record, which is also what a missing record looks like, so it can never prove a zero by itself |
+| the market's settlement | the contracts of each side "owned at the time of settlement", the revenue, the fee | that the listed fills are all, when counts and payout are exactly theirs, the fee no larger than rounding explains, and the orders without an answer all on one side. It says nothing about a fee that no record shows yet. It is listed only where something was held: an account that held nothing shows no record, which is also what a missing record looks like, so it can never prove a zero by itself |
 | 400, 401, 403, 404, 410, 429 as the order's answer | a rejection, whatever the code (the row "Refusal" above) | not filled, at once |
 | 409 `market_inactive`, `trading_is_paused`, `exchange_is_paused` | the exchange did not take the order | not filled, once no list shows the order. A list that shows it after all is a contradiction. Any other 409 says nothing of the kind (one with this client id may exist already) |
 | 408, any 5xx, a timeout, a dropped connection | it "does not tell you whether the exchange processed the request" | nothing |
@@ -405,14 +406,20 @@ One contract at $0.12, filled as 0.99 and 0.01, pays 0.0074 and nothing. Two thi
 * the fill is very small: by the rule its own fee is less than $0.0001 for each fill of the order.
 
 By the documented mechanics a direct member's complete order always meets both. With a fee still missing it does not, except
-where that fee is no more than the rounding had added: $0.0001 for a whole order at whole-cent prices
-(`tests/test_finality.py`). The rate is stored with the order's reservation. For an order of an older build it is worked out
-from the expected fee on record, never too low. A non-direct member's balance moves in whole cents: there such a fill waits.
+where that fee is no more than the rounding had added: less than $0.0001 for each fill, and for one contract at a whole-cent
+price at most $0.0001 in all (`tests/test_finality.py`). Such a fee may still show later. What was booked then stands: a
+change of that size is no contradiction. The rate is stored with the order's reservation. For an order of an older build it
+is the lowest one that the expected fee on record can come from, so no complete order waits for a fee it does not owe.
 
-The wait ends when the fee shows. It also ends with a settlement that proves the fills and shows no larger fee, where
-everything bought in that market was on one side: the settlement's fee is documented as the fees "paid on the settled
-position", so what contracts paid that netted before it may not be in it. A fill that is truly free (a waiver) waits for
-that settlement. Where the fill, the order and the settlement all show no fee, that is taken as the exchange's word.
+**The wait for a missing fee ends when the fee shows, and only then.** No record that shows no fee stands in for it, the
+market's settlement included: every one of them can be behind, as the lists are. So a fee that Kalshi really did not charge,
+against its own published rule, would keep the order open for good. Nothing here records a statement about a fee, so that
+would need a change to this program. A published rate of zero is no such case: the rule then makes nothing of the fill.
+
+The second condition alone can be met another way: by a settlement that proves the fills and shows no larger fee, where
+everything bought in that market was on one side. (Its fee is documented as the fees "paid on the settled position", so what
+contracts paid that netted before it may not be in it.) That matters only for a non-direct member, whose balance moves in
+whole cents: there a larger fill can rightly show no fee.
 
 An order's own fee total (`taker_fees_dollars`, "Fees paid on filled taker contracts, in dollars", with
 `maker_fees_dollars`) is held against its fills' `fee_cost`. Kalshi does not say which of its records show the fee before
@@ -423,7 +430,7 @@ settlement ends neither, for the reason above. The budget is charged with the la
 closes. A total that shows the other rounding later changes nothing, so the charge can then be too low by less than $0.0001
 for each fill; every reservation holds at least a cent more than its order can cost. The P&L uses the fees the fills show.
 (Up to `98bd46e` any difference at all left a normal fill open for good. `4080921` let the settlement end one, and with it
-could book a fee that was still missing as none.)
+could book a fee that was still missing as none. `3c2304d` still did so where the settlement was behind as well.)
 
 ## Not verified
 

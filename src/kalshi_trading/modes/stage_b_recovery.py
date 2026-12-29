@@ -304,6 +304,14 @@ def check_order(o: VenueOrder, row, pinned: str | None) -> None:
         raise Inconsistent(f"order {o.order_id} does not match intent {row['intent_id']}: " + "; ".join(bad))
 
 
+def _as_held(fills: list[VenueFill], held) -> list[VenueFill]:
+    """One order's fills as listed now, each with the fee the ledger holds for it (`held`: its rows) where the two are less
+    than a unit for each fill apart. So little is a rounding, or a fee that `finality.fee_missing` did not wait for, on
+    record since: the ledger's stands, and it is no contradiction. A larger difference is left to be seen."""
+    kept, near = {h["fill_id"]: dec(h["fee"]) for h in held}, finality.FEE_UNIT * len(fills)
+    return [replace(f, fee=kept[f.fill_id]) if f.fill_id in kept and abs(f.fee - kept[f.fill_id]) < near else f for f in fills]
+
+
 def check_fills(fills: list[VenueFill], o: VenueOrder, row, held) -> tuple[Decimal, Decimal, Decimal]:
     limit = dec(row["economic_limit"])
     for f in fills:
@@ -362,7 +370,9 @@ def outcome(ledger: L.Ledger, row, o: VenueOrder | None, fills: list[VenueFill],
         check_order(replace(o, status="canceled"), row, pinned)      # its terms and its account; its status is judged next
         if o.status not in ("executed", "canceled"):
             raise Incomplete(f"the exchange still shows it {o.status}; an immediate-or-cancel order does not stay so: this reading is behind")
-        filled, cost, fee = check_fills(fills, o, row, ledger.fills("intent_id=?", (row["intent_id"],)))
+        held = ledger.fills("intent_id=?", (row["intent_id"],))
+        fills = _as_held(fills, held)
+        filled, cost, fee = check_fills(fills, o, row, held)
         charged = cost + max(fee, o.fees or ZERO)
         if (row["status"] in L.TERMINAL and (filled, cost, fee) == tuple(dec(row[k]) for k in ("filled_count", "actual_cost", "actual_fee"))
                 and abs(charged - dec(row["charged"])) < finality.FEE_UNIT * len(fills)):
@@ -844,8 +854,8 @@ def _compare(api, ledger: L.Ledger, row, pinned, *, pages: int) -> dict:
     except (Incomplete, RateLimited, ExchangeError) as e:
         r["incomplete"].append(f"the fills of order {oid} could not be read in full ({type(e).__name__}: {e})")
         return r
-    r["fills"] = fills
     held = {h["fill_id"]: h for h in ledger.fills("order_id=?", (oid,))}
+    fills = r["fills"] = _as_held(fills, held.values())
     got = {f.fill_id: f for f in fills}
     for fid, h in sorted(held.items()):
         f = got.get(fid)
@@ -998,7 +1008,7 @@ def _plan(ledger: L.Ledger, row, c: dict) -> tuple[dict | None, list[str]]:
     if (apart := finality.fees_apart(o.fees, [f.fee for f in fills])):
         why.append(f"the order {apart}")
     if finality.fee_missing(fills, ledger.fee_rate(row)):
-        why.append("a fill of it shows no fee, and nothing shows that it owes none: the fee may not be on record yet")
+        why.append(finality.NO_FEE)
     if o.fill_cost is not None and o.fill_cost != cost:
         why.append(f"the order reports a fill cost of {o.fill_cost}; its fills {cost}")
     charged = cost + max(fee, o.fees or ZERO)

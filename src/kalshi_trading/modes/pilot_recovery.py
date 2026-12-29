@@ -336,10 +336,10 @@ def _market(plan: Plan, led: L.Ledger) -> None:
             plan.conflicts.append(say + ": an order or a fill is missing from the lists, which may be behind, or an order was placed outside the pilot "
                                   "(on the website, for instance)")
     fees = sum((f.fee for f in fills), ZERO)
-    if st["fee"] > fees:
-        plan.incomplete.append(f"the market's settlement reports fees of {_n(st['fee'])}, and its own fills only {_n(fees)}: a fill may be missing from "
-                               "the lists")
-    elif st["fee"] < fees:
+    if st["fee"] - fees >= finality.FEE_UNIT * len(fills):          # more than rounding explains (`finality.settlement_proves`)
+        plan.incomplete.append(f"the market's settlement reports fees of {_n(st['fee'])}, and its own fills only {_n(fees)}: a fill, or the fee of one, "
+                               "may be missing from the lists")
+    elif st["fee"] != fees:
         plan.notes.append(f"the settlement reports fees of {_n(st['fee'])}; its own fills add up to {_n(fees)}, and each fill's own fee is what is booked")
     known = {f["fill_id"] for f in led.fills()} | {f.fill_id for i in plan.items for f in i.add}
     if held is None and set(rec.fills) == known:             # every fill the payout stands on is in the ledger once this is applied

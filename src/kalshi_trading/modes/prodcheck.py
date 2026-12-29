@@ -404,7 +404,8 @@ def follow_up_exchange_only(api, order_id: str) -> dict:
     """Read-only follow-up that does not use this machine's record: it is gone (an ephemeral machine was reclaimed), or
     Stage B is off here. The exchange's own answer to the order is in that record alone, and its lists can be behind. So
     what they show is given as that (`listed_now`), and `filled`, `cost` and `fee` only where the lists prove the outcome
-    by themselves: the whole order, or fills that the market's settlement counts and pays exactly (`finality`)."""
+    by themselves (`finality`): the whole order, or fills that the market's settlement counts and pays exactly, and each
+    of them with its fee (this has no fee rule to show that one owes none)."""
     o = api.get_order(order_id)
     if o is None:
         raise CheckRefused("order not found on the exchange")

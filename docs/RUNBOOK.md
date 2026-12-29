@@ -65,13 +65,13 @@ One rule says when it is final, for Stage B, the pilot and the process that send
 |---|---|
 | fills, with ids of their own, for the whole order | FILLED |
 | fills for less than the whole order, or none, and the order's own answer reported the same count, with nothing left to fill. Where that answer was lost, or gave no count that can be used: Kalshi's written statement about the order (steps 4 and 5) | PARTIAL or ZERO_FILL |
-| some fills, and the market's settlement counts and pays exactly what the listed fills make, with no larger fee | PARTIAL |
+| some fills, and the market's settlement counts and pays exactly what the listed fills make, with no larger fee than rounding explains | PARTIAL |
 | the exchange's own answer refused it. A 409 counts only with one of three documented codes, and once the order is in no list | REJECTED |
 | the order in no list, and Kalshi's written statement that nothing of it filled | RESOLVED_ABSENT |
 | the order in no list, and it was never marked sent (the mark comes before the one write) | UNSENT |
 
-A fill that shows no fee keeps its order open as well, until the fee shows or the market's settlement shows no more fees
-than the fills do. The one exception is a very small fill whose fee the rounding of the others' already covers
+A fill that shows no fee keeps its order open as well, until the fee shows: the market's settlement does not end that wait,
+since it can be behind too. The one exception is a very small fill whose fee the rounding of the others' already covers
 (`KALSHI_API_NOTES.md`).
 
 **These do not end it, alone or together:** the time that has passed, an empty page, a 404, a canceled order that shows
@@ -904,7 +904,7 @@ sudo kt-exec-run pilot recover --apply --plan <the code step 1 showed> --by "<yo
   written statement, or with a settlement that leaves no room for more. The time that has passed decides nothing. Until
   then the reservation stays, and the net P&L of its market reads NOT STATED.
 * **The market must add up too.** While it is open, its position must be what all its fills make. Once it settled, the
-  settlement's payout, the contracts it counts and its fees must agree with the fills: a contract that lost pays
+  settlement's payout, the contracts it counts and its fees (but for rounding) must agree with the fills: a contract that lost pays
   nothing, exactly as an order that never filled, so the payout alone would hide it. A settlement with no fill beside it
   means that the lists are behind. In each of these cases the answer is "run it again later", not a zero.
 * **"known so far"** before a figure means that an order is still open, or that a record is missing or contradicts

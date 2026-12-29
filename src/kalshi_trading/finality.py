@@ -18,26 +18,28 @@ What does prove an outcome (`open_because` gives "" for these, and the reason to
 And, for an order the lists do not show, the exchange's direct refusal of it (`REFUSALS`), or this engine's own proof
 that it was never sent (no SENT mark, stored before the one write; or the transport's last check).
 
-What an order cost is final only with its fees: a fill that shows none keeps the order open, unless the fee rule shows
-that it owes none (`fee_missing`) or the settlement proves that no fee is missing.
+What an order cost is final only with its fees: a fill that shows none keeps the order open unless the others' fees cover
+all that the fee rule makes of the order (`fee_missing`). No record that shows no fee either stands in for the one that is
+missing, the market's settlement included: they can all be behind.
 
 Everything else stays as it is: unresolved, its whole reservation held, its P&L not stated (docs/RUNBOOK.md, "An order
 whose outcome is not proven")."""
 from __future__ import annotations
 
-from decimal import Decimal
-
 from . import ledger as L
+from .fees import PRECISION
 from .money import ZERO
 
 # The balance unit a direct member's fees are rounded to (Kalshi, "Fee Rounding"), the smaller of the two there are.
-FEE_UNIT = Decimal("0.0001")
+FEE_UNIT = PRECISION["direct"]
 
 FILLS, FEES = "fills", "fees"            # what a market's settlement can prove (`settlement_proves`)
 
 # The documented codes of a 409 that says the exchange did not take the order. Any other 409 (an order with this client
 # id exists already, for one) says nothing of the kind.
 REFUSALS = frozenset({"market_inactive", "trading_is_paused", "exchange_is_paused"})
+
+NO_FEE = "a fill of it shows no fee, and nothing shows that it owes none: the fee may not be on record yet"
 
 
 class Contradiction(Exception):
@@ -60,30 +62,36 @@ def payout(pairs, result: str):
 
 def settlement_proves(settlement: dict | None, pairs, fees, unanswered) -> frozenset:
     """What the market's settlement (`result`, `payout`, the contracts it counts as `yes` and `no`, `fee`) proves about what
-    the lists show. Empty: nothing. FILLS: they lack no fill. FEES: nor a fee. `pairs`, `fees`: every fill listed in the
-    market, side and count, and their fees in all. `unanswered`: the sides of the orders whose own answer is not on record;
-    on both sides at once two missing fills could cancel out, and nothing is proven. The fee is documented as that of the
-    settled position: once contracts of both sides were bought, what those that netted paid may not be in it."""
+    the lists show. Empty: nothing. FILLS: they lack no fill. FEES: its fee is no more than theirs, which is not to say
+    that none is missing in both. `pairs`, `fees`: every fill listed in the market, side and count, and their fees in all.
+    `unanswered`: the sides of the orders whose own answer is not on record; on both sides at once two missing fills could
+    cancel out, and nothing is proven. Its fee may be above theirs by what rounding explains (`fees_apart`), not by more:
+    then a fill or a fee is missing. It is documented as that of the settled position: once contracts of both sides were
+    bought, what those that netted paid may not be in it, and it says nothing about a fee."""
     if settlement is None or not pairs or len(set(unanswered)) > 1:
         return frozenset()
+    over = settlement["fee"] - fees
     if not ((settlement["yes"], settlement["no"]) in held(pairs) and settlement["result"] in ("yes", "no")
-            and settlement["payout"] == payout(pairs, settlement["result"]) and settlement["fee"] <= fees):
+            and settlement["payout"] == payout(pairs, settlement["result"]) and over < FEE_UNIT * len(pairs)):
         return frozenset()
-    return frozenset({FILLS} if len({side for side, _ in pairs}) > 1 else {FILLS, FEES})
+    return frozenset({FILLS} if over > ZERO or len({side for side, _ in pairs}) > 1 else {FILLS, FEES})
 
 
-def fee_missing(fills, rate) -> bool:
+def fee_missing(fills, rate, settled: frozenset = frozenset()) -> bool:
     """Whether a fee of these fills of one order (each with its count, price and fee) may still be missing. `rate`:
     `Ledger.fee_rate`; where it is not known, every fill must show its fee. Kalshi rounds each fill's fee up to the
     account's balance unit and gives back, within the order, the whole units that this has added up to. So a fill may
-    rightly show no fee, but only a very small one (less than a unit for each fill of the order), and only where the
-    others' fees cover it: all of them then make at least what the rule makes of all the fills."""
+    rightly show no fee, but only where the others' fees cover it: all of them then make at least what the rule makes of
+    all the fills. No settlement stands in for that (`settled`: `settlement_proves`). It does settle the other half: at a
+    direct member's unit only a very small fill (less than a unit for each fill of the order) can be left without a fee, so
+    a larger one waits for a settlement that shows no larger fee than the fills do. Whole cents given back can leave one."""
     if all(f.fee for f in fills):
         return False
     if rate is None:
         return True
     due = [rate * f.count * f.price * (1 - f.price) for f in fills]
-    return sum((f.fee for f in fills), ZERO) < sum(due, ZERO) or any(not f.fee and d >= FEE_UNIT * len(due) for f, d in zip(fills, due))
+    return (sum((f.fee for f in fills), ZERO) < sum(due, ZERO)
+            or FEES not in settled and any(not f.fee and d >= FEE_UNIT * len(due) for f, d in zip(fills, due)))
 
 
 def open_because(count, fills, *, told, fee_rate, said: str = L.ANSWER, settled: frozenset = frozenset()) -> str:
@@ -99,9 +107,7 @@ def open_because(count, fills, *, told, fee_rate, said: str = L.ANSWER, settled:
     if filled < count and told is None and FILLS not in settled:
         return (f"the exchange's records show {filled} of {count} filled, and its own answer to the order is not on record, or gave no count that "
                 "can be used. Records read later can be behind, however long ago it was sent: this proves nothing yet")
-    if FEES not in settled and fee_missing(fills, fee_rate):
-        return "a fill of it shows no fee, and nothing shows that it owes none: the fee may not be on record yet"
-    return ""
+    return NO_FEE if fee_missing(fills, fee_rate, settled) else ""
 
 
 def fees_apart(total, fees) -> str:

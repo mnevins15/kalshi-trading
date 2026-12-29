@@ -344,18 +344,25 @@ def test_with_its_own_answer_a_zero_or_partial_fill_is_final_as_soon_as_the_reco
 
 
 def test_a_fill_whose_fee_is_not_on_record_yet_waits_for_it(tmp_path):
+    """Nor does the market's settlement end the wait by showing none: it can be behind as well. (Until this version it did:
+    the order was closed with a fee of 0, and the P&L stated too high by the real one.)"""
     w = lost_ack(tmp_path)
-    w.k.view = edit(fill={"fee_cost": "0.0000"}, order={"taker_fees_dollars": "0.0000"})
-    p = inspect(w)
-    assert (pr.exit_code(p), p.code) == (3, None) and "the fee may not be on record yet" in pr.render(p)
-    w.k.settled[BTC] = "yes"                                               # the settlement still reports the fee: held, as before
-    assert (pr.exit_code(inspect(w)), inspect(w).code) == (3, None)
-    w.k.view = lambda path, rows: edit(fill={"fee_cost": "0.0000"}, order={"taker_fees_dollars": "0.0000"})(
-        path, [dict(r, fee_cost="0.0000") for r in rows] if path.endswith("/settlements") else rows)
-    p = inspect(w)                                                         # the market settled without a fee: there is none
-    assert "status UNKNOWN -> FILLED" in pr.render(p) and "fee 0 -> 0" not in pr.render(p)
+
+    def shown(fee, settlement=None):
+        w.k.view = lambda path, rows: ([dict(r, fee_cost=settlement) for r in rows] if settlement and path.endswith("/settlements") else
+                                       edit(fill={"fee_cost": fee}, order={"taker_fees_dollars": fee})(path, rows))
+        return inspect(w)
+    was = books(w)
+    for settled, p in ((False, shown("0.0000")), (True, None), (True, "0.0000")):
+        if settled:
+            w.k.settled[BTC] = "yes"
+            p = shown("0.0000", p)
+        assert (pr.exit_code(p), p.code) == (3, None) and "the fee may not be on record yet" in pr.render(p) and books(w) == was
+        assert p.market["before"]["net_pnl"] is None and p.market["after"]["net_pnl"] is None
+    p = shown("0.0175", "0.0175")                                          # it is listed, before its rounding here
+    assert "status UNKNOWN -> FILLED" in pr.render(p)
     w.k.view = None
-    assert inspect(w).code != p.code                                       # and the real one, once listed, is another plan
+    assert inspect(w).code != p.code                                       # and after it by the time of the apply: another plan
     with pytest.raises(pr.Refused, match="another plan"):
         apply(w, p)
     apply(w, inspect(w))
@@ -979,11 +986,13 @@ def test_an_order_whose_record_shows_more_fees_than_its_fills_waits_for_the_miss
     assert inspect(w).code
 
 
+@pytest.mark.parametrize("settlement", ["0.008925", "0.0090"])
 @pytest.mark.parametrize("order,fill", [("0.008925", "0.0090"), ("0.0090", "0.008925")])
-def test_a_fee_shown_before_its_rounding_in_one_record_and_after_it_in_the_other_is_one_fee(tmp_path, order, fill):
+def test_a_fee_shown_before_its_rounding_in_one_record_and_after_it_in_the_other_is_one_fee(tmp_path, order, fill, settlement):
     """One contract at 0.15: 0.008925 before its rounding to a direct member's $0.0001, 0.0090 after it. It settles, whichever
-    of the two records shows which, and the budget is charged the larger. The settlement shows the fee before rounding, as
-    Kalshi documents it; the P&L is figured with the fee the fill shows."""
+    of the records shows which, and the budget is charged the larger. So may the market's settlement show either; the P&L is
+    figured with the fee the fill shows. (Until this version a settlement above the fills' own fees was taken as a sign that
+    a fill was missing, and the P&L was never stated.)"""
     w = started(tmp_path, **level("yes", price="0.15"))
     w.k.lose_ack_after_create = True
     assert decide(w).status == L.UNKNOWN
@@ -992,9 +1001,30 @@ def test_a_fee_shown_before_its_rounding_in_one_record_and_after_it_in_the_other
     apply(w, inspect(w))
     assert figures(one(w)) == (L.FILLED, D(1), D("0.15"), D(fill), D("0.1590")) and pr.exit_code(inspect(w)) == 0
     w.k.settled[BTC], shown = "yes", w.k.view
-    w.k.view = lambda path, rows: [dict(r, fee_cost="0.008925") for r in rows] if path.endswith("/settlements") else shown(path, rows)
+    w.k.view = lambda path, rows: [dict(r, fee_cost=settlement) for r in rows] if path.endswith("/settlements") else shown(path, rows)
     apply(w, inspect(w))
     assert pr.exit_code(inspect(w)) == 0 and reconcile.ticker_economics(ledger(w), BTC)["net_pnl"] == D(1) - D("0.15") - D(fill)
+
+
+@pytest.mark.parametrize("fee,code", [("0.0036", 0), ("0.00366", 0), ("0.00367", 3), ("0.007", 3)])
+def test_a_partial_fill_ends_with_a_settlement_whose_fee_only_rounding_sets_apart(tmp_path, fee, code):
+    """0.40 of one contract at 0.15 and its answer lost: a fee of 0.00357, and 0.0036 once it is rounded. The settlement proves
+    the count where its own fee is above the fill's by less than a unit. By more, a fill may be missing, and nothing settles."""
+    w = started(tmp_path, **level("yes", price="0.15", count="0.40"))
+    w.k.consume_depth = w.k.lose_ack_after_create = True
+    assert decide(w).status == L.UNKNOWN
+    gone(w)
+    w.k.settled[BTC] = "yes"
+    w.k.view = lambda path, rows: [dict(r, **({"fee_cost": fee} if path.endswith("/settlements") else {"fee_cost": "0.00357"} if path.endswith("/fills") else
+                                              {"taker_fees_dollars": "0.00357"} if path.endswith("/orders") else {})) for r in rows]
+    was, p = books(w), inspect(w)
+    assert (bool(p.code), pr.exit_code(p)) == (not code, 3), pr.render(p)
+    if code:
+        assert f"the market's settlement reports fees of {fee}, and its own fills only 0.00357" in pr.render(p) and books(w) == was
+        return
+    apply(w, p)
+    assert figures(one(w)) == (L.PARTIAL, D("0.40"), D("0.06"), D("0.00357"), D("0.06357")) and pr.exit_code(inspect(w)) == 0
+    assert reconcile.ticker_economics(ledger(w), BTC)["net_pnl"] == D("0.40") - D("0.06357")
 
 
 @pytest.mark.parametrize("order,code", [("0.0300", 3), ("0.0100", 1)])
@@ -1039,6 +1069,57 @@ def test_a_fee_that_is_missing_beside_contracts_of_both_sides_is_never_taken_as_
     assert reconcile.ticker_economics(ledger(w), BTC)["net_pnl"] == D(2) - D("0.50") * 2 - D("0.52") - D("0.06")
 
 
+@pytest.mark.parametrize("price,orders,counted", [("0.50", 2, 1), ("0.05", 47, 47)])
+def test_a_fee_that_the_markets_settlement_lacks_or_hides_is_waited_for(tmp_path, price, orders, counted):
+    """Orders of one contract, all of one side. The last one's fee is not on record yet, nor in its own total. The settlement
+    shows no more than the fills do: at 0.50 it is behind by the same fee, and at 0.05 it is complete, but forty-six fees
+    rounded up make more than forty-seven before their rounding. It says nothing about the missing one. (Until this version
+    it closed the order without it, and the P&L was stated too high.)"""
+    w = started(tmp_path, asks=[(D(price), D(100))])
+    w.k.fee_unit = finality.FEE_UNIT
+    assert {decide(w, limit=price).status for _ in range(orders - 1)} == {L.FILLED}
+    w.k.lag_new_orders = {"fee_late": True, "total_late": True}
+    assert decide(w, limit=price).status == L.ACKED
+    gone(w)
+    w.k.settled[BTC] = "yes"
+    fee = D("0.07") * D(price) * (1 - D(price)) * counted
+    w.k.view = lambda path, rows: [dict(r, fee_cost=str(fee)) for r in rows] if path.endswith("/settlements") else rows
+    was, p = books(w), inspect(w)
+    listed = sum(D(w.k._listed_fill(f)["fee_cost"]) for f in w.k.fills)
+    assert fee <= listed and (pr.exit_code(p), p.code) == (3, None) and "a fill of it shows no fee" in pr.render(p), pr.render(p)
+    assert p.market["after"]["net_pnl"] is None and books(w) == was
+    w.k.caught_up()
+    w.k.view = None
+    apply(w, inspect(w))
+    paid = sum(D(f["fee_cost"]) for f in w.k.fills)
+    assert paid > listed and pr.exit_code(inspect(w)) == 0
+    assert reconcile.ticker_economics(ledger(w), BTC)["net_pnl"] == orders * (1 - D(price)) - paid
+
+
+def test_a_least_fee_that_the_rule_does_not_miss_may_show_later_and_is_no_contradiction(tmp_path):
+    """0.01 at 0.04 and 0.99 at 0.23: fees of 0.0001 and 0.0123, and the rule makes 0.0123 of the two. Without the first the
+    order looks complete, and closes. It shows later: what was booked stands, a unit of a fee below what was paid. (Until this
+    version the recovery called that a contradiction, for good.)"""
+    w = started(tmp_path, asks=[(D("0.04"), D("0.01")), (D("0.23"), D("0.99"))])
+    w.k.fee_unit, w.k.lose_ack_after_create = finality.FEE_UNIT, True
+    assert decide(w, limit="0.23").status == L.UNKNOWN
+    gone(w)
+    w.k.view = lambda path, rows: [dict(r, taker_fees_dollars="0.0123") if path.endswith("/orders") else
+                                   dict(r, fee_cost="0.0000") if path.endswith("/fills") and D(r["yes_price_dollars"]) == D("0.04") else r for r in rows]
+    apply(w, inspect(w))
+    was, cost = one(w), D("0.0004") + D("0.2277")
+    assert figures(was) == (L.FILLED, D(1), cost, D("0.0123"), cost + D("0.0123")) and pr.exit_code(inspect(w)) == 0
+    w.k.view = None
+    p = inspect(w)
+    assert (pr.exit_code(p), p.code, [i.verdict for i in p.items]) == (0, None, [pr.AGREES]) and sum(D(f["fee_cost"]) for f in w.k.fills) == D("0.0124")
+    w.k.settled[BTC] = "yes"
+    apply(w, inspect(w))
+    assert one(w) == was and pr.exit_code(inspect(w)) == 0 and reconcile.ticker_economics(ledger(w), BTC)["net_pnl"] == 1 - cost - D("0.0123")
+    w.k.view = lambda path, rows: [dict(r, fee_cost="0.0002") if path.endswith("/fills") and D(r["yes_price_dollars"]) == D("0.04") else r for r in rows]
+    p = inspect(w)                                                         # a unit for each of its fills: no rounding explains it
+    assert (pr.exit_code(p), p.code) == (1, None) and "differs from the exchange's" in pr.render(p)
+
+
 @pytest.mark.parametrize("first,later", [("0.0090", "0.008925"), ("0.008925", "0.0090")])
 def test_an_order_total_that_shows_the_other_rounding_later_changes_nothing(tmp_path, first, later):
     """The order's own record shows its fee before the rounding when the engine reads it and after it later, or the other
@@ -1062,12 +1143,13 @@ def test_an_order_total_that_shows_the_other_rounding_later_changes_nothing(tmp_
     assert reconcile.ticker_economics(ledger(w), BTC)["net_pnl"] == D(1) - D("0.15") - D("0.008925")
 
 
-def test_a_charge_stands_only_beside_the_cost_and_the_fee_it_was_made_of(tmp_path):
-    """A made-up fault in the ledger: a cost $0.00005 too low. The apply puts it right, and what was charged with it."""
+@pytest.mark.parametrize("cost,charged", [("0.49995", "0.51995"), ("0.50", "0.5199"), ("0.50", "0.5201")])
+def test_a_charge_stands_only_beside_the_cost_and_the_fee_it_was_made_of(tmp_path, cost, charged):
+    """A made-up fault in the ledger: a cost $0.00005 too low, or a charge that is a whole unit off. The apply puts it right."""
     w = started(tmp_path, **level("yes"))
     assert decide(w).status == L.FILLED
     with w.led.tx() as db:
-        db.execute("UPDATE intents SET actual_cost='0.49995', charged='0.51995'")
+        db.execute("UPDATE intents SET actual_cost=?, charged=?", (cost, charged))
     gone(w)
     apply(w, inspect(w))
     assert figures(one(w)) == (L.FILLED, D(1), D("0.50"), D("0.02"), D("0.52")) and pr.exit_code(inspect(w)) == 0
