@@ -6,7 +6,8 @@ terminal's.
   controlling terminal (/dev/tty) only. `prodcheck review-proof` shows its reinstatement phrase the same way.
 - `prodcheck execute` and `prodcheck reinstate-proof` take no arguments. They ask for the phrase with `ask_hidden`:
   echo off, one line, and the terminal put back as it was whatever happens (Enter, Ctrl-C, Ctrl-D, a hang-up,
-  SIGTERM, SIGQUIT; Ctrl-Z is ignored while it asks). Anything typed before the prompt is discarded when echo goes
+  SIGTERM, SIGQUIT, a time limit of the command's own; Ctrl-Z is ignored while it asks), without waiting for a terminal
+  that Ctrl-S holds. Anything typed before the prompt is discarded when echo goes
   off, and anything left after the line is discarded on the way out, so nothing typed reaches the shell. The mode
   is the one used for passwords: echo off, line editing on.
 
@@ -31,11 +32,13 @@ import termios
 LIMIT = 200                    # longer than any approval phrase: a longer line is refused, never cut to fit
 TTY = "/dev/tty"
 _PRINTABLE = re.compile(rb"[\x20-\x7e]*")
-_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
+_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGALRM)
 
 
 class TerminalRefused(Exception):
-    """Nothing was typed in, read or used: the command says why and stops."""
+    """Nothing was typed in, read or used: the command says why and stops. `signum`: the signal that ended the prompt, which
+    the command's own handler then never saw."""
+    signum = 0
 
 
 class _Interrupted(BaseException):
@@ -136,7 +139,11 @@ class Terminal:
                     for s, h in prior.items():
                         signal.signal(s, h)
                     try:
-                        os.write(fd, b"\n")                          # the Enter that was not shown
+                        os.set_blocking(fd, False)                   # held by Ctrl-S it takes no text: nothing waits for it here
+                        try:
+                            os.write(fd, b"\n")                      # the Enter that was not shown
+                        finally:
+                            os.set_blocking(fd, True)
                     except OSError:
                         pass
                     signal.pthread_sigmask(signal.SIG_SETMASK, mask)
@@ -145,7 +152,9 @@ class Terminal:
                     outcome = outcome or e
         if fired:
             how = "Ctrl-C" if fired[0] == signal.SIGINT else signal.Signals(fired[0]).name
-            raise TerminalRefused(f"interrupted ({how}) at the prompt: nothing was used")
+            refused = TerminalRefused(f"interrupted ({how}) at the prompt: nothing was used")
+            refused.signum = fired[0]
+            raise refused
         if isinstance(outcome, TerminalRefused):
             raise outcome
         if isinstance(outcome, KeyboardInterrupt):

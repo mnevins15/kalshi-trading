@@ -1528,14 +1528,14 @@ LAST_WORDS_S = 5          # after a first signal: how long the command may take 
 
 
 @contextmanager
-def _one_interrupt(code, *, to_the_end: bool):
-    """Inside it the first Ctrl-C, SIGTERM (`kt-emergency-stop`) or SIGHUP (the terminal went away) is a KeyboardInterrupt, and
-    any later one is ignored, so that nothing cuts short what is done about the first. (Killed by one of them, the command
-    would leave no exit code of its own, and systemd, under `kt-exec-run`, calls that a clean end: 0.) What is not done
-    `LAST_WORDS_S` later (a terminal held by Ctrl-S takes no more text) is left, and the process ends with `code()`. What it
-    yields ignores every signal from then on, and with `to_the_end` they stay ignored: the process ends with this command,
-    and Python takes a moment to end."""
-    seen, old = [], {}
+def _one_interrupt(seen: list, code, *, to_the_end: bool):
+    """Inside it the first Ctrl-C, SIGTERM (`kt-emergency-stop`) or SIGHUP (the terminal went away) is put in `seen` and is a
+    KeyboardInterrupt, and any later one is ignored, so that nothing cuts short what is done about the first. (Killed by one
+    of them, the command would leave no exit code of its own, and systemd, under `kt-exec-run`, calls that a clean end: 0.)
+    What is not done `LAST_WORDS_S` later (a terminal held by Ctrl-S takes no more text) is left, and the process ends with
+    `code()`. Once the caller puts anything in `seen`, every signal is ignored; with `to_the_end` they stay ignored: the
+    process ends with this command, and Python takes a moment to end."""
+    old = {}
 
     def first(signum, _frame):
         if not seen:
@@ -1547,7 +1547,7 @@ def _one_interrupt(code, *, to_the_end: bool):
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             old[sig] = signal.signal(sig, first)
     try:
-        yield lambda: seen.append(0)
+        yield
     finally:
         if old:
             signal.setitimer(signal.ITIMER_REAL, 0)
@@ -1555,10 +1555,10 @@ def _one_interrupt(code, *, to_the_end: bool):
             signal.signal(sig, signal.SIG_IGN if to_the_end else signal.SIG_DFL if h is None else h)
 
 
-def _say(text: str, stream: str = "stdout") -> None:
-    """Printed if that still can be: the exit code must not depend on it."""
+def _say(text: str = "", stream: str = "stdout") -> None:
+    """Printed, with what its buffer still held, if that still can be: the exit code must not depend on it."""
     try:
-        print(text, file=getattr(sys, stream), flush=True)
+        print(text, file=getattr(sys, stream), flush=True, end="\n" if text else "")
     except (OSError, ValueError):
         setattr(sys, stream, open(os.devnull, "w"))         # what is still in its buffer would fail once more at the end, and change the code
 
@@ -1567,36 +1567,37 @@ def _prodcheck_execute(a, cfg) -> int:
     """`prodcheck execute`, whose exit code holds however it ends. 2 is only for an order never put on record: nothing was
     sent. Whatever stops the command once one was (a fault, a signal, a result that cannot be printed): 3, never the 2 of a
     refusal, nor a 0."""
-    attempt = {}                                   # set as the order is about to be made: the record, and how many it holds
+    attempt = {"seen": []}                         # the first signal; and, set as the order is about to be made, its record and how many that holds
 
     def on_record() -> str | None:
-        return _attempt_since(**attempt) if attempt else None
+        return _attempt_since(attempt["led"], attempt["before"]) if "led" in attempt else None
 
     def stopped(e) -> int:
+        if getattr(e, "signum", 0):                # the prompt took the signal itself: what is said from here on has its five seconds too
+            signal.setitimer(signal.ITIMER_REAL, LAST_WORDS_S)
         kept = on_record()
         if kept is None:
             if isinstance(e, KeyboardInterrupt):
                 _say(f"\nStopped ({e}) before any order was put on record: no order was sent.")
-            if attempt and _witnessed(attempt["led"]):
+            else:                                  # as `main` says it, but here, where a signal can still end a terminal that takes no text
+                _say(f"REFUSED/ERROR: {type(e).__name__}: {e}", "stderr")
+            if "led" in attempt and _witnessed(attempt["led"]):
                 _say("\nThe one attempt is spent all the same: its line in the witness file, which is written first, stays.")
+            _say()
             return 2
         _say(f"\nTHIS COMMAND STOPPED AFTER ITS ORDER WAS PUT ON RECORD ({type(e).__name__}: {e}). It may have been sent, and nothing shown here "
              "proves how it ended. The one attempt is spent, and nothing is sent again."
              + (f" Keep the attempt's client order id: {kept}." if kept else "") + " Look, read-only: this same command with "
              "`prodcheck recover`. Read docs/RUNBOOK.md, \"An order whose outcome is not proven\".")
         return 3
-    # Every way out of the `try` below has the signals ignored: one that comes later has nothing left to stop.
-    with _one_interrupt(lambda: 2 if on_record() is None else 3, to_the_end=getattr(a, "whole_process", False)) as ignore:
+    with _one_interrupt(attempt["seen"], lambda: 2 if on_record() is None else 3, to_the_end=getattr(a, "whole_process", False)):
         try:
             try:
                 code = _prodcheck(a, cfg, attempt)
                 sys.stdout.flush()                 # a result that did not reach its reader is no result
-                ignore()
             except (Exception, SystemExit) as e:
                 code = stopped(e)
-                ignore()
-                if code == 2:
-                    raise                          # `main` says why, and ends with 2
+            attempt["seen"].append(0)              # a signal that comes later has nothing left to stop
         except KeyboardInterrupt as e:             # raised once at most, wherever in the above it came
             code = stopped(e)
         return code
@@ -1684,8 +1685,8 @@ def _prodcheck(a, cfg, attempt: dict | None = None):
     elif a.pc_cmd == "execute":
         attempt.update(led=led, before=len(led.intents()))
         with term:
-            r = prodcheck.execute(api, led, fees, run_id=run_id, approval=typed, account=api.account,
-                                  stop_file=_stop_file(cfg), stop_files=_stop_files(cfg))
+            r = prodcheck.execute(api, led, fees, run_id=run_id, approval=typed, account=api.account, stop_file=_stop_file(cfg),
+                                  stop_files=_stop_files(cfg), interrupted=lambda: bool(attempt["seen"]))
         del typed
         _p(r)
         if r.get("order_id"):

@@ -270,9 +270,10 @@ def review(api, ledger: L.Ledger, fees: FeeBook, *, ticker, side, count, limit, 
 
 
 def execute(api, ledger: L.Ledger, fees: FeeBook, *, run_id: str, approval: str, account: str, stop_file: str,
-            stop_files=()) -> dict:
+            stop_files=(), interrupted=lambda: False) -> dict:
     """At most one IOC submission. No repricing, no retry, no rearm. `stop_files`: every other STOP switch it obeys
-    (after the migration: the isolated sender's own and the feed owner's)."""
+    (after the migration: the isolated sender's own and the feed owner's). `interrupted`: whether a signal has come to stop
+    the command. It is an exception as well, but Python drops one that is raised while it is freeing an object."""
     _local_record(ledger)
     row = ledger.db.execute("SELECT * FROM authorizations WHERE run_id=?", (run_id,)).fetchone()
     if row is None:
@@ -308,6 +309,8 @@ def execute(api, ledger: L.Ledger, fees: FeeBook, *, run_id: str, approval: str,
     def before_reserve_check(_sig):
         # After the approval is used and before the order is reserved: switched off since, the order is blocked,
         # nothing is reserved and no attempt is spent (a new preview is needed, after `prodcheck on`).
+        if interrupted():
+            raise PreSendRefused("a signal had stopped this command before the order was put on record", kind="interrupted")
         try:
             stage_b_switch.require(ledger, generation=gen)
         except stage_b_switch.SwitchError as e:
@@ -320,6 +323,8 @@ def execute(api, ledger: L.Ledger, fees: FeeBook, *, run_id: str, approval: str,
         for p in stops:
             if guards.stop_set(p):
                 raise stage_b_switch.SwitchError(f"the STOP switch {p} was set before the order was written")
+        if interrupted():
+            raise stage_b_switch.SwitchError("a signal had stopped this command before the order was written")
         stage_b_switch.require(ledger, generation=gen)
     permit = WritePermit(api.env, account, "prodcheck", frozenset([stored["ticker"]]), max_orders=1,
                          authorization_run_id=run_id)

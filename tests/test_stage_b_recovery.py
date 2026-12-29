@@ -681,6 +681,12 @@ def test_an_attempt_that_could_not_be_witnessed_ends_with_1_since_the_record_is_
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)       # Ctrl-C, kt-emergency-stop, and the terminal that went away
 
 
+@pytest.fixture(autouse=True)
+def time_to_end(monkeypatch):
+    """What is not done so long after a first signal ends the process: in these tests that is pytest's own, unless they start one."""
+    monkeypatch.setattr(cli, "LAST_WORDS_S", 600)
+
+
 class Screen(io.StringIO):
     """What `execute` prints. `when(text)` runs before each piece is shown; `gone`: nobody reads it any more."""
     when, gone, stuck = staticmethod(lambda text: None), False, False
@@ -771,25 +777,48 @@ def disk_error():
 
 
 @pytest.mark.parametrize("spent", [False, True])
-@pytest.mark.parametrize("stop", [*SIGNALS, None])
+@pytest.mark.parametrize("stop", [*SIGNALS, "disk I/O error", "SystemExit: 0"])
 def test_what_stops_execute_before_its_order_is_on_record_ends_it_with_2_and_nothing_is_sent(tmp_path, monkeypatch, capsys, stop, spent):
-    """A signal, or a fault of the disk: before the attempt's line is in the witness file, or after it, and then the one
-    attempt is spent, which the command says. (Until this version it did not. Earlier Ctrl-C ended it with a bare interrupt;
-    of a signal it died of, systemd says 0 under kt-exec-run.)"""
+    """A signal, a fault of the disk, or something that ends the process with a 0: before the attempt's line is in the
+    witness file, or after it, and then the one attempt is spent, which the command says. (Until this version it did not.
+    Earlier Ctrl-C ended it with a bare interrupt; of a signal it died of, systemd says 0 under kt-exec-run.)"""
     ex, state, run = ready_to_execute(tmp_path, monkeypatch, "0.15")
-    then = (lambda *_a, **_k: os.kill(os.getpid(), stop)) if stop else (lambda *_a, **_k: disk_error())
+    then = (lambda *_a, **_k: os.kill(os.getpid(), stop)) if stop in SIGNALS else (lambda *_a, **_k: disk_error() if "disk" in stop else sys.exit(0))
     with monkeypatch.context() as broken:
         broken.setattr(L.Ledger, *("reserve", then) if spent else ("consume_authorization", then))
         capsys.readouterr()
         assert cli.main([*run, "execute"]) == 2 and ex.create_calls == 0
     out, err = capsys.readouterr()
-    assert (f"Stopped ({stop.name}) before any order was put on record: no order was sent." in out if stop else "disk I/O error" in err)
+    assert (f"Stopped ({stop.name}) before any order was put on record: no order was sent." in out if stop in SIGNALS else
+            err.startswith("REFUSED/ERROR: ") and stop in err), (out, err)
     assert ("The one attempt is spent all the same" in out) is spent and "THIS COMMAND STOPPED" not in out
     gc.collect()
     led = L.Ledger(str(state / "prodcheck.db"), readonly=True)
     assert led.intents() == [] and bool(sbr.lost(led)) is spent and signal.getitimer(signal.ITIMER_REAL) == (0, 0)
     led.close()
     assert cli.main([*run, "preview", "--ticker", PC, "--side", "yes", "--count", "1", "--limit", "0.15"]) == (2 if spent else 0) and ex.create_calls == 0
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
+@pytest.mark.parametrize("name,on_record", [("the connection", []), ("the reservation", [L.UNSENT])])
+def test_an_interrupt_that_python_drops_sends_nothing_all_the_same(tmp_path, monkeypatch, name, on_record):
+    """Python drops an exception that is raised while it is freeing an object, and the command goes on. The last look before
+    the order is put on record asks for the signal itself, and so does the last one before it is sent. (At 30dc8e9 the order
+    went out after the owner's Ctrl-C.)"""
+    ex, state, run = ready_to_execute(tmp_path, monkeypatch, "0.15")
+
+    def after_a_dropped_one(real):
+        def then(*a, **k):
+            type("Gone", (), {"__del__": lambda self: os.kill(os.getpid(), signal.SIGINT)})()
+            return real(*a, **k)
+        return then
+    at = (cli, "_connect") if name == "the connection" else (L.Ledger, "reserve")
+    monkeypatch.setattr(*at, after_a_dropped_one(getattr(*at)))
+    assert cli.main([*run, "execute"]) == 2 and ex.create_calls == 0
+    led = L.Ledger(str(state / "prodcheck.db"), readonly=True)
+    assert [i["status"] for i in led.intents()] == on_record and not led.halted() and not sbr.lost(led)
+    assert ["a signal had stopped this command" in b["detail"] for b in led.blocked()] == [True]
+    led.close()
 
 
 OWN_PROCESS = """
@@ -902,12 +931,17 @@ def test_a_process_that_goes_on_after_execute_takes_its_signals_as_before(tmp_pa
             signal.signal(s, h)
 
 
-def test_a_refusal_that_nobody_can_read_still_ends_with_2(tmp_path):
+@pytest.mark.parametrize("config", [None, ""])
+def test_a_refusal_that_nobody_can_read_still_ends_with_2(tmp_path, config):
+    """Without a configuration, and with one in which Stage B is off: said on two streams. What stays in a buffer would fail
+    once more as Python ends, and turn the code into 120."""
+    cfg = tmp_path / "c.toml"
+    if config is not None:
+        cfg.write_text(f'state_dir = "{tmp_path}/state"\n')
     r, w = os.pipe()
     os.close(r)
-    env = dict(os.environ, PYTHONPATH=os.path.dirname(os.path.dirname(cli.__file__)))
-    done = subprocess.run([sys.executable, "-m", "kalshi_trading.cli", "--config", str(tmp_path / "none.toml"), "prodcheck", "execute"], stdout=w, stderr=w,
-                          timeout=30, env=env)
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"} | {"PYTHONPATH": os.path.dirname(os.path.dirname(cli.__file__))}
+    done = subprocess.run([sys.executable, "-m", "kalshi_trading.cli", "--config", str(cfg), "prodcheck", "execute"], stdout=w, stderr=w, timeout=30, env=env)
     os.close(w)
     assert done.returncode == 2
 

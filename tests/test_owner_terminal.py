@@ -15,6 +15,7 @@ import select
 import signal
 import subprocess
 import sys
+import termios
 import time
 
 import pytest
@@ -84,10 +85,10 @@ with open(out, "w") as fh:
 class Keyboard:
     """A child on a new pseudo-terminal, and its other end: what is typed in, and all that is shown."""
 
-    def __init__(self, tmp_path, case, *, stdin_is_terminal=True):
+    def __init__(self, tmp_path, case, *, stdin_is_terminal=True, child=CHILD):
         self.out = tmp_path / f"{case}.json"
         script = tmp_path / "child.py"
-        script.write_text(CHILD)
+        script.write_text(child)
         self.master, slave = os.openpty()
         stdin = slave if stdin_is_terminal else subprocess.PIPE
         self.p = subprocess.Popen([sys.executable, "-I", str(script), str(self.out), case, SRC],
@@ -189,6 +190,42 @@ def test_sigterm_at_the_prompt_is_refused_and_puts_the_terminal_back(tmp_path):
     r = k.finish()
     assert "value" not in r and "interrupted (SIGTERM) at the prompt: nothing was used" in r["refused"]
     assert r["settings_back"] and r["sigterm_back"] and r["left_unread"] == 0
+
+
+COMMAND = r'''
+import fcntl, os, signal, sys, termios
+sys.path.insert(0, sys.argv[3])
+fcntl.ioctl(1, termios.TIOCSCTTY, 0)
+from kalshi_trading import cli, owner_terminal as ot
+out, case, cli.LAST_WORDS_S = sys.argv[1], sys.argv[2], 1
+def asks(a, cfg, attempt):
+    with ot.Terminal.open("prodcheck execute") as t:
+        if case == "dropped":
+            type("Gone", (), {"__del__": lambda self: os.kill(os.getpid(), signal.SIGINT)})()
+        t.ask_hidden("Approval phrase: ")
+cli._prodcheck = asks
+with open(out, "w") as fh:
+    fh.write("state_dir = '%s.state'" % out)
+sys.argv = ["kt", "--config", out, "prodcheck", "execute"]
+sys.exit(cli.main())
+'''
+
+
+@pytest.mark.parametrize("case, keys", [("at the prompt", b"\x13"), ("after a refusal", b"\x13\r"), ("dropped", b"")])
+def test_execute_ends_soon_after_the_first_signal_whatever_the_terminal_does_with_its_own_code_and_echo_on(tmp_path, case, keys):
+    """The order command itself, up to its prompt. Ctrl-S holds the terminal, there or before the refusal of an empty line is
+    shown, and `kt-emergency-stop` sends its one SIGTERM; or Ctrl-C comes just before the prompt and Python drops it. (At
+    30dc8e9 the first two waited for systemd's forced kill, and the third left the terminal without echo.)"""
+    k = Keyboard(tmp_path, case, child=COMMAND)
+    k.wait_for(PROMPT)
+    if keys:                                                           # (without them its time limit is running already)
+        assert not termios.tcgetattr(k.master)[3] & termios.ECHO       # the settings are the terminal's, from either end
+        k.type(keys)
+        time.sleep(0.3)
+        assert k.p.poll() is None
+        os.kill(k.p.pid, signal.SIGTERM)
+    assert k.p.wait(timeout=10) == 2 and termios.tcgetattr(k.master)[3] & termios.ECHO
+    os.close(k.master)
 
 
 def test_a_terminal_that_hangs_up_at_the_prompt_is_refused(tmp_path):
