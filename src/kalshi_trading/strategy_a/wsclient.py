@@ -29,7 +29,8 @@ import time
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_FRAME = 64 * 1024 * 1024         # a length beyond this is not market data: the connection is not to be trusted
-REFUSED_BODY, REFUSED_WAIT_S = 16_384, 1.0    # a refused opening: how much of its answer's body is read, and for how long at most
+REFUSED_BODY = 16_384                # a refused opening: at most this much of its answer's body is kept
+REFUSED_WAIT_S = 1.0                 # and how long a caller that reads it waits for it at most (`refusal_wait_s`; no feed does)
 
 
 class WsClosed(ConnectionError):
@@ -43,19 +44,36 @@ class WsRefused(WsClosed):
     """The server answered the opening request with something other than "switching protocols". `status` is the HTTP
     status it gave (401 and 403: credentials; 429: rate limit), or None when the answer could not be read. `body` is
     the start of what it sent with that status, where a server says why: at most `REFUSED_BODY` bytes, on the exception
-    alone and never in its text, so that no log or record shows it."""
+    alone and never in its text, so that no log or record shows it. Without `refusal_wait_s` it is only what came with
+    the status."""
 
     def __init__(self, status_line: str, body: bytes = b""):
         super().__init__(f"handshake refused: {status_line}")
         parts = status_line.split()
-        self.status = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+        self.status = int(parts[1]) if len(parts) > 1 and re.fullmatch("[0-9]{3}", parts[1]) else None
         self.body = body
 
 
+def _unchunked(data: bytes) -> tuple[bytes, bool]:
+    """A body sent in chunks (RFC 9112, 7.1) without the chunk lines, as far as it came, and whether its end came. One that
+    does not begin with a chunk is left as it came."""
+    out, at = b"", 0
+    while (end := data.find(b"\r\n", at)) >= 0 and (m := re.fullmatch(rb"([0-9A-Fa-f]{1,8})[ \t]*(;.*)?", data[at:end])):
+        n = int(m.group(1), 16)
+        if n == 0:
+            return out, True
+        out += data[end + 2:end + 2 + n]
+        at = end + 2 + n + 2
+    return (out if at else data), False
+
+
 class WsClient:
+    """`refusal_wait_s`: how long a refused opening's text is waited for, for a caller that reads it. By default not at all:
+    a feed is told of a refusal at once."""
+
     def __init__(self, host: str, path: str = "/", *, port: int | None = None, headers: dict | None = None, timeout: float = 10.0, tls: bool | None = None, sock=None,
-                 read_timeout: float | None = 30.0):
-        self.timeout, self.read_timeout = timeout, read_timeout
+                 read_timeout: float | None = 30.0, refusal_wait_s: float = 0.0):
+        self.timeout, self.read_timeout, self.refusal_wait_s = timeout, read_timeout, refusal_wait_s
         self.buf, self.at = bytearray(), 0                     # received bytes, and how far they have been used
         self._parts, self._kind = [], None                     # a message that is still arriving in fragments
         self.open = False
@@ -99,15 +117,17 @@ class WsClient:
 
     def _refusal(self, head: str) -> bytes:
         """The start of what the server sent with its refusal, bounded in size and time. Never raises."""
-        m = re.search(r"(?im)^content-length:[ \t]*(\d+)[ \t]*\r?$", head)
-        want = min(int(m.group(1)), REFUSED_BODY) if m else REFUSED_BODY
-        end = time.monotonic() + REFUSED_WAIT_S
+        m = re.search(r"(?im)^content-length:[ \t]*([0-9]{1,9})[ \t]*\r?$", head)           # a length no body has is no length
+        chunked = re.search(r"(?im)^transfer-encoding:.*\bchunked\b", head) is not None
+        want = min(int(m.group(1)), REFUSED_BODY) if m and not chunked else REFUSED_BODY
+        end = time.monotonic() + self.refusal_wait_s
         try:
-            while len(self.buf) < want and time.monotonic() < end:
-                self._fill(end - time.monotonic())
+            while len(self.buf) < want and not (chunked and _unchunked(bytes(self.buf))[1]) and (left := end - time.monotonic()) > 0:
+                self._fill(left)
         except (OSError, WsClosed):                            # it ended, as a refusal does
             pass
-        return bytes(self.buf[:want])
+        body = bytes(self.buf[:want])
+        return _unchunked(body)[0] if chunked else body
 
     def _fill(self, wait: float | None) -> bool:
         """Take what the socket has, waiting at most `wait` seconds. False when nothing came in that time."""

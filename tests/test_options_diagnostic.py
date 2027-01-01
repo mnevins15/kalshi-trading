@@ -881,13 +881,16 @@ def test_with_its_real_threads_and_waits_it_runs_for_its_time_and_stops_clean(wo
 
 
 @pytest.mark.parametrize("where", ["handshake", "closing message"])
-def test_the_engine_s_own_websocket_client_brings_the_server_s_words_to_the_outcome(world, where):
-    """`WsClient` itself on one end of a socket pair, and the pump's own threads: the words above are not only the fakes'."""
+def test_the_engine_s_own_websocket_client_brings_the_server_s_words_to_the_outcome(world, where, monkeypatch):
+    """`WsClient` itself on one end of a socket pair, as the check opens it, and the pump's own threads: the words above are not only
+    the fakes'. The text of a refusal comes a little after its status here, and the check waits for it, as no feed does."""
     asked = []
 
     def refuses(sock):
         sock.recv(65536)
-        sock.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: %d\r\n\r\n" % len(COUNTRY_PAGE) + COUNTRY_PAGE)
+        sock.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: %d\r\n\r\n" % len(COUNTRY_PAGE))
+        time.sleep(0.1)
+        sock.sendall(COUNTRY_PAGE)
 
     def closes(frame, sock):
         while asked[-1:] != ["public/subscribe"]:
@@ -896,12 +899,13 @@ def test_the_engine_s_own_websocket_client_brings_the_server_s_words_to_the_outc
             frame(0x1, json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": m["params"].get("channels", "ok")}).encode())
         frame(0x8, (1008).to_bytes(2, "big") + b"Access from your region is not permitted")
 
-    def connect(host, path, headers=None):
+    def near(host, path, **kw):
         a, b = socket.socketpair()
         b.settimeout(5)
         threading.Thread(target=refuses if where == "handshake" else functools.partial(_serve, steps=[closes]), args=(b,), daemon=True).start()
-        return WsClient(host, path, headers=headers, sock=a)
-    rep = od.run(state_dir=world.state_dir, stop_files=world.stops, permission=PERMISSION, seconds=30, signals=False, clock=world.clock, connect=connect,
+        return WsClient(host, path, sock=a, **kw)
+    monkeypatch.setattr(od.wsclient, "WsClient", near)
+    rep = od.run(state_dir=world.state_dir, stop_files=world.stops, permission=PERMISSION, seconds=30, signals=False, clock=world.clock,
                  get=lambda *a: (503, b""), options_route=ROUTE)
     assert rep["stream"]["outcome"] == od.PLACE and rep["ended"] == f"the stream: {od.PLACE}" and rep["seconds_run"] <= 5
     assert rep["stream"]["why"].startswith("HTTP 403: " if where == "handshake" else "closing code 1008: ") and "made.up" not in json.dumps(rep)

@@ -45,6 +45,7 @@ PROVISIONAL: the words of a refusal and of a place (no page found says how this 
 from __future__ import annotations
 
 import fcntl
+import functools
 import html
 import json
 import os
@@ -57,7 +58,7 @@ from datetime import datetime, timezone
 from urllib.parse import parse_qsl
 
 from .. import guards
-from ..strategy_a import deribit, live, pump
+from ..strategy_a import deribit, live, pump, wsclient
 from ..strategy_a.wsclient import WsClosed, WsRefused
 from . import feed_check as fc
 from . import series
@@ -579,8 +580,8 @@ def run(*, state_dir: str, stop_files, options_route, permission: str, seconds: 
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             raise fc.FeedCheckBlocked("a shadow run holds the feeds (its lock is held): nothing was opened") from None
-        if connect is None:
-            from ..strategy_a.wsclient import WsClient as connect
+        if connect is None:                                      # a refusal's text is what this check is for: it waits for it, as no feed does
+            connect = functools.partial(wsclient.WsClient, refusal_wait_s=wsclient.REFUSED_WAIT_S)
         clock, halt = clock or pump.SteadyClock(), halt or threading.Event()
         start_ms = clock()
         last = [start_ms // 1000]

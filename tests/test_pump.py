@@ -581,19 +581,71 @@ def test_a_refused_opening_keeps_the_start_of_what_the_server_said_on_the_except
         b.close()
     threading.Thread(target=serve, daemon=True).start()
     with pytest.raises(WsRefused) as e:
-        WsClient("example.invalid", "/x", sock=a)
+        WsClient("example.invalid", "/x", sock=a, refusal_wait_s=wsclient.REFUSED_WAIT_S)
     assert (e.value.status, e.value.body) == (403, kept) and str(e.value) == "handshake refused: HTTP/1.1 403 Forbidden"
 
 
-def test_a_server_that_refuses_and_then_says_nothing_is_waited_for_no_longer_than_the_bound(monkeypatch):
-    monkeypatch.setattr(wsclient, "REFUSED_WAIT_S", 0.05)
+def refusing(answer: bytes, *then: bytes):
+    """A connection whose server refuses with `answer`, sends each of `then` 0.1 s after what came before, and then stays open."""
     a, b = socket.socketpair()
-    threading.Thread(target=lambda: (b.recv(65536), b.sendall(b"HTTP/1.1 503 Service Unavailable\r\n\r\nhalf")), daemon=True).start()
+
+    def serve():
+        b.recv(65536)
+        b.sendall(answer)
+        for more in then:
+            time.sleep(0.1)
+            b.sendall(more)
+        b.recv(1)                                                                    # until the client closes
+        b.close()
+    threading.Thread(target=serve, daemon=True).start()
+    return a
+
+
+def refused(sock, **kw):
     began = time.monotonic()
     with pytest.raises(WsRefused) as e:
-        WsClient("example.invalid", "/x", sock=a, timeout=30.0)
-    assert (e.value.status, e.value.body) == (503, b"half") and time.monotonic() - began < 5
-    b.close()
+        WsClient("example.invalid", "/x", sock=sock, timeout=30.0, **kw)
+    return e.value, time.monotonic() - began
+
+
+def test_a_server_that_refuses_and_then_says_nothing_is_waited_for_no_longer_than_the_bound():
+    e, took = refused(refusing(b"HTTP/1.1 503 Service Unavailable\r\n\r\nhalf"), refusal_wait_s=0.05)
+    assert (e.status, e.body) == (503, b"half") and took < 5
+
+
+@pytest.mark.parametrize("headers", [b"", b"Transfer-Encoding: chunked\r\n", b"Content-Length: 500\r\n"])
+def test_a_refusal_ends_a_feed_s_opening_at_once_whatever_the_server_leaves_open(headers):
+    """Reading the text of a refusal is for the one caller that asks for it. Every feed waited a second longer for each."""
+    e, took = refused(refusing(b"HTTP/1.1 503 Service Unavailable\r\n" + headers + b"\r\n"))
+    assert e.status == 503 and took < 0.5
+
+
+@pytest.mark.parametrize("answer, status", [(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: " + b"9" * 5_000 + b"\r\n\r\n", 503),
+                                            (b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 1\xb2\r\n\r\n", 503),
+                                            (b"HTTP/1.1 " + b"5" * 5_000 + b" x\r\n\r\n", None), (b"HTTP/1.1 \xb2\xb2\xb2 x\r\n\r\n", None)],
+                         ids=["a length of 5000 digits", "a length with a superscript", "a status of 5000 digits", "a status in superscripts"])
+def test_a_number_that_python_will_not_read_is_still_a_refusal_and_the_reader_asks_again(answer, status):
+    """It was a ValueError, which no caller expects: the reader's thread of any feed ended for good after one attempt."""
+    e, _took = refused(refusing(answer))
+    assert e.status == status
+    waits = []
+    r = pump.Reader("kraken", 0, queue.Queue(), Hand(), lambda: WsClient("example.invalid", "/x", sock=refusing(answer)),
+                    wait=lambda s: waits.append(s) or len(waits) == 3)
+    r._loop()
+    assert len(waits) == 3 and [k for k, _g, _p in said(r.inbox)] == ["failed"] * 3
+
+
+def test_a_refusal_sent_in_chunks_is_read_without_the_chunk_lines_and_no_longer_than_to_its_end():
+    """The line between two chunks stood in the middle of a sentence, and could split the words that say why."""
+    parts = b"<p>This service is not available in y", b"our country.</p>"
+    sent = [b"%x\r\n%s\r\n" % (len(p), p) for p in parts]
+    head = b"HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"
+    e, took = refused(refusing(head + sent[0], sent[1] + b"0\r\n\r\n"), refusal_wait_s=20.0)
+    assert (e.status, e.body) == (403, b"".join(parts)) and took < 10                                 # its last chunk is the end of it
+    e, _ = refused(refusing(head + sent[0] + b"40;name=x\r\nnot the whole chu"), refusal_wait_s=0.05)
+    assert e.body == parts[0] + b"not the whole chu"
+    e, _ = refused(refusing(head + b"said without chunks"), refusal_wait_s=0.05)                   # left as it came
+    assert e.body == b"said without chunks"
 
 
 def test_the_opener_reads_the_acknowledgment_from_the_file_at_every_attempt_and_in_any_thread(tmp_path, monkeypatch):
