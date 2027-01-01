@@ -1158,8 +1158,8 @@ def options_inputs(control_path: str, *, check, now_ms: int, connect=None, get=l
       redirect followed, at most 4 MB read: `live.https_get`), paced and capped by the adapter (`MAX_REQUESTS`).
     * The record's start: `options_record_start(now_ms)`.
 
-    UNVERIFIED until observed on the server (docs/OPTIONS_ADAPTER_SPEC.md; the Ohio check): the stream's path, the
-    instrument method's parameters, the IV units, and whether the venue serves that machine at all."""
+    UNVERIFIED until observed on the server (docs/OPTIONS_ADAPTER_SPEC.md, section 5c): every path and parameter here,
+    read only in search excerpts of the venue's documentation; the unit of iv; whether the venue serves that machine."""
     from urllib.parse import urlencode
     if route is None:
         deribit.refuse_unless_enabled()

@@ -137,8 +137,8 @@ Today (all tested):
   connects to only once enabled (and its hash then differs).
 * **What an enabling change is now.** Two lines (`ENABLED = True`; the host out of `sources.BLOCKED_HOSTS`, with its
   `rights` entry replaced), reviewed and deployed like any code, after items 1 to 3 below. It changes no frozen code
-  and no gate. Still unverified until observed on the server: the stream's path, the instrument method's parameters,
-  the IV units, the venue's US availability (the Ohio check, not run).
+  and no gate. Still unverified until observed on the server: whether it is served at all, the unit of `iv`, and
+  that the venue answers as its documentation says (section 5c; the Ohio check, not run).
 
 "Resolved" will mean all four of the following, and the last is a code change that is reviewed, tested and
 deployed like any other, never a switch:
@@ -340,7 +340,8 @@ treated as missing trades: whether the numbers are contiguous is not documented 
 `src/kalshi_trading/strategy_a/deribit.py`, tested in `tests/test_deribit.py` with fake connections and a fake
 history only (and, where the private handoff is present, `tests/test_deribit_private.py`). **Disabled**:
 `ENABLED = False` is a constant changed only by a reviewed change, and nothing reads it from a setting; `attach` and
-`opener` refuse first; no mode, command, service or startup path attaches it; `www.deribit.com` stays blocked.
+`opener` refuse first, for every observe, paper and pilot run; `www.deribit.com` stays blocked. Two read-only
+diagnostics may attach it under the options route's own gate, off by default (`docs/DATA_SOURCES.md`).
 
 * **Routes.** The stream: one connection subscribed to `trades.option.BTC.100ms` (the owner's proposal) with a
   heartbeat, read by the existing runner; its messages go to the adapter alone. The history:
@@ -396,7 +397,10 @@ history only (and, where the private handoff is present, `tests/test_deribit_pri
   publication, which keeps the original timestamp and trade_seq. The record checks their types (text in
   `block_rfq_id`, or an empty or non-text `block_trade_id`, blocks; `block_delayed` set with no block id is
   refused, PROVISIONAL), validates the sequence before the frozen screen leaves a block trade out, and never
-  compares `block_delayed` (publication metadata, like receipt). **Its type, corrected on 1 January 2027:** the
+  compares `block_delayed` (publication metadata, like receipt). An absent id is read as an on-screen trade, as
+  research's code reads it: the venue documents each id as there "when the trade was part of one". A block trade that
+  lost its ids would change the values; one that kept them changes none, however late it is published (shown on
+  research's own code, `tests/test_options_interval_private.py`). **`block_delayed`'s type, corrected on 1 January 2027:** the
   venue documents a time in milliseconds, when a Block RFQ trade with delayed publication is published (read in
   search excerpts). The record took only true or false until then, so one such trade in the day before would have
   made the start-up load's answer not clean at every attempt, and the input could never have been ready. Now a
@@ -406,7 +410,9 @@ history only (and, where the private handoff is present, `tests/test_deribit_pri
 * **Parity.** On identical eligible inputs (the handoff's scenario), the option trades go through the adapter and
   the run's decisions equal research's reference exactly (private test).
 * **The two Ohio checks** (`ohio_verdict(obs, kind)`), separate and read-only, each with the owner's written
-  permission and a reviewed enabling change; **neither is run**. Each returns exactly one of unreachable, reachable
+  permission; **neither is run**. The live one has its command since 1 January 2027, `kt feed-check --options-health`,
+  with finer outcomes of its own (`docs/DATA_SOURCES.md`): "restricted" below is any refusal, that command says
+  whether the venue named the place. Nothing makes the history one's requests. Each returns exactly one of unreachable, reachable
   (the host answered, nothing else established), restricted (401, 403, 451, an error naming a restriction, or, for
   the live check, a refused subscription), empty (readable 200 pages with no trade: shows the host answered, nothing
   about coverage or permission), incomplete and usable.
@@ -421,12 +427,29 @@ history only (and, where the private handoff is present, `tests/test_deribit_pri
     fault, an interval the history did not cover, a stream that delivered nothing, or a stream trade later than the
     60 s the rule assumes. Usable is a technical fact about one run, not a permission or an acceptance (section 6).
   The owner's earlier REST test (HTTP 200, no trades, 1 December 2026) would be "empty" under the history check.
-* **Unverified.** The venue's documentation could not be read from the build session (its host did not resolve);
-  only search summaries were seen. The WebSocket path, the JSON-RPC shapes of subscribe, heartbeat and notification,
-  the history's count limit and bound semantics, the instrument list's method and fields, and whether both block ids
-  appear on the stream are all to be read and met before anything is enabled. PROVISIONAL settings: the heartbeat,
-  the 30 s lead, the 30 s settling of every window's end, the 60 s stream lag, the re-read waits, the request limit
-  and the window length.
+* **Against the venue's documentation (1 January 2027), read only in search excerpts of its public pages:** this
+  build session cannot open them, so open each before relying on it. Nothing below has been observed.
+
+  | | The adapter | The excerpts |
+  |---|---|---|
+  | WebSocket | `wss://www.deribit.com/ws/api/v2` | the same |
+  | HTTP | GET `https://www.deribit.com/api/v2/<method>?...` | the same; GET or POST, JSON-RPC in the answer |
+  | Channel | `trades.option.BTC.100ms`, no login | `trades.{kind}.{currency}.{interval}`; raw, 100ms, agg2; raw needs a login (error 13778) |
+  | Subscription | one channel; the answer must list it | the answer lists what was subscribed; a channel can be missing with no error |
+  | Heartbeat | `public/set_heartbeat`, 30 s; `public/test` in answer to `test_request` | 10 to 300 s; no answer closes the connection |
+  | History | `currency`, `kind`, `start_timestamp`, `end_timestamp`, `count` 1,000, `sorting` asc | the same; both bounds inclusive, at most 1,000, ordered by **trade id**, not by time (the adapter relies on no order) |
+  | `has_more` | true: the window is halved and asked again | a required true or false; its meaning is not stated |
+  | `iv` | percent; above 0 and below 1 is refused | "implied volatility"; the unit is **not stated** for a trade; samples such as 45.91. Another channel's samples are fractions |
+  | `trade_id`, `trade_seq` | one id, one trade; numbers counted for each instrument | unique per currency; the trade's number within its instrument |
+  | `block_trade_id`, `block_rfq_id` | a text, an integer; absent: an on-screen trade | the same, each "when the trade was part of one" |
+  | `block_delayed` | took true or false | **differed**: a time in milliseconds. Corrected |
+  | Instruments | `public/get_instruments`, once; `creation_timestamp` in ms | the same; 1 request a second |
+  | Requests | 4 a second at most, 600 in all | 20 a second by default; without a login counted by address and stricter, by how much **not stated** |
+  | Rate limit | ended the history on HTTP 429 alone | **differed**: also error 10028 or 10066, under a status not stated. Corrected |
+  | A place not served | no finding without the venue's own words | the United States is on the list of restricted jurisdictions; what the API answers there is **not stated** |
+
+  PROVISIONAL settings: the heartbeat, the 30 s lead, the 30 s settling of every window's end, the 60 s stream lag, the
+  re-read waits, the request limit and the window length. The pages are under Sources.
 
 ## 5d. The window at the end of the exclusion, to the millisecond
 
@@ -542,6 +565,14 @@ uses them.
   https://docs.cdp.coinbase.com/api-reference/coinbase-deribit-app-api/websocket/trades/tradeskindcurrencyinterval
   and trade history by currency and time:
   https://docs.cdp.coinbase.com/api-reference/market-data/public-get_last_trades_by_currency_and_time.md
+* Deribit's own API documentation (excerpts of 1 January 2027): https://docs.deribit.com/articles/json-rpc-overview ,
+  https://docs.deribit.com/articles/connection-management-best-practices , https://docs.deribit.com/articles/rate-limits ,
+  https://docs.deribit.com/articles/errors , https://docs.deribit.com/articles/notifications ,
+  https://docs.deribit.com/subscriptions/trades/tradeskindcurrencyinterval ,
+  https://docs.deribit.com/api-reference/market-data/public-get_last_trades_by_currency_and_time ,
+  https://docs.deribit.com/api-reference/market-data/public-get_instruments ,
+  https://docs.deribit.com/api-reference/session-management/public-set_heartbeat ; late Block RFQ prints:
+  https://insights.deribit.com/exchange-updates/large-block-rfq-trades-delayed-data-publication/
 * Coinbase and Deribit: https://www.theblock.co/post/366957/coinbase-completes-2-9-billion-cash-and-stock-acquisition-of-deribit ,
   https://cointelegraph.com/news/coinbase-deribit-us-crypto-options-perpetual-futures ,
   https://cryptobriefing.com/coinbase-launches-crypto-options-non-us-users/

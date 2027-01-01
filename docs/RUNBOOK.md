@@ -533,6 +533,39 @@ adapter is enabled; in this build it is not, and the report says so (`modes/feed
 * **`--permission` is your statement, not the engine's judgment:** it is shown in the report and never stored. The
   data rights for each source are yours to settle first (`docs/DATA_SOURCES.md`, `docs/DATA_RIGHTS_INQUIRIES.md`).
 
+### The options venue alone: `kt feed-check --options-health` (read-only; built offline, NEVER RUN)
+
+For a later decision of yours, not for now. It asks Deribit's own public API, once: does it answer this server, and
+with what the adapter needs? It shows counts and one outcome for each of the two routes, the stream and the history
+(what each outcome rests on: `docs/DATA_SOURCES.md`).
+
+Without all of these it refuses, and opens nothing:
+1. The release acknowledgment. Its present statement cannot truthfully be given on an inconclusive read, so today the
+   check cannot run. A permission for diagnostics alone would be a separate change.
+2. `[options_diagnostic] enabled = true` and `server_region = "US-OH"` in `/etc/kt/local.toml`.
+3. Your `deribit` grant for `diagnostic` and that region, for at most 7 days, on a basis you can show. Deribit lists the
+   United States among its restricted jurisdictions, and an answer from its server is not a permission.
+4. Both STOP switches set (it changes neither), and no shadow run.
+
+```
+kt feed-check --options-health --seconds 900 --permission "<your own statement of the basis for this use of Deribit's data>"
+echo "exit: $?"
+```
+
+The last three lines are the two outcomes and why it ended. Exit 0: both routes usable, for diagnosis only. 3: not
+both. 2: refused or failed.
+
+| It says | Then |
+|---|---|
+| both `usable for diagnosis only` | the two routes worked from this server for these 15 minutes. Nothing is permitted, enabled or qualified by it |
+| `refused for the place it was asked from` | stop. Do not ask again, from here or by another way round. What is missing is a written answer from Deribit |
+| `refused, no place named`, or `rate limited` | stop, and keep the report. The reason is not known to be the place |
+| `incompatible data` | stop. The adapter needs a reviewed change first; the report names the field |
+| `outage or no answer`, `incomplete subscription`, `incomplete history`, `undetermined` | nothing is shown either way. A second run is a new decision of yours, never an automatic one |
+
+It does not show a right to use the data, that the history is complete or equal to research's, what the next hour
+brings, or anything about the strategy.
+
 ### The hourly ladder: what was read, and what the exchange published afterwards
 
 The rule reads ten strikes of the hourly series around each 15-minute market's own strike, at the end of every

@@ -4,9 +4,11 @@ live record's checks (`option_record.Record`), onto the one input path the froze
 
 DISABLED. `ENABLED` is False: a constant of this file, changed only by a reviewed change. No setting, flag or
 variable of the process reads it. `www.deribit.com` stays in `sources.BLOCKED_HOSTS`, so `live.open_source` refuses it,
-and `attach` and `opener` below refuse before anything else. No mode, command, service or startup path attaches this
-adapter: `series.assemble` does so only when given `options`, refused here, and no caller gives them. The tests give
-it fake connections and a fake history (`tests/test_deribit.py`). Nothing here has met the venue.
+and `attach` and `opener` below refuse before anything else, for every observe, paper and pilot run. Two read-only
+diagnostics may attach it, each under the options route's own gate in that lock's place, off by default
+(`series.options_route_check`): `kt feed-check` with the route on, and `kt feed-check --options-health`, this adapter
+alone (`modes/options_diagnostic.py`). The tests give it fake connections and a fake history (`tests/test_deribit.py`).
+Nothing here has met the venue.
 
 WHAT IT DOES, part by part.
 * The stream: one WebSocket connection, subscribed to `CHANNEL` (trades.option.BTC.100ms, the owner's proposal) with a
@@ -71,22 +73,17 @@ WHAT IT DOES, part by part.
   While any fails, every signal is blocked; S3 has no value, and the realized-variance value is never put in its place.
   No quote, mark price or vendor's volatility stands in for a trade's iv.
 
-UNVERIFIED. The venue's documentation could not be read from the build session on 22 December 2026 (its host does not
-resolve there); only search summaries were seen. They say that the channel's kinds include option, its intervals are
-raw, 100ms and agg2, and raw is for authorized users only; that sample trades carry trade_seq, trade_id, iv,
-index_price, instrument_name, direction, amount and contracts; and that Block RFQ trades with delayed publication are
-returned only after their publication time. NOT confirmed: the WebSocket path, the JSON-RPC shapes of subscribe,
-heartbeat and notification used below, the history's count limit, sorting and bound semantics, the instrument list's
-method and fields, and whether block_trade_id and block_rfq_id appear on every block trade of the stream. Every one is
-to be read on the documentation, and met in the separate Ohio check (`ohio_verdict`; not run), before anything is
-enabled.
-
-The trade schemas' block fields, as the owner read the venue's documentation (23 December 2026; not read from this
-session): block_rfq_id an optional integer, block_trade_id an optional string, and block_delayed on a late
-publication, which keeps the trade's original timestamp and trade_seq. Their checks are the record's
-(`option_record.invalid`); block_delayed is publication metadata, a time in milliseconds, checked and never compared. The units of iv and
-whether the venue answers from the United States stay UNVERIFIED until observed; an empty page proves neither access
-nor its absence.
+UNVERIFIED until observed. This build session cannot open the venue's documentation; what follows was read in search
+excerpts of its public pages (22 December 2026 and 1 January 2027; docs/OPTIONS_ADAPTER_SPEC.md, section 5c). As this
+file has it: the WebSocket and HTTP paths; the history method, its parameters, a count of at most 1,000, both bounds
+inclusive, its order by trade id; the channel, its kinds and its raw (after a login only), 100ms and agg2 intervals;
+the heartbeat's command, its interval from 10 to 300 s, its `test_request` and the answer to it; a trade's fields; the
+instrument list's creation time in milliseconds; block_trade_id a text and block_rfq_id an integer, each there "when
+the trade was part of one"; block_delayed the time a late Block RFQ trade is published, with its original stamp and
+trade_seq. The excerpts do NOT state the unit of a trade's iv in words (their samples are in percent), what has_more
+means, the HTTP status of a JSON-RPC error, or what the venue answers to a place it does not serve. An absent block id
+is read as an on-screen trade, as the frozen code reads it. block_delayed is publication metadata: checked
+(`option_record.invalid`), never compared. An empty page proves neither access nor its absence.
 
 PROVISIONAL settings: `HEARTBEAT_S`, `POLL_LEAD_MS`, `SETTLE_MS`, `STREAM_LAG_MS`, `REREAD_AFTER_MS`, `MAX_REQUESTS`,
 `MAX_WINDOW_MS`. The instrument list is read once: an expiry listed later was created after the record began.
@@ -840,8 +837,10 @@ OHIO_KINDS = ("history", "live")
 
 
 def ohio_verdict(obs: dict, kind: str = "live") -> tuple[str, str]:
-    """The verdict of one of the two separate, read-only Ohio checks. NEITHER IS RUN: nothing in this repository makes
-    their requests, and each needs the owner's written permission and a reviewed enabling change first.
+    """The verdict of one of the two separate, read-only Ohio checks. NEITHER IS RUN, and each needs the owner's
+    written permission first. The live kind now has its command, `kt feed-check --options-health`, which judges by its
+    own finer outcomes (`modes/options_diagnostic.py`); nothing here makes the history kind's requests. Here
+    "restricted" is ANY refusal, never a finding that the place was the reason.
 
     kind "history", the development-only check: the public history alone, for one past UTC day outside every
     protected window, read by the day reader's rule. It can show that the host answers the server and that the rows
