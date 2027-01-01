@@ -66,6 +66,7 @@ index price and of the size are not checked.
 """
 from __future__ import annotations
 
+import _thread
 import contextlib
 import fcntl
 import functools
@@ -731,10 +732,11 @@ def refusal(*, control_path: str, seconds: int, permission: str, stop_files, rou
 
 
 def run(*, state_dir: str, stop_files, options_route, permission: str, seconds: int = fc.DEFAULT_SECONDS, clock=None, halt=None,
-        signals: bool = True, connect=None, get=live.https_get, drive=pump.Pump.run_forever, **timing) -> dict:
+        signals: bool = True, to_the_end: bool = False, connect=None, get=live.https_get, drive=pump.Pump.run_forever, **timing) -> dict:
     """Run the check and return its report. Every refusal is raised (`feed_check.FeedCheckBlocked`) before anything is
-    opened. `connect`, `get`, `clock`, `drive` and `timing` (the history poller's `sleep` and `now`) let a test stand a
-    fake venue and its time in."""
+    opened. `to_the_end`: the caller is `kt` itself and only prints the report: a signal that still comes then (a lost
+    terminal sends more than one) is ignored, or the report would be lost with the process. `connect`, `get`, `clock`,
+    `drive` and `timing` (the history poller's `sleep` and `now`) let a test stand a fake venue and its time in."""
     control_path = os.path.join(state_dir, "control.db")
     why = refusal(control_path=control_path, seconds=seconds, permission=permission, stop_files=stop_files, route=options_route)
     if why is not None:
@@ -775,8 +777,10 @@ def run(*, state_dir: str, stop_files, options_route, permission: str, seconds: 
         p.observers.append(watch.observe)
 
         def on_signal(*_):
-            watch.end("stopped by a signal")
-            halt.set()
+            # This interrupts the main thread wherever it is, with the locks it holds, and a lost terminal sends more than one
+            # signal: nothing is waited for here. `halt` has a plain lock of its own, so another thread sets it.
+            watch.over = watch.over or "stopped by a signal"
+            _thread.start_new_thread(halt.set, ())
         old = {}
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP) if signals else ():
             try:
@@ -788,7 +792,7 @@ def run(*, state_dir: str, stop_files, options_route, permission: str, seconds: 
         finally:
             watch.end("stopped")
             for sig, h in old.items():
-                signal.signal(sig, h)
+                signal.signal(sig, signal.SIG_IGN if to_the_end else h)
         stops["at_end"] = fc.stop_states(stop_files)
         return dict(what_this_is=WHAT, can_send_orders=False, qualifies_nothing=True,
                     started_utc=datetime.fromtimestamp(start_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

@@ -1085,7 +1085,7 @@ def cmd_feed_check(a, cfg):
     try:
         if a.options_health:
             rep = options_diagnostic.run(state_dir=cfg["state_dir"], stop_files=_stop_files(cfg), seconds=a.seconds, permission=a.permission,
-                                         options_route=_options_route(cfg, "options_health"))
+                                         options_route=_options_route(cfg, "options_health"), to_the_end=getattr(a, "whole_process", False))
         else:
             rep = fc.run(state_dir=cfg["state_dir"], artifacts_dir=cfg["artifacts_dir"], connect_api=lambda: _connect(cfg, "prod"),
                          stop_files=_stop_files(cfg), seconds=a.seconds, permission=a.permission, options_route=_options_route(cfg))

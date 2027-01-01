@@ -17,6 +17,7 @@ import signal
 import socket
 import ssl
 import subprocess
+import sys
 import threading
 import time
 import tomllib
@@ -1134,6 +1135,81 @@ def test_a_signal_ends_it_within_a_second_and_its_report_is_still_given(world, s
     assert rep["ended"] == "stopped by a signal" and 8 * 60 - 1 <= rep["seconds_run"] <= 8 * 60 + 2 and len(v.asked) == v.done[0]
     assert outcomes(rep) == (od.UNDETERMINED, od.UNDETERMINED) and rep["stream"]["trades"] > 0 and rep["diagnostic_result"]["success"] is False
     assert signal.getsignal(sig) == before
+
+
+class OwnLock:
+    """A plain lock, as `threading.Event` has one, that says so where the real one would wait for ever: when the thread that holds
+    it asks for it again."""
+
+    def __init__(self):
+        self.lock, self.owner = threading.Lock(), None
+
+    def acquire(self, *a):
+        assert not self._is_owned(), "the thread waits for the lock that it holds itself: nothing but SIGKILL ends it"
+        got = self.lock.acquire(*a)
+        self.owner = threading.get_ident() if got else self.owner
+        return got
+
+    def release(self):
+        self.owner = None
+        self.lock.release()
+
+    def _is_owned(self):
+        return self.owner == threading.get_ident()
+
+    def __enter__(self):
+        return self.acquire()
+
+    def __exit__(self, *_):
+        self.release()
+
+
+@pytest.mark.parametrize("sig", [signal.SIGHUP, signal.SIGINT, signal.SIGTERM], ids=lambda s: s.name)
+def test_a_signal_waits_for_no_lock_that_the_thread_it_interrupts_may_hold(world, sig):
+    """A lost page sends more than one signal. Where the second came while the first was setting the event of the run, the process
+    waited for itself, for ever: its stream open, its lock held, deaf to every signal but SIGKILL (seen on a terminal, 2 times in 137)."""
+    v, halt = Venue(Sim()), threading.Event()
+    halt._cond = threading.Condition(OwnLock())
+    sim_step, at, sent = v.published, T0 + 8 * MIN, []
+
+    def published(after, to):
+        if to >= at and not sent:
+            sent.append(len(v.asked))
+            with halt._cond:                                    # where the first signal's `halt.set()` is, and for a moment each `halt.wait()`
+                os.kill(os.getpid(), sig)
+                for _ in range(1000):                           # the handler runs in here
+                    pass
+        return sim_step(after, to)
+    v.published = published
+    rep = check(world, v, signals=True, halt=halt)
+    assert rep["ended"] == "stopped by a signal" and 8 * 60 - 1 <= rep["seconds_run"] <= 8 * 60 + 2 and len(v.asked) == sent[0]
+
+
+def test_the_command_s_report_is_not_lost_to_the_next_signal(world, monkeypatch):
+    """Between the end of the check and its report on the screen or in the file, a signal had its usual effect again: the process was
+    gone, and the report with it (10 of 127 lost pages)."""
+    was = {sig: signal.getsignal(sig) for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)}
+    try:
+        check(world, Venue(Sim()), seconds=10, signals=True, to_the_end=True)
+        assert {signal.getsignal(sig) for sig in was} == {signal.SIG_IGN}
+        for sig in was:
+            os.kill(os.getpid(), sig)
+    finally:
+        for sig, h in was.items():
+            signal.signal(sig, h)
+    check(world, Venue(Sim()), seconds=10, signals=True)
+    assert {sig: signal.getsignal(sig) for sig in was} == was    # for any other caller, as it was
+    asked, settings = [], os.path.join(world.state_dir, "local.toml")
+    with open(settings, "w") as f:
+        f.write(f'state_dir = "{world.state_dir}"\n[production]\nread_enabled = true\n')
+
+    def run(**kw):
+        asked.append(kw["to_the_end"])
+        raise fc.FeedCheckBlocked("made up")
+    monkeypatch.setattr(od, "run", run)
+    argv = ["--config", settings, "feed-check", "--options-health", "--permission", PERMISSION]
+    monkeypatch.setattr(sys, "argv", ["kt", *argv])
+    assert [cli.main(), cli.main(argv)] == [2, 2] and asked == [True, False]          # `kt` itself asks for it, nothing else does
 
 
 @pytest.mark.parametrize("what", ["grant", "STOP"])
