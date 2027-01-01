@@ -72,6 +72,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import time
 import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -425,24 +426,63 @@ def _proof(row, position: Decimal, now: int) -> dict:
                 filled=row["filled_count"], cost=row["actual_cost"], fee=row["actual_fee"], ts=now)
 
 
+# Kalshi's own lists can be behind a write for a moment ("There is typically a short delay before exchange events are
+# reflected in the API endpoints": the balance, orders, fills and positions; no bound is stated, docs/KALSHI_API_NOTES.md).
+# The order and its fills are read in a bounded loop before the proof; the position is read by the proof. A position
+# that is BEHIND the fills (none of them yet, or some, on the fills' own side) is read again, POSITION_READS times in
+# all, POSITION_WAIT_S apart. Nothing else is read again: a position past the fills, or on the other side, is not a
+# list catching up, and halts at once. The proof is made only from a read that EQUALS the fills, and a position still
+# behind at the last read halts as a mismatch always did.
+POSITION_READS = 4
+POSITION_WAIT_S = 1.0
+POSITION_READS_KIND = "stage_b_position_reads"
+_sleep = time.sleep
+
+
+def behind(actual: Decimal, want: Decimal) -> bool:
+    """Whether `actual` is what a position list shows that has not caught up with fills making `want`: fewer contracts
+    of the same side, down to none. Never the fills' own count, more than it, or any of the other side."""
+    if want > ZERO:
+        return ZERO <= actual < want
+    if want < ZERO:
+        return want < actual <= ZERO
+    return False
+
+
 def prove(api, ledger: L.Ledger, row, *, settled: bool) -> dict:
     """The position against the fills while the market is open: Stage B's proof, stored once and kept through
-    settlement. A mismatch halts the record. Once the market settled, a proof not yet made cannot be made (the
-    position is gone): it stays unproven, for the owner to judge."""
+    settlement. A mismatch halts the record; a position that is only behind the fills is read again first (above).
+    Once the market settled, a proof not yet made cannot be made (the position is gone): it stays unproven, for the
+    owner to judge."""
     have = ledger.get_meta(PROOF)
     if have:
         return json.loads(have)
     ticker = row["ticker"]
     if settled:
         return dict(proven=False, reason=SETTLED_FIRST)
-    actual, want = api.get_position(ticker), expected_position(ledger, ticker)
+    want = expected_position(ledger, ticker)
+    seen = []
+    while True:
+        actual = api.get_position(ticker)            # strict: an answer that cannot be read is an error, never a zero
+        seen.append(str(actual))
+        if actual == want or not behind(actual, want) or len(seen) >= POSITION_READS:
+            break
+        _sleep(POSITION_WAIT_S)
+    again = dict(ticker=ticker, want=str(want), read=seen, wait_s=POSITION_WAIT_S) if len(seen) > 1 else None
     if actual != want:
-        _halt(ledger, f"the position on {ticker} is {actual} and the reconciled fills make {want}", by="stage B proof")
-        return dict(proven=False, reason=f"position mismatch: {actual} on the exchange, {want} from the fills")
+        times = ""
+        if again:
+            times = f" (read {len(seen)} times, {POSITION_WAIT_S:g} s apart" + (", and still behind the fills)" if behind(actual, want) else ")")
+            with ledger.tx():
+                ledger.journal(POSITION_READS_KIND, again)
+        _halt(ledger, f"the position on {ticker} is {actual} and the reconciled fills make {want}{times}", by="stage B proof")
+        return dict(proven=False, reason=f"position mismatch: {actual} on the exchange, {want} from the fills{times}")
     out = _proof(row, actual, ledger.now())
     with ledger.tx() as db:
         db.execute("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO NOTHING", (PROOF, json.dumps(out, sort_keys=True)))
         ledger.journal(PROOF, out)
+        if again:
+            ledger.journal(POSITION_READS_KIND, again)
     return out
 
 

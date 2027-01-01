@@ -402,21 +402,139 @@ def test_a_position_that_cannot_be_read_after_a_fill_is_no_mismatch_and_halts_no
     assert [x[2] for x in writes(host, n)] == ["/portfolio/events/orders"]
 
 
-def test_a_position_list_that_is_behind_the_fill_halts_as_before_and_the_proof_is_made_after_the_owners_review(host):
-    """Kalshi documents that portfolio reads can be behind a write for a moment. If the position list still shows nothing
-    at the instant the proof compares it with the fills, the proof step halts the record, as it always did for a
-    mismatch (unchanged here: a halt is the owner's to clear). The attempt is not lost: once the list has caught up,
-    `recover` plans the proof and the owner's apply stores it. Nothing is sent twice."""
+def positions(*counts):
+    """A position list's answer holding the market's row with each of `counts` in turn, the last one from then on
+    ("0": no row of the market, which is how the exchange lists nothing held)."""
+    left = list(counts)
+
+    def hook(query):
+        c = left.pop(0) if len(left) > 1 else left[0]
+        if c is None:
+            return None                                                     # as the exchange really stands
+        if isinstance(c, tuple):
+            return c                                                        # an answer as it is: (status, bytes)
+        rows = [] if c == "0" else [{"ticker": query["ticker"], "position_fp": c}]
+        return 200, json.dumps({"market_positions": rows, "event_positions": [], "cursor": ""}).encode()
+    return hook
+
+
+def proof_reads(host, since):
+    """How often the position was asked after the order was sent."""
+    log = host.k.log[since:]
+    sent = next(i for i, x in enumerate(log) if x[1] == "POST")
+    return sum(1 for x in log[sent + 1:] if x[1] == "GET" and x[2] == POSITIONS)
+
+
+@pytest.fixture
+def waits(monkeypatch):
+    from kalshi_trading.modes import stage_b_recovery
+    out = []
+    monkeypatch.setattr(stage_b_recovery, "_sleep", out.append)
+    return out
+
+
+@pytest.mark.parametrize("actual,want,is_behind", [
+    ("0", "1", True), ("0.50", "1", True), ("0.99", "1", True), ("1", "1", False), ("1.01", "1", False), ("2", "1", False),
+    ("-0.01", "1", False), ("-1", "1", False),
+    ("0", "-1", True), ("-0.50", "-1", True), ("-1", "-1", False), ("-2", "-1", False), ("0.01", "-1", False), ("1", "-1", False),
+    ("0", "3", True), ("2", "3", True), ("3", "3", False), ("4", "3", False),
+    ("0", "0", False), ("1", "0", False), ("-1", "0", False)])
+def test_what_counts_as_a_position_list_that_is_behind_the_fills(actual, want, is_behind):
+    """Only fewer contracts of the fills' own side, down to none, is a list that has not caught up. The fills' own count
+    is the proof; more than it, or anything on the other side, is a mismatch at the first read."""
+    from kalshi_trading.modes import stage_b_recovery
+    assert stage_b_recovery.behind(D(actual), D(want)) is is_behind
+
+
+def test_a_position_list_behind_the_fill_for_a_moment_is_read_again_and_the_proof_is_made(host, waits):
+    """Kalshi documents that its lists can be behind a write for a moment ("There is typically a short delay before
+    exchange events are reflected in the API endpoints", no bound stated). Here the position list shows nothing at the
+    proof's first two reads and the filled contract at its third: the proof is made from that third read, which equals
+    the fills, and nothing halts. What was read, and that it was read again, is in the record's journal."""
+    from kalshi_trading.modes import stage_b_recovery
     armed_host(host)
     rc, p = host.preview_now("0.15")
     assert rc == 0, p
-    behind = lambda query: (200, json.dumps({"market_positions": [], "event_positions": [], "cursor": ""}).encode())   # noqa: E731
-    broken(host, POSITIONS, behind, from_read=3)                            # only the proof's read is behind
+    broken(host, POSITIONS, positions("0", "0", None), from_read=3)         # the terms' read and the engine's are as ever
+    n = len(host.k.log)
+    rc, out, err = host.execute("kt-exec", p["approval_phrase"])
+    assert rc == 0 and "HALTED" not in out, out + err
+    now = record(host)
+    proof = sbr_proof(host)
+    assert now["intents"] == [L.FILLED] and now["halted"] is None
+    assert proof and proof["proven"] is True and D(proof["position"]) == D(proof["filled"]) == D(1)
+    assert proof_reads(host, n) == 3 and waits == [stage_b_recovery.POSITION_WAIT_S] * 2
+    led = L.Ledger(str(host.new_db), readonly=True)
+    try:
+        kept = [json.loads(r["body"]) for r in led.db.execute("SELECT body FROM journal WHERE kind=?", (stage_b_recovery.POSITION_READS_KIND,))]
+    finally:
+        led.close()
+    assert len(kept) == 1 and [D(x) for x in kept[0]["read"]] == [D(0), D(0), D(1)] and D(kept[0]["want"]) == D(1)
+    assert [x[2] for x in writes(host, n)] == ["/portfolio/events/orders"]  # one order, nothing sent again
+
+
+@pytest.mark.parametrize("shown,why", [("2.00", "more than the fills make"), ("-1.00", "the other side"), ("1.50", "more, by a fraction")])
+def test_a_position_that_is_not_merely_behind_halts_at_the_first_read(host, waits, shown, why):
+    """A list that is catching up can only show less of what was bought. More than the fills, or the other side, is
+    something else in this market: it halts at once, as it always did, without a second read."""
+    armed_host(host)
+    rc, p = host.preview_now("0.15")
+    assert rc == 0, p
+    broken(host, POSITIONS, positions(shown), from_read=3)
+    n = len(host.k.log)
+    rc, out, err = host.execute("kt-exec", p["approval_phrase"])
+    assert rc == 1 and "STAGE B'S RECORD IS HALTED" in out, out + err
+    now = record(host)
+    assert now["intents"] == [L.FILLED] and "the position on" in now["halted"] and "read" not in now["halted"].split("fills make")[1]
+    assert sbr_proof(host) is None and proof_reads(host, n) == 1 and waits == []
+
+
+def test_a_position_behind_and_then_past_the_fills_halts_and_is_never_a_proof(host, waits):
+    armed_host(host)
+    rc, p = host.preview_now("0.15")
+    assert rc == 0, p
+    broken(host, POSITIONS, positions("0", "2.00"), from_read=3)
+    n = len(host.k.log)
+    rc, out, err = host.execute("kt-exec", p["approval_phrase"])
+    assert rc == 1 and "STAGE B'S RECORD IS HALTED" in out, out + err
+    now = record(host)
+    assert "is 2.00 and the reconciled fills make 1.00 (read 2 times" in now["halted"] and "behind" not in now["halted"]
+    assert sbr_proof(host) is None and proof_reads(host, n) == 2 and len(waits) == 1
+
+
+@pytest.mark.parametrize("answer", [(404, b'{"error": {"code": "not_found"}}'), (503, b"upstream"), (200, b'{"cursor": ""}')])
+def test_a_position_behind_and_then_unreadable_is_not_proven_and_not_halted(host, waits, answer):
+    """The re-read is the same strict read: an answer that cannot be read is neither a zero nor a mismatch. The order
+    stands as filled, nothing is halted, and the proof waits for the owner's `recover` (exit 3: not proven yet)."""
+    armed_host(host)
+    rc, p = host.preview_now("0.15")
+    assert rc == 0, p
+    broken(host, POSITIONS, positions("0", answer), from_read=3)
+    n = len(host.k.log)
+    rc, out, err = host.execute("kt-exec", p["approval_phrase"])
+    assert rc == 3 and "HALTED" not in out, out + err
+    now = record(host)
+    assert now["intents"] == [L.FILLED] and now["halted"] is None and sbr_proof(host) is None
+    assert proof_reads(host, n) == 2 and len(waits) == 1
+    assert [x[2] for x in writes(host, n)] == ["/portfolio/events/orders"]
+
+
+def test_a_position_list_that_stays_behind_the_fill_halts_as_before_and_the_proof_is_made_after_the_owners_review(host, waits):
+    """If the position list still shows nothing after the proof's last read (four reads, a second apart), the proof
+    step halts the record, as it always did for a mismatch (a halt is the owner's to clear). The attempt is not lost:
+    once the list has caught up, `recover` plans the proof and the owner's apply stores it. Nothing is sent twice."""
+    from kalshi_trading.modes import stage_b_recovery
+    armed_host(host)
+    rc, p = host.preview_now("0.15")
+    assert rc == 0, p
+    broken(host, POSITIONS, positions("0"), from_read=3)                    # behind at every read of the proof
     n = len(host.k.log)
     rc, out, err = host.execute("kt-exec", p["approval_phrase"])
     assert rc == 1 and "STAGE B'S RECORD IS HALTED" in out, out + err
     now = record(host)
     assert now["intents"] == [L.FILLED] and "the position on" in now["halted"] and sbr_proof(host) is None
+    assert "read 4 times, 1 s apart, and still behind the fills" in now["halted"]
+    assert proof_reads(host, n) == stage_b_recovery.POSITION_READS == 4 and waits == [1.0, 1.0, 1.0]
     mended(host)                                                            # the list has caught up
     host.stops(True)
     rc, out, err = host.run("kt-exec", "prodcheck", "recover")

@@ -361,6 +361,18 @@ is rejected." Orders placed in the app or on the website are funded across shard
 * NOT STATED: on which shard a deposit lands; whether a shard with a zero balance counts as "never funded"; how long a
   transfer between shards takes to show.
 
+**The position right after a fill** (`stage_b_recovery.prove`, `behind`; tests: `tests/test_account_reads.py`).
+Stage B's proof compares the position with the order's reconciled fills while the market is open, and a mismatch halts
+its record. A position list that has not caught up with the fill shows less of what was bought, down to nothing, and
+read once it would halt the first real order for the exchange's own delay. So a position that is BEHIND the fills
+(fewer contracts of the fills' own side, or none) is read again: four reads in all, one second apart. Nothing else is
+read again: more than the fills, or anything on the other side, is not a list catching up and halts at the first read.
+The proof is made only from a read that equals the fills; a position still behind at the fourth read halts as a
+mismatch always did, and the owner's `prodcheck recover` makes the proof once the list agrees. A re-read that cannot be
+read is an error as any read is (not proven, not halted). What was read is kept in the record's journal
+(`stage_b_position_reads`). Four reads and one second are this build's choice; Kalshi states no bound, and the delay
+has not been measured.
+
 **What this build does with it** (`kalshi_client._shard`, `KalshiClient.get_balance(exchange_index=...)`,
 `prodcheck._funded_shard`; tests: `tests/test_shard_funding.py`). Stage B takes the market's shard from the objects it
 reads anyway, and makes no new request for it: the market's own value is the authority; its event's must agree where
@@ -396,7 +408,8 @@ latency. Recorded as open work; nothing in the pilot was touched.
   now kept and shown, which makes that recovery a short one. Changing it is an owner decision.
 * **Reads lag writes, without a stated bound** (`GET /exchange/user_data_timestamp`: "There is typically a short delay
   before exchange events are reflected in the API endpoints" for balance, orders, fills and positions). The order and
-  its fills are read in a bounded loop; Stage B's position is read right after them.
+  its fills are read in a bounded loop; Stage B's position is read right after them ("The position right after a
+  fill", above).
 * **The fee schedule page and its PDF answered a bot checkpoint again** and were not read ("Not verified", below).
 * The weekly maintenance pause (Thursday 03:00 to 05:00 Eastern) and the 30-second limit on a request's timestamp
   apply to a first order as to any other.

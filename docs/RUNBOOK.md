@@ -701,7 +701,7 @@ reported nothing filled and its records agree. How the command ends:
 | Exit | What it means |
 |---|---|
 | 0, with its result printed above | the order ended and its position agrees with the record. That alone is no fill: read `fill_confirmed` and `stage_b_proof` |
-| 1 | `STAGE B'S RECORD IS HALTED`, with the reason, whatever the order's own status says: the position does not match the fills, for example, or the exchange refused the order for its rate limit, or the connection failed before the order left |
+| 1 | `STAGE B'S RECORD IS HALTED`, with the reason, whatever the order's own status says: the position does not match the fills, for example, or the exchange refused the order for its rate limit, or the connection failed before the order left. A position that only shows less than the fills is read four times, a second apart, before it counts as a mismatch (Kalshi's lists can be behind a fill for a moment); the reason then says `read 4 times ... still behind the fills`, and the follow-up below makes the proof once the list agrees |
 | 2 | nothing was sent, with the reason (Ctrl-C or the emergency stop before the order was put on record is one). With the status `UNSENT` it was stopped after it was put on record: the one attempt is spent all the same. So it is where the command says that the attempt's line in the witness file stays |
 | 3 | not proven. With the status `UNKNOWN` or `ACKED`, how the order ended: the receipt is printed, every figure that is not known is `null` and the record is halted. With `STAGE B IS NOT PROVEN`, the order ended and its position could not be compared. With `THIS COMMAND STOPPED AFTER ITS ORDER WAS PUT ON RECORD`, an error, Ctrl-C, the emergency stop or a lost terminal ended it before it could say |
 
