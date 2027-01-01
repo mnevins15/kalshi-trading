@@ -153,6 +153,8 @@ def test_what_a_shard_holds_is_the_smaller_of_the_answers_two_statements(asked, 
     (["x"], "cannot be read"), ([None], "cannot be read"), ([{"balance": "25.0000"}], "cannot be read"), ([{"exchange_index": 2}], "cannot be read"),
     ([{"exchange_index": 2, "balance": None}], "cannot be read"), ([{"exchange_index": 2, "balance": "a lot"}], "cannot be read"),
     (shards(_2="25.0000") + [{"exchange_index": 0, "balance": "?"}], "cannot be read"),      # another shard's row: the list is not whole either
+    ([{"exchange_index": 2, "balance": 2500}], "its unit is not known"), ([{"exchange_index": 2, "balance": 25.0}], "its unit is not known"),
+    (shards(_2="25.0000") + [{"exchange_index": 0, "balance": 0}], "its unit is not known"), ([{"exchange_index": 2, "balance": True}], "its unit is not known"),
 ])
 def test_an_answer_whose_list_of_shards_cannot_confirm_this_one_is_an_error_and_shows_no_amount(listed, why):
     doc = {"balance_dollars": "25.0000"} if listed is ABSENT else {"balance_dollars": "25.0000", "balance_breakdown": listed}
@@ -234,6 +236,9 @@ WRONG = [
     ("the answer lists no shards", lambda h: shard_balance_answers(h, lambda q: answer(200, {"balance_dollars": "25.0000"})), NOT_READ),
     ("the answer's list has no row for the shard",
      lambda h: shard_balance_answers(h, lambda q: answer(200, {"balance_dollars": "25.0000", "balance_breakdown": shards(_2="25.0000")})), NOT_READ),
+    ("the answer's list is a number of cents, five of them here, and the shard parameter is passed over",
+     lambda h: shard_balance_answers(h, lambda q: answer(200, {"balance": 2500, "balance_dollars": "25.0000", "balance_breakdown": [
+         {"exchange_index": 0, "balance": 5}, {"exchange_index": 2, "balance": 2495}]})), NOT_READ),
     ("the exchange passes over the shard parameter and the money is on other shards", lambda h: passes_over(h, {2: D("25"), 3: D("500")}), NOT_COVERED),
     ("the same, and the shard has a hundredth of a cent too little", lambda h: passes_over(h, {0: D("0.1799"), 3: D("500")}), NOT_COVERED),
     ("the market's shard was never funded", lambda h: setattr(h.k, "shard_money", {2: D("25")}), NOT_COVERED),

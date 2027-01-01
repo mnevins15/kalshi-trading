@@ -1038,7 +1038,9 @@ class KalshiClient:
         """One shard's row in a balance answer's own list (`balance_breakdown`: "Balance for every exchange index, summed
         across all subaccounts, including zero balances. Unaffected by the `subaccount` and `exchange_index` parameters.
         Omitted when access is restricted to a subaccount", which the data key's is not). One readable row per shard,
-        and a row for this one; anything else is an error that names what was missing and never an amount."""
+        and a row for this one; anything else is an error that names what was missing and never an amount. A row's
+        balance is documented as a dollar string (`FixedPointDollars`, as `balance_dollars`), while the field of the same
+        name at the top of the answer is a number of cents: a row that holds a number says no unit, and is not read."""
         rows, by = d.get("balance_breakdown"), {}
         try:
             if not isinstance(rows, list):
@@ -1047,6 +1049,8 @@ class KalshiClient:
                 i = r["exchange_index"]
                 if type(i) is not int or i in by:
                     raise ValueError("a shard of it is no whole number, or is listed twice")
+                if r["balance"] is not None and not isinstance(r["balance"], str):
+                    raise ValueError("a balance of it is not the dollar string that is documented, so its unit is not known")
                 by[i] = dec(str(r["balance"]))
             if exchange_index not in by:
                 raise ValueError(f"it has no row for shard {exchange_index}")

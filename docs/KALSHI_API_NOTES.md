@@ -352,7 +352,10 @@ is rejected." Orders placed in the app or on the website are funded across shard
 * The same answer lists every shard: `balance_breakdown`, rows of `exchange_index` and `balance`, "Balance for every
   exchange index, summed across all subaccounts, including zero balances. Unaffected by the `subaccount` and
   `exchange_index` parameters. Omitted when access is restricted to a subaccount" (the data key's is not). "The breakdown
-  uses portfolio valuation snapshots; separate requests may reflect different stages of transfer processing."
+  uses portfolio valuation snapshots; separate requests may reflect different stages of transfer processing." A row's
+  `balance` has the type `FixedPointDollars`, a string of dollars, as `balance_dollars` has. The `balance` at the top of
+  the answer is a number of cents. So a row that holds a number is refused: its unit is not known, and cents read as
+  dollars would show a hundred times the money.
 * An order a shard cannot pay is refused: `404 insufficient_shard_balance` ("The account has never been funded on the
   exchange shard the request reached"; since 12 November 2026 its `details` say that API orders are not funded
   automatically) or `400 insufficient_balance` ("The account's balance on the market's exchange shard does not cover
