@@ -101,6 +101,8 @@ sign of life every minute, and the recipient raises its own alarm after five min
 
 - A STOP it sets stays until you remove it. It asks once for each cause, and once more after a restart of the machine: remove a
   switch while its cause still lasts, and it tells you so and leaves it. Setting a STOP also ends an open observation.
+- What to do: for an order whose outcome is not known, the next section. For a run whose sender is gone, or that is past its
+  end, `sudo kt-exec-run disarm` ends it for good; the alert ends a minute later, and the switches stay set.
 - "Something could be sending" means: a sender or a `sudo kt-exec-run` command is running, an approval or a run is on record,
   or that cannot be told. Turned on with its facts failing, it therefore sets both switches after about half a minute.
 - It is a second look, not the first: every stop the engine makes by itself is faster. From a cause to the switch takes about
