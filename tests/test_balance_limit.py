@@ -11,6 +11,7 @@ faster than the first brought the two under a second at the exchange.
 
 Here the project's model of a Basic account (`request_budget.FakeBasicAccount`: a 429 from an empty bucket) stands in
 front of the strict stand-in, on one made-up clock that the balance spacing reads and that its waits move."""
+import http.client
 import time
 
 import pytest
@@ -24,6 +25,7 @@ from test_account_reads import NOTHING, armed_host, record, writes
 from test_prodcheck_review import Host
 
 BALANCE = "/portfolio/balance"
+SPACING = kc.BalanceSpacing                                    # the real class: the rig puts a function in its place
 
 
 class Clock:
@@ -176,6 +178,95 @@ def test_stage_a_and_the_commands_after_it_are_spaced_from_one_another(host, mon
     assert [k for k, _ok, _t in reads] == ["data", "exec", "exec", "data", "exec", "data"]
     assert all(ok for _k, ok, _t in reads) and all(gap >= kc.OWNER_BALANCE_SPACING_MS for gap in apart(reads))
     assert not refused_by_the_limit(basic)
+
+
+@pytest.mark.parametrize("what", ["a directory", "not text", "a folder that takes no file"])
+def test_a_stamp_file_that_cannot_be_used_is_named_and_nothing_is_said_against_the_key(host, monkeypatch, what):
+    """It is a file of this machine. The refusal said "it may have been deleted, its private half may not match" of the
+    execution key, and sent its reader to look for another one (found by the second independent review)."""
+    armed_host(host)
+    stamp = host.new_dir / sender_mode.BALANCE_STAMP
+    stamp.unlink(missing_ok=True)
+    if what == "a directory":
+        stamp.mkdir()
+    elif what == "not text":
+        stamp.write_bytes(b"\xff\xfe\x00 12")
+    else:                                                  # root may write anywhere, so the refusal of the disk is made up
+        opened = kc.os.open
+        monkeypatch.setattr(kc.os, "open", lambda path, *a, **k: (_ for _ in ()).throw(OSError(28, "No space left on device"))
+                            if str(path) == str(stamp) else opened(path, *a, **k))
+    n = len(host.k.log)
+    rc, text = host.preview_now("0.15")
+    assert rc == 2 and "balance.stamp" in text and "cannot be used" in text, text
+    assert "says nothing against the key" in text and "do not replace it" in text
+    assert "may have been deleted" not in text and "private half" not in text
+    assert record(host) == NOTHING and not writes(host) and not [x for x in host.k.log[n:] if BALANCE in x[2]]
+
+
+def test_the_data_keys_read_of_the_shard_names_the_unusable_file_as_well(host, monkeypatch):
+    """The second balance read of a preview meets it: the same words, and nothing about the money."""
+    armed_host(host)
+    stamp, real, seen = host.new_dir / sender_mode.BALANCE_STAMP, SPACING.take, []
+
+    def take(self):
+        seen.append(1)
+        if len(seen) == 2:
+            stamp.unlink(missing_ok=True)
+            stamp.mkdir()
+        return real(self)
+    monkeypatch.setattr(SPACING, "take", take)
+    rc, text = host.preview_now("0.15")
+    assert rc == 2 and len(seen) == 2 and "cannot be used" in text and "does not cover" not in text, text
+    assert record(host) == NOTHING and not writes(host)
+
+
+@pytest.mark.parametrize("fault", [OSError("connection reset by peer"), TimeoutError("timed out"), http.client.IncompleteRead(b"{")],
+                         ids=["reset", "a time limit", "an answer that broke off"])
+def test_a_connection_that_fails_at_the_execution_keys_own_read_says_nothing_against_the_key(host, fault):
+    armed_host(host)
+    inner = host.transport or host.k
+
+    class Cut:
+        takes_handoff = getattr(inner, "takes_handoff", False)
+
+        def __call__(self, method, h, path, *a, **k):
+            if BALANCE in path:
+                raise fault
+            return inner(method, h, path, *a, **k)
+    host.transport = Cut()
+    rc, text = host.preview_now("0.15")
+    assert rc == 2 and "got no answer" in text and "says nothing against the key" in text, text
+    assert "may have been deleted" not in text and record(host) == NOTHING and not writes(host)
+
+
+def test_a_key_the_exchange_does_refuse_is_still_called_that(host):
+    """The other side of it: an answer that does speak against the key keeps its words."""
+    armed_host(host)
+    host.k.raw[("GET", BALANCE)] = lambda q: (401, b'{"error": {"code": "authentication_error"}}')
+    rc, text = host.preview_now("0.15")
+    assert rc == 2 and "may have been deleted" in text and "HTTP 401" in text, text
+    assert record(host) == NOTHING and not writes(host)
+
+
+def test_stage_a_refused_by_the_limit_leaves_a_failed_check_that_holds_stage_b_until_it_passes_again(host, monkeypatch):
+    """What the runbook has to say of it: a Stage A that met the limit is stored as failed, over the one that had passed.
+    The next preview or execute refuses, names the check, and is good again once the check has passed again."""
+    armed_host(host)
+    rc, p = host.preview_now("0.15")
+    assert rc == 0, p
+    basic, clock = behind_basic(host, monkeypatch, latency_ms=20)
+    basic._bucket("account", "balance", clock() / 1000).take(1.0, clock() / 1000)
+    rc, out, err = host.run("kt-exec", "prod", "read-check", "--key", "execution", "--ticker", host.T)
+    assert rc == 1 and "STAGE A: FAILED" in out and "rate limit (HTTP 429)" in out, out + err
+    n = len(host.k.log)
+    rc, out, err = host.execute("kt-exec", p["approval_phrase"])
+    assert rc == 2 and "of the execution key has not passed" in err and "prod read-check --key execution" in err, out + err
+    assert "The approval you typed was not used." in out and not writes(host, n)
+    clock.t += 5_000
+    rc, out, err = host.run("kt-exec", "prod", "read-check", "--key", "execution", "--ticker", host.T)
+    assert rc == 0, out + err
+    rc, out, err = host.execute("kt-exec", p["approval_phrase"])
+    assert rc == 0 and [x[1] for x in writes(host, n)] == ["POST"], out + err
 
 
 # -------------------------------------------------------------------------------------------------- the spacing itself

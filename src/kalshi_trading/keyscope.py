@@ -49,9 +49,10 @@ as in the ledger's account binding.
 from __future__ import annotations
 
 import hashlib
+import http.client
 
 from .engine import NotYet, PermitError
-from .exchange import RateLimited
+from .exchange import BalanceStampUnusable, RateLimited
 
 DATA, EXECUTION = "data", "execution"
 ROLES = (DATA, EXECUTION)
@@ -270,7 +271,13 @@ def execution_read(api) -> None:
         raise KeyScopeError("the exchange answered the execution key's own read with its rate limit (HTTP 429): it allows "
                             "one balance request a second. That says nothing against the key. Wait a few seconds and run "
                             "the same command again. Nothing is sent, and no other key or request is tried in its place") from e
+    except BalanceStampUnusable as e:
+        raise KeyScopeError(f"the execution key's own read was not made: {e}. That says nothing against the key: do not replace it. "
+                            "Nothing is sent, and no other key or request is tried in its place") from e
     except Exception as e:  # noqa: BLE001
+        if isinstance(e.__cause__, (OSError, http.client.HTTPException)):       # the connection, a name not found, a time limit: no answer came
+            raise KeyScopeError(f"the execution key's own read got no answer ({type(e).__name__}: {e}). That says nothing against the "
+                                "key: do not replace it. Nothing is sent, and no other key or request is tried in its place") from e
         raise KeyScopeError(f"the execution key's own read failed ({type(e).__name__}: {e}): it may have been deleted, its "
                             "private half may not match, or the exchange refuses it. Nothing is sent, and no other key or "
                             "request is tried in its place") from e

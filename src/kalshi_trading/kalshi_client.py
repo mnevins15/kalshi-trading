@@ -46,8 +46,8 @@ from decimal import Decimal
 
 from . import CODE_ROOT, fivepm, guards, keyscope, order_answers
 from .engine import NotYet, PermitError, WritePermit
-from .exchange import (AmbiguousSubmit, ExchangeError, Fill, MarketInfo, NotSent, OfflineError, OrderAck, OrderRequest, OrderState,
-                       RateLimited, Rejected, hand_over)
+from .exchange import (AmbiguousSubmit, BalanceStampUnusable, ExchangeError, Fill, MarketInfo, NotSent, OfflineError, OrderAck,
+                       OrderRequest, OrderState, RateLimited, Rejected, hand_over)
 from .finality import REFUSALS
 from .money import ONE, ZERO, TickTable, dec, fmt_count, fmt_price
 
@@ -414,6 +414,14 @@ class BalanceSpacing:
         return None if last is None else (self.mono() - last) / 1e9
 
     def take(self) -> None:
+        """Before the request (see above). `BalanceStampUnusable` where the file cannot be used: the request is not made."""
+        try:
+            self._take()
+        except (OSError, ValueError) as e:
+            raise BalanceStampUnusable("the balance was not asked: the file that keeps this machine's limit of one balance request a "
+                                       f"second ({self.path}) cannot be used ({type(e).__name__})") from e
+
+    def _take(self) -> None:
         import fcntl
         fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
         with os.fdopen(fd, "r+") as fh:

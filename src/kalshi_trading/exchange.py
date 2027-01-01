@@ -36,6 +36,11 @@ class OfflineError(ExchangeError):
     """KT_OFFLINE=1: the process is not allowed a network. Never a failure to retry."""
 
 
+class BalanceStampUnusable(ExchangeError):
+    """The file that keeps this machine's balance limit could not be used, so the balance was not asked
+    (`kalshi_client.BalanceSpacing`). It says nothing about a key, the account or the exchange."""
+
+
 class AmbiguousSubmit(ExchangeError):
     """Outcome unknown (timeout, disconnect, 5xx). The order may or may not exist. `refused`: the documented code of the
     exchange's own answer, when that answer was a refusal the documentation defines (`finality.REFUSALS`). The
