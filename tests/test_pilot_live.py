@@ -16,7 +16,7 @@ import pytest
 import qkit
 import test_series as ts
 import twokeys
-from kalshi_trading import cli, fivepm, guards, keyscope, safety
+from kalshi_trading import cli, fivepm, guards, keyscope, permissions, safety
 from kalshi_trading import importer as im
 from kalshi_trading import ledger as L
 from kalshi_trading.engine import Health
@@ -417,7 +417,7 @@ class PilotWorld(ts.FakeWorld):
         return ts.pump.SteadyClock(wall_ns=lambda: begin_s * NS + self.mono() - t0, mono_ns=self.mono)
 
     def markets_text(self, query, *, control_ledger=None):
-        guards.require_release(control_ledger)
+        permissions.shown(control_ledger)
         self.listings.append(dict(query))
         if query["series_ticker"] == "KXBTC15M":
             return listing((BTC, self.open_s, self.close_s, self.more))

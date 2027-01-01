@@ -21,7 +21,7 @@ from kit import MS, NS
 from test_pump import FakeWs, Hand, reader, said
 from test_reads import client, control
 
-from kalshi_trading import fivepm, guards
+from kalshi_trading import fivepm, guards, permissions
 from kalshi_trading import ledger as L
 from kalshi_trading.exchange import ExchangeError
 from kalshi_trading.modes import pilot, pilot_live, series, shadow, standin
@@ -201,7 +201,7 @@ def test_the_listing_poll_asks_around_the_instant_and_filters_every_page_before_
             self.rows, self.calls = rows, []
 
         def markets_text(self, query, *, control_ledger=None):
-            guards.require_release(control_ledger)
+            permissions.shown(control_ledger)
             fivepm.refuse_request(query)                                          # as the client does
             self.calls.append(dict(query))
             # an exchange that answers with everything it lists, the protected event included (as if a bound were read loosely)

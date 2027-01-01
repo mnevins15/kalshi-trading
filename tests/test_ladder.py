@@ -11,7 +11,7 @@ import pytest
 from conftest import Clock, grant_all
 from kit import NS, T0, iso
 
-from kalshi_trading import guards, measure
+from kalshi_trading import guards, measure, permissions
 from kalshi_trading import kalshi_client as kc
 from kalshi_trading import ledger as L
 from kalshi_trading.engine import PermitError
@@ -535,7 +535,7 @@ def test_the_candle_poll_checks_the_release_at_every_call_and_asks_only_what_is_
             self.calls, self.text = [], '{"markets":[]}'
 
         def candles_text(self, tickers, start_ts, end_ts, *, control_ledger=None):
-            self.calls.append((list(tickers), start_ts, end_ts, guards.require_release(control_ledger)["by"]))
+            self.calls.append((list(tickers), start_ts, end_ts, isinstance(control_ledger, permissions.Pass) and control_ledger.released))
             return self.text
     after = int(guards.PROTECTED_END_MS // 1000) + 6 * 86_400
     path, api, due = str(tmp_path / "control.db"), Api(), {"x": None}
@@ -552,7 +552,7 @@ def test_the_candle_poll_checks_the_release_at_every_call_and_asks_only_what_is_
     assert fetch() == "{}" and api.calls == []                                      # nothing due: nothing asked
     due["x"] = {"market": A, "tickers": ["KXBTCD-27JAN0516-T90000"], "start_ts": after, "end_ts": after + 120, "first": after + 60, "last": after + 60, "round": 1}
     got = json.loads(fetch())
-    assert got == {"asked": due["x"], "answer": {"markets": []}} and api.calls == [(["KXBTCD-27JAN0516-T90000"], after, after + 120, "owner")]
+    assert got == {"asked": due["x"], "answer": {"markets": []}} and api.calls == [(["KXBTCD-27JAN0516-T90000"], after, after + 120, True)]
     api.text = "<html>"
     with pytest.raises(ExchangeError):
         fetch()

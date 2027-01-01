@@ -20,7 +20,7 @@ import sys
 import threading
 from contextlib import contextmanager
 
-from . import guards, importer, owner_terminal, qualify, reconcile, stage_b_record, stage_b_switch
+from . import guards, importer, owner_terminal, permissions, qualify, reconcile, stage_b_record, stage_b_switch
 from .engine import PermitError
 from .fees import FeeBook
 from .ledger import NON_TERMINAL, REJECTED, TERMINAL, UNSENT, Ledger, LedgerError, SingleWriterError, is_ledger
@@ -313,7 +313,7 @@ def cmd_handoff_open(a, cfg):
 def cmd_approve(a, cfg):
     if a.real_money:
         _p(importer.approve_real_money(cfg["artifacts_dir"], a.digest, a.statement, a.reviewed_by))
-        print("\nRecorded. This arms nothing: the release acknowledgment, parity, healthy shadow operation, a reconciled\n"
+        print("\nRecorded. This arms nothing: the pilot's own permission, parity, healthy shadow operation, a reconciled\n"
               "Stage B and the single-use pilot authorization are all still required.")
         return 0
     _p(importer.approve(cfg["artifacts_dir"], a.digest, a.reviewed_by, statement=a.statement, recorded_by=a.recorded_by))
@@ -444,6 +444,7 @@ def _status(cfg) -> dict:
     out["release_acknowledged"] = rel["acknowledged"]
     if rel["on_record"] and not rel["acknowledged"]:
         out["release_problem"] = rel["problem"]
+    out["permissions"] = permissions.state(control)                 # one a use; each closed unless it says open (`kt permit`)
     out["data_grants"] = guards.grants_state(control)               # the uses on record per source; never the basis text
     out["model_approval_scope"] = list(approval_scope(cfg["artifacts_dir"]))
     out["shadow"] = shadow.readiness(control, cfg["artifacts_dir"])["blockers"]
@@ -606,6 +607,7 @@ def cmd_service(a, cfg, *, sleep=None, beats: int | None = None):
         try:
             st = _status(cfg)
             beat = dict(heartbeat=n, stop_switch=st["stop_switch"], release_acknowledged=st["release_acknowledged"],
+                        permissions_open=sorted(u for u, p in st["permissions"].items() if p["open"]),
                         halted=sorted(k for k, v in st["ledgers"].items() if v["halted"]),
                         unresolved=sum(v["unresolved"] for v in st["ledgers"].values()),
                         armed=sum(len(v["armed_authorizations"]) for v in st["ledgers"].values()),
@@ -773,6 +775,41 @@ def cmd_ack_release(a, cfg):
                        evidence=a.evidence)
     print("release acknowledgment recorded. BTC modes still need import, parity, data grants, feeds and a separate arm.")
     return 0
+
+
+def cmd_permit(a, cfg):
+    """The owner's separate permissions (`permissions.py`), each closed until it is given here by hand: the exact terms are
+    shown on the owner's own terminal, and recorded only when the line shown there is typed back (echo off). Nothing is
+    started, armed or sent by any of these, and no venue is contacted."""
+    if a.pm_cmd == "status":
+        control = _db(cfg, "control.db", readonly=True) if os.path.exists(os.path.join(cfg["state_dir"], "control.db")) else None
+        try:
+            _p(permissions.state(control))
+        finally:
+            if control is not None:
+                control.close()
+        return 0
+    control = _db(cfg, "control.db")
+    try:
+        if a.pm_cmd == "revoke":
+            done = permissions.revoke(control, a.use, by=a.by, why=a.why)
+            print(f"revoked: {permissions.NAMES[a.use]}. What it opened is refused from now on, and a run under it ends within a second."
+                  + ("" if done["this_boot"] else " This boot's own record could not be written; the ledger's revocation closes it."))
+            return 0
+        research = None if a.research_file is None and a.research_sha256 is None else {"name": a.research_file, "sha256": a.research_sha256}
+        rec = permissions.terms(control, a.use, basis=a.basis, by=a.by, until_ts=guards.parse_utc_ms(a.until),
+                                from_ts=None if a.begin is None else guards.parse_utc_ms(a.begin), research=research,
+                                closed=[(guards.parse_utc_ms(x), guards.parse_utc_ms(y)) for x, y in a.closed or ()])
+        with _terminal(f"`permit give {a.use}`") as term:
+            term.show("\n" + "\n".join(permissions.lines(rec)) + "\n\nTo give it, type or paste this line within five minutes "
+                      f"(it is not shown as you type):\n\n    {permissions.phrase(rec)}\n\n")
+            typed = term.ask_hidden("The line (or Ctrl-C to give nothing): ")
+        permissions.give(control, rec, typed)
+        print(f"given: {permissions.NAMES[a.use]}, until {permissions._utc(rec['until_ts'])} or this machine's next restart. It starts and "
+              f"arms nothing. To close it now: kt permit revoke {a.use}")
+        return 0
+    finally:
+        control.close()
 
 
 def cmd_data_grant(a, cfg):
@@ -1876,9 +1913,10 @@ def cmd_shadow(a, cfg):
             return None
         from .modes import pilot_live
         return pilot_live.entry_inputs(cfg["state_dir"], int(time.time()))
+    with_evaluator = _evaluator(cfg) is not None                  # then a paper run needs the pilot's permission as well
     if a.sh_cmd == "check":
         fs = observed(a.phase)
-        r = shadow.readiness(control, cfg["artifacts_dir"], fs, phase=a.phase)
+        r = shadow.readiness(control, cfg["artifacts_dir"], fs, phase=a.phase, permits=shadow.permits_for(a.phase, evaluator=with_evaluator and a.phase == "paper"))
         _p(r)
         say = "BLOCKED, model unarmed" if not r["ready"] else "ready" if shadow.waits_for(fs) is None else "ready to start WAITING, and for nothing else"
         print(f"SHADOW ({a.phase} phase): {say}   (shadow can never send an order)")
@@ -1893,9 +1931,10 @@ def cmd_shadow(a, cfg):
         row = ro.db.execute("SELECT preview FROM authorizations WHERE run_id=? AND kind=?", (a.run_id, shadow.KIND)).fetchone()
         ro.close()
         if row is not None:
-            phase = json.loads(row["preview"]).get("phase", "paper")
+            stored = json.loads(row["preview"])
+            phase, with_evaluator = stored.get("phase", "paper"), bool((stored.get("pilot_evaluator") or {}).get("configured"))
     fs = observed(phase)
-    shadow.require_ready(control, cfg["artifacts_dir"], fs, phase=phase)
+    shadow.require_ready(control, cfg["artifacts_dir"], fs, phase=phase, permits=shadow.permits_for(phase, evaluator=with_evaluator and phase == "paper"))
     if not cfg["production"].get("read_enabled"):
         print("REFUSED: production read access is disabled (production.read_enabled is false in config).")
         return 2
@@ -1906,7 +1945,7 @@ def cmd_shadow(a, cfg):
             raise shadow.ShadowBlocked("--history-from belongs to the observe phase")
         p = shadow.preview(control, led, cfg["artifacts_dir"], env=api.env, account=api.account, end_ts=_utc_ms(a.until),
                            resume_after_restart=a.resume_after_restart, phase=phase, feed_status=fs,
-                           history_from_s=_utc_ms(a.history_from) // 1000 if a.history_from else None, evaluator=_evaluator(cfg) is not None)
+                           history_from_s=_utc_ms(a.history_from) // 1000 if a.history_from else None, evaluator=with_evaluator)
         _p(p)
         what = "OBSERVATION ONLY (no decision, no paper order, no profit and loss)" if phase == "observe" else "OBSERVATION AND PAPER TRADING ONLY"
         print(f"\nThis authorizes {what}. To arm it, run within five minutes:\n"
@@ -1920,7 +1959,7 @@ def cmd_shadow(a, cfg):
 
 
 def cmd_backfill(a, cfg):
-    """Historical spot minutes for the variance clock: a separate mode with its own authorization, after release only.
+    """Historical spot minutes for the variance clock: a separate mode with its own permission and its own authorization.
     `plan` and `status` read this engine's own files and nothing else; `demo` is offline, on made-up minutes and a
     made-up venue. `preview` and `arm` ask nothing of any host. `run` is the only command here that makes a request:
     to one public host, for the minutes the armed authorization names. No command here can send an order."""
@@ -1960,7 +1999,7 @@ def cmd_backfill(a, cfg):
             _p(backfill.plan(os.path.join(cfg["state_dir"], warmup.STORE), int(time.time()), check_days=a.check_days, lift=lift))
         else:
             _p(backfill.plan(spot, int(time.time()), **span))
-        print("A plan only: nothing was asked of any host, and nothing can be before the owner's release acknowledgment.")
+        print("A plan only: nothing was asked of any host, and nothing can be before the owner's permission for history (kt permit status).")
         return 0
     if a.bf_cmd == "run":
         rep = backfill.run(state_dir=cfg["state_dir"], enabled=lambda: _switch(a.config, "backfill", "enabled"), stop_file=_stop_file(cfg))
@@ -2041,7 +2080,7 @@ def cmd_ladder(a, cfg):
         return 0 if rep["self_checks"] == "PASS" else 1
     path = os.path.join(shadow_dir, "ladder.db")
     if not os.path.exists(path):
-        print(f"NO RECORD: {path} is not there. The hourly ladder's record is written by a shadow run, after release.")
+        print(f"NO RECORD: {path} is not there. The hourly ladder's record is written by a shadow run.")
         return 1
     span = dict(from_s=_utc_ms(a.since) // 1000 if a.since else None, to_s=_utc_ms(a.until) // 1000 if a.until else None)
     store = ladder.QuoteStore(path, readonly=True)
@@ -2339,12 +2378,31 @@ def parser() -> argparse.ArgumentParser:
         s.add_argument("--" + n, required=True)
     s.add_argument("--date", help="YYYY-MM-DD for effective-dated rules")
     s.set_defaults(fn=cmd_fees)
-    s = sub.add_parser("ack-release", help="owner acknowledgment that the official read is complete, eligible and archived")
+    s = sub.add_parser("ack-release", help="CLOSED in this build: it states that the December read was an eligible one (see `kt permit`)")
     s.add_argument("--statement", required=True)
     s.add_argument("--by", required=True)
     s.add_argument("--read-completed-at", required=True, help="when the read completed, UTC, as 2026-12-30T00:52:00Z")
     s.add_argument("--evidence", required=True, help="what you checked to confirm the read is complete, eligible and archived, where and when")
     s.set_defaults(fn=cmd_ack_release)
+    s = sub.add_parser("permit", help="one separate permission for each BTC activity, each closed until you give it: status, give, revoke")
+    d = s.add_subparsers(dest="pm_cmd", required=True)
+    d.add_parser("status", help="which are open, and why each other one is not (files only)")
+    o = d.add_parser("give", help="show the exact terms on your terminal and ask for the line shown there; starts, arms and sends nothing")
+    o.add_argument("use", choices=permissions.USES)
+    o.add_argument("--until", required=True, help="when it ends, UTC, as 2027-01-05T00:00Z (diagnostic, history, pilot: 7 days at most; "
+                                                  "blind, paper: 31). A restart of this machine ends it too")
+    o.add_argument("--from", dest="begin", help="when it begins, UTC (default: now)")
+    o.add_argument("--closed", nargs=2, action="append", metavar=("FROM", "TO"), help="a time inside it in which nothing may run, and whose "
+                                                                                      "candles are not asked for; repeat for more")
+    o.add_argument("--basis", required=True, help="why you give it, in your own words: what you read or were told, by whom and when")
+    o.add_argument("--by", required=True)
+    o.add_argument("--research-file", help="blind, paper, pilot: the name of research's statement this rests on (this engine does not read it)")
+    o.add_argument("--research-sha256", help="blind, paper, pilot: that statement's SHA-256, as research sent it to you")
+    o = d.add_parser("revoke", help="close one now: what it opened is refused, and a run under it ends within a second")
+    o.add_argument("use", choices=permissions.USES)
+    o.add_argument("--by", required=True)
+    o.add_argument("--why", required=True)
+    s.set_defaults(fn=cmd_permit)
     s = sub.add_parser("data-grant", help="owner record that one source's data may be used for the named uses, with the basis checked")
     s.add_argument("source", choices=list(guards.DATA_SUBJECTS))
     s.add_argument("--use", action="append", required=True, choices=list(guards.DATA_USES), help="one use; repeat for more (no wildcard)")
@@ -2377,7 +2435,7 @@ def parser() -> argparse.ArgumentParser:
     o.add_argument("--key", choices=("data", "execution"), default="data",
                    help="data: the read-only key (the default); execution: the read + write::trade key Stage B needs")
     s.set_defaults(fn=cmd_prod)
-    s = sub.add_parser("feed-check", help="AFTER RELEASE, READ-ONLY, BOUNDED, data key only: the BTC feeds through the actual adapters for "
+    s = sub.add_parser("feed-check", help="READ-ONLY, BOUNDED, data key only, under your permission for diagnostics: the BTC feeds through the actual adapters for "
                                           "10 to 900 s, counted, and Kalshi's book text as received read by the frozen reader (no order, "
                                           "approval, record or qualification; runs ONLY while every STOP switch is set and changes none). "
                                           "Exit 0: the diagnostic succeeded, which is not eligibility; 3: it did not; 2: refused or failed")
@@ -2386,7 +2444,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--permission", required=True, help="your statement of the basis on which this use of the sources' data is permitted "
                                                        "(shown in the report, never stored)")
     s.add_argument("--options-health", action="store_true", help="the options venue's two public routes ALONE, and only while the options "
-                                                                 "route's own switch, the release and your grant hold: counts and one outcome "
+                                                                 "route's own switch, your permission and your grant hold: counts and one outcome "
                                                                  "for each route; no key, strategy or model (give --seconds 900)")
     s.set_defaults(fn=cmd_feed_check)
     s = sub.add_parser("timing-diagnostic", help="OPT-IN, READ-ONLY, data key only: time the pilot's six pre-order reads on its connection "
@@ -2433,7 +2491,7 @@ def parser() -> argparse.ArgumentParser:
     o.add_argument("--until", required=True, help="end of the window, UTC, e.g. 2027-01-15T00:00 (at most 31 days)")
     o.add_argument("--phase", choices=("paper", "observe"), default="paper", help="observe: inputs only, the model stays unarmed")
     o.add_argument("--history-from", help="observe phase: the earliest UTC minute the spot record's candle history may be asked for "
-                                          "(default: the release acknowledgment; never inside the protected window)")
+                                          "(default, and the earliest: when the run's permission began; never inside the protected window)")
     o.add_argument("--resume-after-restart", action="store_true", help="let THIS authorization survive a restart within its window")
     o = d.add_parser("arm", help="single-use: consume a fresh shadow preview with its exact phrase")
     o.add_argument("--run-id", required=True)
@@ -2481,7 +2539,7 @@ def parser() -> argparse.ArgumentParser:
     o.add_argument("--delays", default="1,2,5,10,20,30", help="seconds, comma-separated")
     o.add_argument("--out", help="default: <state>/rehearsal/ladder-sensitivity.json")
     s.set_defaults(fn=cmd_ladder)
-    s = sub.add_parser("backfill", help="spot-minute history for the variance clock: its own authorization, after release only; cannot send orders")
+    s = sub.add_parser("backfill", help="spot-minute history for the variance clock: its own permission and authorization; cannot send orders")
     d = s.add_subparsers(dest="bf_cmd", required=True)
     o = d.add_parser("plan", help="what a backfill would ask for now, and how much of the 63 days is on hand (files only; no request)")
     v = d.add_parser("preview", help="create the single-use authorization (asks nothing of any host)")
@@ -2499,7 +2557,7 @@ def parser() -> argparse.ArgumentParser:
     o = d.add_parser("arm", help="consume the authorization with the exact phrase of its preview")
     o.add_argument("--run-id", required=True)
     o.add_argument("--approve", required=True)
-    d.add_parser("run", help="AFTER RELEASE, ARMED: ask the venue's candle history for the authorized minutes and store them")
+    d.add_parser("run", help="ARMED, under your permission for history: ask the venue's candle history for the authorized minutes and store them")
     o = d.add_parser("status", help="the authorization, the last run and the 63 days on hand (files only)")
     o.add_argument("--json", action="store_true")
     o = d.add_parser("demo", help="DEVELOPMENT ONLY, OFFLINE: the whole mode on MADE-UP minutes and a made-up venue, then the frozen clock on the result")

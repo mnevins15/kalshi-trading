@@ -306,7 +306,7 @@ def link_approved(artifacts_dir: str, path: str) -> str:
 
 def approve_real_money(artifacts_dir: str, outer_sha256: str, statement: str, by: str, *, at: int | None = None) -> dict:
     """A SEPARATE owner record that extends an existing limited approval to real-money trading. Needs the exact
-    statement for this digest. It arms nothing: the release acknowledgment, parity, shadow health, a reconciled
+    statement for this digest. It arms nothing: the pilot's own permission, parity, shadow health, a reconciled
     Stage B and the single-use pilot authorization are all still required."""
     pin_path = os.path.join(artifacts_dir, "APPROVED_MODEL.json")
     if not os.path.exists(pin_path):

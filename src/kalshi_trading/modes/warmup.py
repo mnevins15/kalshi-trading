@@ -12,7 +12,7 @@ Everything it takes, before a single minute of the window can be asked for (`doc
 
   1. `ADOPTED` below is True. It is False in this build: the owner's policy is in force, and nothing here lifts
      anything, whatever is on record. Adopting the exception is a reviewed change of that one line;
-  2. the owner's release acknowledgment on record (`guards.ack_release`): the official read has occurred;
+  2. the owner's permission for history in force (`permissions.require`): the official read has occurred;
   3. the owner's statement that the official evaluation is complete and archived, and where;
   4. the owner's statement of the scope of the data permission: that it covers these dates and this use;
   5. the owner's approval of the exception for ONE forward start: a preview that shows the exact interval and its
@@ -60,13 +60,14 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from .. import guards
+from .. import guards, permissions
 from .. import ledger as L
 from ..strategy_a import sources, store
 
 ADOPTED = False          # THE OWNER'S DATE POLICY IS IN FORCE. Adopting the exception is a reviewed change of this line.
 
 KIND = "warmup_exception"
+PERMITS = ("history",)                           # the owner's permission it would stand on (`permissions.USES`)
 ENV, ACCOUNT = "coinbase-exchange-public", "none"
 PRODUCT, VENUE, GRANULARITY_S, SOURCE = "BTC-USD", "Coinbase Exchange", 60, "coinbase_candles"
 STORE = "warmup-exception.db"            # the one file that can hold a minute of the protected window
@@ -76,7 +77,7 @@ BOUND = "warmup_exception_record"        # in the record's own notes: the approv
 ARM_WITHIN_MS = 300_000                  # the approval within five minutes of its preview: PROVISIONAL (owner, 22 December 2026)
 LEAD_MOST_S = 7 * 86_400                 # a forward start at most a week after the approval: PROVISIONAL (owner, 22 December 2026)
 LAPSE_UNUSED_S = 900                     # unused, an approval lapses 15 minutes after its forward start (owner, 22 December 2026)
-BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"   # Linux draws a new one at every boot
+BOOT_ID_PATH = guards.BOOT_ID_PATH
 RUN_DIR = "/run/kt-warmup"   # THIS BOOT'S RUNTIME RECORD: /run is memory, emptied at every boot and in no snapshot or file backup.
                              # Not created by any install yet: adopting the exception adds it (user kt, mode 0700); until then no
                              # approval can be made, and none is in force (docs/WARMUP_EXCEPTION.md, "Same-boot rollback")
@@ -101,15 +102,9 @@ def _utc_s(s: int) -> str:
 
 
 def boot_id() -> str | None:
-    """This boot of this machine. Linux draws a new random id at every boot, so a reboot, and a server restored from
-    a snapshot (a new instance, booted afresh from the copied disk), each have another one, whatever the disk holds.
-    None when it cannot be read: then no approval is made, and none is in force."""
-    try:
-        with open(BOOT_ID_PATH) as fh:
-            b = fh.read().strip()
-    except OSError:
-        return None
-    return b if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", b) else None
+    """This boot of this machine (`guards.boot_id`). None when it cannot be read: then no approval is made, and none is in
+    force."""
+    return guards.boot_id(BOOT_ID_PATH)
 
 
 def _hash(d: dict) -> str:
@@ -255,9 +250,9 @@ def why_not(control, *, now_ms: int | None = None) -> str:
     if ADOPTED is not True:
         return "not adopted in this build: the owner's date policy is in force"
     try:
-        guards.require_release(control)
+        permissions.require(control, PERMITS)
     except guards.NotReleased:
-        return "no release acknowledgment is on record"
+        return "no permission for history is in force"
     rec = on_record(control)
     if rec is None:
         return "no approval is on record"
@@ -301,7 +296,7 @@ def why_not(control, *, now_ms: int | None = None) -> str:
 
 def current(control, *, now_ms: int | None = None) -> Lift | None:
     """The exception in force, or None: then every record, reader and request behaves exactly as the owner's policy
-    says. In force means: adopted in this build, the release on record, an approval on record that matches its digest
+    says. In force means: adopted in this build, the permission for history in force, an approval on record that matches its digest
     and the interval its forward start needs, for BTC-USD of Coinbase Exchange's one-minute history, not revoked,
     made on this boot of this machine, and either used by a strategy process or not yet 15 minutes past its forward
     start."""
@@ -317,7 +312,7 @@ def preview(control, *, forward_start_s: int, evaluation_archived: str, permissi
     """What the owner is asked to approve. Asks nothing of any host and holds nothing; creates an unused authorization
     in the control ledger that expires in five minutes."""
     _adopted()
-    ack = guards.require_release(control)
+    opened = permissions.require(control, PERMITS)
     now = control.now()
     guards.assert_ts_allowed(now, "a warm-up exception")
     archived = _stated(evaluation_archived, "that the official evaluation is complete and archived, and where (--evaluation-archived)")
@@ -327,8 +322,8 @@ def preview(control, *, forward_start_s: int, evaluation_archived: str, permissi
         raise WarmupBlocked("the forward start has passed: the exception initializes a run that has not begun, never a look back")
     if f * 1000 > now + LEAD_MOST_S * 1000:
         raise WarmupBlocked(f"a forward start at most {LEAD_MOST_S // 86_400} days ahead: approve the exception close to the start it is for")
-    if f * 1000 < int(ack["ts"]):
-        raise WarmupBlocked("a forward start before the release acknowledgment")
+    if f * 1000 < opened.ts:
+        raise WarmupBlocked("a forward start before the permission for history began")
     held = on_record(control)
     if held is not None and not control.get_meta(REVOKED + str(held.get("run_id"))):
         raise WarmupBlocked("a warm-up exception is already approved: revoke it first (kt warmup revoke)")
@@ -341,7 +336,7 @@ def preview(control, *, forward_start_s: int, evaluation_archived: str, permissi
     p = dict(run_id=run_id, kind=KIND, adopted_in_this_build=True, product=PRODUCT, venue=VENUE, granularity_s=GRANULARITY_S, source=SOURCE,
              host=spec["host"], path=spec["path"], interval=iv, evaluation_archived_stated_by_the_owner=archived,
              data_permission_scope_stated_by_the_owner=scope, statements_note="the owner's statements; this engine has not verified them",
-             release_acknowledged_ts=int(ack["ts"]), can_send_orders=False,
+             opened_by=opened.words(), opened_ts=opened.ts, can_send_orders=False,
              what_it_permits=f"holding the {iv['held_under_the_exception']['minutes']} one-minute candles of {iv['held_under_the_exception']['first_minute']} "
                              f"to {iv['held_under_the_exception']['last_minute']} (inside the protected window), asked afresh of the venue under a "
                              f"separate backfill authorization, in a record of their own, read only by a strategy process started at or after "
@@ -367,7 +362,7 @@ def approve(control, *, run_id: str, approval: str) -> Lift:
     if approval.strip() != phrase(run_id, row["preview_hash"]) or _hash(stored) != row["preview_hash"]:
         raise WarmupBlocked("approval does not match this exact preview")
     _adopted()
-    guards.require_release(control)
+    permissions.require(control, PERMITS)
     now = control.now()
     iv = stored["interval"]
     if iv["forward_start_s"] * 1000 < now:
@@ -553,7 +548,7 @@ def status(state_dir: str, now_s: int) -> dict:
     """The exception's state, its interval and, at its forward start, how much of the history the two records hold.
     Counts and dates only: no price."""
     out: dict = dict(adopted_in_this_build=ADOPTED is True, in_force=False, why_not=None, approval=None, at_the_forward_start=None,
-                     not_decided_by_the_warm_up=["the release acknowledgment", "the options input", "the hourly ladder", "parity",
+                     not_decided_by_the_warm_up=["the owner's permissions", "the options input", "the hourly ladder", "parity",
                                                  "the shadow record and its healthy markets", "Stage B", "the pilot's own approval and arm"],
                      can_send_orders=False)
     control_path = os.path.join(state_dir, "control.db")

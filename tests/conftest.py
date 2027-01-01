@@ -71,6 +71,7 @@ class FakeTerminal:
 
     APPROVAL = r"APPROVE pc-[0-9a-f]{16} [0-9a-f]{16}"
     REINSTATEMENT = r"REINSTATE [0-9a-f]{12} [0-9a-f]{16}"
+    PERMIT = r"PERMIT (?:diagnostic|history|blind|paper|pilot) [0-9a-f]{16}"
 
     def __init__(self, refuse: str | None = None):
         self.shown: list[str] = []
@@ -157,6 +158,93 @@ def rig(tmp_path):
     r = Rig(tmp_path)
     yield r
     r.ledger.close()
+
+
+class ThisBoot:
+    """One boot of a made-up server, as the permissions see it (`permissions.py`): its boot id, its own record of what was
+    given and revoked in it (`/run/kt-permit`, emptied at every boot), and processes that were NOT started offline, so that
+    the release acknowledgment opens nothing, as on the server. Used through the fixture `this_boot`."""
+
+    STATEMENT = {"name": "a made-up statement, in a test.pdf", "sha256": "5e" * 32}
+
+    def __init__(self, tmp_path, monkeypatch):
+        from kalshi_trading import guards, permissions
+        self.mp, self.tmp, self.boots = monkeypatch, tmp_path, 0
+        self.id_path = str(tmp_path / "boot-id")
+        monkeypatch.setattr(guards, "BOOT_ID_PATH", self.id_path)
+        monkeypatch.setattr(guards, "STARTED_OFFLINE", False)
+        self.permissions = permissions
+        self.again()
+
+    def again(self):
+        """The machine starts again: another boot id, and nothing in /run."""
+        self.boots += 1
+        with open(self.id_path, "w") as fh:
+            fh.write(f"{self.boots:08x}-0000-4000-8000-{self.boots:012x}\n")
+        self.run = str(self.tmp / f"run-{self.boots}")
+        os.makedirs(self.run)
+        self.mp.setattr(self.permissions, "RUN_DIR", self.run)
+        return self
+
+    def from_before(self, make):
+        """What `make` makes, made by a process that was started offline: a world of the older tests, whose control ledger
+        holds the old release acknowledgment. Here, as on the server, that record opens nothing."""
+        from kalshi_trading import guards
+        self.mp.setattr(guards, "STARTED_OFFLINE", True)
+        try:
+            return make()
+        finally:
+            self.mp.setattr(guards, "STARTED_OFFLINE", False)
+
+    def every_ledger_reads(self, clock):
+        """Every ledger opened without a clock of its own reads this one from now on, as all of them read the machine's on
+        the server. (A made-up world has a made-up time; `permissions.require_file` opens the ledger by itself.)"""
+        if not hasattr(self, "world_clock"):
+            real = L.Ledger.__init__
+
+            def init(led, *a, **kw):
+                real(led, *a, **{**kw, "clock": kw.get("clock") or self.world_clock})
+            self.mp.setattr(L.Ledger, "__init__", init)
+        self.world_clock = clock
+
+    def terms(self, control, use, *, hours=12.0, **kw):
+        now = control.now()
+        kw.setdefault("until_ts", int(now + hours * 3_600_000))
+        if use in self.permissions.NEEDS_RESEARCH:
+            kw.setdefault("research", self.STATEMENT)
+        return self.permissions.terms(control, use, **{"basis": "made up, in a test", "by": "owner", **kw})
+
+    def give(self, control, *uses, **kw):
+        """Given as the owner gives one: the terms, then their own line. `control` is a ledger, or the path of one (then
+        `clock` is the clock it is written with)."""
+        if isinstance(control, str):
+            led = L.Ledger(control, clock=kw.pop("clock"))
+            try:
+                return self.give(led, *uses, **kw)
+            finally:
+                led.close()
+        out = []
+        for use in uses:
+            rec = self.terms(control, use, **kw)
+            self.permissions.give(control, rec, self.permissions.phrase(rec))
+            out.append(rec)
+        return out[0] if len(out) == 1 else out
+
+    def revoke(self, control, use, *, clock=None):
+        if isinstance(control, str):
+            led = L.Ledger(control, clock=clock)
+            try:
+                return self.revoke(led, use)
+            finally:
+                led.close()
+        return self.permissions.revoke(control, use, by="owner", why="made up, in a test: revoked")
+
+
+@pytest.fixture
+def this_boot(tmp_path, monkeypatch):
+    folder = tmp_path / "this-boot"
+    folder.mkdir()
+    return ThisBoot(folder, monkeypatch)
 
 
 def grant_all(control, uses=None):

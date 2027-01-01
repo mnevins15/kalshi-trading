@@ -706,7 +706,7 @@ def approval_summary(artifacts_dir: str, outer_sha256: str | None = None) -> str
         ec = rep["engine_checks"]
         lines.append(f"  engine arithmetic     {ec['result']}: {ec['wire_prices_checked']} limits as wire prices, {ec['fee_cases_checked']} research fee cases")
         lines.append(f"  parity recorded as verified   {rep['btc_parity_verified']}  {rep['why_not_verified'] or ''}")
-        lines.append("    (one gate of several: every BTC mode also needs the release acknowledgment, ready inputs and its own authorization)")
+        lines.append("    (one gate of several: every BTC mode also needs the owner's permission for it, ready inputs and its own authorization)")
     lines += ["", "what approval does and does not do",
               "  `kt approve-model` pins this digest so that `kt parity` can record a verified result for it. It does not release the",
               "  protected window, start any feed, or arm anything: BTC shadow and the pilot keep their own gates.",

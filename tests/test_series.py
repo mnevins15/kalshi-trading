@@ -17,7 +17,7 @@ import pytest
 from conftest import grant_all
 from kit import MS, NS, T0, iso, listing
 
-from kalshi_trading import fivepm, guards, qualify
+from kalshi_trading import fivepm, guards, permissions, qualify
 from kalshi_trading import ledger as L
 from kalshi_trading.modes import series, shadow, standin
 from kalshi_trading.modes import series_rehearsal as sr
@@ -571,7 +571,7 @@ class FakeWorld:
         return {"KALSHI-ACCESS-KEY": "key-id", "KALSHI-ACCESS-TIMESTAMP": str(self.headers), "KALSHI-ACCESS-SIGNATURE": "sig"}
 
     def markets_text(self, query, *, control_ledger=None):
-        guards.require_release(control_ledger)                                    # the acknowledgment comes with every call
+        permissions.shown(control_ledger)                                    # what opened the gate just now comes with every call
         self.listings.append(dict(query))
         if query["series_ticker"] == "KXBTC15M":
             return listing((BTC, jan(15), jan(15, 15), self.more))
@@ -579,7 +579,7 @@ class FakeWorld:
                                         "open_time": iso(jan(15)), "close_time": iso(jan(16))} for k in range(96000, 98001, 250)], "cursor": ""})
 
     def candles_text(self, tickers, start_ts, end_ts, *, control_ledger=None):
-        guards.require_release(control_ledger)
+        permissions.shown(control_ledger)
         self.candles.append((list(tickers), start_ts, end_ts))
         return json.dumps({"markets": [{"market_ticker": t, "candlesticks": [
             {"end_period_ts": e, "yes_bid": {"close_dollars": "0.4000"}, "yes_ask": {"close_dollars": "0.5000"}, "price": {"close_dollars": None}, "volume_fp": "0.00"}

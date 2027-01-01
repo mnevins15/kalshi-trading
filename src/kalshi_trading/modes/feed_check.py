@@ -20,13 +20,14 @@ What it is not, by construction (tests/test_feed_check.py):
 
 Its gates, each refused before the strategy process starts or anything is opened (`FeedCheckBlocked`):
 * not offline (KT_OFFLINE unset), and production reads enabled in the configuration (the command's own check);
-* the release acknowledged on the control ledger (`guards.require_release`): a date alone never opens it;
+* the owner's permission for feed diagnostics in force (`permissions.require`): a date alone never opens it;
 * the approved model and verified parity, which any BTC series run needs (`SeriesRun` checks them again);
 * the owner's statement of the basis on which this use of the sources' data is permitted (`permission`): shown in
   the report, never stored, never judged by the engine;
 * the owner's data grants on record for diagnostic use (`guards.grant_data`): only the sources granted for it are
   attached, none other is opened or asked, and the report names the ones left out (`series.data_rights_for`);
-  a grant withdrawn, or one that expires, while it runs ends it within a second (`SeriesRun.tick`), with a report;
+  a grant withdrawn, or one that expires, while it runs ends it within a second (`SeriesRun.tick`), with a report, and
+  so does a permission that ends, is revoked or comes to a closed interval;
 * THE OPTIONS ROUTE (Prompt 24), DEFAULT OFF: with `[options_diagnostic] enabled = true` and the server's region
   declared there, the options venue is attached for this check alone, and only while the owner's grant of its data
   for diagnostic use, naming a region that covers the server's and an expiry, holds (`series.options_route_check`,
@@ -72,14 +73,15 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime
 
-from .. import fivepm, guards
+from .. import fivepm, guards, permissions
 from ..ledger import Ledger
 from ..strategy_a import live, pump, roll, sources, store
 from . import series, shadow
 
 MIN_SECONDS, MAX_SECONDS, DEFAULT_SECONDS = 10, 900, 120
 GRACE_S = 30                    # the first seconds of a run, in which every source is still connecting, are not counted against it
-HISTORY_PROBE_S = 3600          # the candle history it may ask for: the last hour at most, never before the release
+HISTORY_PROBE_S = 3600          # the candle history it may ask for: the last hour at most, never before its permission began
+PERMITS = ("diagnostic",)        # the owner's permission it stands on (`permissions.USES`)
 LAG_KEEP = 20_000               # receipt-lag values kept per stamp (bounded; the frozen reference samples every 97th)
 SAMPLE_MESSAGES = 200_000       # the first messages of Kalshi's stream kept, as received and in memory only, for the frozen reader
 SAMPLE_CHARS = 32 * 1024 * 1024
@@ -520,10 +522,10 @@ def refusal(*, state_dir: str, artifacts_dir: str, seconds: int, permission: str
         return "offline (KT_OFFLINE=1): every source would be refused; nothing was opened"
     control_path = os.path.join(state_dir, "control.db")
     if not os.path.exists(control_path):
-        return "release: no control ledger, so no acknowledgment that the official read occurred (kt ack-release); nothing was opened"
+        return "release: no control ledger, so no permission for feed diagnostics (kt permit status); nothing was opened"
     control = Ledger(control_path, readonly=True)
     try:
-        guards.require_release(control)
+        permissions.require(control, PERMITS)
         series.data_rights_for(control, phase="observe", data_use="diagnostic", pilot=False, options=series.options_enabled())
     except guards.NotReleased as e:
         return f"release: {e}"
@@ -689,7 +691,7 @@ def run(*, state_dir: str, artifacts_dir: str, connect_api, stop_files, seconds:
         control_path = os.path.join(state_dir, "control.db")
         control = Ledger(control_path, readonly=True)
         try:
-            ack = guards.require_release(control)                # again, under the lock
+            opened = permissions.require(control, PERMITS)       # again, under the lock
             _uses, attach = series.data_rights_for(control, phase="observe", data_use="diagnostic", pilot=False, options=series.options_enabled())
             left_out = [n for n in series.RUN_SOURCES if n not in attach]  # without a grant for diagnostic use: never attached, never counted
             why_left = {n: [redact(g) for g in guards.missing_grants(control, guards.SOURCE_SUBJECTS[n], ("diagnostic",))] for n in left_out}
@@ -747,7 +749,7 @@ def run(*, state_dir: str, artifacts_dir: str, connect_api, stop_files, seconds:
                     old[sig] = signal.signal(sig, on_signal)
                 except ValueError:                               # not the main thread (tests)
                     pass
-        earliest = max(-(-int(ack["ts"]) // 1000), start_s - HISTORY_PROBE_S)
+        earliest = max(opened.first_s(now), start_s - HISTORY_PROBE_S)
         api = connect_api()
         live_kw = {k: v for k, v in fakes.items() if k != "on_ready_extra"}
         try:
@@ -760,10 +762,13 @@ def run(*, state_dir: str, artifacts_dir: str, connect_api, stop_files, seconds:
             held["ended"] = "its window ended before the pump reached its last second"
             with open(os.path.join(tmp, FOLDER, "status.json")) as fh:
                 status = json.load(fh)                           # what the run wrote as it stopped
-        except guards.DataNotGranted as e:
+        except (guards.DataNotGranted, guards.NotReleased) as e:
             if held["a"] is None:
                 raise                                            # refused before anything ran: the whole answer
-            held["ended"] = f"a data grant was withdrawn or expired while it ran, and it stopped at once ({redact(e)})"
+            if isinstance(e, guards.NotReleased):
+                held["ended"] = held["closed"] = "its permission ended, was revoked or came to a closed interval while it ran, and it stopped at once"
+            else:
+                held["ended"] = f"a data grant was withdrawn or expired while it ran, and it stopped at once ({redact(e)})"
             held["lost"] = grants_lost(control_path, attach, options_route)
             with open(os.path.join(tmp, FOLDER, "status.json")) as fh:
                 status = json.load(fh)
@@ -779,7 +784,8 @@ def run(*, state_dir: str, artifacts_dir: str, connect_api, stop_files, seconds:
                       ran_s=held["last_s"] - start_s, ended=held["ended"], permission=permission,
                       left_out=left_out, why_left=why_left, options_route=options_route, lost=held.get("lost"),
                       paper_blockers=paper_phase_blockers(state_dir, artifacts_dir, clock() // 1000), reading=reading,
-                      stops=dict(at_start=stops_at_start, at_end=stop_states(stop_files), lifted_while_it_ran=bool(held.get("stop_lifted"))))
+                      stops=dict(at_start=stops_at_start, at_end=stop_states(stop_files), lifted_while_it_ran=bool(held.get("stop_lifted"))),
+                      closed=held.get("closed"))
     finally:
         if tmp is not None:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -996,11 +1002,11 @@ def _options_summary(d) -> dict:
     return out
 
 
-def diagnostic_result(states: dict, *, feed_fault, reading, stops, lost) -> dict:
+def diagnostic_result(states: dict, *, feed_fault, reading, stops, lost, closed=None) -> dict:
     """The diagnostic's own result, which is NOT eligibility. "success": every stream that was attached sent enough
     whole data for these seconds, the frozen reader read Kalshi's book as it was received, no fault was seen of any
     input that was attached (a polled one that was refused or failed counts, also after a good answer), no grant was
-    lost and no STOP switch lifted. Nothing received is never a success. A polled input with nothing due in the time
+    lost, its permission did not close and no STOP switch was lifted. Nothing received is never a success. A polled input with nothing due in the time
     is named as not judged and does not decide it. Whatever it says, it qualifies nothing."""
     attached = [n for n in CHECKED if states[n]["state"] not in ("disabled", "ungranted")]
     not_attached = [n for n in CHECKED if n not in attached]
@@ -1008,6 +1014,8 @@ def diagnostic_result(states: dict, *, feed_fault, reading, stops, lost) -> dict
     why = []
     if (stops or {}).get("lifted_while_it_ran"):
         why.append("a STOP switch was lifted while it ran")
+    if closed:
+        why.append(str(closed))
     if lost:
         why.append("a data grant stopped holding while it ran")
     if feed_fault:
@@ -1040,7 +1048,7 @@ def diagnostic_result(states: dict, *, feed_fault, reading, stops, lost) -> dict
 
 
 def report(status: dict, tally: Tally, markets: list, *, before, after, seconds: int, ran_s: int, ended: str, permission: str,
-           paper_blockers: list[str], left_out=(), why_left=None, options_route=None, lost=None, reading=None, stops=None) -> dict:
+           paper_blockers: list[str], left_out=(), why_left=None, options_route=None, lost=None, reading=None, stops=None, closed=None) -> dict:
     """Counts only (see the module's text). `first_feed_fault`: a source that ended, else one that sent nothing in the
     whole run, else the first unhealthy second after the grace period, else a book the frozen fill reader could not
     read as it was received. `first_blocking_reason` is that, or else the first blocker of the paper phase's own gate
@@ -1113,7 +1121,7 @@ def report(status: dict, tally: Tally, markets: list, *, before, after, seconds:
         numbering_breaks=ksub.get("numbering_breaks"), recoveries=ksub.get("recoveries"), reconnections=kb["reconnections"],
         frozen_reader=reading)
     return dict(what_this_is=WHAT, seconds_asked=seconds, seconds_run=ran_s, ended=ended, can_send_orders=False, qualifies_nothing=True,
-                diagnostic_result=diagnostic_result(states, feed_fault=feed_fault, reading=reading, stops=stops, lost=lost),
+                diagnostic_result=diagnostic_result(states, feed_fault=feed_fault, reading=reading, stops=stops, lost=lost, closed=closed),
                 stop_switches=dict(stops or {}, note=("the check starts only with every switch set, looks every second and ends if one is "
                                                       "lifted; it changes none. A switch this user cannot examine counts as set and is "
                                                       "not verified here: sudo kt-server-check shows both")),

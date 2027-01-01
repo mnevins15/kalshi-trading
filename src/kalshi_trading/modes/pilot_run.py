@@ -153,7 +153,7 @@ def same_fees(frozen: dict, paper: dict) -> dict:
 class MarketRun:
     def __init__(self, *, strategy, market: dict, paper: PilotSession, clock, actual: PilotSession | None = None, hub=None,
                  control_ledger=None, parity_verified: bool = False, shadow_permit=None, frozen_sim=frozen_simulation,
-                 max_decision_lag_ms: int = 300, extra_safeguard=None, handoff=None, live_session=None):
+                 max_decision_lag_ms: int = 300, extra_safeguard=None, handoff=None, live_session=None, permits=()):
         self.strategy, self.market, self.ticker = strategy, market, market["ticker"]
         self.paper, self.actual, self.clock = paper, actual, clock
         if guards.is_crypto_ticker(self.ticker) and actual is None:
@@ -181,9 +181,9 @@ class MarketRun:
         # to it as an instruction; it holds no key and no money. None everywhere else.
         self.live = live_session
         self.break_seen: dict | None = None       # the first connection break inside the market's life (`live.BreakLatch`)
-        # LiveLoop keeps its own gates: a BTC ticker needs the release acknowledgment, the real strategy and verified parity.
+        # LiveLoop keeps its own gates: a BTC ticker needs the run's permissions, the real strategy and verified parity.
         self.loop = LiveLoop(strategy=strategy, sync=self.hub, ticker=self.ticker, sink=self._sink, control_ledger=control_ledger,
-                             parity_verified=parity_verified)
+                             parity_verified=parity_verified, permits=permits)
 
     # ---- input ---------------------------------------------------------------------------------
     def on_raw(self, stream: str, raw: str, recv_ns: int, *, conn: int | None = None, wall_ns: int | None = None) -> None:

@@ -79,7 +79,7 @@ SOURCES = {
         "carries": "one-minute candles: the record of every finished minute (the frozen clock reaches back 63 days: seven days of means, "
                    "each day's seasonal profile from the 56 before it)",
         "rights": "public market data",
-        "status": "normalizer, store and request planner built; never sent to the host; starts only after release and never asks for a minute "
+        "status": "normalizer, store and request planner built; never sent to the host; starts only under the owner's permission and never asks for a minute "
                   "of the protected window (guards.py)",
     },
 }

@@ -5,8 +5,8 @@ service or startup path of this engine opens the venue.
 
 ITS GATE, all of it before anything is opened, and nothing else opens it:
 * every STOP switch set, a stated basis for the use, not KT_OFFLINE, no shadow run;
-* `series.options_route_check`: `[options_diagnostic] enabled = true` with the server's region, the owner's release,
-  and the owner's own `deribit` grant for `diagnostic` naming a region that covers the server's and an expiry at most
+* `series.options_route_check`: `[options_diagnostic] enabled = true` with the server's region, the owner's permission for
+  feed diagnostics, and the owner's own `deribit` grant for `diagnostic` naming a region that covers the server's and an expiry at most
   seven days on. Read afresh at every connection, every request and every second, as the STOPs are every second. Any
   part missing REFUSES the whole check: nothing else is attached here that could run without it.
 The adapter's own lock is untouched (`deribit.ENABLED`, `sources.BLOCKED_HOSTS`): observe, paper and pilot runs still
@@ -36,7 +36,7 @@ ONE OUTCOME FOR EACH ROUTE, each from what was seen (`stream_outcome`, `history_
 Silence, an empty page and a failed connection are never a refusal for a place; an answer is never proof of a right.
 
 IT ENDS AT ONCE, and asks nothing more, at an explicit refusal, a rate limit or a history it cannot read, at a STOP
-lifted, at a grant withdrawn or expired, and at `MAX_REQUESTS` requests in all. The other route is then judged on what
+lifted, at a permission or a grant that stops holding, and at `MAX_REQUESTS` requests in all. The other route is then judged on what
 it had shown, and is never called usable. Nothing is run again by itself.
 
 PROVISIONAL: the words of a refusal and of a place (no page found says how this venue words one), `CLOCK_MS`,
@@ -603,7 +603,7 @@ def run(*, state_dir: str, stop_files, options_route, permission: str, seconds: 
         r = _Run(each)
         p = pump.Pump(r, clock)
         watch.feed = deribit.attach(p, r.hub, **series.options_inputs(control_path, check=watch.check, now_ms=start_ms, connect=watch.connect(connect),
-                                                                     get=watch.get(get), route=options_route), **timing)
+                                                                     get=watch.get(get), route=options_route, permits=fc.PERMITS), **timing)
         p.observers.append(watch.observe)
 
         def on_signal(*_):

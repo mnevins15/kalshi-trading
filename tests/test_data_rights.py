@@ -288,7 +288,7 @@ def test_every_guarded_transport_in_the_package_is_handed_a_check_that_reads_the
     """No caller of the guarded transports outside the live run and the backfill, and each hands a check that reads
     the grants: the live run's `check_for` (`series.source_check`), the backfill's `check` (`guards.grants_hold`)."""
     root = os.path.dirname(os.path.dirname(live.__file__))
-    pat = re.compile(r"\blive\.(opener|open_source|listing_fetch|candle_fetch|ladder_candle_fetch|gates_open|_released)\(")
+    pat = re.compile(r"\blive\.(opener|open_source|listing_fetch|candle_fetch|ladder_candle_fetch|gates_open)\(")
     callers = {}
     for d, _, fs in os.walk(root):
         for f in fs:
@@ -302,13 +302,16 @@ def test_every_guarded_transport_in_the_package_is_handed_a_check_that_reads_the
     calls = [args(ser, m.end()) for m in re.finditer(r"\blive\.(opener|listing_fetch|candle_fetch|ladder_candle_fetch)\(", ser)]
     assert len(calls) == 7                                                        # three openers (one for the three venues), four fetches
     for text in calls:
-        assert re.search(r"\bcheck=check_for\(", text), text[:160]
-    assert "live.gates_open(control_path, check)" in ser and "options_inputs(control_path, check=check_for(\"deribit\")" in ser
+        assert re.search(r"\bcheck=check_for\(", text) and re.search(r"\bpermits=permits\b", text), text[:160]   # the grants, and the run's permissions
+    assert "live.gates_open(control_path, check, permits)" in ser and "options_inputs(control_path, check=check_for(\"deribit\")" in ser
+    (options,) = [args(ser, m.end()) for m in re.finditer(r"= options_inputs\(", ser)]
+    assert "permits=permits" in " ".join(options.split())
     body = ser[ser.index("def source_check("):ser.index("def data_uses(")]
     assert body.index("permit.require_live(") < body.index("guards.grants_hold(")
     bf = callers[os.path.join("modes", "backfill.py")]
     check = bf[bf.index("        def check():"):bf.index("        fetch = live.candle_fetch(")]
-    assert "guards.grants_hold(control_path, guards.SOURCE_SUBJECTS[SOURCE], (\"history\",))" in check
-    assert "check=check" in bf[bf.index("        fetch = live.candle_fetch("):][:200]
+    assert "guards.grants_hold(control_path, guards.SOURCE_SUBJECTS[SOURCE], (\"history\",), PERMITS)" in check
+    (fetch,) = [args(bf, m.end()) for m in re.finditer(r"\blive\.candle_fetch\(", bf)]
+    assert "check=check" in fetch and "permits=PERMITS" in fetch and backfill.PERMITS == ("history",)
     assert "guards.require_grants(control_ledger, guards.SOURCE_SUBJECTS[SOURCE], (\"history\",))" in bf
     assert backfill.SOURCE == "coinbase_candles"

@@ -38,7 +38,7 @@ import threading
 from collections import deque
 from decimal import Decimal
 
-from .. import fivepm, guards, measure, qualify
+from .. import fivepm, guards, measure, permissions, qualify
 from ..engine import Health
 from ..fees import FeeScheduleMissing
 from ..money import TickTable
@@ -251,7 +251,7 @@ class SeriesRun:
 
     def __init__(self, *, core, view, hub, clock, series: roll.Series, phase: str, permit=None, state_dir: str | None = None,
                  fees=None, ticks_of=None, control_ledger=None, parity_verified: bool = False, sim=None, sink=None,
-                 result_wait_s: int = RESULT_WAIT_S, run_id: str | None = None, label: str | None = None, detail=None):
+                 result_wait_s: int = RESULT_WAIT_S, run_id: str | None = None, label: str | None = None, detail=None, permits=()):
         if phase not in PHASES:
             raise ValueError(f"phase must be one of {PHASES}")
         if guards.is_crypto_ticker(series.series):
@@ -262,7 +262,7 @@ class SeriesRun:
             if permit.phase != phase:
                 raise shadow.ShadowBlocked(f"the authorization on record is for the {permit.phase} phase, not {phase}")
             permit.require_live(clock())
-            guards.require_release(control_ledger)               # raises NotReleased while the window is sealed
+            permissions.require(control_ledger, permits)         # raises NotReleased while the gate is closed
             if getattr(permit, "five_pm_policy", None) != fivepm.POLICY:
                 raise shadow.ShadowBlocked("the authorization on record was not previewed with the 5 pm policy now in force "
                                            f"({fivepm.POLICY}): preview and authorize again")
@@ -277,6 +277,8 @@ class SeriesRun:
         self.core, self.view, self.hub, self.clock, self.series, self.phase, self.permit = core, view, hub, clock, series, phase, permit
         self.state_dir, self.fees, self.ticks_of, self.sim, self.sink = state_dir, fees, ticks_of, sim, sink
         self.control_ledger, self.parity_verified, self.result_wait_s = control_ledger, parity_verified, result_wait_s
+        self.permits = tuple(permits)                            # the permissions this run stands on (`permissions.USES`)
+        self.watch_permits = False                               # set by `live_run`: they are then checked every second
         self.data_rights = None                                  # (subjects, uses), set by `live_run`: checked every second
         self.route_rights = None                                 # (subject, use, server region) of the feed check's options route: the same
         self.run_id = run_id or (permit.run_id if permit is not None else "series")
@@ -345,6 +347,8 @@ class SeriesRun:
         s = second // 1000
         if self.permit is not None:
             self.permit.require_live(now_ms)                     # the window is over: the run ends here
+        if self.watch_permits:                                   # a permission ended, revoked or in a closed interval: the run ends here
+            permissions.require(self.control_ledger, self.permits)
         if self.data_rights is not None:                         # a grant withdrawn: the run ends here, within a second
             guards.require_grants(self.control_ledger, *self.data_rights)
         if self.route_rights is not None:                        # the options route's grant withdrawn, expired or out of region: the same
@@ -481,7 +485,8 @@ class SeriesRun:
     def _market_run(self, strategy, market: dict, paper):
         """The run of one market: here a paper pilot and nothing else (no engine for an exchange exists in this file)."""
         return pilot_run.MarketRun(strategy=strategy, market=market, paper=paper, clock=self.clock, hub=self.hub, control_ledger=self.control_ledger,
-                                   parity_verified=self.parity_verified, shadow_permit=self.permit, frozen_sim=None, extra_safeguard=self.ladder_block)
+                                   parity_verified=self.parity_verified, shadow_permit=self.permit, frozen_sim=None, extra_safeguard=self.ladder_block,
+                                   permits=self.permits)
 
     def ladder_block(self, d) -> tuple[str, str] | None:
         """An execution safeguard, not the rule: an order decided on a ladder value that came from a read in which
@@ -897,7 +902,8 @@ def _attach_evaluator(run, a, cfg: dict, *, core, view, clock, permit, control, 
     view = view or (lambda market: client.StrategyA(market, core=core))
     e = ev.Evaluator(core=core, view=view, hub=run.hub, clock=clock, series=run.series, permit=permit, control_ledger=control,
                      parity_verified=verified, state_dir=os.path.join(folder, "evaluator"), fees=fees, ticks_of=ticks_from_listing,
-                     socket_path=cfg["socket_path"], ladder_cov=a.coverage, ladder_feed=a.ladder_feed, result_wait_s=run.result_wait_s)
+                     socket_path=cfg["socket_path"], ladder_cov=a.coverage, ladder_feed=a.ladder_feed, result_wait_s=run.result_wait_s,
+                     permits=run.permits)
     e.on_handover = run.close_paper
     e.held_back = lambda: None if run.waiting is None else WAITING_NOW
     run.evaluator = e
@@ -1065,15 +1071,15 @@ RUN_SOURCES = ("kalshi", "kalshi_rest", "kalshi_hourly", "kalshi_hourly_rest", "
                "coinbase_candles")
 
 
-def source_check(permit, clock, control_path: str, name: str, uses):
+def source_check(permit, clock, control_path: str, name: str, uses, permits=()):
     """What every connection and every request of source `name` asks first, in this order: the authorization's window
-    still open (`permit.require_live`), the owner's release, then the owner's grant of the source's data for `uses`
-    (`guards.grants_hold`, read afresh from the control ledger's file). A refusal raises before anything is opened."""
+    still open (`permit.require_live`), the run's permissions (`permits`), then the owner's grant of the source's data
+    for `uses` (`guards.grants_hold`, read afresh from the control ledger's file). A refusal raises before anything is opened."""
     subjects = guards.SOURCE_SUBJECTS[name]
 
     def check():
         permit.require_live(clock())
-        guards.grants_hold(control_path, subjects, uses)
+        guards.grants_hold(control_path, subjects, uses, permits)
     return check
 
 
@@ -1130,17 +1136,17 @@ def options_route_check(control_path: str, route):
     moment, the route is switched on in the configuration (`route["enabled"]` is True: `[options_diagnostic] enabled =
     true`), the server declares the region it runs in there (`server_region`), and the owner's grant of the venue's
     data for diagnostic use is on record, unexpired, naming a region that covers the server's (`guards.route_holds`,
-    after the release). It stands in for the adapter's lock in the feed check ONLY: the lock itself
+    after the diagnostic permission). It stands in for the adapter's lock in the feed check ONLY: the lock itself
     (`deribit.ENABLED`, the host's block) is untouched, and an observe, paper or pilot run still refuses the options
     input. Nothing moves a diagnostic on to observing or trading."""
     def check():
         if not isinstance(route, dict) or route.get("enabled") is not True:
             raise deribit.AdapterDisabled(OPTIONS_ROUTE_OFF)
-        guards.route_holds(control_path, "deribit", "diagnostic", str(route.get("server_region") or ""))
+        guards.route_holds(control_path, "deribit", "diagnostic", str(route.get("server_region") or ""), ("diagnostic",))
     return check
 
 
-def options_inputs(control_path: str, *, check, now_ms: int, connect=None, get=live.https_get, timeout: float = 10.0, route=None) -> dict:
+def options_inputs(control_path: str, *, check, now_ms: int, connect=None, get=live.https_get, timeout: float = 10.0, route=None, permits=()) -> dict:
     """The keyword arguments of `deribit.attach` for a live run, on this engine's own guarded transports.
 
     `route` (the `[options_diagnostic]` settings) is the feed check's diagnostic route: its check
@@ -1150,8 +1156,8 @@ def options_inputs(control_path: str, *, check, now_ms: int, connect=None, get=l
 
     REFUSED (`deribit.AdapterDisabled`) while the adapter is disabled or its host blocked: here, before anything is
     built, and again at every connection and every request, each of which also passes the gates of every guarded read
-    (`live.gates_open`: not under KT_OFFLINE, the authorization's window still open, the owner's release on record in
-    the control ledger at that moment). A history window that touches the protected December window is refused before
+    (`live.gates_open`: not under KT_OFFLINE, the authorization's window still open, the run's permissions in force at
+    that moment). A history window that touches the protected December window is refused before
     it is asked, by the adapter (`deribit.History`) and again here.
 
     * The stream: wss://www.deribit.com/ws/api/v2, opened with no header and no message; the adapter sets its
@@ -1172,7 +1178,7 @@ def options_inputs(control_path: str, *, check, now_ms: int, connect=None, get=l
 
     def gate():
         refuse()
-        live.gates_open(control_path, check)
+        return live.gates_open(control_path, check, permits)
 
     def open_():
         gate()
@@ -1187,7 +1193,9 @@ def options_inputs(control_path: str, *, check, now_ms: int, connect=None, get=l
         def ask(params: dict):
             if history and deribit.touches_protected(params["start_timestamp"], params["end_timestamp"]):
                 raise guards.IsolationError("options history: the window touches the protected December 2026 window; nothing is asked")
-            gate()
+            opened = gate()
+            if history and opened.touches_closed(int(params["start_timestamp"]) // 1000, -(-int(params["end_timestamp"]) // 1000)):
+                raise guards.IsolationError("options history: the window touches a closed interval of the permission in force; nothing is asked")
             return get(deribit.HOST, f"/api/v2/{method}?{urlencode(params)}", timeout)
         return ask
     return dict(opener=open_, ask=rest(deribit.HISTORY_METHOD, True), ask_instruments=rest(deribit.INSTRUMENTS_METHOD, False), gate=gate,
@@ -1199,7 +1207,7 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
              run_class=None, run_kw: dict | None = None, folder: str = "shadow", use: str | None = None, earliest_minute_s: int | None = None,
              evaluator: dict | None = None, evaluator_core=None, evaluator_view=None, data_use: str | None = None,
              options_route: dict | None = None) -> dict:
-    """The series run on the real sources: READ-ONLY, after release, for the phase the owner's authorization names.
+    """The series run on the real sources: READ-ONLY, for the phase the owner's authorization names and under the permission it needs.
 
     `evaluator` (`{"socket_path", "publish_dir"}`, the `[pilot]` settings) makes this the feed owner of the pilot as
     well: a second, independent strategy process started for real-money use (refused unless the model is approved for
@@ -1213,11 +1221,15 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
     none of them given this is the shadow run, and `api` is all it holds of the exchange.
 
     NEVER RUN AGAINST A HOST by this engine: no test, CI job, rehearsal or startup path calls it with real transports,
-    and every source it attaches refuses on its own until the release acknowledgment is on record (`live.opener`,
+    and every source it attaches refuses on its own unless the run's permissions are in force (`live.opener`,
     `live.listing_fetch`, `live.candle_fetch`), refuses under KT_OFFLINE, and refuses once the authorization's window
     is over. `api` is a `shadow.ReadOnlyApi`: it has no way to write. The options input (Deribit, `options_inputs`)
     is attached by the paper phase, which refuses to start while its adapter is disabled (as in this build), and by the
     observe phase only once it is enabled; the gates of `kt shadow arm` do not let a paper phase be armed today.
+
+    PERMISSIONS (`permissions.py`): the run stands on the owner's permission for what it is (a diagnostic, a blind or a
+    visible observation, visible paper, and as the pilot's feed owner the pilot too), asked at every connection and
+    request and every second by the run: one that ends, is revoked or enters a closed interval ends the run.
 
     DATA RIGHTS (`guards.DATA_USES`): every source's data must be granted by the owner for this run's use, checked at
     every connection and request of that source, read afresh from the control ledger's file, and every second by the
@@ -1246,9 +1258,16 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
     if evaluator is not None and phase != "paper":
         raise shadow.ShadowBlocked("the pilot's evaluator runs in a paper-phase shadow run only")
     clock = clock or pump.SteadyClock()
+    pilot = evaluator is not None or use == REAL_MONEY
+    uses = data_uses(phase=phase, data_use=data_use, pilot=pilot)
+    permits = permissions.for_data(uses, blind=getattr(permit, "blind", False))
     control = Ledger(control_path, readonly=True)
-    ack = guards.require_release(control)                        # raises NotReleased while the window is sealed
-    permit.require_live(clock())
+    try:
+        opened = permissions.require(control, permits)           # raises NotReleased while the gate is closed
+        permit.require_live(clock())
+    except BaseException:
+        control.close()
+        raise
     verified = shadow.parity_blocker(artifacts_dir, approved_pin(artifacts_dir)) is None
     # The frozen reader of the recorded stream, in a strategy process of its own: the paper phase's frozen ledger, and in
     # both phases the launch criteria's evidence of what the frozen fill code can read of each market's book
@@ -1258,14 +1277,12 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
     own_sim = sim is None and (phase == "paper" or (own_core and data_use != "diagnostic"))
     own_ecore = evaluator is not None and evaluator_core is None
 
-    pilot = evaluator is not None or use == REAL_MONEY
-    uses = data_uses(phase=phase, data_use=data_use, pilot=pilot)
     if options_route is not None and (data_use != "diagnostic" or phase != "observe" or evaluator is not None or pilot):
         control.close()
         raise guards.IsolationError("the options route is the feed check's alone: an observe, paper or pilot run never takes it")
 
     def check_for(name: str):                                    # every connection and every request of `name` asks this first
-        return source_check(permit, clock, control_path, name, uses)
+        return source_check(permit, clock, control_path, name, uses, permits)
 
     # THE OPTIONS INPUT: the paper phase needs it, and refuses here, before any process is started or anything is
     # connected or asked, while the adapter is disabled (as in this build). The observe phase attaches it only once it
@@ -1274,7 +1291,8 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
     try:
         if phase == "paper" or options_enabled() or options_route is not None:
             try:
-                options = options_inputs(control_path, check=check_for("deribit"), now_ms=clock(), connect=connect, get=get, route=options_route)
+                options = options_inputs(control_path, check=check_for("deribit"), now_ms=clock(), connect=connect, get=get, route=options_route,
+                                         permits=permits)
             except (deribit.AdapterDisabled, guards.DataNotGranted) as e:
                 if options_route is None:
                     raise                                        # a shadow run's options input refused: the run is refused
@@ -1308,7 +1326,8 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
         run = (run_class or SeriesRun)(core=core, view=view or (lambda market: client.StrategyA(market, core=core)), hub=hub, clock=clock, series=series,
                                        phase=phase, permit=permit, state_dir=folder if phase == "paper" else None, fees=fees, ticks_of=ticks_from_listing,
                                        control_ledger=control, parity_verified=verified, sim=sim,
-                                       sink=MarketLog(os.path.join(folder, f"{permit.run_id}.markets.jsonl")), **(run_kw or {}))
+                                       sink=MarketLog(os.path.join(folder, f"{permit.run_id}.markets.jsonl")), permits=permits, **(run_kw or {}))
+        run.watch_permits = True
         run.data_rights = (sorted({s for n in attach for s in guards.SOURCE_SUBJECTS[n]}), uses)
         if route_said is not None and route_said.get("attached"):           # the route's region, with its grant, every second too
             run.route_rights = ("deribit", "diagnostic", str(options_route.get("server_region") or ""))
@@ -1316,13 +1335,17 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
         five_pm = fivepm.Policy(shadow.LADDER_SERIES)            # the 5 pm policy: requests built around it, answers filtered by it first
         quotes = ladder.QuoteStore(os.path.join(folder, "ladder.db"), policy=five_pm)
         earliest = earliest_minute_s if earliest_minute_s is not None or shadow_ledger is None else shadow_ledger.get_meta("candle_history_from_s")
-        earliest = -(-int(ack["ts"]) // 1000) if earliest is None else int(earliest)
+        begins = opened.first_s(clock())                         # earlier minutes are `kt backfill`'s alone, under the history permission
+        earliest = begins if earliest is None else int(earliest) if opened.released else max(int(earliest), begins)
         from . import warmup
-        lifted = warmup.for_process(state_dir, clock() // 1000, control_path=control_path, starting=True)   # None unless in force and its start has come; its use put on record first
+        # The diagnostic hands the rule NO history, and does not touch the exception: without seven whole days of minutes the
+        # rule has no value in any second, so nothing the diagnostic shows, or a fault of it could show, is the rule's.
+        diagnostic = data_use == "diagnostic"
+        lifted = None if diagnostic else warmup.for_process(state_dir, clock() // 1000, control_path=control_path, starting=True)   # None unless in force and its start has come; its use put on record first
         lift_id = None if lifted is None else lifted.held.run_id
         try:
             now_s = clock() // 1000                              # without the exception, the call is exactly what it always was
-            handed = reload_minutes(core, minutes, now_s) if lifted is None else reload_minutes(core, minutes, now_s, lifted=lifted)
+            handed = 0 if diagnostic else reload_minutes(core, minutes, now_s) if lifted is None else reload_minutes(core, minutes, now_s, lifted=lifted)
             if evaluator_core is not None:                       # the same record, as of the same second
                 e_handed = (reload_minutes(evaluator_core, minutes, now_s) if lifted is None
                             else reload_minutes(evaluator_core, minutes, now_s, lifted=lifted))
@@ -1334,17 +1357,19 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
         ladder_query = roll.Ladder(shadow.LADDER_SERIES).query
         holder: dict = {}
         openers = {"kalshi": lambda tickers: live.opener("kalshi", control_path, tickers=tickers, headers=api.ws_headers, connect=connect,
-                                                         check=check_for("kalshi")),
+                                                         check=check_for("kalshi"), permits=permits),
                    "kalshi_hourly": lambda tickers: live.opener("kalshi_hourly", control_path, tickers=tickers, headers=api.ws_headers, connect=connect,
-                                                                check=check_for("kalshi_hourly")),
-                   **{name: live.opener(name, control_path, connect=connect, check=check_for(name)) for name in ("coinbase", "kraken", "bitstamp")}}
-        fetchers = {"kalshi_rest": live.listing_fetch(control_path, api, lambda: series.query(clock() // 1000), check=check_for("kalshi_rest"), policy=five_pm),
+                                                                check=check_for("kalshi_hourly"), permits=permits),
+                   **{name: live.opener(name, control_path, connect=connect, check=check_for(name), permits=permits)
+                      for name in ("coinbase", "kraken", "bitstamp")}}
+        fetchers = {"kalshi_rest": live.listing_fetch(control_path, api, lambda: series.query(clock() // 1000), check=check_for("kalshi_rest"),
+                                                      policy=five_pm, permits=permits),
                     "kalshi_hourly_rest": live.listing_fetch(control_path, api, lambda: ladder_query(clock() // 1000), check=check_for("kalshi_hourly_rest"),
-                                                             pages=True, policy=five_pm),
+                                                             pages=True, policy=five_pm, permits=permits),
                     "kalshi_hourly_candles": live.ladder_candle_fetch(control_path, api, lambda: holder["a"].backcheck.request(),
-                                                                      check=check_for("kalshi_hourly_candles"), policy=five_pm),
+                                                                      check=check_for("kalshi_hourly_candles"), policy=five_pm, permits=permits),
                     "coinbase_candles": live.candle_fetch(control_path, lambda: holder["a"].backfill.request(), earliest_s=earliest, get=get,
-                                                          check=check_for("coinbase_candles"))}
+                                                          check=check_for("coinbase_candles"), permits=permits)}
         openers = {n: o for n, o in openers.items() if n in attach}          # a source without its grant is never attached
         fetchers = {n: f for n, f in fetchers.items() if n in attach}
         a = holder["a"] = assemble(run, clock, options=options, openers=openers, fetchers=fetchers, ladder_series=shadow.LADDER_SERIES, minute_store=minutes,

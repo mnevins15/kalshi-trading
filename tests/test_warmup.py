@@ -493,7 +493,7 @@ def test_a_valid_warm_up_is_not_readiness_of_the_options_input_the_ladder_the_re
         c.close()
     assert blockers and not any("whole days the frozen clock reads" in b for b in blockers)
     s = warmup.status(w.state, F)
-    assert {"the options input", "the hourly ladder", "parity", "the release acknowledgment"} <= set(s["not_decided_by_the_warm_up"])
+    assert {"the options input", "the hourly ladder", "parity", "the owner's permissions"} <= set(s["not_decided_by_the_warm_up"])
     text = warmup.render(s)
     assert "NOT decided by the warm-up" in text and "can never send an order" in text
     for price in {str(v[3]) for v in w.record.values()}:                     # counts and dates only: no price is shown

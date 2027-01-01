@@ -1,4 +1,4 @@
-"""Historical spot minutes for the variance clock: a SEPARATE mode with its own authorization, after release only.
+"""Historical spot minutes for the variance clock: a SEPARATE mode with its own permission and its own authorization.
 
 The frozen clock reads 63 days back: seven days of means, and for each of those days a seasonal profile made from the
 56 days before it. Exactly, that is the 63 whole UTC days before today and one minute more (`strategy_a/store.py`
@@ -15,7 +15,8 @@ record. It holds no key of any venue, reads nothing of Kalshi, runs no strategy 
 Gates, every one of them at the preview, at arming and at the start of a run, and the first four again before EVERY
 request (`live.candle_fetch`) and every few seconds while a run waits between two requests (`drive`):
 
-  * the owner's release acknowledgment is on record in the control ledger (a date enables nothing);
+  * the owner's permission for history is in force (`permissions.require`; a date enables nothing), and no minute asked
+    for lies in one of its closed intervals;
   * KT_OFFLINE is not set, and the mode is enabled in configuration: `[backfill] enabled = true`, the TOML boolean and
     nothing else, read from the file again at every look, so that switching it off ends a run;
   * the authorization is open, AND IS THE ONE THIS RUN WAS STARTED UNDER: armed with the exact phrase of a fresh
@@ -63,7 +64,7 @@ import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 
-from .. import guards
+from .. import guards, permissions
 from .. import ledger as L
 from ..exchange import ExchangeError, RateLimited
 from ..strategy_a import live, sources, store
@@ -73,6 +74,7 @@ KIND = "backfill"
 ENV = "coinbase-exchange-public"            # where it reads: one public host. No account, no key, nothing signed
 ACCOUNT = "none"
 SOURCE = "coinbase_candles"
+PERMITS = ("history",)                     # the owner's permission it stands on (`permissions.USES`)
 ARM_WITHIN_MS = 300_000
 OPEN_HOURS, MAX_OPEN_HOURS = 24, 72
 SETTLED_S = 3_600                           # only minutes that ended this long before the preview are asked for
@@ -135,7 +137,7 @@ def plan(store_path: str, now_s: int, *, days: int = store.LOAD_DAYS, from_s: in
          check_days: int = 0, lift: "warmup.Lift | None" = None) -> dict:
     """What a backfill authorized now would ask for. Arithmetic on dates and a read of this engine's own record: no
     network, and nothing of the protected window (its minutes are not counted as missing, because they are never
-    asked for). Usable before release, when it shows what is not on hand and why it cannot yet be asked for.
+    asked for). Usable without a permission, when it shows what is not on hand and why it cannot yet be asked for.
 
     With `lift` (the warm-up exception in force): the minutes it holds and nothing else, from ITS record (`store_path`
     is then that record); no range can be named."""
@@ -223,15 +225,22 @@ def _lift_in_force(control_ledger, permit: "BackfillPermit", *, now_ms: int | No
 
 
 # ----------------------------------------------------------------------------------- the authorization
-def _require(control_ledger, enabled: bool, now_ms: int) -> dict:
+def _require(control_ledger, enabled: bool, now_ms: int) -> permissions.Pass:
     if enabled is not True:                                      # the boolean itself: no other value switches anything on
         raise BackfillBlocked("the candle backfill is disabled in configuration ([backfill] enabled = false)")
     if guards.offline():
         raise BackfillBlocked("KT_OFFLINE=1: no data request is made")
-    ack = guards.require_release(control_ledger)                 # raises NotReleased while the window is sealed
+    opened = permissions.require(control_ledger, PERMITS)        # raises NotReleased while the gate is closed
     guards.require_grants(control_ledger, guards.SOURCE_SUBJECTS[SOURCE], ("history",))   # the owner's grant of the candles for history use
     guards.assert_ts_allowed(now_ms, "a candle backfill")
-    return ack
+    return opened
+
+
+def _reaches(opened: permissions.Pass, now_ms: int, end_ms: int) -> None:
+    """The permission reaches over the whole time the authorization would be open; refused otherwise."""
+    why = opened.gap(now_ms, int(end_ms))
+    if why is not None:
+        raise BackfillBlocked(f"{why}: choose a shorter time for it to be open (--open-hours)")
 
 
 def preview(control_ledger, led: L.Ledger, store_path: str, *, enabled: bool, permission: str, days: int = store.LOAD_DAYS,
@@ -241,7 +250,7 @@ def preview(control_ledger, led: L.Ledger, store_path: str, *, enabled: bool, pe
     five minutes. `permission` is the owner's own statement of why this use of the venue's data is permitted. With
     `warmup_exception`, for the minutes the exception in force holds, in its own record (`store_path` is ignored)."""
     now = led.now()
-    ack = _require(control_ledger, enabled, now)
+    opened = _require(control_ledger, enabled, now)
     lift = None
     if warmup_exception:
         lift = warmup.current(control_ledger)
@@ -261,6 +270,9 @@ def preview(control_ledger, led: L.Ledger, store_path: str, *, enabled: bool, pe
     pl = plan(store_path, now // 1000, days=days, from_s=from_s, until_s=until_s, check_days=check_days, lift=lift)
     if not pl["ranges_asked"]:
         raise BackfillBlocked("every minute of that range lies inside the protected window: nothing can be asked")
+    if any(opened.touches_closed(a, b) for a, b in pl["ranges_asked"]):
+        raise BackfillBlocked("that range touches a closed interval of the permission for history: name one that does not (--from, --until)")
+    _reaches(opened, now, now + int(open_hours) * 3_600_000)
     spec = sources.SOURCES[SOURCE]
     run_id = "backfill-" + uuid.uuid4().hex[:16]
     max_requests = 2 * pl["requests_expected"] + 20
@@ -287,7 +299,7 @@ def preview(control_ledger, led: L.Ledger, store_path: str, *, enabled: bool, pe
              minutes_a_request=store.Backfill.CHUNK, about_this_long_s=pl["requests_expected"] * int(pace_ms) // 1000,
              data_permission_stated_by_the_owner=said,
              data_permission_note="the owner's statement; this engine has not verified it and does not judge it",
-             release_acknowledged_ts=int(ack["ts"]), the_history_now=pl["the_history_now"],
+             opened_by=opened.words(), opened_ts=opened.ts, the_history_now=pl["the_history_now"],
              open_until_ts=now + int(open_hours) * 3_600_000, expires_ts=now + ARM_WITHIN_MS)
     h = _hash(p)
     led.create_authorization(run_id=run_id, kind=KIND, preview_hash=h, account=ACCOUNT, env=ENV, expires_ts=p["expires_ts"], preview=p)
@@ -309,7 +321,10 @@ def arm(control_ledger, led: L.Ledger, *, enabled: bool, run_id: str, approval: 
     if approval.strip() != phrase(run_id, row["preview_hash"]) or _hash(stored) != row["preview_hash"]:
         raise BackfillBlocked("approval does not match this exact preview")
     now = led.now()
-    _require(control_ledger, enabled, now)
+    opened = _require(control_ledger, enabled, now)
+    _reaches(opened, now, stored["open_until_ts"])
+    if any(opened.touches_closed(a, b) for a, b in stored["ranges_asked"]):
+        raise BackfillBlocked("the range approved touches a closed interval of the permission now in force: preview again")
     already = "a backfill is already authorized on this ledger; end it with `kt disarm` first"
     if active(led) is not None:
         raise BackfillBlocked(already)
@@ -582,7 +597,7 @@ def drive(job: Fill, fetch, *, now_s, sleep, pace_ms: int, closes_s: int, note=N
       incomplete     nothing more can be asked by this run, and it gave minutes up (`Fill.left_out` says which);
       stopped        the authorization closes before a second request can be made, or `EMPTY_ANSWERS_MOST` answers in
                      a row held no candle;
-      refused        a gate closed: release, authorization, STOP, configuration, the window, KT_OFFLINE;
+      refused        a gate closed: permission, authorization, STOP, configuration, the window, KT_OFFLINE;
       rate limited   the venue said so;
       failed         `MAX_FAILURES` requests failed in a row.
 
@@ -611,7 +626,7 @@ def drive(job: Fill, fetch, *, now_s, sleep, pace_ms: int, closes_s: int, note=N
                 _wait(pause, sleep, gates)
             try:
                 did = job.on_answer(fetch(), now_s())
-            except guards.IsolationError:                                # a gate closed: release, authorization, STOP, the window
+            except guards.IsolationError:                                # a gate closed: permission, authorization, STOP, the window
                 raise
             except RateLimited as e:
                 return "rate limited", str(e)
@@ -684,7 +699,7 @@ def run(*, state_dir: str, enabled, stop_file: str | None = None, get=live.https
                 raise BackfillBlocked("the backfill authorization is closed")
             if sent["n"] >= permit.max_requests:
                 raise BackfillBlocked(f"the authorization's {permit.max_requests} requests are used up")
-            guards.grants_hold(control_path, guards.SOURCE_SUBJECTS[SOURCE], ("history",))   # withdrawn: the next request is not sent
+            guards.grants_hold(control_path, guards.SOURCE_SUBJECTS[SOURCE], ("history",), PERMITS)   # withdrawn or closed: the next is not sent
             if lift is not None:                                         # revoked, or no longer adopted: the next request is not sent
                 c = L.Ledger(control_path, readonly=True)
                 try:
@@ -699,11 +714,12 @@ def run(*, state_dir: str, enabled, stop_file: str | None = None, get=live.https
             led.set_meta(key, str(sent["n"]))                            # counted before it leaves: a crash never gives requests back
             return get(h, path, t)
 
-        fetch = live.candle_fetch(control_path, job.request, earliest_s=permit.first_s, get=counted, check=check, timeout=timeout, held=lift)
+        fetch = live.candle_fetch(control_path, job.request, earliest_s=permit.first_s, get=counted, check=check, timeout=timeout, held=lift,
+                                  permits=PERMITS)
         try:
             ended, why = drive(job, fetch, now_s=lambda: led.now() // 1000, sleep=sleep, pace_ms=permit.pace_ms, closes_s=permit.end_ts // 1000,
                                note=lambda kind, body: led.journal(kind, dict(body, run_id=permit.run_id, n=sent["n"])), on_request=on_request,
-                               gates=lambda: live.gates_open(control_path, check))
+                               gates=lambda: live.gates_open(control_path, check, PERMITS))
         except Exception as e:  # noqa: BLE001 - the record or the ledger failed under the run: said in the report, never a silent exit
             ended, why = "failed", f"an error that is not a failed request stopped the run ({type(e).__name__}: {e})"[:300]
         if ended in ("complete", "incomplete"):                          # nothing more can be asked under it: nothing stays armed

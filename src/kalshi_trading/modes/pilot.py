@@ -24,7 +24,7 @@ from decimal import Decimal
 from typing import NamedTuple
 
 from .. import fees as fee_rules
-from .. import fivepm, guards, order_answers, pilot_record, safety, shards
+from .. import fivepm, guards, order_answers, permissions, pilot_record, safety, shards
 from .. import ledger as L
 from ..engine import Engine, WritePermit
 from ..exchange import ExchangeError
@@ -57,8 +57,24 @@ ARM_LEAD_MIN_MS = 2_000
 FUNDED_WITHIN_MS = 60_000
 
 
+PERMITS = shadow.permits_for("paper", evaluator=True)     # the owner's permissions the pilot needs: the pilot's own, beside visible paper
+
+
 class PilotBlocked(Exception):
     pass
+
+
+def standing(control_ledger, now_ms: int, end_ms: int) -> permissions.Pass:
+    """The pass the pilot stands on, in force now and until `end_ms` (the market's close), with no closed interval between;
+    `PilotBlocked` otherwise. Files only. Its `revocations` are looked for while the pilot is armed (`modes/sender.py`)."""
+    try:
+        opened = permissions.require(control_ledger, PERMITS)
+    except guards.NotReleased as e:
+        raise PilotBlocked(f"pilot blocked:\n  - release: {e}") from e
+    why = opened.gap(now_ms, int(end_ms))
+    if why is not None:
+        raise PilotBlocked(f"pilot blocked:\n  - release: {why}")
+    return opened
 
 
 def gates(control_ledger, artifacts_dir: str, *, feed_status=None, account_reconciled=False,
@@ -72,7 +88,7 @@ def gates(control_ledger, artifacts_dir: str, *, feed_status=None, account_recon
     one minute before them (`backfill.history_evidence`): the owner's instruction of 21 December 2026 is the full
     63 days, so anything less blocks, and with no record at all the gate is not met. A PRELIMINARY ENGINEERING
     SETTING, not part of Strategy A: the frozen clock itself gives a value from seven days on."""
-    blockers = list(shadow.readiness(control_ledger, artifacts_dir, feed_status)["blockers"])
+    blockers = list(shadow.readiness(control_ledger, artifacts_dir, feed_status, permits=PERMITS)["blockers"])
     if approved_pin(artifacts_dir) is not None and REAL_MONEY not in approval_scope(artifacts_dir):
         blockers.append("model: approved for infrastructure development, offline replay and paper trading only; "
                         "real-money trading of Strategy A is not approved")
@@ -216,6 +232,8 @@ def preview(api, control_ledger, pilot_ledger: L.Ledger, artifacts_dir: str, *, 
             raise PilotBlocked("pilot blocked:\n  - " + "\n  - ".join(blockers))
     got = _check_market(api, pilot_ledger, ticker, not_yet_open=not rehearsal, fees=fees)
     m, evidence = got if fees is not None else (got, None)
+    if not rehearsal:
+        standing(control_ledger, pilot_ledger.now(), min(end_ts, m.close_ts))
     money = funded(api, _shard_of(m), pilot_ledger.now())       # last of all: its second request is a balance request
     run_id = ("rehearsal-" if rehearsal else "pilot-") + uuid.uuid4().hex[:16]
     p = dict(extra or {}, **({} if evidence is None else {"fee_evidence": evidence}), run_id=run_id, env=api.env, account=account, ticker=ticker, market_count=1, rehearsal=bool(rehearsal),
@@ -257,6 +275,7 @@ def arm(api, control_ledger, pilot_ledger: L.Ledger, artifacts_dir: str, *, run_
                          stage_b_passed=stage_b_passed, shadow_blockers=shadow_blockers, history_blockers=history_blockers)
         if blockers:
             raise PilotBlocked("pilot blocked:\n  - " + "\n  - ".join(blockers))
+        standing(control_ledger, pilot_ledger.now(), stored["end_ts"])
     guards.assert_ticker_allowed(stored["ticker"])
     got = _check_market(api, pilot_ledger, stored["ticker"], not_yet_open=not stored["rehearsal"], fees=fees)
     _still_funded(api, _shard_of(got[0] if fees is not None else got), stored, money, pilot_ledger.now())

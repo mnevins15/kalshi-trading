@@ -154,7 +154,7 @@ class PilotSeriesRun(series.SeriesRun):
             self.actual.engine.handoff = self.handoff            # every actual order: checked last at the transport
         return pilot_run.MarketRun(strategy=strategy, market=market, paper=paper, actual=self.actual, clock=self.clock, hub=self.hub,
                                    control_ledger=self.control_ledger, parity_verified=self.parity_verified, shadow_permit=self.permit,
-                                   frozen_sim=None, extra_safeguard=self.ladder_block, handoff=self.handoff)
+                                   frozen_sim=None, extra_safeguard=self.ladder_block, handoff=self.handoff, permits=self.permits)
 
     def _report(self, ticker: str, e: dict, frozen) -> None:
         super()._report(ticker, e, frozen)

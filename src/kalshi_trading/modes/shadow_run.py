@@ -5,7 +5,8 @@ environment that authorization is bound to, and it begins it once: a later start
 goes on only if the authorization itself says it may resume. The run has begun when its sources are about to be
 attached; a start that failed before that (the strategy process, the spot record) read nothing and is not the
 beginning. It ends when it is told to (SIGTERM, SIGINT), when the
-STOP switch appears, when `kt disarm` ends the run, or when the authorization's window is over. The exchange client is
+STOP switch appears, when `kt disarm` ends the run, when the authorization's window is over, or, for good, when a permission
+it stands on ends, is revoked or comes to a closed interval (`permissions.py`). The exchange client is
 held through `shadow.ReadOnlyApi` and no write permit exists here; nothing in this file can lead to an order.
 
 A paper run let in before its newest spot minutes are on record (`pilot_live.entry_inputs`) starts WAITING: no market is
@@ -41,16 +42,16 @@ def _line(a, second: int) -> str:
                            **({"waiting": r["waiting"]} if "waiting" in r else {})), sort_keys=True, default=str)
 
 
-def still_waits(state_dir: str, artifacts_dir: str, now_s: int) -> dict | None:
+def still_waits(state_dir: str, artifacts_dir: str, now_s: int, permits: tuple | None = None) -> dict | None:
     """What a paper run in the waiting state still waits for at `now_s`; None: nothing, every gate is met. Raises
     `shadow.ShadowBlocked` when any gate is not met for another reason. The whole gate the process was let in by, on
-    files as they are now: the release, the approval, parity, and every input from the shadow runs' own records with
+    files as they are now: the permissions, the approval, parity, and every input from the shadow runs' own records with
     their own validity (`pilot_live.HEALTHY_WITHIN_S`)."""
     from . import pilot_live
     control = L.Ledger(os.path.join(state_dir, "control.db"), readonly=True)
     try:
         inputs = pilot_live.entry_inputs(state_dir, now_s)
-        shadow.require_ready(control, artifacts_dir, inputs, phase="paper")
+        shadow.require_ready(control, artifacts_dir, inputs, phase="paper", permits=permits)
         return shadow.waits_for(inputs)
     finally:
         control.close()
@@ -100,7 +101,8 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
         if restart:
             permit = shadow.resume(control, led, artifacts_dir, observed)   # ends the run for good unless its authorization allows resuming
         else:
-            shadow.require_ready(control, artifacts_dir, observed, phase=permit.phase)
+            shadow.require_ready(control, artifacts_dir, observed, phase=permit.phase,
+                                 permits=shadow.permits_for(permit.phase, evaluator=permit.evaluator))
         api = connect_api()
         if (api.env, getattr(api, "account", None)) != (permit.env, permit.account):
             raise shadow.ShadowBlocked("the authorization is bound to another key, subaccount or environment: after a credential change "
@@ -143,7 +145,7 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
 
             def wait_on(second: int) -> None:
                 try:
-                    left = still_waits(state_dir, artifacts_dir, second)
+                    left = still_waits(state_dir, artifacts_dir, second, a.run.permits)
                 except shadow.ShadowBlocked as e:                # for good: what the paper phase rests on does not hold any more
                     why["ended"] = f"the wait for the newest spot minutes is over: {e}"
                     shadow.end(led, why["ended"])
@@ -177,6 +179,14 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
             if led.now() < permit.end_ts:                        # refused for another reason: a fault, not the natural end
                 raise
             why["ended"] = "the authorization's window is over"
+            status = _last_status(state_dir) or {"run_id": permit.run_id, "phase": permit.phase, "can_send_orders": False}
+        except guards.NotReleased as e:
+            if led.get_meta("shadow_started") is None:           # refused before the run began: the whole answer
+                raise
+            # Its permission ended, was revoked or came to a closed interval: the run is over for good. Another permission, or
+            # the end of the interval, never brings it back: that takes a new preview and a new arm.
+            why["ended"] = f"its permission closed: {e}"[:300]
+            shadow.end(led, why["ended"])
             status = _last_status(state_dir) or {"run_id": permit.run_id, "phase": permit.phase, "can_send_orders": False}
         finally:
             notify("STOPPING=1")

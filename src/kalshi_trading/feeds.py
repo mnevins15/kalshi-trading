@@ -257,5 +257,5 @@ VENUES = {
     "bitstamp_trades": dict(source="Bitstamp public live trades channel", status=BLOCKED),
     "deribit_options": dict(source="Deribit public options market data",
                             status=BLOCKED + "; US accessibility of the public API is unconfirmed"),
-    "realized_vol_warmup": dict(source="derived from spot history collected fresh after release", status=BLOCKED),
+    "realized_vol_warmup": dict(source="derived from spot history collected fresh, under the owner's permission", status=BLOCKED),
 }

@@ -32,6 +32,16 @@ RELEASE_FORM = 2                    # the acknowledgment's form; one of another 
 RELEASE_STATEMENT = ("I confirm the official December 30 2026 read of the frozen test is complete, was an eligible read "
                      "and its result is archived, and the protected window is closed")
 RELEASE_EVIDENCE_MIN = 12           # characters: what the owner checked, where and when (as `resolve-unknown --evidence`)
+# THE ACKNOWLEDGMENT IS CLOSED (the owner, 1 January 2027). It states that the December read was an eligible read. That read
+# was E-021: inconclusive, with documented departures, and ineligible for this form. So no process that could reach a venue
+# accepts the form, whoever writes it and whatever is on record (`release_problem`). What opens a BTC gate now is a permission
+# for one use (`permissions.py`). A later read that is ruled eligible needs a reviewed change here, not a record. A process that
+# STARTED offline (KT_OFFLINE=1: the tests, the offline commands) still applies the form's own rules, for the rehearsals of
+# the time after an eligible read; it can reach nothing, and what it records opens nothing anywhere else.
+RELEASE_CLOSED = ("the release acknowledgment is closed in this build: it states that the December read was an eligible one, and the owner "
+                  "holds that read (E-021: inconclusive, with documented departures) ineligible for it. Each BTC activity has a permission "
+                  "of its own instead (kt permit status)")
+BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"   # Linux draws a new one at every boot
 
 _CRYPTO_WORDS = ("BTC", "BITCOIN", "ETH", "ETHEREUM", "CRYPTO", "SOL", "SOLANA", "XRP", "DOGE", "BRTI",
                  "COINBASE", "BINANCE", "STABLECOIN", "ALTCOIN", "LITECOIN", "LTC", "BNB", "ADA", "HYPE")
@@ -77,6 +87,21 @@ def offline() -> bool:
     (tests, CI, the offline wrapper on the server); it is read as set for ANY value but the empty one and `0`, so
     that `true`, `yes` or a stray space never reads as permission to connect."""
     return os.environ.get("KT_OFFLINE", "").strip() not in ("", "0")
+
+
+STARTED_OFFLINE = offline()                  # how this process was started, read once; no engine code sets or clears KT_OFFLINE
+
+
+def boot_id(path: str | None = None) -> str | None:
+    """This boot of this machine. Linux draws a new random id at every boot, so a reboot, and a server restored from a
+    snapshot (booted afresh from the copied disk), each have another one, whatever the disk holds. None when it cannot be
+    read: then whatever is bound to a boot is not in force."""
+    try:
+        with open(BOOT_ID_PATH if path is None else path) as fh:
+            b = fh.read().strip()
+    except OSError:
+        return None
+    return b if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", b) else None
 
 
 PR_GET_DUMPABLE, PR_SET_DUMPABLE = 3, 4      # <linux/prctl.h>
@@ -165,9 +190,11 @@ def parse_utc_ms(text: str) -> int:
 
 
 def release_problem(raw) -> str | None:
-    """Why a stored acknowledgment opens nothing, or None when it meets every rule: this build's form and statement,
-    made at or after the read's scheduled start, a stated completion between that start and the acknowledgment, the
-    owner's evidence and their name."""
+    """Why a stored acknowledgment opens nothing, or None when it meets every rule: a process started offline
+    (`RELEASE_CLOSED`), this build's form and statement, made at or after the read's scheduled start, a stated completion
+    between that start and the acknowledgment, the owner's evidence and their name."""
+    if not STARTED_OFFLINE:
+        return RELEASE_CLOSED
     if not raw:
         return "no owner acknowledgment that the official read occurred (kt ack-release)"
     try:
@@ -197,7 +224,10 @@ def ack_release(control_ledger, statement: str, by: str, *, read_completed_ms: i
     """Record the owner's explicit acknowledgment. Date alone never enables anything: it is refused before the read's
     scheduled start, and it needs the owner's statement that the read is complete, was eligible and is archived, the
     time the read completed (between that start and now), the owner's evidence (what they checked, where and when)
-    and their name. Nothing is recorded when anything is refused."""
+    and their name. Nothing is recorded when anything is refused. Closed altogether outside an offline process
+    (`RELEASE_CLOSED`)."""
+    if not STARTED_OFFLINE:
+        raise NotReleased(RELEASE_CLOSED)
     now = control_ledger.now()
     if now < READ_SCHEDULED_MS:
         raise NotReleased("the official read is scheduled for 2026-12-30 00:40 UTC; acknowledgment refused before then")
@@ -233,10 +263,10 @@ def release_state(control_ledger) -> dict:
 
 
 def require_release(control_ledger):
-    """BTC shadow/live gate: an acknowledgment on file that meets every rule of `release_problem`, read afresh at every
-    call (every connection, request, start-up, restart, diagnostic and backfill passes here)."""
+    """The acknowledgment on file, if it meets every rule of `release_problem`, read afresh at every call. Every BTC gate
+    passes here through `permissions.require`, which accepts a permission for the gate's own use in its place."""
     raw = control_ledger.get_meta("release_ack") if control_ledger is not None else None
-    if not raw:
+    if not raw and STARTED_OFFLINE:
         raise NotReleased("BTC modes are sealed: no owner acknowledgment that the official read occurred")
     why = release_problem(raw)
     if why is not None:
@@ -441,17 +471,18 @@ def require_grants(control_ledger, subjects, uses) -> None:
         raise DataNotGranted("no data right on record (kt data-grant): " + "; ".join(gaps) + "; nothing was opened or asked")
 
 
-def grants_hold(control_path: str, subjects, uses) -> None:
-    """The owner's release (`require_release`), THEN `require_grants`, read afresh from the control ledger's FILE: what a
-    connection or request asks first, in any thread. The release is asked first so that a sealed window is refused as
-    such (NotReleased), whatever the grants say."""
+def grants_hold(control_path: str, subjects, uses, permits=()) -> None:
+    """The permissions named (`permissions.require`), THEN `require_grants`, read afresh from the control ledger's FILE:
+    what a connection or request asks first, in any thread. The permissions are asked first so that a closed gate is
+    refused as such (NotReleased), whatever the grants say."""
+    from . import permissions
     from .ledger import Ledger, LedgerError
     try:
         control = Ledger(control_path, readonly=True)
     except LedgerError as e:
-        raise NotReleased(f"BTC modes are sealed: no control ledger to read an acknowledgment from ({e})") from e
+        raise NotReleased(f"BTC modes are sealed: no control ledger to read an acknowledgment or a permission from ({e})") from e
     try:
-        require_release(control)
+        permissions.require(control, permits)
         require_grants(control, subjects, uses)
     finally:
         control.close()
@@ -468,18 +499,19 @@ def require_route(control_ledger, subject: str, use: str, server_region: str) ->
         raise DataNotGranted(f"no data right on record (kt data-grant): {subject} for {use} use: {why}; nothing was opened or asked")
 
 
-def route_holds(control_path: str, subject: str, use: str, server_region: str) -> None:
-    """`grants_hold` for a route's source: the release, then `require_route`, read afresh from the control ledger's
-    FILE at every call (every connection and request of the route)."""
+def route_holds(control_path: str, subject: str, use: str, server_region: str, permits=()) -> None:
+    """`grants_hold` for a route's source: the permissions named, then `require_route`, read afresh from the control
+    ledger's FILE at every call (every connection and request of the route)."""
     if subject not in ROUTE_SUBJECTS:
         raise DataNotGranted(f"{subject} is not a route's source")
+    from . import permissions
     from .ledger import Ledger, LedgerError
     try:
         control = Ledger(control_path, readonly=True)
     except LedgerError as e:
-        raise NotReleased(f"BTC modes are sealed: no control ledger to read an acknowledgment from ({e})") from e
+        raise NotReleased(f"BTC modes are sealed: no control ledger to read an acknowledgment or a permission from ({e})") from e
     try:
-        require_release(control)
+        permissions.require(control, permits)
         require_route(control, subject, use, server_region)
     finally:
         control.close()

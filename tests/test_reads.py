@@ -9,7 +9,7 @@ import pytest
 from conftest import Clock, grant_all
 from kit import Hand, iso
 
-from kalshi_trading import guards
+from kalshi_trading import guards, permissions
 from kalshi_trading import kalshi_client as kc
 from kalshi_trading import ledger as L
 from kalshi_trading.engine import PermitError
@@ -209,7 +209,7 @@ def test_the_listing_poll_checks_the_release_at_every_call_and_shows_it_to_the_c
             self.calls = []
 
         def markets_text(self, query, *, control_ledger=None):
-            self.calls.append((dict(query), guards.require_release(control_ledger)["by"]))
+            self.calls.append((dict(query), isinstance(control_ledger, permissions.Pass) and control_ledger.released))
             cursor = query.get("cursor")
             return json.dumps({"markets": [{"ticker": f"KXBTCD-27JAN0516-T{90000 + 250 * len(self.calls)}"}], "cursor": "" if cursor else "next"})
     api, series = Api(), roll.Series("KXBTC15M")
@@ -219,7 +219,7 @@ def test_the_listing_poll_checks_the_release_at_every_call_and_shows_it_to_the_c
         fetch()
     monkeypatch.delenv("KT_OFFLINE")
     assert json.loads(fetch())["cursor"] == "next"                                  # one page, as the exchange sent it
-    assert api.calls == [({"series_ticker": "KXBTC15M", "min_close_ts": (NOW - 900) // 60 * 60, "max_close_ts": NOW + 3600, "limit": 200}, "owner")]
+    assert api.calls == [({"series_ticker": "KXBTC15M", "min_close_ts": (NOW - 900) // 60 * 60, "max_close_ts": NOW + 3600, "limit": 200}, True)]
     # the hourly ladder: every page, joined, or nothing
     ladder = roll.Ladder("KXBTCD")
     whole = json.loads(live.listing_fetch(path, api, lambda: ladder.query(NOW), pages=True)())

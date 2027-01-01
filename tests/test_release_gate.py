@@ -213,7 +213,7 @@ def test_every_start_up_reconnect_request_diagnostic_and_backfill_path_refuses_a
     with pytest.raises(guards.NotReleased):                                   # the candle backfill
         backfill._require(led, True, ACK)
     monkeypatch.setattr(warmup, "ADOPTED", True)
-    assert warmup.why_not(led) == "no release acknowledgment is on record"   # the (unadopted) warm-up exception
+    assert warmup.why_not(led) == "no permission for history is in force"    # the (unadopted) warm-up exception
     with pytest.raises(guards.NotReleased):                                   # a BTC market's loop
         LiveLoop(strategy=None, sync=None, ticker="KXBTC15M-27JAN051500-00", sink=None, control_ledger=led)
 
@@ -238,7 +238,7 @@ def test_with_a_good_record_every_path_passes_the_release_and_reaches_its_next_g
     with pytest.raises(ConnectionRefusedError):
         live.opener("kraken", path, connect=connect)()
     assert connect.calls == ["ws-feed.exchange.coinbase.com", "ws.kraken.com"]
-    assert live.gates_open(path)["form"] == guards.RELEASE_FORM
+    assert live.gates_open(path).released
     assert not any(b.startswith("release") for b in shadow.readiness(led, str(tmp_path / "art"))["blockers"])
     # Since the data grants (Prompt 23 section 3), the next gate of the feed check and the backfill is the owner's grant
     # of the data for that use: none is on record here, so each refuses there, after the release has passed.
@@ -249,7 +249,7 @@ def test_with_a_good_record_every_path_passes_the_release_and_reaches_its_next_g
     grant_all(led)
     assert feed_check.refusal(state_dir=str(tmp_path), artifacts_dir=str(tmp_path / "art"), seconds=feed_check.MIN_SECONDS,
                               permission="made up, in a test", stop_files=stops(tmp_path)).startswith("model:")
-    assert backfill._require(led, True, ACK)["form"] == guards.RELEASE_FORM
+    assert backfill._require(led, True, ACK).released
     led.close()
 
 

@@ -44,7 +44,7 @@ from collections import deque
 from datetime import datetime
 from decimal import Decimal
 
-from . import CODE_ROOT, fivepm, guards, keyscope, order_answers
+from . import CODE_ROOT, fivepm, guards, keyscope, order_answers, permissions
 from .engine import NotYet, PermitError, WritePermit
 from .exchange import (AmbiguousSubmit, BalanceStampUnusable, ExchangeError, Fill, MarketInfo, NotSent, OfflineError, OrderAck,
                        OrderRequest, OrderState, RateLimited, Rejected, hand_over, read_error)
@@ -696,7 +696,7 @@ class KalshiClient:
         each read the text themselves. A read; no permit is involved. Three refusals come before anything is sent:
         a listing that names no series, event or ticker (no scan of the exchange); a ticker dated inside the
         protected window, or a close-time filter inside it; and a listing of anything crypto-related unless the
-        owner's release acknowledgment is shown WITH THIS CALL (such a listing is BTC market data)."""
+        caller shows WITH THIS CALL the pass it was given (`permissions.shown`; such a listing is BTC market data)."""
         unknown = sorted(set(query) - LISTING_KEYS)
         if unknown:
             raise PermitError(f"listing filter not allowed: {unknown}")
@@ -710,7 +710,7 @@ class KalshiClient:
                 guards.assert_ts_allowed(int(query[k]) * 1000, f"listing filter {k}")
         fivepm.refuse_request(query)                     # the 5 pm policy: no protected event named, none within the bounds
         if any(guards.is_crypto_ticker(t) for t in named):
-            guards.require_release(control_ledger)           # raises NotReleased while the window is sealed
+            permissions.shown(control_ledger)                # raises NotReleased unless the caller shows its pass
         try:
             status, data = self._call("GET", API_PREFIX + "/markets", query)
         except (OSError, http.client.HTTPException) as e:
@@ -727,8 +727,8 @@ class KalshiClient:
         before anything is sent: no ticker, more than 100 of them, or more than 10,000 candle periods in all (the
         documented limits, read 2026-12-21: a larger request "is rejected ... the response is never truncated"); a
         ticker dated inside the protected window; a range any minute of which touches the protected window; and
-        anything crypto-related unless the owner's release acknowledgment is shown WITH THIS CALL. NEVER SENT TO THE
-        HOST by this engine: the request is a reading of the exchange's documentation."""
+        anything crypto-related unless the caller shows WITH THIS CALL the pass it was given (`permissions.shown`).
+        NEVER SENT TO THE HOST by this engine: the request is a reading of the exchange's documentation."""
         tickers = [str(t) for t in tickers]
         start_ts, end_ts = int(start_ts), int(end_ts)
         if not tickers or len(tickers) > 100 or len(set(tickers)) != len(tickers):
@@ -741,7 +741,7 @@ class KalshiClient:
         if (start_ts - 60) * 1000 < guards.PROTECTED_END_MS and end_ts * 1000 >= guards.PROTECTED_START_MS:
             raise guards.IsolationError("candles: the range touches the protected December 2026 window; nothing is asked")
         if any(guards.is_crypto_ticker(t) for t in tickers):
-            guards.require_release(control_ledger)           # raises NotReleased while the window is sealed
+            permissions.shown(control_ledger)                # raises NotReleased unless the caller shows its pass
         try:
             status, data = self._call("GET", API_PREFIX + "/markets/candlesticks",
                                       {"market_tickers": ",".join(tickers), "start_ts": start_ts, "end_ts": end_ts, "period_interval": 1})

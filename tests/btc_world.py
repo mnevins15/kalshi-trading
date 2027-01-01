@@ -184,8 +184,8 @@ class World:
         return D(str(round(p - 0.01, 2))).quantize(D("0.0001")), D(str(round(p + 0.01, 2))).quantize(D("0.0001"))
 
     def markets_text(self, query, *, control_ledger=None):
-        from kalshi_trading import guards
-        guards.require_release(control_ledger)                   # the acknowledgment comes with every call, as the real client's
+        from kalshi_trading import permissions
+        permissions.shown(control_ledger)                       # what opened the gate just now comes with every call, as the real client's
         now_s = self.now_s()
         with self.lock:
             self.listings.append(dict(query, at_s=now_s))
@@ -204,8 +204,8 @@ class World:
         return json.dumps({"markets": rows, "cursor": ""})
 
     def candles_text(self, tickers, start_ts, end_ts, *, control_ledger=None):
-        from kalshi_trading import guards
-        guards.require_release(control_ledger)
+        from kalshi_trading import permissions
+        permissions.shown(control_ledger)
         with self.lock:
             self.candle_requests.append((list(tickers), start_ts, end_ts, self.now_s()))
         out, now_s = [], self.now_s()

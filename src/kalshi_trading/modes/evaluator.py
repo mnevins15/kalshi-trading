@@ -148,9 +148,9 @@ class Evaluator:
 
     def __init__(self, *, core, view, hub, clock, series, permit, control_ledger, parity_verified: bool, state_dir: str, fees, ticks_of,
                  socket_path: str, ladder_cov=None, ladder_feed=None, mono_of=None, mono_now=time.monotonic_ns, result_wait_s: int = 900,
-                 after_close_s: int = 2, required=None):
+                 after_close_s: int = 2, required=None, permits=()):
         self.core, self.view, self.hub, self.clock, self.series = core, view, hub, clock, series
-        self.permit, self.control_ledger, self.parity_verified = permit, control_ledger, parity_verified
+        self.permit, self.control_ledger, self.parity_verified, self.permits = permit, control_ledger, parity_verified, permits
         self.state_dir, self.fees, self.ticks_of, self.socket_path = state_dir, fees, ticks_of, socket_path
         self.ladder_cov = ladder_cov
         self.required = None if required is None else dict(required)   # the frozen look-backs (`lookback.REQUIRED`); a test's own for a synthetic series
@@ -304,7 +304,7 @@ class Evaluator:
         self.session = LiveSession(self.ep, msg, mono_of=self.mono_of, mono_now=self.mono_now)
         self.run = pilot_run.MarketRun(strategy=strategy, market=market, paper=paper, clock=self.clock, hub=self.hub_view,
                                        control_ledger=self.control_ledger, parity_verified=self.parity_verified, shadow_permit=self.permit,
-                                       frozen_sim=None, extra_safeguard=self.ladder_block, live_session=self.session)
+                                       frozen_sim=None, extra_safeguard=self.ladder_block, live_session=self.session, permits=self.permits)
         self.run.mirror = self.mirror
         if self.on_handover is not None:
             self.on_handover(msg["ticker"])
@@ -384,7 +384,7 @@ FRESH_WITHIN_S = 90             # older evidence is no evidence
 
 
 def snapshot_control(control_path: str, folder: str) -> dict:
-    """A consistent copy of the feed owner's control ledger (the release acknowledgment, the approvals, the safety
+    """A consistent copy of the feed owner's control ledger (the permissions, the approvals, the safety
     record) for the sender, who cannot read the feed owner's folder: SQLite's own backup, in rollback-journal mode so
     that a reader needs no write access anywhere, written atomically at `0640`. Returns its digest and size, which the
     evidence names: the sender uses this copy only if it is the one the evidence it read names."""

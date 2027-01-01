@@ -10,8 +10,8 @@
   BookMirror      the resting book of a market, rebuilt from the exchange's own messages, for the PAPER exchange only.
   safeguards      execution checks added on top of the frozen rule. They can only BLOCK a signal, never create or
                   change one, and every blocked signal is returned for the record.
-  open_source     the only place a BTC data connection could be opened. Refuses until the owner has acknowledged the
-                  release of the protected window, refuses Deribit outright, refuses under KT_OFFLINE.
+  open_source     the only place a BTC data connection could be opened. Refuses unless the permissions its caller names
+                  are in force (`permissions.require`), refuses Deribit outright, refuses under KT_OFFLINE.
   opener          `open_source` as a call for the thread that owns one source's connections (`pump.Reader`).
   candle_fetch    the only place the venue's candle history could be asked: one guarded GET per call, for a poller.
   listing_fetch   the only place a BTC listing could be asked of Kalshi: one guarded, read-only call, for a poller.
@@ -26,7 +26,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from .. import guards
+from .. import guards, permissions
 from ..engine import Health
 from ..exchange import ExchangeError, RateLimited
 from ..feeds import ClockDriftMonitor
@@ -50,14 +50,16 @@ class SourceBlocked(guards.IsolationError):
     pass
 
 
-def open_source(name: str, control_ledger, *, tickers=None, headers=None, connect=None):
-    """Open one WebSocket source and subscribe. Never called by tests, CI, replay, parity or any startup path."""
+def open_source(name: str, control_ledger, *, tickers=None, headers=None, connect=None, permits=()):
+    """Open one WebSocket source and subscribe. Never called by tests, CI, replay, parity or any startup path. `permits`
+    are the permissions the caller's activity needs (`permissions.USES`); with none named, only the release acknowledgment
+    could open it."""
     if guards.offline():
         raise SourceBlocked("KT_OFFLINE=1: no data connection is opened")
     spec = sources.SOURCES[name]
     if spec["host"] in sources.BLOCKED_HOSTS:
         raise SourceBlocked(f"{name}: {sources.BLOCKED_HOSTS[spec['host']]}")
-    guards.require_release(control_ledger)                       # raises NotReleased while the window is sealed
+    permissions.require(control_ledger, permits)                 # raises NotReleased while the gate is closed
     if spec["transport"] != "websocket":
         raise SourceBlocked(f"{name} is polled over REST, not opened here")
     messages = [json.dumps(msg) for msg in sources.subscriptions(name, tickers=tickers)]    # before connecting: a bad request opens nothing
@@ -70,10 +72,10 @@ def open_source(name: str, control_ledger, *, tickers=None, headers=None, connec
     return ws
 
 
-def opener(name: str, control_path: str, *, tickers=None, headers=None, connect=None, check=None):
-    """`open_source` as a call without arguments, safe in any thread. The release is read afresh from the control
-    ledger's FILE at every attempt (a ledger object belongs to the thread that made it, and an acknowledgment must be
-    on record at the moment of each connection, not once at start). `headers` and `tickers` may be functions, called
+def opener(name: str, control_path: str, *, tickers=None, headers=None, connect=None, check=None, permits=()):
+    """`open_source` as a call without arguments, safe in any thread. The permissions are read afresh from the control
+    ledger's FILE at every attempt (a ledger object belongs to the thread that made it, and a permission must be in
+    force at the moment of each connection, not once at start). `headers` and `tickers` may be functions, called
     per attempt: a signed header is good for one attempt only. `check`, if given, runs first and refuses by raising
     (an authorization whose window is over)."""
     def open_():
@@ -82,37 +84,25 @@ def opener(name: str, control_path: str, *, tickers=None, headers=None, connect=
         try:
             control = Ledger(control_path, readonly=True)
         except LedgerError as e:
-            raise guards.NotReleased(f"BTC modes are sealed: no control ledger to read an acknowledgment from ({e})") from e
+            raise guards.NotReleased(f"BTC modes are sealed: no control ledger to read an acknowledgment or a permission from ({e})") from e
         try:
             return open_source(name, control, tickers=tickers() if callable(tickers) else tickers,
-                               headers=headers() if callable(headers) else headers, connect=connect)
+                               headers=headers() if callable(headers) else headers, connect=connect, permits=permits)
         finally:
             control.close()
     return open_
 
 
-def _released(control_path: str, check=None) -> dict:
-    """The gates every guarded read passes at EVERY call, before anything leaves this machine: not offline, the
-    caller's authorization still open (`check` raises otherwise), and the owner's release acknowledgment on record in
-    the control ledger's file at this moment, meeting every rule of `guards.release_problem` (an acknowledgment of an
-    earlier build's form, or made before the read's scheduled start, opens nothing). Returns the acknowledgment."""
+def gates_open(control_path: str, check=None, permits=()) -> permissions.Pass:
+    """The gates every guarded read passes at EVERY call, before anything leaves this machine: not offline, the caller's
+    authorization still open (`check` raises otherwise), and the permissions the caller names in force at this moment, read
+    from the control ledger's file (`permissions.require`). Returns the pass: what the exchange client asks to be shown, and
+    the closed intervals whose candles are not asked for. A caller that waits between two requests asks it meanwhile too."""
     if guards.offline():
         raise SourceBlocked("KT_OFFLINE=1: no data request is made")
     if check is not None:
         check()
-    try:
-        control = Ledger(control_path, readonly=True)
-    except LedgerError as e:
-        raise guards.NotReleased(f"BTC modes are sealed: no control ledger to read an acknowledgment from ({e})") from e
-    try:
-        return guards.require_release(control)
-    finally:
-        control.close()
-
-
-def gates_open(control_path: str, check=None) -> dict:
-    """The gates of `_released`, for a caller that waits between two requests and must not outlast them while it does."""
-    return _released(control_path, check)
+    return permissions.require_file(control_path, permits)
 
 
 def https_get(host: str, path: str, timeout: float) -> tuple[int, bytes]:
@@ -131,14 +121,15 @@ def _iso(s: int) -> str:
     return datetime.fromtimestamp(s, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def candle_fetch(control_path: str, want, *, earliest_s: int, get=https_get, check=None, timeout: float = 10.0, held=None):
+def candle_fetch(control_path: str, want, *, earliest_s: int, get=https_get, check=None, timeout: float = 10.0, held=None, permits=()):
     """`fetch()` for the poller of Coinbase's public one-minute candle history (`pump.Poller`). `want()` gives the
     minutes [a, b) the record lacks (`store.Backfill.request`) or None. The answer is the text
     `{"asked": [a, b], "candles": [[time, low, high, open, close, volume], ...]}`, or `{}` when nothing was wanted.
 
-    Before any request, at every call: the gates of `_released`; whole minutes, at most `store.Backfill.CHUNK` of
+    Before any request, at every call: the gates of `gates_open`; whole minutes, at most `store.Backfill.CHUNK` of
     them; nothing before `earliest_s` (the owner's choice of where the history may begin); nothing inside the
-    protected window, whatever was asked. A rate limit ends the poller (`RateLimited`), as everywhere in this engine.
+    protected window, whatever was asked, nor inside a closed interval of the permissions in force. A rate limit ends
+    the poller (`RateLimited`), as everywhere in this engine.
     With `held` (only the warm-up exception's own run passes one, `modes/backfill.py`): nothing but minutes it holds.
 
     The request names the range's first second and its LAST second: `end` is one second before `b`. Research's reader
@@ -156,7 +147,7 @@ def candle_fetch(control_path: str, want, *, earliest_s: int, get=https_get, che
     spec = sources.SOURCES["coinbase_candles"]
 
     def fetch() -> str:
-        _released(control_path, check)
+        opened = gates_open(control_path, check, permits)
         asked = want()
         if asked is None:
             return "{}"
@@ -165,6 +156,8 @@ def candle_fetch(control_path: str, want, *, earliest_s: int, get=https_get, che
             raise SourceBlocked(f"candles: [{a}, {b}) is not a range of 1 to {store.Backfill.CHUNK} whole minutes")
         if a < earliest_s:
             raise SourceBlocked("candles: the range begins before the history is allowed to begin")
+        if opened.touches_closed(a, b):
+            raise SourceBlocked("candles: the range touches a closed interval of the permission in force; nothing is asked")
         if held is None and store.outside_window(a, b) != [(a, b)]:
             raise SourceBlocked("candles: the range touches the protected window; nothing is asked")
         if held is not None and held.parts(a, b) != [(a, b)]:
@@ -187,11 +180,11 @@ def candle_fetch(control_path: str, want, *, earliest_s: int, get=https_get, che
     return fetch
 
 
-def listing_fetch(control_path: str, api, query, *, check=None, pages: bool = False, policy=None):
+def listing_fetch(control_path: str, api, query, *, check=None, pages: bool = False, policy=None, permits=()):
     """`fetch()` for a poller of a Kalshi listing (`pump.Poller`): the 15-minute series, or the hourly ladder with
     `pages=True` (its listing may take several requests and must be whole, `roll.paged`). `api` is a read-only view of
     the exchange client (`modes.shadow.ReadOnlyApi`); `query()` gives the filters for this moment. The gates of
-    `_released` are passed at every call, and the acknowledgment read there is shown to the client, which refuses a
+    `gates_open` are passed at every call, and the pass they give is shown to the client, which refuses a
     BTC listing without it. A lower close-time bound that reaches back into the protected window is moved to its end:
     a market that closed inside it is not asked for. An UPPER bound inside the window is never moved (moving it to
     the window's end would widen the request across the whole window): the request is refused. With the clock right,
@@ -215,7 +208,7 @@ def listing_fetch(control_path: str, api, query, *, check=None, pages: bool = Fa
         return out
 
     def fetch() -> str:
-        shown = _Ack(_released(control_path, check))
+        shown = gates_open(control_path, check, permits)
         q = dict(query())
         if q.get("max_close_ts") is not None and guards.is_protected_ts(int(q["max_close_ts"]) * 1000):
             raise guards.IsolationError("listing filter max_close_ts falls inside the protected window: moving it would "
@@ -239,21 +232,23 @@ def listing_fetch(control_path: str, api, query, *, check=None, pages: bool = Fa
     return fetch
 
 
-def ladder_candle_fetch(control_path: str, api, want, *, check=None, policy=None):
+def ladder_candle_fetch(control_path: str, api, want, *, check=None, policy=None, permits=()):
     """`fetch()` for the poller of the hourly ladder's PUBLISHED candles (`pump.Poller`). `want()` gives what is due,
     {"market", "tickers", "start_ts", "end_ts", "round"} (`ladder.Backcheck.request`), or None. The answer is the text
-    `{"asked": {...}, "answer": <the exchange's own JSON>}`, or `{}` when nothing was due. The gates of `_released`
-    are passed at every call and the acknowledgment read there is shown to the client, which refuses the request
+    `{"asked": {...}, "answer": <the exchange's own JSON>}`, or `{}` when nothing was due. The gates of `gates_open`
+    are passed at every call and the pass they give is shown to the client, which refuses the request
     without it, refuses a ticker or a minute of the protected window, and refuses a request beyond the documented
     limits. These candles are for comparison with what this engine read from the books; they never reach the rule.
     NEVER SENT TO THE HOST by this engine."""
     def fetch() -> str:
-        shown = _Ack(_released(control_path, check))
+        shown = gates_open(control_path, check, permits)
         asked = want()
         if asked is None:
             return "{}"
         if policy is not None and any(policy.names_protected(t) for t in asked["tickers"]):
             raise guards.IsolationError("5 pm policy: a protected strike's candles are never asked for")
+        if shown.touches_closed(int(asked["start_ts"]) - 60, int(asked["end_ts"])):
+            raise SourceBlocked("ladder candles: the range touches a closed interval of the permission in force; nothing is asked")
         text = api.candles_text(asked["tickers"], asked["start_ts"], asked["end_ts"], control_ledger=shown)
         try:
             answer = json.loads(text)
@@ -263,17 +258,6 @@ def ladder_candle_fetch(control_path: str, api, want, *, check=None, policy=None
             raise ExchangeError("ladder candles: the answer is not an object")
         return json.dumps({"asked": asked, "answer": answer}, separators=(",", ":"))
     return fetch
-
-
-class _Ack:
-    """The acknowledgment just read from the control ledger's file, in the shape `guards.require_release` reads (which
-    checks it against every rule again)."""
-
-    def __init__(self, ack: dict):
-        self._raw = json.dumps(ack)
-
-    def get_meta(self, key: str):
-        return self._raw if key == "release_ack" else None
 
 
 class BreakLatch:

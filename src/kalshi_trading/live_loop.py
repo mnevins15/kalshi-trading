@@ -4,12 +4,12 @@ One decision per whole second, using only events received by that second,
 exactly like replay. The loop itself never sends an order: it hands each
 decision and the current feed health to a sink (a recorder in shadow, a
 PilotSession in the pilot). It refuses to start on a BTC market unless the
-release acknowledgment, a real (imported, approved) strategy and verified
-parity are all in place.
+permissions its caller names are in force, and a real (imported, approved)
+strategy and verified parity are in place.
 """
 from __future__ import annotations
 
-from . import guards
+from . import guards, permissions
 from .engine import Health
 from .feeds import Synchronizer
 
@@ -22,10 +22,10 @@ class LoopBlocked(Exception):
 
 class LiveLoop:
     def __init__(self, *, strategy, sync: Synchronizer, ticker: str, sink, control_ledger=None,
-                 parity_verified: bool = False, record=None):
+                 parity_verified: bool = False, record=None, permits=()):
         guards.assert_ticker_allowed(ticker)
         if guards.is_crypto_ticker(ticker):
-            guards.require_release(control_ledger)                       # raises NotReleased while sealed
+            permissions.require(control_ledger, permits)                 # raises NotReleased while the gate is closed
             if not getattr(strategy, "IS_REAL", False):
                 raise LoopBlocked("a BTC market needs the imported, approved Strategy A; the synthetic adapter is refused")
             if not parity_verified:
