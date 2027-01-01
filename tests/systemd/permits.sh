@@ -6,7 +6,7 @@
 #  1. This boot's own record as the set-up makes it. Nothing is in force, and nothing but the owner's typed line gives one.
 #  2. One given through /usr/local/bin/kt: the line typed back on a real terminal. In force for the engine; in no log.
 #  3. Who can touch the record: the real units from INSIDE their sandboxes, and each user outside them.
-#  4. `sudo kt-offline` gives none, and the old acknowledgment it can still write opens nothing for the engine.
+#  4. `sudo kt-offline` gives none, and refuses to write the old acknowledgment into the server's own records.
 #  5. The engine's service restarts: still in force. What a restart of the machine leaves of /run: shut, for good.
 #  6. Another one, revoked: shut at once.
 #
@@ -28,7 +28,7 @@ check() { local what=$1; shift; if "$@"; then ok "$what"; else bad "$what"; fi; 
 not()   { ! "$@"; }
 is()    { [ "$1" = "$2" ] || { echo "           (got: $1; expected: $2)"; return 1; }; }
 mode()  { stat -c '%a %U:%G' "$1" 2>&1; }
-opened() { kt permit status > "$W/status" 2>&1 || { tail -n 2 "$W/status"; return; }; "$PY" -I -c 'import json, sys; print(sorted(u for u, p in json.load(open(sys.argv[1])).items() if p["open"]))' "$W/status"; }
+opened() { kt permit status > "$W/status" 2>&1 || { tail -n 2 "$W/status"; return; }; "$PY" -I -c 'import json, sys; print(sorted(u for u, p in json.load(open(sys.argv[1])).items() if isinstance(p, dict) and p["open"]))' "$W/status"; }
 why()   { "$PY" -I -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]].get("why"))' "$W/status" "$1"; }
 beats() { journalctl -u kt.service -o cat --no-pager --since "@$1" | grep '"heartbeat"' | tail -n 1 | "$PY" -I -c 'import json, sys
 line = sys.stdin.read().strip(); print(json.loads(line)["permissions_open"] if line else "no heartbeat yet")'; }
@@ -93,13 +93,17 @@ rm -f /etc/systemd/system/kt.service.d/ci-permit.conf /etc/systemd/system/kt-sha
 echo "== 4. the offline commands"
 "$PY" -I "$REPO/tests/systemd/tty_drive.py" --capture "$W/offline" --prompt "give nothing): " --type-shown 'PERMIT [a-z]+ [0-9a-f]{16}' -- \
     kt-offline permit give history --until "$(date -u -d '+2 hours' +%FT%TZ)" --basis "MADE UP by a rehearsal on a disposable machine" --by "a rehearsal" 2>/dev/null
-check "sudo kt-offline permit give: refused" not test "$?" = 0
+rc=$?
+check "sudo kt-offline permit give: refused" is "$rc" 2
+check "  for its own reason" grep -a -q -F "this boot's own record cannot be written" "$W/offline"
+check "  nothing was written" is "$(ls "$RUN" | sed 's/-.*//' | sort | tr '\n' ' ')" "given "
 kt-offline ack-release --by "a rehearsal" --read-completed 2026-12-30T00:41:00Z --evidence "MADE UP: nothing was read" --statement "$("$PY" -I -c 'import sys
 sys.path.insert(0, "/opt/kt-ci/src")
 from kalshi_trading import guards
 print(guards.RELEASE_STATEMENT)')" > "$W/ack" 2>&1; rc=$?
-echo "           (sudo kt-offline ack-release, on this throw-away machine: exit $rc)"
-check "the old form, recorded offline, is no release for the engine" is "$(kt status | "$PY" -I -c 'import json, sys; print(json.load(sys.stdin)["release_acknowledged"])')" False
+check "sudo kt-offline ack-release: refused, for the server's own records" is "$rc" 2
+check "  for its own reason" grep -a -q -F "never written into the server's own records" "$W/ack"
+check "the engine shows no release" is "$(kt status | "$PY" -I -c 'import json, sys; print(json.load(sys.stdin)["release_acknowledged"])')" False
 check "still one in force" is "$(opened)" "['diagnostic']"
 
 echo "== 5. restarts"
@@ -113,7 +117,7 @@ check "  the engine sees it" wait_for 45 beat_says "$EMPTIED" "[]"
 echo "== 6. another one, revoked"
 check "given" give "$W/second" diagnostic
 check "in force" is "$(opened)" "['diagnostic']"
-check "revoked" kt permit revoke diagnostic --by "a rehearsal" --why "MADE UP: the end of this rehearsal"
+check "revoked, and it says so with exit 0" kt permit revoke diagnostic --by "a rehearsal" --why "MADE UP: the end of this rehearsal"
 check "nothing is in force" is "$(opened)" "[]"
 check "  its two marks" is "$(ls "$RUN" | sed 's/-.*//' | sort | tr '\n' ' ')" "given revoked "
 check "no line of it in any journal" is "$(journalctl --no-pager -o cat --since "@$SINCE" | grep -c -E 'PERMIT [a-z]+ [0-9a-f]{16}' || true)" 0

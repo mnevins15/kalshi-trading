@@ -490,6 +490,7 @@ def test_the_server_scripts_read_the_status_the_engine_really_prints(tmp_path, c
     import sys
 
     from kalshi_trading import ledger as L
+    from kalshi_trading import permissions
     from kalshi_trading.strategy_a import store
     state = tmp_path / "state"
     state.mkdir()
@@ -517,8 +518,16 @@ def test_the_server_scripts_read_the_status_the_engine_really_prints(tmp_path, c
     assert code == 0 and f"WARN  {in_force}diagnostic, history" in out
     this_boot.revoke(str(state / "control.db"), "history")
     assert f"WARN  {in_force}diagnostic\n" in fed("kt-server-check")[1]
+    assert "open BY THEMSELVES" not in fed("kt-server-check")[1]
+    led = L.Ledger(str(state / "control.db"))                                # one that is not open yet and needs nothing more from the owner
+    later = led.now() + 7_200_000
+    this_boot.give(led, "history", from_ts=later)
+    led.close()
+    code, out = fed("kt-server-check")
+    assert code == 0 and f"WARN  {in_force}diagnostic\n" in out and out.count("open BY THEMSELVES") == 1
+    assert f"WARN  BTC permissions that open BY THEMSELVES later: history at {permissions._utc(later)}" in out
     this_boot.again()                                                        # the machine has restarted
-    assert f"PASS  {in_force}none" in fed("kt-server-check")[1]
+    assert f"PASS  {in_force}none" in fed("kt-server-check")[1] and "open BY THEMSELVES" not in fed("kt-server-check")[1]
     # something armed: a pilot authorization, and a shadow run
     led = L.Ledger(str(state / "pilot.db"))
     led.create_authorization(run_id="x", kind="pilot", preview_hash="h", account="a", env="prod", expires_ts=4 * 10**12, preview={})
@@ -860,13 +869,17 @@ def test_every_server_command_and_unit_the_setup_guide_names_is_installed_by_the
             words = words[1:]
         if words[0].startswith("kt"):
             named.add(words[0])
-            assert words[0] in installed, words
+            assert words[0] in installed or words[0] == "kt-exec-run", words
         if words[0] == "systemctl":
             for w in words[2:]:
                 assert w in units, words
         if words[0] == "journalctl":
             assert words[words.index("-u") + 1] + ".service" in units, words
-    assert named == {"kt", "kt-offline", "kt-emergency-stop", "kt-update", "kt-set-key", "kt-exec-key", "kt-server-check"}       # each one is explained
+    assert named == {"kt", "kt-offline", "kt-emergency-stop", "kt-update", "kt-set-key", "kt-exec-key", "kt-server-check", "kt-exec-run"}   # each one is explained
+    # the one that this guide's set-up does not install: the migration does, and wherever a command of it stands the guide says so
+    text = " ".join(open(GUIDE).read().split())
+    assert "kt-exec-run" not in installed and "`kt-exec-run`, which the migration installs (not the set-up in this guide)" in text
+    assert text.count("`sudo kt-exec-run ") == text.count("(after the migration: `sudo kt-exec-run ") == 1
 
 
 def test_the_setup_guide_makes_the_deploy_user_exactly_as_the_bootstrap_would(tmp_path):

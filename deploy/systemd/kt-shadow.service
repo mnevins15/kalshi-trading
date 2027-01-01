@@ -10,7 +10,8 @@
 # Restarting. A refusal (nothing armed, a gate no longer met, a changed key, a run that may not resume) is exit 2
 # and is NOT retried. A fault (exit 3, a crash, a hang of 120 s) is restarted, and the new process goes on only if
 # the owner's authorization said the run may resume after a restart; otherwise the run is over and that start is a
-# refusal. After a reboot the unit starts on its own only if the owner enabled it (sudo systemctl enable kt-shadow).
+# refusal. A reboot ends the owner's permissions: a start after it is refused until the run's permission is given again
+# (docs/SERVER_SETUP.md, step 10), also where the owner enabled the unit (sudo systemctl enable kt-shadow).
 #
 # Logs:  journalctl -u kt-shadow -f        Status:  kt shadow status        Report:  kt shadow report
 [Unit]
