@@ -438,6 +438,7 @@ diagnostics may attach it under the options route's own gate, off by default (`d
   | Subscription | one channel; the answer must list it | the answer lists what was subscribed; a channel can be missing with no error |
   | Heartbeat | `public/set_heartbeat`, 30 s; `public/test` in answer to `test_request` | 10 to 300 s; no answer closes the connection |
   | History | `currency`, `kind`, `start_timestamp`, `end_timestamp`, `count` 1,000, `sorting` asc | the same; both bounds inclusive, at most 1,000, ordered by **trade id**, not by time (the adapter relies on no order) |
+  | Where the history is | `www.deribit.com`; research read the same method on `history.deribit.com` | no excerpt of Deribit's own pages names the second host, or says how far back the public method reaches: **not stated** |
   | `has_more` | true: the window is halved and asked again | a required true or false; its meaning is not stated |
   | `iv` | percent; above 0 and below 1 is refused | "implied volatility"; the unit is **not stated** for a trade; samples such as 45.91. Another channel's samples are fractions |
   | `trade_id`, `trade_seq` | one id, one trade; numbers counted for each instrument | unique per currency; the trade's number within its instrument |
