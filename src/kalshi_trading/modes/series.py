@@ -1367,6 +1367,8 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
                                        control_ledger=control, parity_verified=verified, sim=sim,
                                        sink=None if blinded else MarketLog(os.path.join(folder, f"{permit.run_id}.markets.jsonl")), permits=permits,
                                        **({"sealer": sealer} if blinded else {}), **(run_kw or {}))
+        if ("blind" in permits) != (getattr(run, "sealer", None) is not None):          # the run itself is asked, whatever made it
+            raise shadow.ShadowBlocked("the permission named blind is for a run that seals what it records, and for no other")
         run.watch_permits = True
         run.data_rights = (sorted({s for n in attach for s in guards.SOURCE_SUBJECTS[n]}), uses)
         if route_said is not None and route_said.get("attached"):           # the route's region, with its grant, every second too

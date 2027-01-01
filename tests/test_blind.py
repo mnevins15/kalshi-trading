@@ -13,6 +13,7 @@ keys, the permissions. The commands, the run, the ledgers and the sealing are th
 records are in `test_blind_private.py`."""
 from __future__ import annotations
 
+import copy
 import errno
 import hashlib
 import itertools
@@ -112,13 +113,22 @@ class Otherwise(World):
         return m
 
 
+class Never(World):
+    """The same venues, whose markets never get a result."""
+
+    def __init__(self, vt):
+        super().__init__(vt, result_after_s=10 ** 9)
+
+
 class Reader:
-    """Stands where the second strategy process stands (the frozen reader of a finished market's stream)."""
+    """Stands where the second strategy process stands (the frozen reader of a finished market's stream). `asked` keeps what
+    it was handed, the messages themselves as their number."""
 
     def __init__(self, seconds_it_could_read: int, error: str | None = None):
-        self.n, self.error = seconds_it_could_read, error
+        self.n, self.error, self.asked = seconds_it_could_read, error, []
 
     def request(self, req, timeout=None):
+        self.asked.append(dict(req, ws=len(req["ws"])))
         if self.error is not None:
             raise client.WorkerFault(self.error)
         (ticker,) = req["markets"]
@@ -137,7 +147,7 @@ class Server:
     def __init__(self, folder, mp, capsys, keys, kind=LOUD, *, blind_run=True, until="2027-06-14T22:00"):
         folder.mkdir()
         self.folder, self.state, self.art, self.mp, self.capsys = str(folder), str(folder / "state"), str(folder / "artifacts"), mp, capsys
-        world, self.core, self.reader, self.failing_reader = kind
+        world, self.core, self.reader, self.failing_reader = copy.deepcopy(kind)
         self.vt, self.ids = VTime(T0 * NS), itertools.count(1)
         (folder / "boot").mkdir()
         self.boot, self.world, self.told, self.seen = ThisBoot(folder / "boot", mp), world(self.vt), [], []
@@ -324,9 +334,27 @@ def test_nothing_visible_tells_what_the_rule_answered_or_how_a_market_ended_and_
     last, alike = got[-1]["status"], ("counts", "feed", "strategy_process", "spot_record", "five_pm_exclusion")
     assert got[-1]["failure"] is None and {k: last[k] for k in alike} == {k: whole[k] for k in alike} and last["counts"]["markets_settled"] == 2
     assert got[0]["model_pin"] == loud.last_core.MODEL_PIN and got[0]["wrapper_sha256"] == client.wrapper_sha256() and got[0]["parity_verified"] is True
+    # the second strategy process is handed the messages of each finished market and never an order, whatever the rule said
+    assert [r["orders"] for r in loud.reader.asked] == [{r["ticker"]: []} for r in markets[:2]] and loud.reader.asked == quiet.reader.asked
+    assert all(r["ws"] > 100 for r in loud.reader.asked)
     # and the other server's log tells the other story
     (_first, second) = [r for r in quiet.records(keys) if r["kind"] == "market" and not r["cut_short"]]
     assert second["report"]["result"] != markets[1]["report"]["result"] and second["report"]["listed"]["expiration_value"] == "12345.67"
+
+
+def test_every_market_begun_has_one_record_whatever_happened_in_it(server, keys):
+    """So the number of files says how many markets were listed and how often the process began and ended, and nothing else.
+    Here no market ever gets a result: the first is given up after the wait, and the second process fails on it; the others
+    are cut off by the end. There are as many files as where two of the five had their result (the test above)."""
+    s = server((Never, Quiet, Reader(3), Reader(0, "other words")))
+    assert s.run(A_WHOLE_ONE, reader=s.failing_reader) == 0
+    got = s.records(keys)
+    markets = [r for r in got if r["kind"] == "market"]
+    assert [r["kind"] for r in got] == ["start", *["market"] * 5, "end"] and len({r["ticker"] for r in markets}) == 5
+    assert [(r["cut_short"], r["report"]["result"]) for r in markets] == [(False, None), *[(True, None)] * 4]
+    with open(os.path.join(s.state, "shadow", "status.json")) as fh:
+        st = json.load(fh)
+    assert (st["markets_begun"], st["records_sealed"], st["markets_the_second_process_failed_on"]) == (5, 7, 1) and len(os.listdir(s.sealed())) == 7
 
 
 def test_the_comparison_sees_an_ordinary_observe_run_apart(server):
@@ -857,29 +885,53 @@ def test_blind_and_visible_permissions_open_nothing_of_each_other(server, keys):
     assert seen.kt("shadow", "preview", "--phase", "observe", "--until", "2027-06-14T22:00", "--blind") == 2 and "release:" in seen.seen[-1][3]
 
 
-def test_no_other_way_leads_into_a_blind_run_or_out_of_one(server, keys, tmp_path):
-    """A blind authorization takes the blind path whole, or the run is refused: the run's own class, folder, approval and
-    history are the observe run's, and a run handed the permission or the seal alone is none."""
-    s = server()
-    led = L.Ledger(os.path.join(s.state, "shadow.db"), readonly=True)
-    permit = shadow.active(led)
-    led.close()
-    assert permit.blind is True and permit.seal_key == keys.public and permit.evaluator is False
+def test_no_other_way_leads_into_a_blind_run_or_out_of_one(server, keys, tmp_path, monkeypatch):
+    """A blind authorization takes the blind path whole, or the run is refused before a source is opened: the run's own class,
+    folder, approval and history are the observe run's, and a run handed the permission or the seal alone is none."""
+    def armed(s):
+        led = L.Ledger(os.path.join(s.state, "shadow.db"), readonly=True)
+        try:
+            return shadow.active(led)
+        finally:
+            led.close()
+
+    def but(permit, **changed):
+        return shadow.ShadowPermit(**{**{f: getattr(permit, f) for f in permit.__dataclass_fields__}, **changed})
 
     def live(permit, **kw):
         return series.live_run(permit=permit, control_path=s.control, shadow_ledger=None, artifacts_dir=s.art, state_dir=s.state, api=s.world, fees=None,
                                halt=Halt(s.vt), clock=s.vt, connect=s.world.connect, get=s.world.get, core=s.core(), **kw)
+    s = server(blind_run=False)                                  # where visible paper is in force, half a blind authorization is no visible one
+    for changed, why in ((dict(seal_key=keys.public), "only an observe run without the pilot's evaluator can be blind"),
+                         (dict(blind=True), "sealed: .*blind observation"), (dict(blind=1), "sealed: .*blind observation")):
+        with pytest.raises((shadow.ShadowBlocked, guards.NotReleased), match=why):
+            live(but(armed(s), **changed))
+    assert s.world.sockets == []
+    s = server()
+    permit = armed(s)
+    assert permit.blind is True and permit.seal_key == keys.public and permit.evaluator is False
     from kalshi_trading.importer import REAL_MONEY
     for kw in (dict(run_class=series.SeriesRun), dict(run_kw={"label": "x"}), dict(folder="elsewhere"), dict(use=REAL_MONEY), dict(earliest_minute_s=T0 - 60)):
         with pytest.raises((shadow.ShadowBlocked, ValueError, guards.NotReleased)):
             live(permit, **kw)
     with pytest.raises(shadow.ShadowBlocked, match="evaluator"):
         live(permit, evaluator={"socket_path": "x", "publish_dir": "y"})
-    for changed in (dict(seal_key=None), dict(blind=False), dict(evaluator=True), dict(blind=1)):           # half a blind authorization
-        half = shadow.ShadowPermit(**{**{f: getattr(permit, f) for f in permit.__dataclass_fields__}, **changed})
+    for changed in (dict(seal_key=None), dict(blind=False), dict(evaluator=True), dict(blind=1),           # half a blind authorization,
+                    dict(blind=False, seal_key=None)):                                                      # and one for a run in the clear
         with pytest.raises((shadow.ShadowBlocked, guards.NotReleased, ValueError)):
-            live(half)
+            live(but(permit, **changed))
     assert s.world.sockets == [] and not os.path.exists(s.sealed())
+    plain = series.SeriesRun
+
+    class InTheClear(plain):                                     # it is given the seal, and would keep its reports as any run does
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.sealer = None
+    monkeypatch.setattr(series, "SeriesRun", InTheClear)
+    with pytest.raises(shadow.ShadowBlocked, match="for a run that seals what it records, and for no other"):
+        live(permit)
+    monkeypatch.setattr(series, "SeriesRun", plain)
+    assert s.world.sockets == [] == s.world.listings == s.world.coinbase_gets and os.listdir(s.sealed()) == []
     hub = series.live.RawHub(max_silence_ms=series.live.PILOT_SILENCE_MS)
     sealer = blind.Sealer(str(tmp_path / "alone"), permit, s.vt)
     for kw in (dict(permits=("blind",)), dict(permit=permit), dict(sealer=sealer), dict(permits=("blind",), sealer=sealer, sink=print),

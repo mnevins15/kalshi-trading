@@ -2533,7 +2533,8 @@ def parser() -> argparse.ArgumentParser:
     d = s.add_subparsers(dest="sh_cmd", required=True)
     o = d.add_parser("check", help="every blocker of a phase (read-only, no network)")
     o.add_argument("--phase", choices=("paper", "observe"), default="paper")
-    o.add_argument("--blind", action="store_true", help="observe phase: what a blind observation would lack")
+    o.add_argument("--blind", action="store_true", help="observe phase: check a blind observation, whose results are sealed. Under the "
+                                                        "permission named blind no other observe run is accepted: it would show its results")
     d.add_parser("status", help="the run on record, the last status it wrote, the spot record's coverage (files only)")
     o = d.add_parser("preview", help="what the shadow authorization would cover (refused until every gate of the phase is met)")
     o.add_argument("--until", required=True, help="end of the window, UTC, e.g. 2027-01-15T00:00 (at most 31 days)")
@@ -2542,7 +2543,8 @@ def parser() -> argparse.ArgumentParser:
                                           "(default, and the earliest: when the run's permission began; never inside the protected window)")
     o.add_argument("--resume-after-restart", action="store_true", help="let THIS authorization survive a restart within its window")
     o.add_argument("--blind", action="store_true", help="observe phase: seal what the rule answers to the configuration's public key "
-                                                        "([blind] seal_public_key); you see the health of the feeds and nothing else")
+                                                        "([blind] seal_public_key); you see the health of the feeds and nothing else. Under "
+                                                        "the permission named blind no other observe run is accepted")
     o = d.add_parser("arm", help="single-use: consume a fresh shadow preview with its exact phrase")
     o.add_argument("--run-id", required=True)
     o.add_argument("--approve", required=True)
