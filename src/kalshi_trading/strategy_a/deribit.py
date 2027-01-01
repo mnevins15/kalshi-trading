@@ -18,8 +18,9 @@ WHAT IT DOES, part by part.
   request starts at least 0.25 s apart, one attempt each, and the caller's `gate` (the release, read afresh) before
   every one. No window that touches the protected December 2026 window is ever asked. A failure is a fault of the
   record at once; the window is asked again later, no sooner than `REREAD_AFTER_MS`, waiting longer after each
-  failure in a row. A 429 ends the history poller, as a rate limit does everywhere in this engine: the run is then
-  unhealthy until a person restarts it. A planned read is asked once, however often the poller wakes.
+  failure in a row. A rate limit (HTTP 429, or the venue's own error code for one, `RATE_LIMIT_CODES`, under any
+  status) ends the history poller, as it does everywhere in this engine: the run is then unhealthy until a person
+  restarts it. A planned read is asked once, however often the poller wakes.
 * Start-up: the stream is subscribed FIRST, so that what arrives during the load is held (pending in the record),
   then the history is read from the record's start (`lookback`: 24 hours before the first grid time served) to now,
   resuming from the record's edge after a failure; the record reconciles the overlap, and each execution is handed
@@ -251,21 +252,32 @@ def history_params(a: int, b: int) -> dict:
     return {"currency": CURRENCY, "kind": KIND, "start_timestamp": int(a), "end_timestamp": int(b), "count": PAGE, "sorting": SORTING}
 
 
-def _page(status: int, body) -> tuple:
-    """(trades, has_more) of a readable 200 page, or raises ValueError with what was wrong."""
-    if status != 200:
-        why = f"HTTP {status}"
-        try:
-            e = json.loads(body).get("error")
-            if isinstance(e, dict):
-                why += f" (error {e.get('code')}: {str(e.get('message'))[:80]})"
-        except (ValueError, TypeError, AttributeError, RecursionError):
-            pass
-        raise ValueError(why)
+RATE_LIMIT_CODES = (10028, 10066)     # too_many_requests, too_many_concurrent_requests (the venue's error list, in search excerpts)
+
+
+def _json(status: int, body, what: str):
+    """The JSON of an answer that is neither a rate limit nor an error. Raises RateLimited for a rate limit: HTTP 429, or
+    one of the venue's own error codes for it under any HTTP status (the pages read do not say which status carries a
+    JSON-RPC error). Raises ValueError, with the status and the error's code, for anything else that cannot be used."""
     try:
-        d = json.loads(body)
+        d, readable = json.loads(body), True
     except (ValueError, TypeError, RecursionError):
-        raise ValueError("a 200 answer that is not JSON") from None
+        d, readable = None, False
+    e = d.get("error") if isinstance(d, dict) else None
+    code = e.get("code") if isinstance(e, dict) else None
+    if status == 429 or code in RATE_LIMIT_CODES:
+        raise RateLimited(f"{what}: HTTP {status}{f' (error {code})' if code is not None else ''}; the poller stops, as on every "
+                          "rate limit in this engine")
+    if status != 200 or isinstance(e, dict):
+        raise ValueError(f"HTTP {status}" + (f" (error {code}: {str(e.get('message'))[:80]})" if isinstance(e, dict) else ""))
+    if not readable:
+        raise ValueError("a 200 answer that is not JSON")
+    return d
+
+
+def _page(status: int, body) -> tuple:
+    """(trades, has_more) of a readable 200 page, or raises (`_json`; ValueError with what was wrong)."""
+    d = _json(status, body, "options history")
     result = d.get("result") if isinstance(d, dict) else None
     trades = result.get("trades") if isinstance(result, dict) else None
     more = result.get("has_more") if isinstance(result, dict) else None
@@ -278,13 +290,13 @@ def touches_protected(a: int, b: int) -> bool:
     return int(a) < guards.PROTECTED_END_MS and int(b) >= guards.PROTECTED_START_MS
 
 
-_FAILED_STATUS = re.compile(r"\bHTTP (\d{3})\b")
+_FAILED_STATUS = re.compile(r"\bHTTP (?:200 \(error -?\d+|\d{3})\b")
 
 
 class History:
     """One bounded read of the history, in the poller's thread. `ask(params) -> (status, body)` makes one request;
     `gate()` runs before each and refuses by raising (the release, read afresh: `guards.IsolationError`); `sleep` and
-    `now` (seconds) are the caller's. A refusal and a 429 (`RateLimited`) end the read and the poller; any other
+    `now` (seconds) are the caller's. A refusal and a rate limit (`RateLimited`) end the read and the poller; any other
     failure of a request (a network error, an exception of the transport, a status or body that cannot be used) fails
     the window."""
 
@@ -315,8 +327,6 @@ class History:
             raise
         except Exception as e:                              # the request's outcome is unknown: the window is not confirmed
             raise ValueError(f"the request failed ({type(e).__name__})") from None
-        if status == 429:
-            raise RateLimited("options history: HTTP 429; the poller stops, as on every rate limit in this engine")
         return status, body
 
     def read(self, a: int, b: int, out: dict) -> None:
@@ -352,11 +362,10 @@ def instruments_params() -> dict:
 
 
 def listed_expiries(status: int, body) -> dict:
-    """expiry (ms, as research derives it from the name) -> earliest creation (ms) of its instruments. Raises
-    ValueError for an answer it cannot read. UNVERIFIED field names: instrument_name, creation_timestamp."""
-    if status != 200:
-        raise ValueError(f"HTTP {status}")
-    d = json.loads(body)
+    """expiry (ms, as research derives it from the name) -> earliest creation (ms) of its instruments. Raises RateLimited
+    for a rate limit, ValueError for an answer it cannot read. UNVERIFIED field names: instrument_name,
+    creation_timestamp."""
+    d = _json(status, body, "options instruments")
     rows = d.get("result") if isinstance(d, dict) else None
     if not isinstance(rows, list):
         raise ValueError("an instrument list that is not a list")
@@ -592,8 +601,6 @@ class OptionFeed:
                 out["requests"] = 1
                 try:
                     status, body = ask_instruments(instruments_params())
-                    if status == 429:
-                        raise RateLimited("options instruments: HTTP 429; the poller stops")
                     out["listed"] = {str(k): v for k, v in listed_expiries(status, body).items()}
                 except (guards.IsolationError, RateLimited):
                     raise
@@ -713,10 +720,11 @@ class OptionFeed:
 
     def _note_failures(self, failed) -> None:
         """Count each failed read by its kind, for reports alone (the feed check tells a venue's refusal, HTTP 401, 403
-        or 451, from a fault): the HTTP status when the answer had one, else the first words of the reason."""
+        or 451, from a fault): the HTTP status when the answer had one (with the error's code when that was 200), else the
+        first words of the reason."""
         for _a, _b, why in failed:
             m = _FAILED_STATUS.search(str(why))
-            kind = f"HTTP {m.group(1)}" if m else str(why).split(" (")[0][:60]
+            kind = m.group(0) + (")" if "(" in m.group(0) else "") if m else str(why).split(" (")[0][:60]
             self.failed_reads[kind] = self.failed_reads.get(kind, 0) + 1
 
     def _failed(self, now: int) -> None:
@@ -879,7 +887,7 @@ def ohio_verdict(obs: dict, kind: str = "live") -> tuple[str, str]:
             return "reachable", f"HTTP {status}" + (f": {_error_of(body)}" if _error_of(body) else "") + "; nothing is established"
         try:
             rows += len(_page(200, body)[0])
-        except ValueError as e:
+        except (ValueError, RateLimited) as e:
             return "reachable", f"a 200 answer that cannot be read ({e}); nothing is established"
     if not pages:
         return "reachable", "no history page was read"

@@ -419,6 +419,48 @@ def test_a_429_ends_the_history_poller_and_any_other_transport_failure_fails_the
     assert "the request failed (TimeoutError)" in got["failed"][0][2] and not r2.feed.health(G).ok
 
 
+@pytest.mark.parametrize("status", [200, 400, 429, 503])
+@pytest.mark.parametrize("code, message", [(10028, "too_many_requests"), (10066, "too_many_concurrent_requests")])
+def test_the_venue_s_own_rate_limit_codes_end_the_poller_under_any_http_status(status, code, message):
+    """The venue documents a rate limit as an error code, and no page read says which HTTP status carries it. Only HTTP
+    429 was recognized before: an answer with the code under another status was asked again 15 seconds later."""
+    answer = (status, json.dumps({"jsonrpc": "2.0", "error": {"code": code, "message": message}}))
+    v = Venue(steady(START, G - 10 * MIN))
+    r = Rig(v)
+    r.start(G - 8 * MIN)
+    n, v.script = len(v.asked), [answer]
+    r.feed.plan((G - 30_000) // 1000)
+    with pytest.raises(RateLimited, match=rf"HTTP {status} \(error {code}\)"):
+        r.fetch()
+    assert len(v.asked) == n + 1 and r.fetch() == "{}"                         # asked once; the pump ends a poller on this error
+    r = Rig(Venue())                                                           # the instrument list, the same way
+    r.venue.instruments = lambda params: answer
+    r.fetch = r.feed.fetch_with(r.venue, r.venue.instruments, lambda: None, sleep=lambda s: None, now=lambda: 0.0)
+    r.subscribed(1, G - 60_000)
+    r.feed.plan((G - 58_000) // 1000)
+    with pytest.raises(RateLimited):
+        r.fetch()
+    # the Ohio check's old verdict, which this does not change: a 200 answer that cannot be read
+    if status == 200:
+        assert deribit.ohio_verdict({"connected": True, "history": [answer]})[0] == "reachable"
+
+
+def test_an_error_under_http_200_is_named_by_its_code_and_asked_again_later():
+    v = Venue(steady(START, G - 10 * MIN))
+    r = Rig(v)
+    r.start(G - 8 * MIN)
+    v.script = [(200, json.dumps({"jsonrpc": "2.0", "error": {"code": 10040, "message": "retry"}}))]
+    got = r.cycle(G - 30_000)
+    assert got["failed"][0][2] == "HTTP 200 (error 10040: retry)" and not r.feed.health(G).ok
+    assert r.feed.report()["failed_reads"] == {"HTTP 200 (error 10040)": 1}
+    v.script = [(403, json.dumps({"error": {"code": 13021, "message": "forbidden"}}))]
+    r.cycle(r.feed.retry_ms)
+    assert r.feed.report()["failed_reads"] == {"HTTP 200 (error 10040)": 1, "HTTP 403": 1}
+    for body, why in (("null", "without a list of trades"), ("<html>", "not JSON"), ('{"result": {"trades": []}}', "without a list of trades")):
+        with pytest.raises(ValueError, match=why):
+            deribit._page(200, body)
+
+
 def test_the_gate_runs_before_every_request_and_a_refusal_stops_the_read_at_once():
     def gate(n):
         if n == 4:
