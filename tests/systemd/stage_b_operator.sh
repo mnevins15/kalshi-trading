@@ -349,7 +349,8 @@ if [ "$SCENARIO" = complete ]; then
     check "what the exchange answered is kept from inside the command's sandbox: one line, HTTP 201, nothing cut out, this order's own id" \
         is "$(answers '(len(rows), rows[0]["mode"], rows[0]["http_status"], rows[0]["body_scrubbed"], "order_id" in rows[0]["body"], rows[0]["client_order_id"])')" \
         "(1, 'prodcheck', 201, False, True, '$(ledger 'led.intents()[0]["client_order_id"]')')"
-    check "  the file is the sender's user's alone" is "$(stat -c '%U:%G %a' "$ANSWERS")" "kt-exec:kt-exec 600"
+    check "  the file is the sender's user's alone (its group is the key holders' own, and may not read it)" \
+        is "$(stat -c '%U:%G %a' "$ANSWERS")" "kt-exec:kt-sender 600"
     for user in kt kt-strategy kt-deploy; do
         refused "user $user reads it" systemd-run --quiet --wait --pipe --collect -p User=$user /bin/cat "$ANSWERS"
     done
