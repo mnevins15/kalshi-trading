@@ -213,7 +213,7 @@ def test_client_reports_identity_from_order_objects():
 
     def tr(method, host, path, headers, body):
         assert path == "/trade-api/v2/portfolio/orders?limit=1"          # no subaccount: every subaccount
-        return 200, json.dumps({"orders": [{"order_id": "O", "user_id": "u-123"}]}).encode()
+        return 200, json.dumps({"orders": [{"order_id": "O", "user_id": "u-123"}], "cursor": ""}).encode()
     c = kc.KalshiClient("demo", "a", "k", lambda m: "s", transport=tr, subaccount=4)
     assert c.account_identity() == "u-123"
 

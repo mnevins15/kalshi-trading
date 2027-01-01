@@ -238,6 +238,33 @@ engine therefore never takes "not found" or "no fill listed" as an order's outco
 an order's outcome final" below): an order whose fills are not yet readable stays unresolved, its reservation is kept and
 the run halts (`engine.py`); `kt prodcheck recover` and `kt pilot recover` read again later, with the data key.
 
+**The account's own lists are read strictly (1 January 2027).** What the account holds is never inferred from an answer
+that is not the documented one. `KalshiClient` reads the account's orders, fills, positions, settlements and balance
+with `_object`, `_page` and `_every`: HTTP 200, a JSON object, the documented list, every page to the empty cursor, every
+record readable. Anything else is an `ExchangeError` ("could not be read"), never an empty list or a position of zero:
+an HTTP 404 or any other status, a body that is not JSON or not an object, a missing list, a cursor that is not text, a
+cursor that repeats, more pages than the read allows (positions and settlements 5, orders 50), a record without its id,
+market, status or counts, two position rows or two settlements for one market, an order of another market in a list
+asked for one. The error names the read and the answer's top-level field names (names only, never their content).
+
+* The cursor, as documented (OpenAPI 3.43.0): `GetOrdersResponse` and `GetFillsResponse` list `cursor` as required, and
+  a page of orders or fills without it is not read. `GetPositionsResponse` requires `market_positions` and
+  `event_positions` and leaves `cursor` optional ("An empty value of this field indicates there is no next page");
+  `GetSettlementsResponse` requires `settlements` only. On those two a page without the field is the last one
+  (`kalshi_client.CURSOR_OPTIONAL`).
+* The position request now carries `limit=200` and follows the cursor (before, one page was read whatever the cursor
+  said). For positions `limit` counts events, not markets ("`market_positions` can hold more than `limit` entries");
+  the read filters by `ticker`, so one event.
+* A 404 keeps a meaning only where the documentation gives it one: one order by its id ("can briefly return 404
+  not_found"; `get_order` gives None, which its callers never take for "no such order"), a market, its event and its
+  series, the account's limits.
+* Before this, a 404 on the position or on the order list read as "nothing there", and Stage B went on to its one order
+  (12 of 36 unreadable answers, measured against the build before: `tests/test_account_reads.py`).
+* NOT SEEN ON THE EXCHANGE: whether a real page ever leaves out a list the documentation requires (an empty list written
+  as a missing field, say). If it does, Stage B's review refuses with "the page holds no ... list or no cursor (it
+  holds: ...)": nothing is stored or spent by that, and the message says what to change. The first review on the server
+  after this build is installed is the first time these reads meet the exchange.
+
 **Live and archived records.** `GET /historical/cutoff` (no authentication declared) gives, as RFC 3339 date-times:
 
 | Cutoff field | Live endpoints it bounds | Archive endpoint |

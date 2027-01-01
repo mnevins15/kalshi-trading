@@ -30,7 +30,7 @@ WHO = {DATA: "data", EXEC: "execution"}
 # The documented sequence (docs/EXECUTION_KEY.md, "Who signs each request"): (signing key, method, path, query).
 BINDING = [("data", "GET", "/api_keys", {}), ("execution", "GET", "/portfolio/balance", {"subaccount": "0"})]
 TERMS = [("data", "GET", "/markets/{T}", {}), ("data", "GET", "/events/KXHIGHNY-27JAN01", {}), ("data", "GET", "/series/KXHIGHNY", {}),
-         ("data", "GET", "/portfolio/positions", {"ticker": "{T}", "subaccount": "0"}),
+         ("data", "GET", "/portfolio/positions", {"ticker": "{T}", "subaccount": "0", "limit": "200"}),
          ("data", "GET", "/portfolio/orders", {"ticker": "{T}", "status": "resting", "limit": "200", "subaccount": "0"}),
          ("data", "GET", "/portfolio/orders", {"ticker": "{T}", "status": "resting", "limit": "200"})]   # every subaccount
 STAGE_A_EXECUTION = BINDING + [
@@ -38,7 +38,7 @@ STAGE_A_EXECUTION = BINDING + [
     ("data", "GET", "/account/limits", {}),
     ("data", "GET", "/markets/{T}", {}), ("data", "GET", "/events/KXHIGHNY-27JAN01", {}), ("data", "GET", "/series/KXHIGHNY", {}),
     ("data", "GET", "/markets/{T}", {}), ("data", "GET", "/events/KXHIGHNY-27JAN01", {}), ("data", "GET", "/series/KXHIGHNY", {}),
-    ("data", "GET", "/portfolio/positions", {"ticker": "{T}", "subaccount": "0"}),
+    ("data", "GET", "/portfolio/positions", {"ticker": "{T}", "subaccount": "0", "limit": "200"}),
     ("data", "GET", "/portfolio/orders", {"ticker": "{T}", "status": "resting", "limit": "200", "subaccount": "0"}),
     ("data", "GET", "/portfolio/orders", {"ticker": "{T}", "status": "resting", "limit": "200"}),
     ("data", "GET", "/portfolio/fills", {"ticker": "{T}", "limit": "200", "subaccount": "0"})] + [("data", "GET", "/markets/{T}", {})] * 5
@@ -46,13 +46,13 @@ PREVIEW = BINDING + TERMS
 EXECUTE = BINDING + TERMS + [
     ("data", "GET", "/portfolio/orders", {"limit": "1"}),                                   # engine start: identity, account-wide
     ("data", "GET", "/markets/{T}", {}), ("data", "GET", "/events/KXHIGHNY-27JAN01", {}), ("data", "GET", "/series/KXHIGHNY", {}),  # engine
-    ("data", "GET", "/portfolio/positions", {"ticker": "{T}", "subaccount": "0"}),                                                     # drift
+    ("data", "GET", "/portfolio/positions", {"ticker": "{T}", "subaccount": "0", "limit": "200"}),                                                     # drift
     ("data", "GET", "/portfolio/orders", {"ticker": "{T}", "status": "resting", "limit": "200", "subaccount": "0"}),
     ("data", "GET", "/portfolio/orders", {"ticker": "{T}", "status": "resting", "limit": "200"}),
     ("execution", "POST", "/portfolio/events/orders", {}),                                                                             # THE order
     ("data", "GET", "/portfolio/orders/{O}", {}),                                                                                      # reconcile
     ("data", "GET", "/portfolio/fills", {"order_id": "{O}", "limit": "200", "subaccount": "0"}),
-    ("data", "GET", "/portfolio/positions", {"ticker": "{T}", "subaccount": "0"})]
+    ("data", "GET", "/portfolio/positions", {"ticker": "{T}", "subaccount": "0", "limit": "200"})]
 
 
 class World:

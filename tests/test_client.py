@@ -208,7 +208,7 @@ def test_fill_parsing_requires_fee_cost_and_paginates():
                         "created_time": "2030-01-01T00:00:00Z"}], "cursor": "c2"}
     c, tr = client("demo", [(200, json.dumps(page1).encode()),
                             (200, json.dumps({"fills": [{"fill_id": "F2", "order_id": "O1", "ticker": T, "outcome_side": "no",
-                                                         "count_fp": "1.00", "no_price_dollars": "0.15"}]}).encode())],
+                                                         "count_fp": "1.00", "no_price_dollars": "0.15"}], "cursor": ""}).encode())],
                    permit=False, gate=False, role="data")
     fills, cur = c.get_fills(order_id="O1")
     assert cur == "c2" and fills[0].price == D("0.15") and fills[0].count == D("0.5") and fills[0].fee == D("0.01")

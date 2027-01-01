@@ -190,11 +190,11 @@ def test_real_client_stage_a_then_gate_binding(tmp_path):
     market = {"market": {"ticker": PC, "event_ticker": "KXHIGHNY-TEST", "status": "active", "title": "NYC high",
                          "close_time": "2031-01-01T00:00:00Z",
                          "price_ranges": [{"start": "0.0000", "end": "1.0000", "step": "0.0100"}]}}
-    routes = {"/portfolio/balance": {"balance_dollars": "12.3400"}, "/portfolio/orders": {"orders": []},
+    routes = {"/portfolio/balance": {"balance_dollars": "12.3400"}, "/portfolio/orders": {"orders": [], "cursor": ""},
               "/account/limits": {"usage_tier": "basic"}, f"/markets/{PC}": market,
               "/events/KXHIGHNY-TEST": {"event": {"series_ticker": "KXHIGHNY", "title": "NYC high temp"}},
               "/series/KXHIGHNY": {"series": {"category": "Climate and Weather", "fee_type": "quadratic", "fee_multiplier": 1}},
-              "/portfolio/positions": {"market_positions": []}, "/portfolio/fills": {"fills": []},
+              "/portfolio/positions": {"market_positions": [], "cursor": ""}, "/portfolio/fills": {"fills": [], "cursor": ""},
               "/api_keys": {"api_keys": [{"api_key_id": "kid", "scopes": ["read", "write::trade"], "subaccount": 0},
                                          {"api_key_id": "data-kid", "scopes": ["read"]}]}}
 

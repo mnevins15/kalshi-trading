@@ -2,7 +2,7 @@
 
 Isolation: this module must not import the strategy, replay, shadow, pilot,
 measurement or importer modules, and it never reads research data or BTC
-feeds (tests/test_prodcheck.py enforces the import list). Its ledger is a
+feeds (tests/test_guards_modes.py enforces the import list). Its ledger is a
 separate file and its results are excluded from every strategy metric.
 
 Three different outcomes are reported and never conflated:
@@ -34,6 +34,7 @@ from .. import finality, guards, keyscope, reconcile, stage_b_record, stage_b_sw
 from . import prodread, stage_b_recovery
 from .. import ledger as L
 from ..engine import Engine, PreSendRefused, Signal, WritePermit
+from ..exchange import ExchangeError
 from ..fees import FeeBook
 from ..money import ZERO, dec, to_wire
 
@@ -68,9 +69,18 @@ def _terms(api, fees: FeeBook, ticker: str, side: str, count, limit) -> dict:  #
         raise CheckRefused(str(e)) from e
     if m.status != "active":
         raise CheckRefused(f"market is not open for trading (status {m.status})")
-    if api.get_position(ticker) != ZERO:
+    # What the account already has in this market, read strictly (`KalshiClient.get_position`, `_orders`): an answer that
+    # cannot be read is not "nothing". Refused here, which is before an approval is stored or used and before anything
+    # is put on record or reserved: the one attempt is not spent by it.
+    try:
+        held, resting = api.get_position(ticker), api.resting_orders(ticker)
+    except ExchangeError as e:
+        raise CheckRefused("what this account already holds or has resting in this market could not be read from the "
+                           f"exchange ({type(e).__name__}: {e}). That is not the same as nothing, so this is refused. "
+                           "Nothing was put on record or reserved, and the one attempt is not used") from e
+    if held != ZERO:
         raise CheckRefused("account already holds a position in this market")
-    if api.resting_orders(ticker):
+    if resting:
         raise CheckRefused("account already has a resting order in this market")
     wire = to_wire(side, limit, m.ticks)
     max_cost = count * wire.paid_limit

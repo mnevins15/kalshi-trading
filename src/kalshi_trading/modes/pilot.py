@@ -146,7 +146,12 @@ def _check_market(api, pilot_ledger: L.Ledger, ticker: str, *, not_yet_open: boo
     if not not_yet_open and m.status != "active":
         raise PilotBlocked("market is not an open, future market")
     evidence = None if fees is None else fee_terms(fees, api, m, pilot_ledger.now())
-    if api.get_position(ticker) != ZERO or api.resting_orders(ticker):
+    try:                                                     # read strictly: what cannot be read is not "flat" (`KalshiClient.get_position`)
+        held, resting = api.get_position(ticker), api.resting_orders(ticker)
+    except ExchangeError as e:
+        raise PilotBlocked("starting position: what the account holds or has resting in this market could not be read "
+                           f"({type(e).__name__}: {e}); that is not the same as flat, and nothing is armed without it") from e
+    if held != ZERO or resting:
         raise PilotBlocked("starting position must be flat with no resting orders")
     return m if fees is None else (m, evidence)
 

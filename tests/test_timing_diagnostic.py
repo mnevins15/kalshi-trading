@@ -48,11 +48,11 @@ class Venue:
         if p.startswith("/trade-api/v2/series/"):
             return ok({"series": {"category": self.category, "title": "Rain"}})
         if p.endswith("/portfolio/positions"):
-            return ok({"market_positions": [{"ticker": T, "position_fp": "4242.42"}]})
+            return ok({"market_positions": [{"ticker": T, "position_fp": "4242.42"}], "cursor": ""})
         if p.endswith("/portfolio/orders"):
             if self.paged and "cursor=" not in path:
                 return ok({"orders": [], "cursor": "page-2"})
-            return ok({"orders": []})
+            return ok({"orders": [], "cursor": ""})
         if p.endswith("/api_keys"):
             return ok({"api_keys": [{"api_key_id": KEY_LISTED, "name": "kt-data", "scopes": ["read"]}]})
         if p.endswith("/portfolio/balance"):

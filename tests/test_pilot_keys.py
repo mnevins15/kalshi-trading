@@ -46,7 +46,7 @@ CLOSE = int(datetime(2027, 1, 5, 15, 15, tzinfo=timezone.utc).timestamp() * 1000
 
 # (signing key, method, path, query) for each part of the pilot's sequence.
 TERMS = [("data", "GET", f"/markets/{BTC}", {}), ("data", "GET", f"/events/{EVENT}", {}), ("data", "GET", "/series/KXBTC15M", {}),
-         ("data", "GET", "/portfolio/positions", {"ticker": BTC, "subaccount": "0"}),
+         ("data", "GET", "/portfolio/positions", {"ticker": BTC, "subaccount": "0", "limit": "200"}),
          ("data", "GET", "/portfolio/orders", {"ticker": BTC, "status": "resting", "limit": "200", "subaccount": "0"}),
          ("data", "GET", "/portfolio/orders", {"ticker": BTC, "status": "resting", "limit": "200"})]     # every subaccount
 BINDING = [("data", "GET", "/api_keys", {}), ("execution", "GET", "/portfolio/balance", {"subaccount": "0"})]

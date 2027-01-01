@@ -337,6 +337,19 @@ def _ts(v) -> int | None:
         return None
 
 
+_NOT_FOUND: dict = {}        # `KalshiClient._object`'s answer for a 404 where the caller must tell it from an empty 200
+
+# The lists whose page documents `cursor` as an optional field (Get Positions, Get Settlements: OpenAPI 3.43.0, read 1
+# January 2027): there a page without it is the last one. Everywhere else a page without its cursor is not that page.
+CURSOR_OPTIONAL = frozenset({"/portfolio/positions", "/portfolio/settlements"})
+
+
+def _field_names(d: dict) -> str:
+    """The names of an answer's top-level fields, for an error message: names only, plain ones, at most eight."""
+    names = sorted(k for k in d if isinstance(k, str) and re.fullmatch(r"[A-Za-z0-9_]{1,40}", k))
+    return ", ".join(names[:8]) or "no field"
+
+
 def _error_code(data) -> str:
     """The `error.code` of an error answer, "" when it has none that can be read. Never raises: the answer to an order
     was refused or is not understood, and both are the caller's to judge."""
@@ -540,18 +553,33 @@ class KalshiClient:
         return {"KALSHI-ACCESS-KEY": self._key_id, "KALSHI-ACCESS-TIMESTAMP": ts,
                 "KALSHI-ACCESS-SIGNATURE": self._sign((ts + "GET" + WS_PATH).encode())}
 
-    def _get(self, path: str, query: dict | None = None) -> dict:
+    def _object(self, path: str, query: dict | None = None, *, not_found=None) -> dict:
+        """One read, strictly: HTTP 200 and a JSON object, and nothing else is an answer. A 404 is an error like any other
+        status, unless the caller says what "not found" means for this one path (`not_found`)."""
         try:
             status, data = self._call("GET", API_PREFIX + path, query)
         except (OSError, http.client.HTTPException) as e:
             raise ExchangeError(f"read failed: {type(e).__name__}") from e
-        if status == 404:
-            return {}
+        if status == 404 and not_found is not None:
+            return not_found
         if status == 429:
             raise RateLimited("rate limited on read")
         if status != 200:
             raise ExchangeError(f"read {path} returned HTTP {status}")
-        return json.loads(data, parse_float=Decimal)
+        try:
+            d = json.loads(data, parse_float=Decimal)
+        except ValueError as e:
+            raise ExchangeError(f"read {path}: the answer is not JSON") from e
+        if not isinstance(d, dict):
+            raise ExchangeError(f"read {path}: the answer is not an object")
+        return d
+
+    def _get(self, path: str, query: dict | None = None) -> dict:
+        """A read of something NAMED, where the exchange's 404 is its documented answer "there is none" and is read as an
+        empty one: a market, its event and its series, one order by its id (`get_order`), the account's limits. Never
+        the account's own lists (orders, fills, positions, settlements) nor its balance: for those a 404 says nothing
+        about what the account holds, and they are read with `_object`, `_page` and `_every`."""
+        return self._object(path, query, not_found={})
 
     def markets_text(self, query: dict, *, control_ledger=None) -> str:
         """One page of `GET /markets` exactly as the exchange sent it: the frozen strategy code and `strategy_a.roll`
@@ -657,22 +685,40 @@ class KalshiClient:
 
     # ---- reads -----------------------------------------------------------------
     @staticmethod
-    def _order(o: dict) -> OrderState:
-        count, filled = dec(str(o["initial_count_fp"])), dec(str(o["fill_count_fp"]))
-        fees = [dec(str(o[k])) for k in ("taker_fees_dollars", "maker_fees_dollars") if o.get(k) is not None]
-        return OrderState(o["order_id"], o.get("client_order_id", ""), o["ticker"], o["status"], count, filled,
-                          o.get("user_id") or None, sum(fees, Decimal(0)) if fees else None)
+    def _order(o) -> OrderState:
+        """One order record. A record without its id, market, status or counts, or with a count that is no number, is
+        not read as anything: `ExchangeError`."""
+        try:
+            count, filled = dec(str(o["initial_count_fp"])), dec(str(o["fill_count_fp"]))
+            fees = [dec(str(o[k])) for k in ("taker_fees_dollars", "maker_fees_dollars") if o.get(k) is not None]
+            oid, ticker, status, cid, uid = o["order_id"], o["ticker"], o["status"], o.get("client_order_id") or "", o.get("user_id") or None
+            if not all(isinstance(v, str) and v for v in (oid, ticker, status)) or not isinstance(cid, str) or not isinstance(uid, (str, type(None))):
+                raise ValueError("a field of it is not text")
+            if count < ZERO or filled < ZERO:
+                raise ValueError("a count of it is negative")
+        except (KeyError, TypeError, AttributeError, ValueError, ArithmeticError) as e:
+            raise ExchangeError(f"an order record of the exchange cannot be read ({type(e).__name__})") from None
+        return OrderState(oid, cid, ticker, status, count, filled, uid, sum(fees, Decimal(0)) if fees else None)
 
     def account_identity(self) -> str | None:
         """Exchange-confirmed user id. Only order objects carry one, so this is None until the account has an order.
         Account-wide (no subaccount: the documentation's "all subaccounts"), so that an order made on the website counts."""
-        d = self._get("/portfolio/orders", {"limit": 1})
-        orders = d.get("orders") or []
-        return (orders[0].get("user_id") or None) if orders else None
+        rows, _more = self._page("/portfolio/orders", {"limit": 1}, "orders")     # strictly: a 404 is not "no orders yet"
+        if not rows:
+            return None
+        if not isinstance(rows[0], dict) or not isinstance(rows[0].get("user_id"), (str, type(None))):
+            raise ExchangeError("read /portfolio/orders: its first order cannot be read")
+        return rows[0].get("user_id") or None
 
     def get_order(self, order_id: str) -> OrderState | None:
-        o = self._get(f"/portfolio/orders/{urllib.parse.quote(order_id, safe='')}").get("order")
-        return self._order(o) if o else None
+        """One order by its id. None only on the exchange's 404 (no such order; or a read that is behind the order, which
+        is why None never proves that there is none). An answer of any other kind that holds no order is an error."""
+        d = self._object(f"/portfolio/orders/{urllib.parse.quote(order_id, safe='')}", not_found=_NOT_FOUND)
+        if d is _NOT_FOUND:
+            return None
+        if not isinstance(d.get("order"), dict):
+            raise ExchangeError("read /portfolio/orders/<id>: the answer holds no order")
+        return self._order(d["order"])
 
     def ping_market(self, ticker: str) -> bool:
         """One cheap authenticated GET, for latency measurement."""
@@ -696,15 +742,16 @@ class KalshiClient:
         return json.loads(data)
 
     def _orders(self, ticker: str, status: str | None = None, account_wide: bool = False) -> list[OrderState]:
-        out, cursor = [], None
-        for _ in range(50):
-            d = self._get("/portfolio/orders", {"ticker": ticker, "status": status, "cursor": cursor, "limit": 200,
-                                                "subaccount": None if account_wide else self.subaccount})
-            out += [self._order(o) for o in d.get("orders", [])]
-            cursor = d.get("cursor")
-            if not cursor:
-                return out
-        raise ExchangeError("order pagination did not terminate")
+        """The account's orders of one market, read strictly and to the end of the list (`_every`): HTTP 200 with the
+        documented list and its cursor, every page. A 404, a page without its list or cursor, a cursor that repeats,
+        more than 50 pages, a record that cannot be read or one of another market is an error, never "no orders": what
+        the account has resting must be KNOWN before an order (`prodcheck._terms`, `Engine._account_drift`)."""
+        rows = self._every("/portfolio/orders", {"ticker": ticker, "status": status, "subaccount": None if account_wide else self.subaccount},
+                           "orders", pages=50)
+        out = [self._order(o) for o in rows]
+        if any(o.ticker != ticker for o in out):
+            raise ExchangeError("read /portfolio/orders: the list asked for one market holds an order of another")
+        return out
 
     def find_order_by_client_id(self, ticker: str, client_order_id: str) -> OrderState | None:
         return next((o for o in self._orders(ticker) if o.client_order_id == client_order_id), None)
@@ -714,40 +761,45 @@ class KalshiClient:
         return self._orders(ticker, "resting", account_wide)
 
     def get_fills(self, *, ticker=None, order_id=None, cursor=None):
-        d = self._get("/portfolio/fills", {"ticker": ticker, "order_id": order_id, "cursor": cursor, "limit": 200,
-                                           "subaccount": self.subaccount})
+        """One page of the account's fills and the cursor to the next (None at the end), strictly (`_page`): a 404 or a
+        page without its list or cursor is an error, never "no fills", and so is a record that cannot be read."""
+        rows, more = self._page("/portfolio/fills", {"ticker": ticker, "order_id": order_id, "cursor": cursor, "limit": 200,
+                                                     "subaccount": self.subaccount}, "fills")
         out = []
-        for f in d.get("fills", []):
-            side = _first(f, "outcome_side", "side")
-            price = dec(str(f[f"{side}_price_dollars"]))
-            fee = _first(f, "fee_cost")
-            if fee is None:
-                raise ExchangeError("fill record without fee_cost; cannot reconcile fees")
-            out.append(Fill(str(f["fill_id"]), f["order_id"], f["ticker"], side,
-                            dec(str(f["count_fp"])), price, dec(str(fee)),
-                            _ts(_first(f, "created_time", "ts")), f))
-        return out, d.get("cursor") or None
+        for f in rows:
+            try:
+                side = _first(f, "outcome_side", "side")
+                if side not in ("yes", "no"):
+                    raise ValueError("its side is neither yes nor no")
+                price = dec(str(f[f"{side}_price_dollars"]))
+                fee = _first(f, "fee_cost")
+                if fee is None:
+                    raise ExchangeError("fill record without fee_cost; cannot reconcile fees")
+                fid, oid, mkt = f["fill_id"], f["order_id"], f["ticker"]
+                if not all(isinstance(v, str) and v for v in (oid, mkt)) or isinstance(fid, bool) or not isinstance(fid, (str, int)) or fid == "":
+                    raise ValueError("a field of it is not text")
+                fill = Fill(str(fid), oid, mkt, side, dec(str(f["count_fp"])), price, dec(str(fee)), _ts(_first(f, "created_time", "ts")), f)
+            except ExchangeError:
+                raise
+            except (KeyError, TypeError, AttributeError, ValueError, ArithmeticError) as e:
+                raise ExchangeError(f"a fill record of the exchange cannot be read ({type(e).__name__})") from None
+            out.append(fill)
+        return out, more or None
 
     # ---- the documented records, read whole (`kt prodcheck recover`: the data key only) ---------------------------
     def _page(self, path: str, query: dict, key: str) -> tuple[list, str]:
-        """One page of a list, strictly: HTTP 200 with the list and its cursor (a required field of every page, as
-        documented). Here a 404 is not an empty answer, and neither is anything else that is not that page."""
-        try:
-            status, data = self._call("GET", API_PREFIX + path, query)
-        except (OSError, http.client.HTTPException) as e:
-            raise ExchangeError(f"read failed: {type(e).__name__}") from e
-        if status == 429:
-            raise RateLimited("rate limited on read")
-        if status != 200:
-            raise ExchangeError(f"read {path} returned HTTP {status}")
-        try:
-            d = json.loads(data, parse_float=Decimal)
-        except ValueError as e:
-            raise ExchangeError(f"read {path}: the answer is not JSON") from e
-        if not isinstance(d, dict) or not isinstance(d.get(key), list) or "cursor" not in d \
-                or not isinstance(d["cursor"], (str, type(None))):
-            raise ExchangeError(f"read {path}: the page holds no {key} list or no cursor")
-        return d[key], d["cursor"] or ""
+        """One page of a list, strictly: HTTP 200 with the list and its cursor. The cursor is a required field of every
+        page of orders and of fills, live and archived; on positions and settlements the documentation leaves it
+        optional ("An empty value of this field indicates there is no next page"), and a page without it is the last
+        (`CURSOR_OPTIONAL`). Here a 404 is not an empty answer, and neither is anything else that is not that page. The
+        error names the fields the answer did hold (names only), so that a page of another shape can be told from one
+        that failed."""
+        d = self._object(path, query)
+        cursor = d.get("cursor")
+        if (not isinstance(d.get(key), list) or not isinstance(cursor, (str, type(None)))
+                or ("cursor" not in d and path not in CURSOR_OPTIONAL)):
+            raise ExchangeError(f"read {path}: the page holds no {key} list or no cursor (it holds: {_field_names(d)})")
+        return d[key], cursor or ""
 
     def _every(self, path: str, query: dict, key: str, *, pages: int = 100) -> list[dict]:
         """Every page, to the empty cursor ("Continue until the cursor is an empty string"). A cursor seen before, or
@@ -845,22 +897,49 @@ class KalshiClient:
         return {"series": rows, "event": self._every("/events/fee_changes", {"event_ticker": event_ticker}, "event_fee_changes", pages=pages)}
 
     def get_position(self, ticker: str) -> Decimal:
-        d = self._get("/portfolio/positions", {"ticker": ticker, "subaccount": self.subaccount})
-        for p in d.get("market_positions", []):
-            if p.get("ticker") == ticker:
-                return dec(str(p["position_fp"]))
-        return ZERO
+        """This subaccount's position in one market: zero ONLY where the exchange's list, read strictly and to its end
+        (`_every`), holds no row of it. A 404, a page without its list, a cursor that repeats, too many pages, a row
+        that cannot be read, two rows of the market or one without its count is an error: none of them says that
+        nothing is held (as the recoveries read it, `pilot_recovery.read_records`). The documentation leaves this
+        list's cursor optional, so a page without one is its last (`CURSOR_OPTIONAL`)."""
+        rows = self._every("/portfolio/positions", {"ticker": ticker, "subaccount": self.subaccount}, "market_positions", pages=5)
+        if any(not isinstance(p, dict) or not isinstance(p.get("ticker"), str) for p in rows):
+            raise ExchangeError("read /portfolio/positions: a row of the list cannot be read")
+        mine = [p for p in rows if p["ticker"] == ticker]
+        if not mine:
+            return ZERO
+        try:
+            if len(mine) > 1 or mine[0].get("position_fp") is None:
+                raise ValueError("not one row with its count")
+            return dec(str(mine[0]["position_fp"]))
+        except (TypeError, ValueError, ArithmeticError):
+            raise ExchangeError("read /portfolio/positions: the position in this market does not read as one row with its count") from None
 
     def get_balance(self) -> Decimal:
-        d = self._get("/portfolio/balance", {"subaccount": self.subaccount})
-        return dec(str(d["balance_dollars"]))
+        """The balance, strictly: HTTP 200 with `balance_dollars`, a number. Nothing else is an answer."""
+        d = self._object("/portfolio/balance", {"subaccount": self.subaccount})
+        try:
+            if d.get("balance_dollars") is None:
+                raise ValueError("no balance_dollars")
+            return dec(str(d["balance_dollars"]))
+        except (TypeError, ValueError, ArithmeticError):
+            raise ExchangeError("read /portfolio/balance: the answer holds no balance that can be read") from None
 
     def get_settlement(self, ticker: str) -> dict | None:
-        for s in self._get("/portfolio/settlements", {"ticker": ticker, "subaccount": self.subaccount}).get("settlements", []):
-            if s.get("ticker") == ticker:
-                return dict(ticker=ticker, result=s.get("market_result"), payout=dec(str(s["revenue_dollars"])),
-                            ts=_ts(s.get("settled_time")), raw=s)
-        return None
+        """This subaccount's settlement of one market, or None where the exchange's list, read strictly and to its end,
+        holds none (not settled yet, or nothing was held). A 404 or a page without its list is an error, as are two
+        settlements of the market and one whose payout cannot be read."""
+        rows = self._every("/portfolio/settlements", {"ticker": ticker, "subaccount": self.subaccount}, "settlements", pages=5)
+        mine = [s for s in rows if isinstance(s, dict) and s.get("ticker") == ticker]
+        if not mine:
+            return None
+        try:
+            if len(mine) > 1 or mine[0].get("revenue_dollars") is None:
+                raise ValueError("not one settlement with its payout")
+            return dict(ticker=ticker, result=mine[0].get("market_result"), payout=dec(str(mine[0]["revenue_dollars"])),
+                        ts=_ts(mine[0].get("settled_time")), raw=mine[0])
+        except (TypeError, ValueError, ArithmeticError):
+            raise ExchangeError("read /portfolio/settlements: the settlement of this market does not read as one row with its payout") from None
 
 
 def _connection_stats(client) -> dict | None:

@@ -30,6 +30,8 @@ silent, so that the engine is shown to work without relying on anything undocume
     and its fills are in the historical lists, instead of the live ones or beside them), `page` (so many records a
     page, each with the cursor to the next) and `view` (a test alters what one list shows: a conflict, a gap, a record
     twice).
+  - an answer that is NOT the documented one, OFF by default (`raw`): a test writes what one path answers, status and
+    bytes as they are (a 404, a page without its list or its cursor, text that is no JSON), for the reads it chooses.
   - the reads can be BEHIND the order (`lag`): Get Order "can briefly return 404 not_found or its previous state", and
     since 24 December 2026 the reads are served by another host than the order. A test chooses, per order, that it
     answers 404, that its fills are not listed yet, or that it shows without its fill, for a number of reads or until
@@ -91,6 +93,8 @@ class StrictKalshi:
         self.keys: dict[str, Key] = {}
         self.log: list[tuple] = []               # (key id, method, path, query, body, status)
         self.faults: dict[tuple, object] = {}    # (key id or "*", method, path) -> HTTP status, (status, error code), or an exception to raise
+        self.raw: dict[tuple, object] = {}       # (method, path) -> fn(query) -> (status, bytes) answered AS IT IS (an answer that is
+                                                 # not the documented one: no JSON, no list, no cursor...), or None: answered as ever
         self.orders: list[dict] = []
         self.fills: list[dict] = []
         self.balances: dict[tuple, Decimal] = {(user, 0): Decimal("25.0000")}
@@ -182,6 +186,11 @@ class StrictKalshi:
             if fault is not None:                     # an HTTP status, or one with the error code its answer names
                 status, code = fault if isinstance(fault, tuple) else (fault, "injected")
                 return self._answer(kid, method, route, query, doc, status, {"error": {"code": code}})
+        hook = self.raw.get((method, route.removeprefix(PREFIX)))
+        answer = hook(query) if hook is not None else None
+        if answer is not None:                        # an answer no documentation describes, as a test wrote it
+            self.log.append((kid, method, route.removeprefix(PREFIX), query, doc, answer[0]))
+            return answer
         status, payload = self._handle(kid, method, route, query, doc, headers)
         if status == 201 and self.lose_ack_after_create:
             self.log.append((kid, method, route.removeprefix(PREFIX), query, doc, "lost"))

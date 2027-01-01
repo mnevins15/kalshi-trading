@@ -20,7 +20,7 @@ from kalshi_trading import cli, fivepm, guards, keyscope, safety
 from kalshi_trading import importer as im
 from kalshi_trading import ledger as L
 from kalshi_trading.engine import Health
-from kalshi_trading.exchange import MockExchange
+from kalshi_trading.exchange import ExchangeError, MockExchange
 from kalshi_trading.fees import FeeBook, FeeSchedule
 from kalshi_trading.modes import backfill, pilot, pilot_keys, pilot_live, prodcheck, prodread, series, shadow, standin
 from kalshi_trading.money import TickTable
@@ -603,6 +603,15 @@ def test_the_preview_needs_stage_a_a_reconciled_account_a_verified_fee_rule_and_
     w.ex.external_fill(BTC, "yes", D("1"), D("0.50"))
     with pytest.raises(pilot.PilotBlocked, match="starting position must be flat"):
         w.preview()
+    for read in ("get_position", "resting_orders"):             # a read that fails is not "flat" (a 404 was once read as zero)
+        w = PilotWorld(tmp_path / f"unread-{read}")
+
+        def unreadable(*_a, **_k):
+            raise ExchangeError("read /portfolio/positions returned HTTP 404")
+        setattr(w.ex, read, unreadable)
+        with pytest.raises(pilot.PilotBlocked, match="could not be read .*not the same as flat"):
+            w.preview()
+        assert w.ex.create_calls == 0
     # And with everything in place: a preview, read-only, bound to this key, environment and market, for five minutes.
     w = PilotWorld(tmp_path / "ok")
     p = w.preview()
