@@ -402,6 +402,7 @@ def test_the_strategy_unit_has_no_network_no_credentials_and_runs_the_approved_f
     assert words[4:] == ["--artifact", "/var/lib/kt/artifacts/approved"]
     assert svc["User"] == ["kt-strategy"] and svc["PrivateNetwork"] == ["yes"] and svc["IPAddressDeny"] == ["any"]
     assert svc["StandardInput"] == ["socket"] and svc["StandardOutput"] == ["socket"]
+    assert svc["StandardError"] == ["null"]                                  # what the frozen code says there may hold the rule's own numbers
     hidden = svc["InaccessiblePaths"][0].split()
     assert "-/etc/kt" in hidden and "-/var/lib/kt/state" in hidden
     assert svc["ProtectSystem"] == ["strict"] and svc["NoNewPrivileges"] == ["yes"] and svc["CapabilityBoundingSet"] == [""]

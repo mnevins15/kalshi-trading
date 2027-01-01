@@ -20,8 +20,10 @@ Environment=LANG=C.UTF-8 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREAD
 ExecStart=/opt/kalshi-trading/.venv-strategy/bin/python -I -B /opt/kalshi-trading/src/kalshi_trading/strategy_a/worker.py --artifact /var/lib/kt/artifacts/approved
 StandardInput=socket
 StandardOutput=socket
-StandardError=journal
-SyslogIdentifier=kt-strategy
+# What the frozen code prints, and a traceback, goes to standard error (worker.py) and may hold the rule's own numbers. It is
+# kept nowhere: a blind observation would be read in the journal otherwise. Why a process does not start: `sudo kt-offline
+# model-check`, then `sudo kt-offline parity`, which runs the same code on synthetic data and shows what it said.
+StandardError=null
 TimeoutStopSec=10
 MemoryMax=1G
 TasksMax=64
