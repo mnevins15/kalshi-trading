@@ -93,6 +93,17 @@ def test_every_permission_is_closed_until_it_is_given_and_none_implies_another(c
         control.db.execute("DELETE FROM meta WHERE k=?", (f"permission:{use}",))
 
 
+def test_a_closed_gate_says_so_in_one_line_and_names_the_old_acknowledgment_only_where_it_could_still_open(control, this_boot, monkeypatch):
+    """What `kt pilot gates` shows on the owner's server, and what it shows in a process that was started offline
+    (`tests/systemd/check_update.sh` reads the second: its machine has KT_OFFLINE=1 for the stand-in venue)."""
+    for offline, words in ((False, "BTC modes are sealed: no permission"),
+                           (True, "BTC modes are sealed: no owner acknowledgment that the official read occurred; and no permission")):
+        monkeypatch.setattr(guards, "STARTED_OFFLINE", offline)
+        with pytest.raises(permissions.NotPermitted) as e:
+            permissions.require(control, permissions.VISIBLE)
+        assert str(e.value) == words + (" is in force for it (kt permit status): visible paper: none is on record; the pilot: none is on record")
+
+
 def test_a_use_this_build_does_not_know_is_a_fault_and_opens_nothing(control, this_boot):
     this_boot.give(control, *ALL)
     for uses in (("observe",), ("paper", "live"), ("",), ("all",), ("*",), (None,)):
