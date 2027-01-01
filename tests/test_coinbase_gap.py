@@ -238,7 +238,9 @@ def test_while_every_request_fails_no_minute_is_noted_and_the_pilots_gate_passes
 def test_an_unconfirmed_minute_is_unknown_and_the_pilots_gate_learns_of_it_at_midnight_utc_and_then_blocks_for_as_long_as_its_day_is_read(whole, tmp_path, missing):
     """Never asked for, or asked once and not served: not yet absent, and nothing says it is missing either while its day
     runs. From midnight the day is one of the 63 and short, so one such minute blocks the pilot until 64 days after its
-    day, as 61 confirmed ones would. Unknown is never taken for empty: confirmed, one minute costs 7 days and 2 minutes."""
+    day, as 61 confirmed ones would. Unknown is never taken for empty: confirmed, one minute costs 7 days and 2 minutes.
+    An operator can see it all day: `kt backfill status` says "the pilot's history gate: met" and, on the line before,
+    that the seven-day window is not whole."""
     state, gone = without(whole, tmp_path / "state", GAP[:missing]), GAP[:missing]
     back = gone[-1] + BACK
     short = [f"62 of the 63 whole days the frozen clock reads are on hand (2027-01-17 to 2027-03-20); 1 day(s) lack {missing} minute(s) (kt backfill)"]
@@ -251,6 +253,8 @@ def test_an_unconfirmed_minute_is_unknown_and_the_pilots_gate_learns_of_it_at_mi
         assert pilot_history(state, D + DAY) == short, asked
         assert [bool(pilot_history(state, s)) for s in (back - 1, back, W - 1, W)] == [True, True, True, False], asked
         assert not paper_start(state, D + DAY - 1)                                                   # the gates that read candles never passed it
+        said = backfill.render(backfill.status(state, D + DAY - 1))
+        assert "the pilot's history gate: met" in said and f"seven-day window whole now: no ({10_080 - missing} of 10080 minutes)" in said
     st = record(state)
     st.not_in_the_history(gone, D + 20 * 3600 + store.AGAIN_FIRST_S)                                 # the second look: confirmed
     st.close()
@@ -299,7 +303,7 @@ def test_sixty_confirmed_minutes_of_a_day_are_the_most_the_pilots_gate_accepts_a
     state, back = without(whole, tmp_path / "state", gone), gone[-1] + BACK
     looked_twice(state, gone, LAST + 3600)
     assert pilot_history(state, back - 1) and pilot_history(state, D + DAY)
-    accepted = missing <= store.ABSENT_DAY_MOST
+    accepted = missing <= 60                                                                        # written out: the setting is `store.ABSENT_DAY_MOST`
     assert [bool(pilot_history(state, s)) for s in (back, W - 1, W)] == ([False] * 3 if accepted else [True, True, False])
     assert paper_start(state, back) and not paper_start(state, back - 1)                             # the paper phase's start follows the frozen clock at every number
     h = Less(ALL, gone)

@@ -122,7 +122,7 @@ adopted. Other cases:
 **It decides** the pilot's history gate: the 63 whole days the frozen clock reads, and the minute before them, at F
 and after. That gate keeps every rule it had:
 
-* a minute neither held nor confirmed absent blocks;
+* a minute neither held nor confirmed absent blocks, once its UTC day is over (`docs/LAUNCH_CRITERIA.md`: the running day);
 * a single empty answer confirms nothing;
 * a confirmed absence inside the seven-day window still blocks the pilot (the seven-day mean has no value there);
 * download tolerances never make a missing minute valid or fill it.

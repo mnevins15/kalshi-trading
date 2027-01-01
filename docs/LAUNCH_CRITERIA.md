@@ -211,9 +211,10 @@ changes the frozen rule; these only decide what counts.
    seven days). Outside those windows the frozen clock carries on. The engine's separate history gate follows the
    frozen clock: it accounts for up to 60 such minutes a day once the venue has twice returned nothing for them.
    **These criteria do not:** one such minute anywhere in the 63 days and one minute keeps every market from counting
-   until it has left the history, up to 63 days. This is the literal reading of "contiguous usable coverage". Whether
-   to accept minutes the venue's own history confirms as empty, outside the trailing windows, is an owner decision; it
-   would be a small separate change. How often such a minute occurs on the live venue is not known from here.
+   until its day has left the history: 00:00 UTC 64 days after that day, or 65 for a minute that begins at 23:59. This
+   is the literal reading of "contiguous usable coverage". Whether to accept minutes the venue's own history confirms
+   as empty, outside the trailing windows, is an owner decision; it would be a small separate change. How often such a
+   minute occurs on the live venue is not known from here. Every check side by side: the next section.
 2. **A strike taken from the listing.** When the index's sixty values before the open are not all there, the frozen
    rule takes the strike from the listing and has no value until the listing shows it. Such a market has scheduled
    seconds without a value and does not count.
@@ -230,6 +231,41 @@ changes the frozen rule; these only decide what counts.
    venue's candle history once that candle is published. Until it arrives the seconds decided are not on a whole
    history, and that market does not count. In the calendar test a candle answered 100 s after its minute closed
    costs 100 scheduled seconds of one market, and the pilot's opening moves by 15 minutes.
+
+## A gap in Coinbase's minutes, check by check
+
+Research's rule (its handoff of 1 January 2027): a minute without a candle is a row with empty prices, never filled. The
+frozen clock then has no value from 60 seconds after the first such minute began until 7 days and 2 minutes after the
+last one began. The example is the shape research reported: 128 minutes, 16:05 to 18:12 UTC of a day D. All figures are
+from invented prices: the frozen code's own in `tests/test_coinbase_gap_private.py`, the checks' in
+`tests/test_coinbase_gap.py`.
+
+| Check | Stops at | Passes again at | Against research's rule |
+|-|-|-|-|
+| the frozen rule as the engine runs it, and so the running pilot | D 16:06:00 | D + 7 days 18:14:00 | the same, to the second |
+| these criteria, both phases | D 16:06:00, and the 16:00 market no longer counts | D + 64 days 00:00 | stricter; one missing minute costs as much |
+| the pilot's history gate, up to 60 minutes of a day confirmed absent | the second answer without the minute, 16:16:07 at the earliest | 7 days and 2 minutes after the last one began | the same once confirmed; looser before |
+| the same gate, 61 minutes or more confirmed absent | the same | D + 64 days 00:00 | stricter; looser before it is confirmed |
+| the same gate, minutes nobody has confirmed | D + 1 day 00:00 | D + 64 days 00:00 | looser until midnight UTC, stricter after |
+| the paper phase's start | D 16:06:00 | D + 7 days 18:14:00 | the same |
+| its waiting entry (an entry, never a credit) | D 17:05:01 | D + 7 days 18:14:00 | decides nothing |
+
+So these criteria decide first in every case, and the limit of 60 minutes a day decides nothing today. A minute that is
+served later clears every check at the second it arrives; only the markets decided without it stay uncounted.
+
+Three weak points, reported and not changed:
+
+- **The running day.** Of today, the pilot's history gate reads only minutes confirmed absent. Until then a pilot can be
+  armed for a market in which the frozen rule has no value, though only for one: the market after the first that no
+  longer counts (for any later one the eight paper markets are too old). The rule answers "no value" there: no order,
+  nothing charged, and the one pilot run is used up. Look before an arm: `kt backfill status` must say
+  `seven-day window whole now: yes`. The gate's own line says "met" either way.
+- **What "confirmed" rests on.** In a live run, two answers at least five minutes apart without the minute, which may
+  both be empty. The separate history mode asks that the second one hold a candle.
+- **A minute built from trades.** When the venue's history never has a minute that the engine built from an unbroken run
+  of trades, the built one stays a candle for every check, and only a count says so
+  (`from_the_stream_and_absent_from_the_history`). Research's record would have an empty row there, and no value for a
+  week. Research has not validated minutes built from trades.
 
 ## What a restart, a gap or a failed market resets
 
@@ -323,7 +359,9 @@ history short in every second, and none counts.
 | the same on a 23:59 minute | | one day later still |
 
 The last two rows are the first conflict listed above: the pilot's own history gate passes on 4 March with that minute
-noted absent, and the criteria do not until the minute has left the history, 64 days after its day.
+noted absent, and the criteria do not until the minute has left the history, 64 days after its day. A gap of 128 minutes
+costs the same as one: for any day D from 31 December on, the first pilot opens 64 days after D at 05:30 UTC (17 January:
+22 March). A gap on 30 December costs nothing, unless it holds 23:59.
 
 **What a restart resets.**
 
