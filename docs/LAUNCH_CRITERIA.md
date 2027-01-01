@@ -213,8 +213,11 @@ changes the frozen rule; these only decide what counts.
    **These criteria do not:** one such minute anywhere in the 63 days and one minute keeps every market from counting
    until its day has left the history: 00:00 UTC 64 days after that day, or 65 for a minute that begins at 23:59. This
    is the literal reading of "contiguous usable coverage". Whether to accept minutes the venue's own history confirms
-   as empty, outside the trailing windows, is an owner decision; it would be a small separate change. How often such a
-   minute occurs on the live venue is not known from here. Every check side by side: the next section.
+   as empty, outside the trailing windows, is an owner decision; it would be a small separate change. It is not adopted.
+   For up to 60 such minutes of a day, markets could then count again 7 days and 2 minutes after the last one began,
+   when the pilot's own history gate passes too. For the 128 minutes that research reported it would change nothing:
+   above 60 a day that gate also waits until 00:00 UTC 64 days after the day. How often such a minute occurs on the live
+   venue is not known from here. Every check side by side: the next section.
 2. **A strike taken from the listing.** When the index's sixty values before the open are not all there, the frozen
    rule takes the strike from the listing and has no value until the listing shows it. Such a market has scheduled
    seconds without a value and does not count.
@@ -244,14 +247,15 @@ from invented prices: the frozen code's own in `tests/test_coinbase_gap_private.
 |-|-|-|-|
 | the frozen rule as the engine runs it, and so the running pilot | D 16:06:00 | D + 7 days 18:14:00 | the same, to the second |
 | these criteria, both phases | D 16:06:00, and the 16:00 market no longer counts | D + 64 days 00:00 | stricter; one missing minute costs as much |
-| the pilot's history gate, up to 60 minutes of a day confirmed absent | the second answer without the minute, 16:16:07 at the earliest | 7 days and 2 minutes after the last one began | the same once confirmed; looser before |
+| the pilot's history gate, up to 60 minutes of a day confirmed absent | the second answer without the minute, D 16:16:01 to 16:16:15: it asks every 15 s from its own start | 7 days and 2 minutes after the last one began | the same once confirmed; looser before |
 | the same gate, 61 minutes or more confirmed absent | the same | D + 64 days 00:00 | stricter; looser before it is confirmed |
 | the same gate, minutes nobody has confirmed | D + 1 day 00:00 | D + 64 days 00:00 | looser until midnight UTC, stricter after |
 | the paper phase's start | D 16:06:00 | D + 7 days 18:14:00 | the same |
 | its waiting entry (an entry, never a credit) | D 17:05:01 | D + 7 days 18:14:00 | decides nothing |
 
-So these criteria decide first in every case, and the limit of 60 minutes a day decides nothing today. A minute that is
-served later clears every check at the second it arrives; only the markets decided without it stay uncounted.
+So these criteria decide first in every case but the first weak point below, and the limit of 60 minutes a day decides
+nothing today. A minute that is served later clears every check at the second it arrives; only the markets decided
+without it stay uncounted.
 
 Three weak points, reported and not changed:
 
@@ -363,8 +367,9 @@ history short in every second, and none counts.
 
 The last two rows are the first conflict listed above: the pilot's own history gate passes on 4 March with that minute
 noted absent, and the criteria do not until the minute has left the history, 64 days after its day. A gap of 128 minutes
-costs the same as one: for any day D from 31 December on, the first pilot opens 64 days after D at 05:30 UTC (17 January:
-22 March). A gap on 30 December costs nothing, unless it holds 23:59.
+costs the same as one: for a gap on any day D from 31 December to 3 March, the first pilot opens 64 days after D at 05:30
+UTC (17 January: 22 March). Before a later gap the first pilot may already have run. A gap on 30 December costs nothing,
+unless it holds 23:59.
 
 **What a restart resets.**
 
@@ -410,6 +415,9 @@ first second of the next 90,721. The rehearsal's counted paper markets include t
 - With the options record first whole at 31 December 00:00 (made up): observed from 00:00, the paper gate 02:02:10,
   paper from 03:15, the first pilot opening **31 December 05:30 UTC (00:30 New York)**.
 - With the study's 1,680 minutes left out instead: **3 March 05:30 UTC (00:30 New York)**, one day before the policy.
+- **The 31 December date is for a history without a gap. Research reported one for 19 December, 128 minutes, which this
+  history would hold. With it the first pilot opens on 21 February 2027 at 05:30 UTC (00:30 New York), 64 days after
+  that day** (`tests/test_coinbase_gap.py`). It moves neither the 3 March date nor the 4 March date of the policy.
 
 The activation plan, with `/run/kt-warmup` and what a reboot does, is in `docs/WARMUP_EXCEPTION.md` ("The smallest
 activation plan"). The production options adapter stays blocked, and nothing here adopts the exception.

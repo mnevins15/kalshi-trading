@@ -222,6 +222,16 @@ def test_the_pilots_history_gate_does_not_see_the_gap_in_the_running_day_before_
     assert answered["handed"] == [] and answered["counts"]["minutes_the_venue_does_not_have"] == 128      # nothing was filled in
 
 
+def test_the_second_at_which_the_first_minute_is_confirmed_follows_the_15_seconds_of_the_asks(whole, tmp_path):
+    """The record asks every 15 seconds, from the moment the process began. So the blind spot ends somewhere in these seconds."""
+    found = []
+    for phase in range(15):                                                       # the first ask that can hold the minute, this long after 16:06:05
+        v = venue()
+        got = poll(without(whole, tmp_path / str(phase), GAP), lambda a, b, now: v.answer(a, b), F + 65 + phase, F + 700)
+        found.append(utc(got["first_confirmed_s"])[6:])
+    assert (min(found), max(found)) == ("16:16:01", "16:16:15"), found
+
+
 def test_while_every_request_fails_no_minute_is_noted_and_the_pilots_gate_passes_until_the_venue_answers_again(whole, tmp_path):
     """A request that fails says nothing about a minute, and nothing is written down for it. Here every request fails until
     18:13: the first minute is confirmed at 18:18:02, more than two hours after the frozen clock fell silent."""
@@ -436,7 +446,7 @@ def test_inside_the_blind_spot_every_gate_lets_a_pilot_be_armed_for_a_market_in_
 
 def test_from_the_moment_the_first_minute_is_confirmed_the_preview_and_the_arm_refuse(whole, tmp_path, monkeypatch):
     """The other end of the blind spot, and a preview from before does not carry an arm over it. The note is written here
-    at once, so that the 16:15 market is still ahead: the live record confirms at 16:16:07 at the earliest."""
+    at once, so that the 16:15 market is still ahead: the live record confirms at 16:16:01 at the earliest."""
     w = ArmWorld(tmp_path, without(whole, tmp_path / "state", GAP), monkeypatch)
     closes = D + 16 * 3600 + 2 * Q
     p = w.preview(closes)
@@ -523,3 +533,17 @@ def test_the_first_market_that_can_count_opens_at_midnight_utc_64_days_after_the
     # so a gap on 30 December costs nothing unless it holds 23:59, the minute before the first history's 63 days
     assert days[0] + 64 * DAY == fourth and utc(days[0] + 64 * DAY + 19_800) == "03-04 05:30:00"
     assert NY.utcoffset(None) is None and ny(days[0] + 64 * DAY + 19_800) == "03-04 00:30 EST" and ny(days[-1] + 64 * DAY + 19_800) == "05-06 01:30 EDT"
+
+
+def test_the_hypothetical_exception_would_read_the_gap_reported_for_19_december_and_open_on_21_february(tmp_path, options_route):
+    """The exception (`warmup.ADOPTED`, False) would hold the protected days' minutes, and research's reported gap lies in them.
+    31 December 05:30 UTC (tests/test_launch_calendar.py) is the date for a history without one. Dates only: every minute is made up."""
+    from kalshi_trading.modes import warmup
+    assert warmup.ADOPTED is False
+    whole_one, gap = History(range(at(2026, 10, 20), at(2027, 3, 10), 60)), at(2026, 12, 19, 16, 5)
+    h = Less(whole_one, range(gap, gap + 128 * 60, 60))
+    midnights = range(at(2026, 12, 31), at(2027, 3, 10), DAY)
+    assert whole_one.at(midnights[0])[2] is None
+    first = next(s for s in midnights if h.at(s)[2] is None)
+    seq = sequence(tmp_path, h, observe_from_ms=(first - 7_180) * 1000, last_s=first + 7 * 3600)
+    assert told(seq) == ("02-21 00:00:00", "02-21 02:02:10", "02-21 03:15:00", "02-21 05:30:00") and ny(seq["pilot"]) == "02-21 00:30 EST"

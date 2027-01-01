@@ -512,6 +512,10 @@ healthy, every paper market otherwise clean). Two readings:
 | delayed to 31 December 14:00 | 31 December 17:30 (12:30) | gate 17:17:10; pilot **20:45** (15:45), the last before the 5 pm gap |
 | delayed to 31 December 19:00 | 1 January 00:15 (31 December 19:15) | gate 1 January 00:02:10; pilot **03:30** (22:30) |
 
+**Both columns are for a history without a gap.** Research reported one for 19 December, 128 minutes, and the exception's
+history would hold it. With it no market counts before 21 February 2027 00:00 UTC, and the third column's first row becomes
+**21 February 05:30 UTC (00:30 New York)** instead of 31 December (`tests/test_coinbase_gap.py`).
+
 The second column is the early answer's reading. The third is what the build now enforces:
 * The paper phase is armed only once the observe phase's own record shows its inputs whole for eight consecutive
   markets (`pilot_live.observed_inputs`).
