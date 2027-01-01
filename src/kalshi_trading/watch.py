@@ -298,9 +298,10 @@ OF_SYSTEMD = (("SENDER_SILENT", ""), ("FEED_OWNER_SILENT", ""), ("ENGINE_SILENT"
 
 
 def conditions(look: Look, last: dict, no_sender_since_ms: int | None) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
-    """(Every condition that holds at this look, every one that this look could not judge), as (code, subject). What could not
-    be judged neither holds nor is over. `last`: each side's latest good facts since this process started, None when there are
-    none that still say something. Whether a condition has lasted long enough to be told is not decided here."""
+    """(Every condition that holds at this look, every one that it could not judge for one of the sides at least), as (code,
+    subject). What could not be judged, and is not seen to hold, neither holds nor is over. `last`: each side's latest good facts
+    since this process started, None when there are none that still say something. Whether a condition has lasted long enough to
+    be told is not decided here."""
     out: set[tuple[str, str]] = set()
     unseen: set[tuple[str, str]] = set()
     units = {u.name: u for u in look.units or ()}
@@ -358,7 +359,7 @@ def conditions(look: Look, last: dict, no_sender_since_ms: int | None) -> tuple[
         out.add(("CANNOT_RECORD", ""))
     if not look.clock_ok:
         out.add(("CLOCK_NOT_SYNCHRONISED", ""))
-    return out, unseen - out
+    return out, unseen
 
 
 def _stale_feeds(f: dict, wall_ms: int) -> set[str] | None:
@@ -442,7 +443,7 @@ class Watcher:
         holding, unseen = conditions(look, self._still_said(), self.no_sender_since_ms)
         if any(KINDS[k[0]].stop and not e["stopped"] and k not in self.held and e["gone_ms"] is None for k, e in self.episodes.items()):
             unseen |= {("STOP_NOT_CONFIRMED", s) for s in SIDES}         # back from the record, and its cause is not judged yet
-        news = self._changes(look) + self._episodes(holding | self.not_confirmed, unseen - self.not_confirmed, look)
+        news = self._changes(look) + self._episodes(holding | self.not_confirmed, unseen, look)
         self.not_confirmed = self._ask_for_stops(look)           # before anything is written down or told: neither may delay it
         self._tell(news, look.mono_ms)
         self.looked_ms = look.mono_ms
@@ -476,9 +477,10 @@ class Watcher:
         return news
 
     def _episodes(self, holding: set, unseen: set, look: Look) -> list[dict]:
-        """What begins and what ends at this look. What it could not judge (`unseen`) does neither: an open alert stays open, and
-        a wait that has begun, for the start of one or for its end, goes on and is not begun again. An alert that came back from
-        the record is not told again, but this process must see its condition hold as if it were new before it counts as `held`."""
+        """What begins and what ends at this look. What it could not judge (`unseen`, and not `holding`) does neither: an open alert
+        stays open, and a wait that has begun, for the start of one or for its end, goes on and is not begun again. An alert that
+        came back from the record is not told again, but this process must see its condition hold as if it were new before it
+        counts as `held`."""
         news = []
         order = sorted(holding, key=lambda k: (list(KINDS).index(k[0]), k[1]))         # what asks for a STOP is told first
         waiting = {k: since for k, since in self.first_seen.items() if k in unseen}
@@ -490,13 +492,14 @@ class Watcher:
                 self.episodes[key] = dict(code=key[0], subject=key[1], began_ms=look.wall_ms, stopped=False, gone_ms=None)
                 news.append(self._message(*key, look.wall_ms, "began"))
         for key, e in list(self.episodes.items()):
-            if key in unseen:
-                continue
-            e["gone_ms"] = None if key in holding else look.mono_ms if e["gone_ms"] is None else e["gone_ms"]
-            if e["gone_ms"] is not None and look.mono_ms - e["gone_ms"] >= ENDED_AFTER_MS:
-                del self.episodes[key]
-                self.held.discard(key)
-                news.append(self._message(*key, e["began_ms"], "ended", at_ms=look.wall_ms))
+            if key in holding:
+                e["gone_ms"] = None
+            elif key not in unseen:
+                e["gone_ms"] = look.mono_ms if e["gone_ms"] is None else e["gone_ms"]
+                if look.mono_ms - e["gone_ms"] >= ENDED_AFTER_MS:
+                    del self.episodes[key]
+                    self.held.discard(key)
+                    news.append(self._message(*key, e["began_ms"], "ended", at_ms=look.wall_ms))
         return news
 
     def _message(self, code: str, subject: str, began_ms: int, state: str = "once", at_ms: int | None = None) -> dict:

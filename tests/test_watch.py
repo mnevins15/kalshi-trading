@@ -897,14 +897,16 @@ def test_old_facts_vouch_for_nothing_once_a_process_that_may_send_has_lived(benc
     assert open_now(bench) == {("FACTS_STALE", "kt-exec")} and bench.w.asks == asks
 
 
-def test_a_ledger_that_appears_and_cannot_be_read_is_not_judged_by_older_facts(bench):
-    """Until then no ledger of that side could hold an order, by its last good facts."""
+@pytest.mark.parametrize("side", ["kt-exec", "kt"])
+def test_a_ledger_that_appears_and_cannot_be_read_is_not_judged_by_older_facts(bench, side):
+    """Until then no ledger of that side could hold an order, by its last good facts. Something could be sending: a sender runs,
+    or nobody can say whether one does."""
     bench.go(30)
-    bench.w.states[SENDER] = "active"
+    bench.w.states[SENDER], bench.w.systemd = "active" if side == "kt-exec" else "inactive", side == "kt-exec"
     bench.go(5)
-    open(os.path.join(bench.w.state(), "pilot.db"), "w").write("this is not a ledger" * 100)
+    open(os.path.join(bench.w.state(side), "pilot.db"), "w").write("this is not a ledger" * 100)
     bench.go(60)
-    assert ("ORDERS_NOT_SEEN", "kt-exec") in bench.told("began") and bench.both_set()
+    assert ("ORDERS_NOT_SEEN", side) in bench.told("began") and bench.both_set()
 
 
 def test_a_service_manager_that_does_not_answer_ends_no_alert(bench):
@@ -1036,8 +1038,9 @@ def test_nothing_in_place_of_the_status_holds_its_reader(bench, what):
     assert watch.status(path, bench.w)[1] == 0
     good_one = open(path).read()
     os.unlink(path)
-    if what == "a pipe":
+    if what == "a pipe":                                          # (with a good status in it: also what would not hold its reader is not read)
         os.mkfifo(path)
+        os.write(os.open(path, os.O_RDWR | os.O_NONBLOCK), good_one.encode())
     elif what == "a link":
         (bench.tmp / "elsewhere").write_text(good_one)
         os.symlink(str(bench.tmp / "elsewhere"), path)
