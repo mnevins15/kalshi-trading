@@ -24,7 +24,7 @@ from kalshi_trading.exchange import ExchangeError, OfflineError, RateLimited
 from kalshi_trading.feeds import Backoff
 from kalshi_trading.modes import pilot_run, standin
 from kalshi_trading.modes.pilot_run import Rehearsal
-from kalshi_trading.strategy_a import ladder, live, pump, roll
+from kalshi_trading.strategy_a import ladder, live, pump, roll, wsclient
 from kalshi_trading.strategy_a.wsclient import GUID, WsClient, WsClosed, WsRefused
 
 D = Decimal
@@ -564,6 +564,36 @@ def test_a_refused_opening_request_carries_its_status_and_ends_the_reader(tmp_pa
     r._loop()
     assert said(r.inbox) == [("refused", 0, "handshake refused: HTTP/1.1 429 Too Many Requests")] and signed == [1]
     control.close()
+
+
+@pytest.mark.parametrize("headers, sent, kept", [
+    ("Content-Length: 33\r\n", b"not available from your country.\n" + b"and more", b"not available from your country.\n"),
+    ("", b"no length given, then the end", b"no length given, then the end"),
+    ("Content-Length: 0\r\n", b"", b""),
+    ("Content-Length: 99999\r\n", b"x" * 40_000, b"x" * wsclient.REFUSED_BODY),
+])
+def test_a_refused_opening_keeps_the_start_of_what_the_server_said_on_the_exception_alone(headers, sent, kept):
+    a, b = socket.socketpair()
+
+    def serve():
+        b.recv(65536)
+        b.sendall(f"HTTP/1.1 403 Forbidden\r\n{headers}\r\n".encode() + sent)
+        b.close()
+    threading.Thread(target=serve, daemon=True).start()
+    with pytest.raises(WsRefused) as e:
+        WsClient("example.invalid", "/x", sock=a)
+    assert (e.value.status, e.value.body) == (403, kept) and str(e.value) == "handshake refused: HTTP/1.1 403 Forbidden"
+
+
+def test_a_server_that_refuses_and_then_says_nothing_is_waited_for_no_longer_than_the_bound(monkeypatch):
+    monkeypatch.setattr(wsclient, "REFUSED_WAIT_S", 0.05)
+    a, b = socket.socketpair()
+    threading.Thread(target=lambda: (b.recv(65536), b.sendall(b"HTTP/1.1 503 Service Unavailable\r\n\r\nhalf")), daemon=True).start()
+    began = time.monotonic()
+    with pytest.raises(WsRefused) as e:
+        WsClient("example.invalid", "/x", sock=a, timeout=30.0)
+    assert (e.value.status, e.value.body) == (503, b"half") and time.monotonic() - began < 5
+    b.close()
 
 
 def test_the_opener_reads_the_acknowledgment_from_the_file_at_every_attempt_and_in_any_thread(tmp_path, monkeypatch):

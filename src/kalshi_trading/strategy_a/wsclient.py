@@ -22,12 +22,14 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
+import re
 import socket
 import ssl
 import time
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_FRAME = 64 * 1024 * 1024         # a length beyond this is not market data: the connection is not to be trusted
+REFUSED_BODY, REFUSED_WAIT_S = 16_384, 1.0    # a refused opening: how much of its answer's body is read, and for how long at most
 
 
 class WsClosed(ConnectionError):
@@ -36,12 +38,15 @@ class WsClosed(ConnectionError):
 
 class WsRefused(WsClosed):
     """The server answered the opening request with something other than "switching protocols". `status` is the HTTP
-    status it gave (401 and 403: credentials; 429: rate limit), or None when the answer could not be read."""
+    status it gave (401 and 403: credentials; 429: rate limit), or None when the answer could not be read. `body` is
+    the start of what it sent with that status, where a server says why: at most `REFUSED_BODY` bytes, on the exception
+    alone and never in its text, so that no log or record shows it."""
 
-    def __init__(self, status_line: str):
+    def __init__(self, status_line: str, body: bytes = b""):
         super().__init__(f"handshake refused: {status_line}")
         parts = status_line.split()
         self.status = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+        self.body = body
 
 
 class WsClient:
@@ -81,12 +86,25 @@ class WsClient:
         status = head.split("\r\n")[0]
         accept = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
         if " 101 " not in status + " ":
+            body = self._refusal(head)
             self.sock.close()
-            raise WsRefused(status)
+            raise WsRefused(status, body)
         if accept.lower() not in head.lower():
             self.sock.close()
             raise WsClosed("handshake refused: the server's accept key is wrong")
         self.open = True
+
+    def _refusal(self, head: str) -> bytes:
+        """The start of what the server sent with its refusal, bounded in size and time. Never raises."""
+        m = re.search(r"(?im)^content-length:[ \t]*(\d+)[ \t]*\r?$", head)
+        want = min(int(m.group(1)), REFUSED_BODY) if m else REFUSED_BODY
+        end = time.monotonic() + REFUSED_WAIT_S
+        try:
+            while len(self.buf) < want and time.monotonic() < end:
+                self._fill(end - time.monotonic())
+        except (OSError, WsClosed):                            # it ended, as a refusal does
+            pass
+        return bytes(self.buf[:want])
 
     def _fill(self, wait: float | None) -> bool:
         """Take what the socket has, waiting at most `wait` seconds. False when nothing came in that time."""
