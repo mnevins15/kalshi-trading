@@ -34,7 +34,7 @@ from .. import finality, guards, keyscope, order_answers, reconcile, stage_b_rec
 from . import prodread, stage_b_recovery
 from .. import ledger as L
 from ..engine import Engine, NotYet, PreSendRefused, Signal, WritePermit
-from ..exchange import ExchangeError
+from ..exchange import ExchangeError, RateLimited
 from ..fees import FeeBook
 from ..money import ZERO, dec, to_wire
 
@@ -120,7 +120,11 @@ def _funded_shard(api, m, need: Decimal) -> int:
                            f"is refused. {unused}")
     try:
         available = api.get_balance(exchange_index=shard)
-    except (ExchangeError, NotYet) as e:
+    except (RateLimited, NotYet) as e:
+        raise CheckRefused(f"the account's available balance on exchange shard {shard}, where this market trades, was not "
+                           f"read: the balance limit of one request a second was in the way ({type(e).__name__}: {e}). "
+                           f"That says nothing about the money. Wait a few seconds and run the same command again. {unused}") from e
+    except ExchangeError as e:
         raise CheckRefused(f"the account's available balance on exchange shard {shard}, where this market trades, could "
                            f"not be read ({type(e).__name__}: {e}). That is not the same as enough, so this is refused. {unused}") from e
     if not isinstance(available, Decimal) or available < need:

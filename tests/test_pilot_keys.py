@@ -286,7 +286,7 @@ def test_the_proof_refuses_a_revoked_or_unmatched_key_a_forbidden_or_missing_lis
         ("revoked data key", lambda w: w.k.delete_key(DATA), "could not read the account's key list", [BINDING[0]]),
         ("leftover admin key", lambda w: w.k.add_key("admin-1", name=keyscope.ADMIN_NAME, scopes=["read", "write"]), "clean-up is not confirmed", [BINDING[0]]),
         ("own read refused", lambda w: w.k.faults.update({(EXEC, "GET", "/portfolio/balance"): 403}), "own read failed", BINDING),
-        ("own read rate limited", lambda w: w.k.faults.update({(EXEC, "GET", "/portfolio/balance"): 429}), "own read failed", BINDING),
+        ("own read rate limited", lambda w: w.k.faults.update({(EXEC, "GET", "/portfolio/balance"): 429}), r"own read with its rate limit \(HTTP 429\)", BINDING),
         ("private half does not match", lambda w: w.signers.update({EXEC: lambda m: "bad"}), "own read failed", BINDING),
     ]
     for name, do, why, asked in cases:

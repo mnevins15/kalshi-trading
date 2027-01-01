@@ -1,0 +1,246 @@
+"""Kalshi's balance limit against the commands a person runs.
+
+The balance endpoint has its own limit: one request a second at the Basic tier, no burst, and the documentation does
+not say whether per key or per account (`docs/KALSHI_API_NOTES.md`; taken as the account's, `request_budget`). Since
+the shard funding check, Stage B's review, preview and execute each ask the balance twice: the execution key's own
+read, then the data key's read of the money on the market's exchange shard. The independent review of that change
+found the preview and the execute asking both inside one second, so that on any fast link the exchange's limit
+refused the second, every time: Stage B could not have been run at all (it failed closed: nothing stored, the attempt
+unused). It also found the review's own wait measured from the first request's START, so that a second connection made
+faster than the first brought the two under a second at the exchange.
+
+Here the project's model of a Basic account (`request_budget.FakeBasicAccount`: a 429 from an empty bucket) stands in
+front of the strict stand-in, on one made-up clock that the balance spacing reads and that its waits move."""
+import time
+
+import pytest
+
+from kalshi_trading import kalshi_client as kc
+from kalshi_trading.exchange import ExchangeError
+from kalshi_trading.modes import request_budget as rb
+from kalshi_trading.modes import sender as sender_mode
+
+from test_account_reads import NOTHING, armed_host, record, writes
+from test_prodcheck_review import Host
+
+BALANCE = "/portfolio/balance"
+
+
+class Clock:
+    """Milliseconds, ahead of the machine's own monotonic clock (the rig's Stage A wrote the stamp file with that one)."""
+
+    def __init__(self):
+        self.t = time.monotonic() * 1000 + 60_000.0
+
+    def __call__(self):
+        return self.t
+
+
+class Setup:
+    """A connection that takes time to make before a balance request is written: `ms` for each one, in turn."""
+
+    takes_handoff = True
+
+    def __init__(self, inner, clock, ms):
+        self.inner, self.clock, self.ms, self.n = inner, clock, list(ms), 0
+
+    def __call__(self, method, h, path, headers, body, handoff=None):
+        if BALANCE in path:
+            self.clock.t += self.ms[self.n % len(self.ms)]
+            self.n += 1
+        return self.inner(method, h, path, headers, body, handoff)
+
+
+@pytest.fixture
+def host(tmp_path, monkeypatch):
+    return Host(tmp_path, monkeypatch)
+
+
+def behind_basic(host, monkeypatch, *, latency_ms=0.0, shared=True, setup_ms=None):
+    clock = Clock()
+    basic = rb.FakeBasicAccount(host.k, clock, latency_ms=latency_ms, shared=shared)
+    host.transport = basic if setup_ms is None else Setup(basic, clock, setup_ms)
+    rig = kc.BalanceSpacing                                # the rig's: its sleeps are recorded, not slept
+
+    class Waits(list):
+        def append(self, s):
+            clock.t += s * 1000                            # a wait moves the made-up clock, as a sleep moves the real one
+            super().append(s)
+    host.waited = Waits()
+    monkeypatch.setattr(kc, "BalanceSpacing", lambda path, **kw: rig(path, **dict(kw, mono=lambda: int(clock.t * 1_000_000))))
+    return basic, clock
+
+
+def balance_reads(basic, since=0):
+    return [(x["key"][:4], x["ok"], x["t_ms"]) for x in basic.log[since:] if x["bucket"] == "balance"]
+
+
+def refused_by_the_limit(basic, since=0):
+    return [x for x in basic.log[since:] if not x["ok"]]
+
+
+def apart(reads):
+    return [round(b[2] - a[2]) for a, b in zip(reads, reads[1:])]
+
+
+# ------------------------------------------------------------------------------------------------------ the commands
+@pytest.mark.parametrize("latency_ms", [0, 20, 60, 100, 140, 400])
+def test_a_preview_and_an_execute_pass_a_one_a_second_balance_limit_at_any_speed(host, monkeypatch, latency_ms):
+    """The blocker: at 20 to 140 ms a request the second balance read came inside the first one's second and was
+    refused, at the preview and again at every execute."""
+    armed_host(host)
+    basic, clock = behind_basic(host, monkeypatch, latency_ms=latency_ms)
+    rc, p = host.preview_now("0.15")
+    assert rc == 0, p
+    reads = balance_reads(basic)
+    assert [(k, ok) for k, ok, _t in reads] == [("exec", True), ("data", True)] and not refused_by_the_limit(basic)
+    assert apart(reads)[0] >= kc.OWNER_BALANCE_SPACING_MS + latency_ms       # from the ANSWER of the first
+    n, m = len(basic.log), len(host.k.log)
+    rc, out, err = host.execute("kt-exec", p["approval_phrase"])           # at once: the preview's second read is a moment old
+    assert rc == 0, out + err
+    reads = balance_reads(basic)
+    assert [(k, ok) for k, ok, _t in reads] == [("exec", True), ("data", True)] * 2 and not refused_by_the_limit(basic, n)
+    assert all(gap >= kc.OWNER_BALANCE_SPACING_MS + latency_ms for gap in apart(reads))
+    assert [x[1] for x in writes(host, m)] == ["POST"] and record(host)["intents"] == ["FILLED"]
+
+
+def test_buckets_counted_for_each_key_alone_pass_as_well(host, monkeypatch):
+    armed_host(host)
+    basic, clock = behind_basic(host, monkeypatch, latency_ms=20, shared=False)
+    rc, p = host.preview_now("0.15")
+    assert rc == 0 and not refused_by_the_limit(basic), p
+
+
+@pytest.mark.parametrize("latency_ms", [20, 60, 100, 140])
+def test_unspaced_the_same_preview_is_refused_by_the_limit_and_says_to_wait_and_run_again(host, monkeypatch, latency_ms):
+    """What the commands did before: the two balance reads as fast as the link allows. The exchange's limit refuses
+    the second. Nothing is stored; and the refusal says that this is the limit and not the money."""
+    armed_host(host)
+    basic, clock = behind_basic(host, monkeypatch, latency_ms=latency_ms)
+    monkeypatch.setattr(kc, "OWNER_BALANCE_SPACING_MS", 0)
+    rc, text = host.preview_now("0.15")
+    assert rc == 2 and [(k, ok) for k, ok, _t in balance_reads(basic)] == [("exec", True), ("data", False)]
+    assert "balance limit of one request a second" in text and "run the same command again" in text
+    assert "That says nothing about the money" in text and "the one attempt is not used" in text
+    assert record(host) == NOTHING and not writes(host)
+
+
+def test_the_execution_keys_own_read_refused_by_the_limit_says_so_too(host, monkeypatch):
+    """Another process of the account asked the balance a moment before (nothing on this machine knows of it)."""
+    armed_host(host)
+    basic, clock = behind_basic(host, monkeypatch, latency_ms=20)
+    basic._bucket("account", "balance", clock() / 1000).take(1.0, clock() / 1000)      # the second is taken at the exchange
+    rc, text = host.preview_now("0.15")
+    assert rc == 2 and "rate limit (HTTP 429)" in text and "says nothing against the key" in text
+    assert "run the same command again" in text and record(host) == NOTHING and not writes(host)
+
+
+@pytest.mark.parametrize("setup_ms", [(80, 30), (900, 0), (0, 900), (2_500, 0)])
+def test_the_second_read_waits_from_the_answer_of_the_first_whatever_the_connections_take(host, monkeypatch, setup_ms):
+    """The review, and a preview: the first balance read's connection takes longer to make than the second's."""
+    basic, clock = behind_basic(host, monkeypatch, latency_ms=60, setup_ms=setup_ms)
+    rc, out, err = host.review(limit="0.15")
+    assert rc == 0, out + err
+    reads = balance_reads(basic)
+    assert [(k, ok) for k, ok, _t in reads] == [("exec", True), ("data", True)]
+    assert apart(reads)[0] >= kc.OWNER_BALANCE_SPACING_MS
+    armed_host(host)
+    rc, p = host.preview_now("0.15")
+    assert rc == 0, p
+    assert all(ok for _k, ok, _t in balance_reads(basic)) and all(gap >= kc.OWNER_BALANCE_SPACING_MS for gap in apart(balance_reads(basic)))
+
+
+def test_spaced_from_the_start_of_the_first_a_faster_second_connection_is_refused(host, monkeypatch):
+    """The review as it was: one second, counted from when the first request was released."""
+    basic, clock = behind_basic(host, monkeypatch, latency_ms=60, setup_ms=(80, 30))
+    monkeypatch.setattr(kc, "owner_balance_spacing", lambda path: kc.BalanceSpacing(path))
+    rc, out, err = host.review(limit="0.15")
+    reads = balance_reads(basic)
+    assert rc == 2 and [(k, ok) for k, ok, _t in reads] == [("exec", True), ("data", False)] and apart(reads)[0] < 1_000
+    assert "balance limit of one request a second" in out and "Nothing was stored" in out
+
+
+def test_stage_a_and_the_commands_after_it_are_spaced_from_one_another(host, monkeypatch):
+    """Pasted one after the other with nothing between them: both keys' Stage A, a review, then (switched on) a
+    preview. Six balance reads, none inside the second of the one before it."""
+    basic, clock = behind_basic(host, monkeypatch, latency_ms=0)
+    for role in ("data", "execution"):
+        rc, out, err = host.run("kt-exec", "prod", "read-check", "--key", role, "--ticker", host.T)
+        assert rc == 0, out + err
+    rc, out, err = host.review(limit="0.15")
+    assert rc == 0, out + err
+    armed_host(host)
+    rc, p = host.preview_now("0.15")
+    assert rc == 0, p
+    reads = balance_reads(basic)
+    assert [k for k, _ok, _t in reads] == ["data", "exec", "exec", "data", "exec", "data"]
+    assert all(ok for _k, ok, _t in reads) and all(gap >= kc.OWNER_BALANCE_SPACING_MS for gap in apart(reads))
+    assert not refused_by_the_limit(basic)
+
+
+# -------------------------------------------------------------------------------------------------- the spacing itself
+class Mono:
+    def __init__(self):
+        self.ns = 10_000_000_000
+
+    def __call__(self):
+        return self.ns
+
+
+def spacing(tmp_path, mono, waits, **kw):
+    return kc.BalanceSpacing(str(tmp_path / "balance.stamp"), mono=mono, sleep=lambda s: (waits.append(s), setattr(mono, "ns", mono.ns + int(s * 1e9))),
+                             boot_id="boot", **kw)
+
+
+def test_a_persons_command_spaces_by_more_than_the_limit_from_the_answer_and_never_refuses_its_own_wait(tmp_path):
+    sp = kc.owner_balance_spacing(str(tmp_path / "balance.stamp"))
+    assert sp.from_answer and sp.spacing_ns == kc.OWNER_BALANCE_SPACING_MS * 1_000_000 > 1_000_000_000
+    assert sp.wait_s * 1000 >= kc.OWNER_BALANCE_SPACING_MS          # the whole spacing can be waited out: no NotYet of its own making
+
+
+def test_from_the_answer_the_next_request_waits_from_when_this_one_ended(tmp_path):
+    mono, waits = Mono(), []
+    sp = spacing(tmp_path, mono, waits, spacing_ms=1_250, wait_s=1.5, from_answer=True)
+    sp.take()                                            # the first: nothing to wait for
+    mono.ns += 300_000_000                               # its connection and its answer took 300 ms
+    sp.answered()
+    mono.ns += 100_000_000
+    other = spacing(tmp_path, mono, waits, spacing_ms=1_250, wait_s=1.5, from_answer=True)     # another process of this boot
+    other.take()
+    assert waits == [pytest.approx(1.15)]                # 1,250 ms from the answer, of which 100 had passed
+    assert sp.unstamped == 0
+
+
+def test_the_senders_spacing_is_as_it_was_one_second_from_the_request_and_an_answer_moves_nothing(tmp_path):
+    mono, waits = Mono(), []
+    sp = spacing(tmp_path, mono, waits)                  # as `modes/sender.py` makes it
+    assert not sp.from_answer and sp.spacing_ns == 1_000_000_000 and sender_mode.BALANCE_STAMP == "balance.stamp"
+    sp.take()
+    before = (tmp_path / "balance.stamp").read_text()
+    mono.ns += 300_000_000
+    sp.answered()
+    assert (tmp_path / "balance.stamp").read_text() == before
+    sp.take()
+    assert waits == [pytest.approx(0.7)]                 # the rest of one second from the first REQUEST
+
+
+def test_an_answer_whose_time_cannot_be_written_raises_nothing(tmp_path):
+    sp = kc.BalanceSpacing(str(tmp_path / "no-such-folder" / "balance.stamp"), from_answer=True, boot_id="boot")
+    sp.answered()
+    assert sp.unstamped == 1
+
+
+def test_a_balance_read_that_fails_moves_the_stamp_as_an_answer_does(tmp_path):
+    mono, waits = Mono(), []
+
+    def transport(method, h, path, headers, body):
+        mono.ns += 400_000_000                           # it hung for 400 ms and then broke
+        raise OSError("connection reset")
+    api = kc.KalshiClient("prod", "prod-key-x-sub0", "data-key-0001", lambda m: "sig", transport=transport)
+    api.balance_spacing = spacing(tmp_path, mono, waits, spacing_ms=1_250, wait_s=1.5, from_answer=True)
+    with pytest.raises(ExchangeError):
+        api.get_balance()
+    assert (tmp_path / "balance.stamp").read_text().split() == ["boot", str(mono.ns)]     # the moment it failed
+    with pytest.raises(ExchangeError):
+        api.get_balance()
+    assert waits == [pytest.approx(1.25)]                # the second try waited from the first one's end

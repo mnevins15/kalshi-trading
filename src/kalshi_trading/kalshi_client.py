@@ -378,14 +378,23 @@ class BalanceSpacing:
 
     `take()`: before the request. If less than a second has passed, it waits for the rest of the second while the
     wait is at most `wait_s`, and otherwise raises `NotYet` (the request is not made). The isolated sender sets
-    `wait_s = 0` once it is armed: an order's proof never waits, it is blocked and a later signal makes it."""
+    `wait_s = 0` once it is armed: an order's proof never waits, it is blocked and a later signal makes it.
 
-    def __init__(self, path: str, *, spacing_ms: int = 1_000, wait_s: float = 1.0, mono=time.monotonic_ns, sleep=time.sleep, boot_id=None):
+    `from_answer` (off unless asked for; a person's commands ask, `owner_balance_spacing`): the file is written again when
+    the request has been ANSWERED or has failed (`answered()`), so the next one is spaced from the end of this one.
+    Spaced from its start alone, two requests a second apart reach the exchange closer together whenever the second
+    connection is made faster than the first; spaced from the answer they cannot, whatever the connections take: the
+    exchange had counted the first before it answered."""
+
+    def __init__(self, path: str, *, spacing_ms: int = 1_000, wait_s: float = 1.0, from_answer: bool = False,
+                 mono=time.monotonic_ns, sleep=time.sleep, boot_id=None):
         self.path, self.spacing_ns, self.wait_s = path, int(spacing_ms) * 1_000_000, float(wait_s)
+        self.from_answer = bool(from_answer)
         self.mono, self.sleep = mono, sleep
         self.boot_id = boot_id if boot_id is not None else _boot_id()
         self.waited_s = 0.0
         self.refused = 0
+        self.unstamped = 0                                   # answers whose time could not be written (`answered`)
 
     def _read(self, fh) -> int | None:
         fh.seek(0)
@@ -424,6 +433,42 @@ class BalanceSpacing:
             fh.write(f"{self.boot_id} {self.mono()}\n")
             fh.flush()
             os.fsync(fh.fileno())
+
+    def answered(self) -> None:
+        """After a balance request has been answered, or has failed: with `from_answer`, the file holds this moment
+        from now on, and the next request of any process waits from here. Never raises: the answer is already here,
+        and a time that could not be written only means the next request may be asked too early and be refused by
+        the exchange, which every caller takes as a refusal."""
+        if not self.from_answer:
+            return
+        import fcntl
+        try:
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+            with os.fdopen(fd, "r+") as fh:
+                fcntl.flock(fh, fcntl.LOCK_EX)
+                fh.seek(0)
+                fh.truncate()
+                fh.write(f"{self.boot_id} {self.mono()}\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+        except (OSError, ValueError):
+            self.unstamped += 1
+
+
+# A command a person runs (Stage A, and Stage B's review, preview and execute, which each ask the balance twice: the
+# execution key's own read, then the data key's read of the money on the market's exchange shard). Kalshi allows one
+# balance request a second at the Basic tier, and does not say whether per key or per account: it is taken as the
+# account's. Each balance request of such a command is asked no sooner than this long after the ANSWER to the one
+# before it, by any process of this machine: a quarter second more than the limit, because the exchange's clock is not
+# this machine's. It waits at most that long, before anything is stored or used, and is never refused for its own wait.
+OWNER_BALANCE_SPACING_MS = 1_250
+OWNER_BALANCE_WAIT_S = 1.5
+
+
+def owner_balance_spacing(stamp_path: str) -> "BalanceSpacing":
+    """The machine's balance limit as a person's command keeps it (above). The pilot's isolated sender keeps its own
+    (`modes/sender.py`: one second from the request, and no wait once it is armed); both write the same file."""
+    return BalanceSpacing(stamp_path, spacing_ms=OWNER_BALANCE_SPACING_MS, wait_s=OWNER_BALANCE_WAIT_S, from_answer=True)
 
 
 def _boot_id() -> str:
@@ -540,9 +585,10 @@ class KalshiClient:
         # wait for a connection. Every other transport is handed headers signed now.
         headers = signed if getattr(self._transport, "signs_late", False) else signed()
         full = path + ("?" + urllib.parse.urlencode({k: v for k, v in (query or {}).items() if v is not None}) if query else "")
+        spaced = self.balance_spacing if path == API_PREFIX + "/portfolio/balance" else None
         if path == API_PREFIX + "/portfolio/balance":
-            if self.balance_spacing is not None:
-                self.balance_spacing.take()              # NotYet, before anything is written, if this second is taken
+            if spaced is not None:
+                spaced.take()                            # NotYet, before anything is written, if this second is taken
             self.balance_read_at = self._clock()         # its own limit, one request a second: counted when asked (`request_budget`)
         if handoff is not None:
             if not getattr(self._transport, "takes_handoff", False):
@@ -557,7 +603,11 @@ class KalshiClient:
             self.requests_made += 1
         else:
             self.requests_made += 1
-            status, data = self._transport(method, host, full, headers, raw)
+            try:
+                status, data = self._transport(method, host, full, headers, raw)
+            finally:
+                if spaced is not None:
+                    spaced.answered()                    # where it spaces from the answer: the next one waits from here
         for look in self.observers:
             look(self.key_role, method, path, status)
         return status, data

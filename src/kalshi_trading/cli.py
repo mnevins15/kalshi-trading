@@ -957,6 +957,7 @@ def cmd_prod(a, cfg):
         return 2
     api = _connect(cfg, "prod", role=a.key)
     led = _db(cfg, "prodcheck.db", writer=True)
+    _space_balance_reads(api, led)                       # its balance read is spaced from any other command's of this machine
     r = prodread.read_check(api, led, _fees(cfg), account=api.account, ticker=a.ticker,
                             expected_user_id=cfg["account"].get("expected_user_id"))
     for c in r["checks"]:
@@ -1193,6 +1194,20 @@ def _prodcheck_proof(a, cfg) -> int:
 BALANCE_STAMP = "balance.stamp"   # the machine's balance limit, in the sender's folder: modes/sender.py's file (a test keeps them equal)
 
 
+def _space_balance_reads(api, ledger):
+    """Every balance request of this command, by either key, keeps the machine's balance limit as a person's command
+    does (`kalshi_client.owner_balance_spacing`): Stage A, and Stage B's review, preview and execute, which each ask
+    the balance twice. Its file lies beside the record the command uses. Its one write there is a boot id and a clock
+    reading, no account data."""
+    from . import kalshi_client
+    spacing = kalshi_client.owner_balance_spacing(os.path.join(os.path.dirname(os.path.abspath(ledger.path)), BALANCE_STAMP))
+    if hasattr(api, "share_balance_limit"):
+        api.share_balance_limit(spacing)                 # both keys' requests, counted together
+    elif hasattr(api, "balance_spacing"):
+        api.balance_spacing = spacing                    # a client holding the data key alone
+    return spacing
+
+
 def _review_blockers(path) -> list[str]:
     """Every reason `kt prodcheck review` refuses, read from the files as they are NOW: the review asks before its
     first request and again after its last. Nothing here waits, clears, repairs or makes anything."""
@@ -1325,7 +1340,8 @@ def _prodcheck_review(a, cfg) -> int:
     preview makes, with Stage B switched OFF and both STOP switches set, on the migrated sender's record opened read-only
     and a client that cannot write. Nothing is stored: no approval, phrase or run id, so nothing can be executed from it
     (`modes/prodcheck.review`). Its one bookkeeping write is the machine's balance limit (balance.stamp: a boot id and a
-    clock reading, no account data), before the execution key's one balance read."""
+    clock reading, no account data), at each of its two balance reads: the execution key's own, then the data key's
+    read of the market's exchange shard, asked no sooner than `OWNER_BALANCE_SPACING_MS` after the first was answered."""
     from . import kalshi_client
     from .modes import prodcheck
     redact = _redactor()
@@ -1352,7 +1368,7 @@ def _prodcheck_review(a, cfg) -> int:
         except Exception as e:  # noqa: BLE001 - message only; no request was made
             return refuse([f"{type(e).__name__}: {e}"], "Nothing was read from the exchange and nothing was stored.")
         redact = _redactor(api, led)
-        spacing = kalshi_client.BalanceSpacing(os.path.join(os.path.dirname(record), BALANCE_STAMP))
+        spacing = kalshi_client.owner_balance_spacing(os.path.join(os.path.dirname(record), BALANCE_STAMP))
         try:
             r = prodcheck.review(api, led, _fees(cfg), ticker=a.ticker, side=a.side, count=a.count, limit=a.limit,
                                  account=api.account, guard=lambda: _review_blockers(a.config), spacing=spacing)
@@ -1680,6 +1696,10 @@ def _prodcheck(a, cfg, attempt: dict | None = None):
     # status only reads, on the data key; the preview and the one order need the execution key
     try:
         api = _connect(cfg, "prod", role="data" if a.pc_cmd == "status" else "execution")
+        if led is not None:
+            # A preview and an execute each ask the balance twice (the execution key's own read, then the data key's
+            # read of the market's shard). Unspaced, the exchange's one-a-second balance limit refused the second.
+            _space_balance_reads(api, led)
         fees = _fees(cfg)
     except BaseException:
         if term is not None:

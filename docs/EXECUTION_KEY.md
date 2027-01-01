@@ -992,7 +992,8 @@ other than `data` or `execution`, before anything runs.
 otherwise (`kalshi_client.ReviewClient`, which has no order, permit or write-gate method at all): the data key's key
 list, the execution key's balance read, then the data key's market, event, series, position and two order lists
 (this subaccount, then account-wide), and last the data key's read of the balance on the market's exchange shard
-(the ninth, since 1 January 2027; the two balance reads are a second apart, the machine's balance limit). An order is impossible in a review: the client cannot make one, the record is opened read-only,
+(the ninth, since 1 January 2027; it is the command's second balance request, asked no sooner than 1.25 seconds after
+the first was ANSWERED: Kalshi's balance limit of one request a second, kept with a margin). An order is impossible in a review: the client cannot make one, the record is opened read-only,
 nothing is stored for execute to accept, and the review runs only while Stage B is off and both switches are set.
 
 **What it shows.** The exact terms (the order, the wire price, the count), the maximum purchase cost, the expected fee,
@@ -1008,9 +1009,14 @@ qualify Stage B or use the attempt.
   with the database file's own mode (SQLite gives them that), in that 0700 folder. They hold no record; the next writer uses them, and its clean close, as the last
   connection, removes them. The database files' bytes do not change.
 * The balance stamp, `/var/lib/kt-exec/state/balance.stamp` (kt-exec, 0600): the boot id and a monotonic clock
-  reading, written under an exclusive lock before the execution key's balance read, so that the review never asks
-  the balance in the same second as the pilot's sender, which keeps the same file. No account data. The preview
-  and Stage A, unchanged, do not take it.
+  reading, written under an exclusive lock at each balance request of a command a person runs (Stage A, the review,
+  the preview, the execute) and again when that request has been answered or has failed. The next balance request of
+  any such command waits until 1.25 seconds after that answer (at most 1.25 seconds, before anything is stored or
+  used), so that two of them never reach the exchange inside one second whatever their connections take; the pilot's
+  sender keeps the same file with its own rule. No account data. Until 1 January 2027 only the review took it; the
+  preview and the execute, which since the shard check ask the balance twice each, then asked both inside a second
+  (`tests/test_balance_limit.py`). Commands started at the same moment in two terminals are spaced from each other's
+  requests only, not from the answers: run Stage B's commands one after the other.
 * The journal. systemd's lines for the review's unit (started, finished), with the fixed description `kt-exec-run: one
   engine command as kt-exec`; before this change the description was the command line, which repeated execute's
   approval phrase in the journal. sudo itself still logs every command line it runs; since Prompt 21 no phrase is

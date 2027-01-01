@@ -346,7 +346,8 @@ is rejected." Orders placed in the app or on the website are funded across shard
 * The balance of one shard: `GET /portfolio/balance?subaccount=0&exchange_index=N` ("pass `subaccount=0` for the primary
   account's balance on that index"); with `exchange_index` omitted the balance "include[s] all exchange indexes". A key
   locked to a subaccount "always reads that subaccount: with `exchange_index` its `balance` is that subaccount's balance
-  on the index". The balance endpoint has its own limit (Basic: one request a second, no burst).
+  on the index". The balance endpoint has its own limit (Basic: one request a second, no burst). NOT STATED: whether
+  that limit counts per key or per account. This build takes it as the account's, both keys together.
 * An order a shard cannot pay is refused: `404 insufficient_shard_balance` ("The account has never been funded on the
   exchange shard the request reached"; since 12 November 2026 its `details` say that API orders are not funded
   automatically) or `400 insufficient_balance` ("The account's balance on the market's exchange shard does not cover
@@ -380,7 +381,12 @@ both show one, and stands in where the market shows none; the series' value deci
 events are created (changelog, 30 July 2026: "identifying the target exchange instance for new events"), which an
 older event need not share. A value that is shown and is not a whole number, a market and an event that differ, or
 neither showing one, is "not known". Then it reads the account's available balance on that shard, with the data key
-(one more read: `GET /portfolio/balance?subaccount=0&exchange_index=N`, the last of a preview's nine). Where the shard is not known, the balance cannot
+(one more read: `GET /portfolio/balance?subaccount=0&exchange_index=N`, the last of a preview's nine). It is the
+command's second balance request after the execution key's own read, so it is asked no sooner than 1.25 seconds after
+that one was answered (`kalshi_client.owner_balance_spacing`; Stage A, the review, the preview and the execute all keep
+it, in one file of the machine). As first written on 1 January the preview and the execute asked both inside one second,
+which the exchange's limit would have refused on any fast link, every time: found by review before any use, and pinned
+against the project's model of a Basic account in `tests/test_balance_limit.py`. Where the shard is not known, the balance cannot
 be read, or it does not cover the order's maximum total cost, the review, the preview and the execute refuse, which is
 before an approval is stored or used and before anything is on record: the one attempt is not spent on an order the
 exchange would have refused. The terms shown and approved name the shard (`exchange_shard`). The balance itself is

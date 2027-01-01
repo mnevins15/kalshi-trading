@@ -51,6 +51,7 @@ from __future__ import annotations
 import hashlib
 
 from .engine import NotYet, PermitError
+from .exchange import RateLimited
 
 DATA, EXECUTION = "data", "execution"
 ROLES = (DATA, EXECUTION)
@@ -265,6 +266,10 @@ def execution_read(api) -> None:
         api.execution_read()
     except (PermitError, NotYet):                # NotYet: the machine's balance second is taken; the read was not made
         raise
+    except RateLimited as e:
+        raise KeyScopeError("the exchange answered the execution key's own read with its rate limit (HTTP 429): it allows "
+                            "one balance request a second. That says nothing against the key. Wait a few seconds and run "
+                            "the same command again. Nothing is sent, and no other key or request is tried in its place") from e
     except Exception as e:  # noqa: BLE001
         raise KeyScopeError(f"the execution key's own read failed ({type(e).__name__}: {e}): it may have been deleted, its "
                             "private half may not match, or the exchange refuses it. Nothing is sent, and no other key or "

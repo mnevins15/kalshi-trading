@@ -234,18 +234,20 @@ def test_a_key_deleted_after_the_preview_is_refused_before_the_order(tmp_path):
     assert all(m != "POST" for _k, m, *_ in w.k.log)
 
 
-@pytest.mark.parametrize("status, why", [(401, "HTTP 401"), (403, "HTTP 403"), (500, "HTTP 500"), (429, "RateLimited")])
+@pytest.mark.parametrize("status, why", [(401, "HTTP 401"), (403, "HTTP 403"), (500, "HTTP 500"), (429, "rate limit (HTTP 429)")])
 def test_the_execution_keys_own_read_refused_blocks_and_nothing_broader_is_tried(tmp_path, status, why):
     """A key deleted while the list still shows it (401), refused (403), or an exchange fault: no order, no retry,
-    no other key or request in its place."""
+    no other key or request in its place. A 429 is the balance limit: it is said as that (nothing against the key; wait
+    and run the command again), and it refuses all the same."""
     w = World(tmp_path)
     assert w.stage_a()["passed"]
     p = w.preview()
     w.k.faults[(EXEC, "GET", "/portfolio/balance")] = status
     n = len(w.k.log)
-    with pytest.raises(prodcheck.CheckRefused, match="own read failed") as e:
+    with pytest.raises(prodcheck.CheckRefused, match="own read") as e:
         w.execute(p)
-    assert why in str(e.value)
+    assert why in str(e.value) and ("own read failed" in str(e.value)) == (status != 429)
+    assert "no other key or request is tried in its place" in str(e.value)
     assert w.signed(n) == w.expect(BINDING)                           # the list, the one own read; then nothing at all
     assert all(m != "POST" for _k, m, *_ in w.k.log)
     with pytest.raises(prodcheck.CheckRefused):
