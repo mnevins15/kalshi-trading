@@ -125,14 +125,14 @@ class Host(tsr.Server):
             elif (d / "STOP").exists():
                 (d / "STOP").unlink()
 
-    def attempt(self, limit="0.15"):
+    def attempt(self, limit="0.15", count="1"):
         """A real Stage B on this disposable server (the stand-in fills it at its asks): switched on (the edit, then
         `prodcheck on` with both STOPs set), STOPs removed, preview and execute; then everything set back as the owner
         keeps it (both STOPs set, `prodcheck off`, the edit back)."""
         self.switch(True)
         self.on()
         self.stops(False)
-        rc, p = self.preview_now(limit)
+        rc, p = self.preview_now(limit, count=count)
         assert rc == 0, p
         rc, out, err = self.execute("kt-exec", p["approval_phrase"])
         self.stops(True)

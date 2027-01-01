@@ -575,20 +575,19 @@ class KalshiClient:
             pass
 
     def keep_rows(self, keep) -> None:
-        """Until it is called with None, every record this client reads (each row of an account's list, one order by its
-        id, one market's record) is handed to `keep(path, query, row)` as the exchange sent it, before anything here
-        judges it (`stage_b_evidence`). It changes no read, asks for nothing more and cannot refuse one: a `keep` that
-        raises is passed over."""
+        """Until it is called with None, every record this client reads (the rows of each page of an account's list, one order
+        by its id, one market's record) is handed to `keep(path, query, rows)` as the exchange sent it, one call an answer,
+        before anything here judges it (`stage_b_evidence`). It changes no read, asks for nothing more and cannot refuse
+        one: a `keep` that raises is passed over."""
         self._keep_rows = keep
 
     def _hand_over(self, path: str, query: dict | None, rows) -> None:
         if self._keep_rows is None:
             return
-        for row in rows:
-            try:
-                self._keep_rows(path, dict(query or {}), row)
-            except Exception:  # noqa: BLE001 - evidence only: it never changes what a read says
-                pass
+        try:
+            self._keep_rows(path, dict(query or {}), list(rows))
+        except Exception:  # noqa: BLE001 - evidence only: it never changes what a read says
+            pass
 
     def bind_permit(self, permit: WritePermit):
         if self.reads is not None:

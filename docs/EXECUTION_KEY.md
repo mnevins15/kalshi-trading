@@ -865,10 +865,16 @@ the record settled left `stage_b_passed` true (`tests/test_stage_b_proof.py`, it
 Every row it reads is kept whole in the record before it is judged (`stage_b_evidence.py`): the exchange serves some of it
 for a limited time only, and a settlement has no archive (`docs/KALSHI_API_NOTES.md`, "How long the records of a settled
 market stay readable"). **Run `kt prodcheck recheck` on the day Stage B's market settles.** It asks for the settlement
-whatever the order's own lists gave, prints what is kept, and shows a 12-character code of it. The code changes with every
-record that is kept: write down each new one with its date; a record restored from an older copy shows an older one. A
-settlement that is listed no more leaves every later check `incomplete`, whatever the archive says, until you separately
-decide otherwise.
+whatever the order's own lists gave, prints what is kept, and shows a 12-character code of it. (After a refusal for the rate
+limit it asks for nothing more, says so, and is run again in a minute.) What it read then is also judged then, against the
+record's fills and the market's own result, and every later check holds the settlement against what was kept: a contradiction
+is not lost with the day. Ctrl-C, a stop or a page that goes away ends it, and keeps what it had read. The code changes with every record that is kept: write
+down each new one with its date; a record restored from an older copy shows an older one. The settlement counts as kept once it
+was read with a result and a payout that can be used: a damaged reading after that takes nothing from it, and where the list
+shows two of this market that do not say the same, neither counts. A settlement that is listed no more leaves every later check
+`incomplete`, whatever the archive says, until you separately decide otherwise. While the attempt is not proven (its answer was
+lost, say) the same command keeps the settlement too and judges nothing (`no_proof`): `prodcheck recover` does, and is run the
+same day.
 
 | when it reads the exchange | what follows |
 |---|---|
@@ -881,9 +887,15 @@ decide otherwise.
 A contradiction invalidates the proof (meta `stage_b_proof_invalid`) and halts the record, in one transaction: a fill
 the record lacks or one that reads differently, the order's filled count, cost or fees (beyond rounding), the settlement's payout or its
 count of contracts against the record's fills, a result of the market that differs from its settlement, the position, a second order
-with its client id. A settlement that leaves out a count, its fee or its cost, or whose fee or cost differs from the fills', is
-`incomplete`. So is an order or a fill whose fee one of the two lists shows and the other does not, or not alike, while the
-other agrees with the record. The invalidation survives restarts, and clearing
+with its client id, a fill or an order that names another subaccount or market, or one that is listed twice with unlike terms that
+never change (price, side, size, client id). A settlement that leaves out its result, a count, its fee or its cost, or whose fee or cost
+differs from the fills', or whose payout in cents is not the one in dollars, is `incomplete`; so is an order whose filled and
+remaining counts are more than its size. Not compared: the deprecated `side` and `action` beside `outcome_side` (how Kalshi fills them
+for these orders is not stated), and a fee total or cost that the order leaves out (its fills state both). Where the live list and the archive both show an order or a fill, their fees may differ by less than rounding
+explains (an order's total by $0.0001 for each of its fills; one fill's fee by $0.0001, or from three fills on by that for each
+fill but one, because of what Kalshi gives back): both are right then, and so is an order's total that only one of them shows. A
+fill whose two fees are further apart is a contradiction. An order whose two totals are, and a fill with a fee in one list and
+0.0000 in the other, are `incomplete`: one list is behind. The invalidation survives restarts, and clearing
 the halt does not touch it: `stage_b_passed` stays false, and with it every pilot gate that needs Stage B. Whatever
 could not be read, or reads as an earlier state (a 404, an order or fill listed late, a 429, a position of 0 while the
 settlement is not yet listed), is `incomplete`: nothing is concluded or invalidated, and the pilot refuses until a later
@@ -893,12 +905,15 @@ normal settlement stay valid; an open, reconciled position needs no settlement f
 Reinstating is yours alone. `kt prodcheck review-proof` (read-only) shows what a fresh read finds, what would be written
 and why it cannot be. It can be only when the order's own records agree with each other (its fills add up to its
 filled count, fees and cost, each within its terms and limit, the total within its reservation, no fill the record holds
-changed) and the settlement or the position matches them. `kt prodcheck reinstate-proof` (no argument: it asks for the phrase review-proof showed on your terminal, echo off) then
+changed), the settlement or the position matches them, and the market's own record shows no other result than its settlement (now, or
+when this record last kept it). `kt prodcheck reinstate-proof` (no argument: it asks for the phrase review-proof showed on your terminal, echo off) then
 writes exactly that in one transaction, if a new read still shows the same records; the halt stays for you to clear.
 Activity from outside the record (an order made on the website in that market), a fill beyond the order's size or
 reservation, and a changed fill are never reinstated: Stage B stays failed, the pilot blocked, and no second attempt is
-authorized. A market settled other than yes or no is invalid and this code cannot reinstate it. The reinstatement and
-`recover --apply` also keep the rows that their own read was given, in the same transaction.
+authorized. A market settled other than yes or no is invalid and this code cannot reinstate it. What Kalshi lists first of a
+settlement may not be its last word: where the record holds another result or payout than the list shows now, the review shows
+both (`settlement`), and the reinstatement puts the one listed now in its place; the journal keeps the other. The reinstatement
+and `recover --apply` also keep the rows that their own read was given, in the same transaction.
 
 **The operator path under a real systemd** (CI job `stage-b-operator`, `tests/systemd/stage_b_operator.sh`, two
 runs: `complete` and `crash`). On a disposable GitHub ubuntu-24.04 machine, after `key_isolation.sh` has made the users

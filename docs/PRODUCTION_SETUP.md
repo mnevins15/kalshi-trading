@@ -152,7 +152,8 @@ The exact commands, ready to paste into the server's browser terminal from an iP
     preview showed on your terminal, which is not shown as you type; Ctrl-C uses nothing)
 11. Save the order id. Compare fill, fee and position with the Kalshi app.
 12. `kt stop`, `kt prodcheck off`, switch the order stage off again in the file, and delete the execution key at Kalshi and on the server
-    (`sudo kt-exec-key revoke`). The read-only key was never removed.
+    (`sudo kt-exec-key revoke`). Keep this same read-only key until the BTC pilot is over: once the execution key is deleted,
+    Stage B's proof can be checked with this read-only key and with no other.
 13. **On the day the market settles**: `kt prodcheck recheck`. It only reads Kalshi, and it is what keeps the settlement: its
     `settlement` line must say `kept`. If not, run it again the same day. Kalshi has no archive of settlements, and without it
     Stage B's proof cannot be checked later. `kt prodcheck status --order-id <ORDER_ID>` shows it too, and keeps nothing.

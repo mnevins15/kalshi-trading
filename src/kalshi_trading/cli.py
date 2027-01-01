@@ -1223,7 +1223,7 @@ def _show_kept(r: dict) -> None:
     print("\nThe exchange's own records, as Stage B's record keeps them:")
     for x in r["kept"]:
         seen = f"read {x['first_read']}" + (f", last change {x['last_change_read']}" if x.get("versions", 1) > 1 else "") + f", {x['tier']}" if "first_read" in x else x.get("note", "")
-        lacks = f"; it does not state {', '.join(x['lacks'])}" if x.get("lacks") else ""
+        lacks = f"; it gives no usable {', '.join(x['lacks'])}" if x.get("lacks") else f"; {x['why']}" if x.get("why") else ""
         print(f"  {x['item']:<17}" + ("kept      " + seen + lacks + ("; kept as it came, compared with nothing" if x["item"] == SETTLED_POSITION else "")
                                       if x["kept"] else "NOT KEPT" + (f" WHOLE: {seen}{lacks}" if lacks else "")))
     if r.get("kept_unreadable"):
@@ -1235,24 +1235,37 @@ def _show_kept(r: dict) -> None:
 
 
 def _nothing_kept(cfg, r: dict) -> dict:
-    """A follow-up that read the exchange alone, with its last words: that nothing of it is kept and, where Stage B's proof is on
-    this machine, which command keeps the settlement, and when it is to be run. Only the exchange lists it, and not for ever.
-    (After the migration the record is the sender's, which the engine's user cannot read: then it is said without having looked.)"""
+    """A follow-up that read the exchange alone, with its last words: that nothing of it is kept and, where it may be of Stage
+    B's order, which command keeps the settlement, and when it is to be run, or that it is kept already. Only the exchange lists
+    it, and not for ever. This machine's record is looked at for these words alone: one that cannot be read changes nothing of
+    what the exchange showed. (After the migration it is the sender's, which the engine's user cannot read: then the words are
+    said without having looked.)"""
     from .modes import stage_b_recovery
     last = dict(KEPT="NOTHING of this: it read the exchange alone, and this machine's own record was neither used nor written")
-    led = _check_ledger(cfg)
+    sender = cfg["pilot"].get("sender_state_dir")
+    run = "sudo kt-exec-run prodcheck" if sender else "kt prodcheck"
+    attempt, proven, kept, look, led = None, False, (), bool(sender), None
     try:
-        here = led is not None and stage_b_recovery.proof(led) is not None
+        led = _check_ledger(cfg)
+        attempt = None if led is None else stage_b_recovery._attempt(led)
+        if attempt is not None:
+            proven, kept = stage_b_recovery._proven(led)[1] is not None, stage_b_recovery.proof_state(led)["evidence"]["kept"]
+    except Exception as e:  # noqa: BLE001 - what the exchange showed is the owner's answer, whatever this record is like
+        last["RECORD"] = f"this machine's own record of Stage B cannot be read ({type(e).__name__}). Do not edit, move or delete it"
+        attempt, look = None, True
     finally:
         if led is not None:
             led.close()
-    sender = cfg["pilot"].get("sender_state_dir")
-    if here or sender:
+    here = attempt is not None and attempt["order_id"] == r["order_id"]
+    if here and proven and "settlement" in kept:
+        last["TO_DO"] = "nothing: the settlement of this market is kept in Stage B's record already"
+    elif here or (attempt is None and look) or (attempt is not None and not attempt["order_id"]):
         last["TO_DO"] = (("" if here else "If this is Stage B's order: ") +
                          ("the market has settled. Run this TODAY: " if r["settled"] else "on the day the market settles, run this: ") +
-                         ("sudo kt-exec-run prodcheck recheck" if sender else "kt prodcheck recheck")
-                         + " . It keeps the market's settlement in Stage B's record. Kalshi has no archive of settlements: once it lists this one no "
-                           "more, nothing can stand in for it")
+                         f"{run} recheck . It keeps the market's settlement in Stage B's record. Kalshi has no archive of settlements: once it lists this one "
+                         "no more, nothing can stand in for it" + ("" if proven else
+                         f". Where Stage B is not proven yet, run `{run} recover` the same day as well: with the settlement it may show how the order ended, "
+                         "and a plan to put that on record, which may not be possible later"))
     return dict(r, **last)
 
 
@@ -1291,7 +1304,13 @@ def _prodcheck_proof(a, cfg) -> int:
                     return 2
             api = _connect(cfg, "prod", role="data")
             if a.pc_cmd == "recheck":
-                r = stage_b_recovery.recheck(api, led, by="owner: kt prodcheck recheck")
+                # a page that goes away (SIGHUP) or a stop ends it as Ctrl-C does: what was read until then is stored first
+                with _one_interrupt([], lambda: 1, to_the_end=False):
+                    try:
+                        r = stage_b_recovery.recheck(api, led, by="owner: kt prodcheck recheck")
+                    except KeyboardInterrupt as e:
+                        _say(f"\nSTOPPED ({e or 'SIGINT'}): nothing was concluded. What it had read until then is kept. Run this again; if the market has settled, today.")
+                        return 1
             elif a.pc_cmd == "review-proof":
                 r = stage_b_recovery.review(api, led)
             else:
@@ -1311,7 +1330,10 @@ def _prodcheck_proof(a, cfg) -> int:
                                  "says which). Nothing was concluded and the proof is as it was; the pilot refuses until a check reads VALID.",
                    "invalid": "\nINVALID: Stage B's proof is invalidated and the record is halted. Clearing the halt does not restore "
                               "it. Read `kt prodcheck review-proof`; only your reviewed reinstatement can.",
-                   "no_proof": "\nThere is no Stage B proof on this record to check."}[r["verdict"]])
+                   "no_proof": "\nThere is no Stage B proof on this record to check." + ("" if "kept" not in r else
+                               " The market's settlement was asked for all the same, because Kalshi has no archive of settlements; what is kept of it is shown "
+                               "above. It closes nothing by itself. `prodcheck recover` shows what became of the attempt: once the market has settled, run it "
+                               "the same day and, if you agree with the plan it shows, apply it then")}[r["verdict"]])
             return 0 if r["verdict"] == "valid" else 1
         if a.pc_cmd == "review-proof":
             if r.get("approval_phrase"):
@@ -1823,7 +1845,8 @@ def _prodcheck(a, cfg, attempt: dict | None = None):
         return _prodcheck_recover(a, cfg)
     if a.pc_cmd in ("recheck", "review-proof", "reinstate-proof"):
         return _prodcheck_proof(a, cfg)
-    if a.pc_cmd == "status" and (_check_ledger(cfg) is None or not cfg["prodcheck"].get("enabled") or not _record(cfg)["is_the_record"]):
+    if a.pc_cmd == "status" and (not os.path.exists(os.path.join(_check_state(cfg), stage_b_record.NAME)) or not cfg["prodcheck"].get("enabled")
+                                 or not _record(cfg)["is_the_record"]):
         if not cfg["production"].get("read_enabled") and not cfg["prodcheck"].get("enabled"):
             print("REFUSED: production access is disabled in config.")
             return 2

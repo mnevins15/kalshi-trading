@@ -185,8 +185,11 @@ What to do, with both STOP switches left set. Every command here reads the excha
    ```
 2. **Apply, only if it shows a plan and you agree with it:** the same command with
    `--apply --plan <the code it showed> --by "<your name>"`. It reads everything again and refuses if anything differs.
-3. **Otherwise hold.** Run step 1 again later, and once more when the market has settled. A record that is behind
-   normally catches up; Kalshi does not say how long that takes, so no number of tries makes an open order a zero.
+3. **Otherwise hold.** Run step 1 again later, and once more **on the day the market settles**. A record that is behind
+   normally catches up; Kalshi does not say how long that takes, so no number of tries makes an open order a zero. That day
+   counts: Kalshi lists a settlement for a time it does not state, and has no archive of it. For Stage B's order run
+   `sudo kt-exec-run prodcheck recheck` first: it keeps the settlement (its `settlement` line must say `kept`), and then says
+   that there is no proof to check, which is right. Then run step 1, and if it shows a plan you agree with, apply it the same day.
 4. **If it stays open, ask Kalshi** (support, from your own account) about that exact order: its client order id, the
    exchange's order id if one is shown, the market and the time it was sent. Ask how many contracts of it were filled,
    and whether that is final. "We cannot find that order" does not answer it: their lists can be behind as well. Ask
@@ -1083,7 +1086,7 @@ kt --config $CFG prodcheck recheck                         # read-only, data key
                                                            # those records, and shows which are kept. Run it on the day the market settles:
                                                            # Kalshi has no archive of settlements and states no number of days for them.
                                                            # Whatever else it finds, look at its `settlement` line: it must say `kept`. If not,
-                                                           # run it again the same day
+                                                           # do what it says under `NOT READ NOW`, and run it again the same day
 kt --config $CFG prodcheck review-proof                    # read-only: after an invalidation, what a reinstatement would write
 kt --config $CFG reconcile --db state/prodcheck.db         # ledger-only report
 kt --config $CFG disarm

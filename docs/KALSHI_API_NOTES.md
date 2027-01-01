@@ -346,9 +346,11 @@ record (`recover --apply`, `reinstate-proof`, in the same transaction). Each row
 anything judged it, with its path, tier, time and SHA-256: the order, each fill, the open position, the settlement, and
 after the settlement the settled position and the market's own record (two more reads at each check of the owner's; the
 pilot's own does without them). A record that reads as it did before something else is stored again, so that the last one
-stored is the last one read. Nothing is kept by what only shows: `recover` and `review-proof` without their second step, and
-`prodcheck status` with Stage B off. `prodcheck recheck` asks for the settlement whatever the order's own lists gave, lists
-what is kept, and shows a 12-character code of all of it. Only the attempt's own records count as kept there.
+stored is the last one read; where one reading shows a record in several rows, they are stored together (`nth`, `of`), and
+again only when that reading changes. Nothing is kept by what only shows: `recover` and `review-proof` without their second
+step, and `prodcheck status` with Stage B off. `prodcheck recheck` asks for the settlement whatever the order's own lists gave,
+also while the attempt is not proven; only a refusal for the rate limit ends its asking, and it says so. It lists what is kept,
+and shows a 12-character code of all of it. Only the attempt's own records count as kept there.
 
 **What the archive is compared with once the settlement is gone.** The settlement kept is held against the record's fills
 again. Then, each on its own line: where the position's record is now; its fees and its profit or loss before fees beside
@@ -597,7 +599,10 @@ not on the pages themselves. No API host was called. What `kt pilot recover` rel
   `settled_time`, `fee_cost`. A record without its result, its payout, its counts or its fee is not understood, and
   settles nothing.
 * **The payout is `revenue_dollars`.** The changelog says it is on every settlement; `revenue` (whole cents, rounded
-  down) and `value` are deprecated.
+  down) and `value` are deprecated. Where `revenue` is given and is not the same payout in cents, the check of Stage B's
+  proof names that and is `incomplete`.
+* **`yes_total_cost_dollars`** is the "Total cost basis of all YES contracts in fixed-point dollars", and the other one is the same for
+  NO. Whether the fees are in it is not said, so the check takes either figure, the fills' cost or that with their fees.
 * **`yes_count_fp` and `no_count_fp`** are the contracts of each side "owned at the time of settlement". Whether
   opposing contracts have netted there is not said. The recovery accepts exactly the two shapes its fills can make,
   gross and netted, and nothing between. Whether every fill was in it when it was made is not said either: that a

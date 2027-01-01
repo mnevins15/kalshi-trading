@@ -120,6 +120,63 @@ def test_what_no_rounding_explains_is_a_contradiction_as_before(tmp_path, monkey
     assert (rc, verdict) == (1, "invalid") and says in why and stands(h) == dict(halted=True, passed=False, invalid=True)
 
 
+NEVER = "was listed twice and its"                       # of what never changes
+MOVED = "the list changed while it was read"
+
+
+@pytest.mark.parametrize("route, changes, verdict, says", [
+    *[(r, c, "invalid", NEVER) for r in ORDERS for c in (dict(client_order_id="another"), dict(yes_price_dollars="0.1400"), dict(initial_count_fp="2.00"),
+                                                         dict(outcome_side="no"), dict(subaccount_number=1))],
+    *[(r, c, "invalid", NEVER) for r in FILLS for c in (dict(yes_price_dollars="0.1400"), dict(count_fp="2.00"))],
+    *[(r, c, "incomplete", MOVED) for r in ORDERS for c in (dict(fill_count_fp="0.00"), dict(status="canceled"))],
+    *[(r, dict(fee_cost="0.0000"), "incomplete", MOVED) for r in FILLS]])
+def test_two_unlike_copies_in_one_list_are_a_list_that_moved_only_in_what_can_move(tmp_path, monkeypatch, route, changes, verdict, says):
+    """An order's filled count, its status and a fee may have changed between two pages. Its price, size and id never do."""
+    h = proven(tmp_path, monkeypatch)
+    if route.startswith("/historical"):
+        h.k.archived[h.k.orders[-1]["order_id"]] = "archive"
+    h.k.view = lambda r, rows: rows + [dict(x, **changes) for x in rows] if r == route else rows
+    rc, got, why = recheck(h)
+    assert (rc, got) == (1, verdict) and says in why and stands(h) == (SOUND if verdict == "incomplete" else dict(halted=True, passed=False, invalid=True))
+
+
+@pytest.mark.parametrize("route, changes, verdict, says", [
+    *[(r, dict(subaccount_number=1), "invalid", "states subaccount 1") for r in FILLS],
+    *[(r, dict(market_ticker="KXOTHER-27JAN01-T9"), "invalid", "names two markets") for r in FILLS],
+    *[(r, dict(subaccount_number="abc"), "incomplete", "unreadable subaccount_number") for r in FILLS],
+    *[(r, dict(remaining_count_fp=n), "incomplete", why) for r in ORDERS for n, why in (("1.00", "its own counts do not agree"), ("-1.00", "its own counts do not agree"),
+                                                                                       ("abc", "remaining_count_fp is not a number"))],
+    *[(r, c, "valid", "") for r in FILLS for c in (dict(subaccount_number=0, market_ticker="KXHIGHNY-27JAN01-T50"), dict(side="no", action="sell"))],
+    *[(r, c, "valid", "") for r in ORDERS for c in (dict(side="no", action="sell"), dict(remaining_count_fp=None), dict(taker_fees_dollars=None, taker_fill_cost_dollars=None))]])
+def test_what_a_record_states_of_itself_is_held_against_the_order(tmp_path, monkeypatch, route, changes, verdict, says):
+    """In either list, and alone. The deprecated `side` and `action` are not held against `outcome_side`: how Kalshi fills them for an
+    order of the present form is not stated. What a record leaves out is no contradiction where the other records state it."""
+    h = proven(tmp_path, monkeypatch)
+    twice(h, route, **changes)
+    rc, got, why = recheck(h)
+    assert (rc, got) == (0 if verdict == "valid" else 1, verdict) and says in why
+    assert stands(h) == (dict(halted=True, passed=False, invalid=True) if verdict == "invalid" else SOUND)
+
+
+def test_a_fill_that_the_archive_gives_to_another_order_too_is_a_contradiction(tmp_path, monkeypatch):
+    """The archive's fills cannot be asked for by order, so other orders' are passed over, but not one with this fill's own id."""
+    h = proven(tmp_path, monkeypatch)
+    other = dict(h.k.fills[-1], order_id="ord-other")
+    h.k.view = lambda r, rows: [dict(other, fill_id="fill-other")] if r == "/historical/fills" else rows
+    assert recheck(h)[:2] == (0, "valid")
+    h.k.view = lambda r, rows: [other] if r == "/historical/fills" else rows
+    rc, verdict, why = recheck(h)
+    assert (rc, verdict) == (1, "invalid") and "and, in the archive, for another one too" in why
+
+
+def test_a_record_without_an_outcome_side_is_read_by_the_two_deprecated_fields():
+    """"buy-yes and sell-no produce 'yes'; buy-no and sell-yes produce 'no'" (documented)."""
+    fill = dict(fill_id="f", order_id="o", ticker="T", count_fp="1.00", fee_cost="0.0100", yes_price_dollars="0.1500", no_price_dollars="0.8500")
+    for side, action, outcome in (("yes", "buy", "yes"), ("no", "sell", "yes"), ("no", "buy", "no"), ("yes", "sell", "no"), ("yes", None, "yes")):
+        assert rec.parse_fill(dict(fill, side=side, action=action), "live").side == outcome
+        assert rec.parse_fill(dict(fill, side=side, action=action, outcome_side="yes"), "live").side == "yes"
+
+
 def test_both_copies_against_the_fills_is_the_order_against_its_own_record(tmp_path, monkeypatch):
     """Each copy is judged by itself, and here none agrees: the two saying the same thing makes it no less a contradiction."""
     h = proven(tmp_path, monkeypatch)
@@ -142,6 +199,31 @@ def test_several_fills_may_each_be_rounded_and_no_more_than_that(tmp_path, monke
     assert recheck(h)[:2] == (0, "valid") and pilots(h) == "valid"
     h.k.view = lambda r, rows: [dict(x, taker_fees_dollars=str(sum(fees) - D("0.0002"))) for x in rows] if r == "/historical/orders" else rows
     assert recheck(h)[:2] == (1, "incomplete") and stands(h) == SOUND          # two units: no rounding of two fills, and only one copy says it
+
+
+@pytest.mark.parametrize("apart, verdict", [("0.000099", "valid"), ("-0.000099", "valid"), ("0.0001", "invalid"), ("-0.0001", "invalid")])
+def test_the_fee_of_one_of_two_fills_may_be_off_by_less_than_a_unit(tmp_path, monkeypatch, apart, verdict):
+    """What the order gives back to one fill is a whole unit at the most, and its own rounding up is less than one."""
+    h = proven(tmp_path, monkeypatch, count="2", depth=[(D("0.14"), D("1")), (D("0.15"), D("1"))])
+    h.k.archived[h.k.orders[-1]["order_id"]] = "both"
+    last = h.k.fills[-1]["fill_id"]
+    h.k.view = lambda r, rows: [dict(x, fee_cost=str(D(x["fee_cost"]) + D(apart))) if x["fill_id"] == last else x for x in rows] if r == "/historical/fills" else rows
+    assert recheck(h)[1] == verdict
+
+
+def test_from_three_fills_on_more_than_one_unit_can_come_back_at_once():
+    """Kalshi's rule reckoned for an order whose first fills owe less than a unit: what is due back to them is held until a fill
+    that owes enough ("capped so the fill's net fee cannot be negative"). The fee before the rounding and after it, of the same fill."""
+    unit, kept, sides = D("0.0001"), D(0), []
+    for trade, rounding in ((D("0.000001"), D("0.000098")), (D("0.000001"), D("0.000098")), (D("0.000001"), D("0.000098")), (D("0.008901"), D("0.000099"))):
+        kept, gross = kept + rounding, trade + rounding
+        back = min(kept // unit, gross // unit) * unit
+        kept -= back
+        sides.append((trade, gross - back))
+    assert [abs(a - b) for a, b in sides] == [D("0.000098")] * 3 + [D("0.000201")]
+    row = lambda i, fee, tier: rec.VenueFill(f"f{i}", "o", "T", "yes", D("0.01"), D("0.15"), fee, None, tier, {})  # noqa: E731
+    fills = [rec.joined(row(i, a, "live"), row(i, b, "archive"), rec.FILL_FIELDS, "x") for i, (a, b) in enumerate(sides)]
+    assert [f.fee for f in rec.one_fee(fills)] == [max(a, b) for a, b in sides]
 
 
 @pytest.mark.parametrize("fee", ["0.0090", "0.008925"])
@@ -200,3 +282,7 @@ def test_the_pilots_recovery_judges_two_copies_by_the_same_functions(tmp_path, m
     twice(h, "/historical/fills", fee_cost="0.0000")
     with pytest.raises(rec.Incomplete, match="one of them is behind"):
         pilot_recovery.read(api(), h.T)
+    twice(h, "/historical/fills", subaccount_number=1)      # and a fill of another subaccount is refused where it is judged
+    got = pilot_recovery.read(api(), h.T)
+    with pytest.raises(rec.Inconsistent, match="states subaccount 1"):
+        rec.check_fills(list(got.fills.values()), *got.orders.values(), dict(economic_limit="0.15", ticker=h.T, side="yes", intent_id="i"), [])

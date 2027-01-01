@@ -357,7 +357,9 @@ wrapper with sudo, with the same words after it in place of `kt`.
    sudo sed -i '/^\[prodcheck\]/,/^enabled/ s/^enabled = true /enabled = false/' /etc/kt/local.toml
    ```
 
-   Then delete the execution key at Kalshi and on this server (the read-only key stays):
+   Then delete the execution key at Kalshi and on this server. **Keep this same read-only key until the BTC pilot is over.**
+   Kalshi lists the deleted key no more, and then Stage B's proof can be checked with this read-only key and with no other, not
+   even with one that you made before (a new one could check it only while the execution key is still on Kalshi's list):
 
    ```sh
    sudo kt-exec-key revoke

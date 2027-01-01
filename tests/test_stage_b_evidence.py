@@ -13,6 +13,7 @@ import gc
 import json
 import os
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -361,15 +362,247 @@ def test_after_a_refusal_for_the_rate_limit_nothing_more_is_asked_and_the_owner_
     assert w.check()["verdict"] == "valid" and w.kept() == dict(ALL, position=False)     # never read while the market was open
 
 
-@pytest.mark.parametrize("fault,say", [(503, "the settlement: ExchangeError"), (429, "the settlement: not read, because the exchange refused")])
-def test_a_settlement_that_cannot_be_read_is_named_as_still_to_be_kept(after, fault, say):
+AFTER = ("/portfolio/positions", f"/markets/{T}")          # the settled position, then the market's own record
+
+
+@pytest.mark.parametrize("path, unread", [(AFTER[0], ["settled position", "market"]), (AFTER[1], ["market"])])
+def test_a_refusal_for_the_rate_limit_after_the_settlement_ends_the_asking_too(after, path, unread):
+    """The proof needs neither record, so the verdict stands; what was not read is named, and is read at the next check."""
     w = after("open")
     w.settle()
-    w.k.faults[("*", "GET", "/portfolio/orders")] = 503              # then it is asked for by itself
+    w.k.faults[("*", "GET", path)] = 429
+    r = w.check()
+    assert r["verdict"] == "valid" and w.asked[-1][0] == path and w.kept()["settlement"]
+    assert [x.split(":")[0] for x in r["could_not_be_kept"]] == [f"the {x} record" for x in unread]
+    assert all("not read, because the exchange refused a request for its rate limit" in x for x in r["could_not_be_kept"])
+    w.k.faults.clear()
+    assert w.check()["verdict"] == "valid" and w.kept()["settled position"] and w.kept()["market"]
+
+
+@pytest.mark.parametrize("path", ["/portfolio/positions", "/historical/positions", f"/markets/{T}", f"/historical/markets/{T}", "/historical/cutoff"])
+def test_a_refusal_for_the_rate_limit_ends_the_comparison_with_the_archive(after, path):
+    """Weeks later, the settlement listed no more: every figure that is left is a missing one, and none is asked for."""
+    w = after("open")
+    w.settle()
+    assert w.check()["verdict"] == "valid"
+    w.months_later()
+    assert w.check()["verdict"] == "incomplete"
+    whole = [x[0] for x in w.asked]
+    assert path in whole
+    w.k.faults[("*", "GET", path)] = 429
+    r = w.check()
+    assert r["verdict"] == "incomplete" and w.asked[-1][0] == path and len(w.asked) <= len(whole) and not r["archive"]["agrees"] and not w.led.halted()
+    left = [x for x in r["archive"]["lines"] if "not read, because the exchange refused a request for its rate limit" in x["say"]]
+    assert bool(left) is (path != whole[-1])
+
+
+KEY = "The exchange refuses this key there: find out today why (your API keys page), then run this again"
+
+
+@pytest.mark.parametrize("orders_fail", [False, True])
+@pytest.mark.parametrize("fault,say,then", [(503, "the settlement: ExchangeError", "Run this again in a minute"), (401, "the settlement: ExchangeError", KEY),
+                                            (403, "the settlement: ExchangeError", KEY),
+                                            (429, "the settlement: not read, because the exchange refused", "Run this again in a minute")])
+def test_a_settlement_that_cannot_be_read_is_named_as_still_to_be_kept(after, fault, say, then, orders_fail):
+    """Also when everything else was read: this line is what tells the owner to come back the same day, or to see to the key first."""
+    w = after("open")
+    w.settle()
+    if orders_fail:
+        w.k.faults[("*", "GET", "/portfolio/orders")] = 503          # then it is asked for by itself
     w.k.faults[("*", "GET", "/portfolio/settlements")] = fault
     r = w.check()
     assert r["verdict"] == "incomplete" and len(r["could_not_be_kept"]) == 1 and r["could_not_be_kept"][0].startswith(say)
-    assert w.asked[-1][0] == "/portfolio/settlements" and not w.kept()["settlement"]
+    assert then in r["could_not_be_kept"][0] and r["could_not_be_kept"][0].endswith("once the exchange lists the settlement no more, nothing can stand in for it")
+    assert [x[0] for x in w.asked].count("/portfolio/settlements") == 1 and w.asked[-1][0] == "/portfolio/settlements" and not w.kept()["settlement"]
+
+
+@pytest.mark.parametrize("change, lacks", [(dict(revenue_dollars=""), "revenue_dollars"), (dict(revenue_dollars="abc"), "revenue_dollars"),
+                                           (dict(revenue_dollars="NaN"), "revenue_dollars"), (dict(market_result=""), "market_result"),
+                                           (dict(market_result="maybe"), "market_result")])
+def test_a_settlement_whose_words_cannot_be_used_is_not_called_kept_and_takes_nothing_from_a_whole_one(after, change, lacks):
+    """The owner stops once the line says `kept`, and that day may be the only one on which the settlement can be read."""
+    w = after("open")
+    w.settle()
+    damaged = lambda route, rows: [dict(r, **change) for r in rows] if route == "/portfolio/settlements" else rows  # noqa: E731
+    w.k.view = damaged
+    r = w.check()
+    assert r["verdict"] in ("incomplete", "invalid") and not w.kept()["settlement"] and [x["lacks"] for x in r["kept"] if x["item"] == "settlement"] == [[lacks]]
+    w = after("open")                                                # day one whole, and a damaged reading after it
+    w.settle()
+    assert w.check()["verdict"] == "valid"
+    good = ev.settlement_row(w.led, T)
+    w.k.view = damaged
+    assert w.check()["verdict"] != "valid" and w.kept()["settlement"] and ev.settlement_row(w.led, T) == good
+
+
+def other(rows):
+    """Another settlement of the same market beside the one that is right."""
+    return [dict(r, market_result="no", revenue_dollars="0.0000") for r in rows]
+
+
+@pytest.mark.parametrize("first", ["right", "wrong"])
+def test_two_settlements_that_do_not_say_the_same_are_neither_kept_nor_judged(after, first):
+    """Which of them is right nobody can say here. Weeks later neither stands for the settlement: no verdict against a correct proof."""
+    w = after("open")
+    w.settle()
+    w.k.view = lambda route, rows: rows if route != "/portfolio/settlements" else rows + other(rows) if first == "right" else other(rows) + rows
+    r = w.check()
+    assert r["verdict"] == "incomplete" and not w.kept()["settlement"] and ev.settlement_kept(w.led, T) == (None, True)
+    assert [x["why"] for x in r["kept"] if x["item"] == "settlement"] == ["its list showed more than one settlement of this market, and they do not say the same"]
+    stored = len(ev.entries(w.led))
+    assert w.check()["verdict"] == "incomplete" and len(ev.entries(w.led)) == stored       # the same reading is stored once
+    w.k.view = None
+    w.months_later()
+    r = w.check()
+    assert r["verdict"] == "incomplete" and "none of them counts" in r["incomplete"][0] and not w.led.halted() and prodcheck.stage_b_passed(w.led)
+
+
+def test_a_settlement_listed_twice_alike_is_one(after):
+    w = after("open")
+    w.settle()
+    w.k.view = lambda route, rows: rows + [dict(r, extra_field="x") for r in rows] if route == "/portfolio/settlements" else rows
+    w.check()
+    assert w.kept()["settlement"] and [(e["nth"], e["of"]) for e in ev.entries(w.led, ev.SETTLEMENT)] == [(1, 2), (2, 2)]
+    w.k.view = None                                                  # one of them alone is another reading, and is stored as that
+    assert w.check()["verdict"] == "valid" and ["nth" in e for e in ev.entries(w.led, ev.SETTLEMENT)] == [True, True, False]
+
+
+@pytest.mark.parametrize("first", [dict(revenue=0, revenue_dollars="0.0000"), dict(market_result="no", revenue=0, revenue_dollars="0.0000"),
+                                   dict(revenue_dollars="1.0001")], ids=["nothing paid yet", "the other result", "another payout"])
+def test_what_is_listed_first_of_a_settlement_can_be_corrected_by_the_owners_reinstatement(after, first):
+    """Kalshi does not say that the first words are the last. The proof is invalid while they stand against it, and the review
+    then shows both settlements; only the owner's reinstatement puts the one listed now in the record."""
+    w = after("open")
+    w.settle()
+    w.k.view = lambda route, rows: [dict(r, **first) for r in rows] if route == "/portfolio/settlements" else rows
+    assert w.check()["verdict"] == "invalid" and w.led.halted()
+    wrong = w.led.settlements()[0]
+    shown = rec.review(w.api, w.led)                                 # as long as it reads so, there is no way back
+    assert shown["cannot_reinstate"] and shown.get("approval_phrase") is None
+    w.k.view = None
+    assert w.check()["verdict"] == "invalid" and [tuple(s) for s in w.led.settlements()] == [tuple(wrong)]
+    shown = rec.review(w.api, w.led)
+    assert shown["cannot_reinstate"] == [] and shown["plan"]["settlement"] == dict(now=["yes", "1.0000"], on_record=[wrong["result"], wrong["payout"]])
+    rec.reinstate(w.api, w.led, shown["approval_phrase"])
+    [now] = w.led.settlements()
+    assert (now["result"], D(now["payout"])) == ("yes", D(1)) and json.loads(now["raw"])["revenue_dollars"] == "1.0000"
+    was = json.loads(w.led.db.execute("SELECT body FROM journal WHERE kind=? ORDER BY id DESC LIMIT 1", (rec.REINSTATED,)).fetchone()["body"])["settlement_before"]
+    assert was == dict(wrong)
+    w.led.clear_halt("owner")
+    assert w.check()["verdict"] == "valid" and prodcheck.stage_b_passed(w.led) and w.pilot() == "valid"
+
+
+def test_nothing_is_reinstated_while_the_markets_own_record_says_another_result(after):
+    """Else the next check would say the same again: the review names it, and the exchange's two records are read again later."""
+    w = after("open")
+    w.settle()
+    real = w.k._market_now
+    w.k._market_now = lambda m: dict(real(m), result="no")
+    assert w.check()["verdict"] == "invalid"
+    shown = rec.review(w.api, w.led)
+    assert shown["cannot_reinstate"] == [f"{T} settled yes in its settlement, and the exchange's own record of the market says no"] and "approval_phrase" not in shown
+    w.k._market_now = real
+    rec.reinstate(w.api, w.led, rec.review(w.api, w.led)["approval_phrase"])
+    w.led.clear_halt("owner")
+    assert w.check()["verdict"] == "valid"
+
+
+def test_a_reinstatement_that_is_cut_off_leaves_the_settlement_on_record_as_it_was(after, monkeypatch):
+    w = after("open")
+    w.settle()
+    w.k.view = lambda route, rows: [dict(r, revenue_dollars="0.0000") for r in rows] if route == "/portfolio/settlements" else rows
+    w.check()
+    w.k.view = None
+    phrase, before = rec.review(w.api, w.led)["approval_phrase"], [tuple(s) for s in w.led.settlements()]
+    with monkeypatch.context() as m:
+        m.setattr(w.led, "journal", lambda *a: (_ for _ in ()).throw(sqlite3.OperationalError("disk I/O error (made up)")))
+        with pytest.raises(sqlite3.OperationalError):
+            rec.reinstate(w.api, w.led, phrase)
+    assert [tuple(s) for s in w.led.settlements()] == before and rec.current_invalidation(w.led)
+
+
+def test_an_order_that_names_another_account_ends_the_reading_and_leaves_nothing_of_it_in_the_record(after):
+    """The data key is the attempt's, and yet the order's own record says otherwise: then nothing it read is this attempt's evidence."""
+    w = after("open")
+    w.settle()
+    w.led.db.execute("INSERT INTO meta(k,v) VALUES('exchange_user_id','somebody') ON CONFLICT(k) DO UPDATE SET v='somebody'")
+    r = w.check()
+    assert r["verdict"] == "invalid" and "a user id other than the one this record pinned" in r["material"][0] and w.led.halted()
+    assert {x[0] for x in w.asked} <= set(LISTS) and ev.entries(w.led) == [] and not w.kept()["settlement"]
+    assert r["could_not_be_kept"][0].startswith("the settlement: not asked for, because the order's own record names another account")
+
+
+def test_the_code_is_a_new_one_with_every_row_that_is_stored_and_what_reads_the_same_is_not_stored_again(after):
+    """One list may show a record twice, not alike, or a row without a market. And a record may read as it did before."""
+    w = after("open")
+    w.settle()
+    twice = lambda route, rows: rows + [dict(r, last_update_time="2030-01-01T00:00:01Z") for r in rows] if route == "/portfolio/orders" else rows  # noqa: E731
+    nameless = lambda route, rows: rows + [dict(a=1), dict(a=2)] if route == "/historical/orders" else rows  # noqa: E731
+    codes, counts = [], []
+    for view in (None, twice, twice, None, nameless, nameless, None, twice):
+        w.k.view = view
+        r = w.check()
+        codes.append(r["kept_fingerprint"])
+        counts.append(len(ev.entries(w.led)))
+    added = [b - a for a, b in zip(counts, counts[1:])]
+    assert added == [2, 0, 1, 2, 0, 0, 2]                            # (the nameless rows are another record, and the last reading of it stays)
+    assert all((a != b) is bool(n) for a, b, n in zip(codes, codes[1:], added)) and len(set(codes)) == 5
+
+
+@pytest.mark.parametrize("path", LISTS)
+def test_what_is_read_on_a_day_when_a_list_failed_is_judged_that_day(after, path):
+    """It is in the record, so it may not wait there for a later check that reads something else: the settlement against the
+    record's fills and against what the record held of it, and the market's own record against the settlement."""
+    for paid, own, say in ((dict(revenue_dollars="2.0000"), None, f"{T} settled yes and paid 2.0000; the record's fills make 1.00"),
+                           ({}, "no", f"{T} settled yes in its settlement, and the exchange's own record of the market says no")):
+        w = after("open")
+        w.settle("yes")
+        w.k.faults[("*", "GET", path)] = 503
+        w.k.view = lambda route, rows, paid=paid: [dict(r, **paid) for r in rows] if route == "/portfolio/settlements" else rows
+        if own:
+            real = w.k._market_now
+            w.k._market_now = lambda m, real=real, own=own: dict(real(m), result=own)
+        r = w.check()
+        assert r["verdict"] == "invalid" and r["material"] == [say] and r["incomplete"] and w.led.halted() and w.kept()["settlement"]
+        w.k.faults.clear()
+        assert "invalid" in w.pilot()
+
+
+def test_a_settlement_first_read_on_a_day_when_a_list_failed_is_what_later_ones_are_held_against(after):
+    """Settled no pays nothing, which the record's one YES fill does not contradict: only the other reading after it does."""
+    w = after("open")
+    w.settle("yes")
+    w.k.faults[("*", "GET", "/portfolio/orders")] = 503
+    w.k.view = lambda route, rows: other(rows) if route == "/portfolio/settlements" else rows
+    w.k._market_now = lambda m, real=w.k._market_now: dict(real(m), result="no")
+    assert w.check()["verdict"] == "incomplete" and [(s["result"], D(s["payout"])) for s in w.led.settlements()] == [("no", D(0))]
+    w.k.faults.clear()
+    w.k.view = None
+    assert "invalid" in w.pilot()                                    # the pilot's own check, which reads the settlement and no record of the market
+    reasons = rec.current_invalidation(w.led)["reasons"]
+    assert reasons == [f"the settlement of {T} reads differently now than the record holds it",
+                       f"{T} settled yes in its settlement, and the exchange's own record of the market said no when this record last kept it"]
+
+
+def test_the_pilots_check_holds_the_settlement_against_the_markets_record_that_was_kept(after):
+    """Kept while the settlement was not listed yet. The pilot's check asks for no record of the market; the owner's does, and
+    what that says now then counts."""
+    w = after("open")
+    w.settle("yes")
+    real = w.k._market_now
+    w.k._market_now = lambda m: dict(real(m), result="no")
+    w.k.view = lambda route, rows: [] if route in ("/portfolio/settlements", "/portfolio/positions") else rows
+    r = w.check()
+    assert r["verdict"] == "incomplete" and "The market's own record says it settled no" in r["incomplete"][0] and ev.market_result(w.led, T) == "no"
+    w.k.view, w.k._market_now = None, real
+    assert w.check()["verdict"] == "valid" and ev.market_result(w.led, T) == "yes" and w.pilot() == "valid"
+    w = after("open")
+    w.settle("yes")
+    w.k._market_now = lambda m, real=w.k._market_now: dict(real(m), result="no")
+    w.k.view = lambda route, rows: [] if route in ("/portfolio/settlements", "/portfolio/positions") else rows
+    w.check()
+    w.k.view = None
+    assert "invalid" in w.pilot() and "said no when this record last kept it" in rec.current_invalidation(w.led)["reasons"][0]
 
 
 def test_a_contradiction_on_the_day_keeps_the_settlement_too(after):
@@ -401,6 +634,66 @@ def test_a_settlements_cost_is_held_against_the_fills_on_the_day(after, cost, sa
     w.k.view = lambda route, rows: [dict(r, yes_total_cost_dollars=cost) for r in rows] if route == "/portfolio/settlements" else rows
     r = w.check()
     assert r["verdict"] == "incomplete" and say in r["incomplete"][0] and not w.led.halted() and w.kept()["settlement"]
+
+
+@pytest.mark.parametrize("fees,verdict", [("0", "valid"), ("1", "valid"), ("0.5", "incomplete"), ("2", "incomplete")])
+def test_a_settlements_cost_agrees_with_the_fills_cost_with_or_without_their_fees(after, fees, verdict):
+    """Kalshi calls it the "total cost basis of all YES contracts", and does not say whether the fees are in it."""
+    w = after("open")
+    w.settle()
+    cost, fee = (sum(D(f[k]) * (D(f["count_fp"]) if k == "yes_price_dollars" else 1) for f in w.k.fills) for k in ("yes_price_dollars", "fee_cost"))
+    assert fee > D("0.001")
+    w.k.view = lambda route, rows: [dict(r, yes_total_cost_dollars=str(cost + D(fees) * fee)) for r in rows] if route == "/portfolio/settlements" else rows
+    r = w.check()
+    assert r["verdict"] == verdict and ("gives a cost of" in str(r["incomplete"])) == (verdict != "valid") and not w.led.halted()
+
+
+@pytest.mark.parametrize("change,say", [(dict(market_result=ABSENT), "does not state its result now"), (dict(market_result=None), "does not state its result now"),
+                                        (dict(market_result=""), "does not state its result now"), (dict(revenue=99), "and 99 cents by another")])
+def test_a_settlement_that_is_not_whole_yet_is_waited_for_and_is_no_contradiction(after, change, say):
+    """It concludes nothing either way; the next reading that is whole does."""
+    w = after("open")
+    w.settle()
+    w.k.view = lambda route, rows: [{k: v for k, v in dict(r, **change).items() if v is not ABSENT} for r in rows] if route == "/portfolio/settlements" else rows
+    r = w.check()
+    assert r["verdict"] == "incomplete" and say in r["incomplete"][0] and not w.led.halted() and prodcheck.stage_b_passed(w.led)
+    w.k.view = None
+    assert w.check()["verdict"] == "valid"
+
+
+def test_while_an_invalidation_stands_the_check_says_whether_it_could_read_everything(after):
+    w = after("open")
+    w.settle()
+    rec.invalidate(w.led, ["made up by this test"], {}, by="test")
+    r = w.check()
+    assert r["verdict"] == "invalid" and r["note"].startswith("the records agree now, but the invalidation stands")
+    w.k.faults[("*", "GET", "/portfolio/fills")] = 503
+    r = w.check()
+    assert r["verdict"] == "invalid" and r["note"].startswith("not everything could be read now, so nothing new is concluded: the invalidation stands")
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+def test_a_recheck_that_is_ended_keeps_what_it_had_read(tmp_path, monkeypatch, handlers, sig):
+    """Ctrl-C, a stop, or the page with the terminal that goes away, just after the settlement's list had answered. The record is
+    whole and its writer lock free: the same command, run again, goes on."""
+    h = Host(tmp_path, monkeypatch)
+    h.attempt("0.15")
+    h.k.settled[T], fell = "yes", []
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, lambda n, _f: fell.append(n))                 # what this process would have died of, had the command not taken it
+
+    def view(route, rows):
+        if route == "/portfolio/positions":
+            signal.raise_signal(sig)
+        return rows
+    h.k.view = view
+    rc, out, err = h.run("kt-exec", "prodcheck", "recheck")
+    assert rc == 1 and f"STOPPED ({sig.name}): nothing was concluded" in out and "if the market has settled, today" in out and fell == []
+    assert ("owner: kt prodcheck recheck", ev.SETTLEMENT) in on_record(h)
+    h.k.view = None
+    signal.raise_signal(sig)
+    assert fell == [sig]                                               # the process's own handlers are back
+    assert h.run("kt-exec", "prodcheck", "recheck")[0] == 0
 
 
 def test_what_is_kept_is_only_ever_said_of_the_attempts_own_records(after):
@@ -699,6 +992,106 @@ def test_a_follow_up_says_that_it_keeps_nothing_and_which_command_does(tmp_path,
     assert rc == 0 and f["proof_recheck"]["verdict"] == "valid" and "KEPT" not in f and ("follow-up", ev.SETTLEMENT) in on_record(h), err
 
 
+def test_a_follow_up_names_a_command_only_where_that_command_has_something_to_keep(tmp_path, monkeypatch):
+    """Another order of the account: `recheck` keeps the attempt's market alone. And a settlement that is kept is done with."""
+    h = Host(tmp_path, monkeypatch)
+    assert h.attempt()[0] == 0
+    mine, website = h.k.orders[-1], h.k.orders[0]
+    h.k.settled[h.T] = h.k.settled[website["ticker"]] = "yes"
+    rc, out, err = h.run("kt-exec", "prodcheck", "status", "--order-id", website["order_id"])
+    f = json.loads(out)
+    assert rc == 0 and f["ticker"] == website["ticker"] and f["KEPT"].startswith("NOTHING of this") and "TO_DO" not in f, err
+    assert h.run("kt-exec", "prodcheck", "recheck")[0] == 0
+    rc, out, err = h.run("kt-exec", "prodcheck", "status", "--order-id", mine["order_id"])
+    assert rc == 0 and json.loads(out)["TO_DO"] == "nothing: the settlement of this market is kept in Stage B's record already", err
+
+
+RECORD = {"no database": lambda p: p.write_bytes(b"no database at all"), "empty": lambda p: p.write_bytes(b""),
+          "cut off": lambda p: p.write_bytes(p.read_bytes()[:3000]), "zeros in it": lambda p: p.write_bytes(p.read_bytes()[:4096] + bytes(len(p.read_bytes()) - 4096)),
+          "another make": lambda p: _sql(p, "ALTER TABLE intents RENAME TO intents_old"), "no such table": lambda p: _sql(p, "DROP TABLE journal"),
+          "gone": lambda p: p.unlink()}
+
+
+def _sql(path, text):
+    db = sqlite3.connect(path)
+    db.execute(text)
+    db.commit()
+    db.close()
+
+
+@pytest.mark.parametrize("user", ["kt-exec", "kt"])
+@pytest.mark.parametrize("state", RECORD)
+def test_a_follow_up_shows_what_the_exchange_says_whatever_this_machines_record_is_like(tmp_path, monkeypatch, state, user):
+    """It is the one command the guides name for a record that is missing or in doubt."""
+    h = Host(tmp_path, monkeypatch)
+    assert h.attempt()[0] == 0
+    h.k.settled[h.T] = "yes"
+    gc.collect()
+    record = h.new_db if user == "kt-exec" else h.old_dir / "prodcheck.db"        # each user's own: the engine's is the one from before the migration
+    for more in ("-wal", "-shm"):
+        Path(f"{record}{more}").unlink(missing_ok=True)
+    RECORD[state](record)
+    rc, out, err = h.run(user, "prodcheck", "status", "--order-id", h.k.orders[-1]["order_id"])
+    f = json.loads(out)
+    assert rc == 0 and (f["ticker"], f["filled"], f["settled"]) == (h.T, "1.00", True) and f["KEPT"].startswith("NOTHING of this"), err
+    assert f["TO_DO"].startswith("If this is Stage B's order: the market has settled. Run this TODAY: ")
+    whole = state == "gone" or (state, user) == ("no such table", "kt")           # the engine's holds no attempt: nothing more of it is looked at
+    assert ("RECORD" in f) is not whole and "Do not edit, move or delete it" in f.get("RECORD", "Do not edit, move or delete it")
+
+
+@pytest.mark.parametrize("bad_day", [False, True])
+def test_the_settlement_of_an_attempt_that_is_not_proven_is_kept_too_and_closes_nothing(tmp_path, monkeypatch, bad_day):
+    """Its answer was lost and it filled in part: then only the settlement can show that this was all, and the exchange
+    archives none. The owner's command keeps it that day, also where a list of the order fails; `recover` alone closes."""
+    h = Host(tmp_path, monkeypatch)
+    h.k.asks[h.T] = [(D("0.15"), D("1"))]
+    h.k.lose_ack_after_create = True
+    h.k.faults[("*", "GET", "/portfolio/fills")] = 503
+    assert h.attempt(count="2")[0] != 0
+    h.k.faults.clear()
+    h.k.settled[h.T] = "yes"
+    oid = h.k.orders[-1]["order_id"]
+    rc, out, err = h.run("kt-exec", "prodcheck", "status", "--order-id", oid)
+    say = json.loads(out)["TO_DO"]
+    assert "Run this TODAY: sudo kt-exec-run prodcheck recheck . " in say and "Where Stage B is not proven yet, run `sudo kt-exec-run prodcheck recover` the same day" in say
+    if bad_day:
+        h.k.faults[("*", "GET", "/historical/fills")] = 503
+    before, n = h.write(lambda led: [tuple(r) for r in led.intents()]), len(h.k.log)
+    rc, out, err = h.run("kt-exec", "prodcheck", "recheck")
+    r = json.loads(out[out.index("{"):out.rindex("}") + 1])
+    assert rc == 1 and r["verdict"] == "no_proof" and "  settlement       kept" in out and "prodcheck recover" in out, out + err
+    assert {m for _k, m, *_ in h.k.log[n:]} == {"GET"} and not [p for _k, _m, p, *_ in h.k.log[n:] if p.endswith(("/orders", "/fills"))]
+    assert h.write(lambda led: [tuple(x) for x in led.intents()]) == before and h.write(lambda led: led.halted()) and not h.write(prodcheck.stage_b_passed)
+    assert {w for by, w in on_record(h) if "recheck" in by} == {ev.SETTLEMENT, ev.SETTLED_POSITION, ev.MARKET}
+    rc, out, err = h.run("kt-exec", "status")
+    assert r["kept_fingerprint"] in out
+    h.k.faults.clear()
+    n = len(h.k.log)
+    with pytest.raises(prodcheck.CheckRefused):                      # the pilot's own check asks the exchange for nothing where there is no proof
+        gc.collect()
+        prodcheck.recheck_before_pilot(h.connect("prod"), str(h.new_dir), moment="preview")
+    assert len(h.k.log) == n
+    rc, out, err = h.run("kt-exec", "prodcheck", "recover")          # the same day: it shows how it ended, and no proof comes of it
+    d = json.loads(out[out.index("{"):out.rindex("}") + 1])
+    assert d["plan"] and rec.SETTLED_FIRST in json.dumps(d)
+
+
+def test_no_proof_is_made_from_an_open_position_once_the_settlement_was_read(tmp_path, monkeypatch):
+    """The settlement was kept as evidence while nothing was proven. A later answer without it, and with the position still
+    open, is an earlier state of the exchange's lists."""
+    h = Host(tmp_path, monkeypatch)
+    h.k.lose_ack_after_create = True
+    h.k.faults[("*", "GET", "/portfolio/fills")] = 503
+    assert h.attempt()[0] != 0
+    h.k.faults.clear()
+    look = lambda: h.write(lambda led: rec.inspect(h.connect("prod"), led))  # noqa: E731
+    assert look().proof                                              # as long as the record knows of no settlement
+    h.k.settled[h.T] = "yes"
+    assert h.run("kt-exec", "prodcheck", "recheck")[0] == 1
+    del h.k.settled[h.T]
+    assert look().proof is None and look().unproven == rec.SETTLED_FIRST and h.write(lambda led: led.settlements()) == []
+
+
 def test_a_follow_up_keeps_nothing_it_read_from_what_may_be_another_account(after):
     """The settlement is read first. It is kept only once the data key is shown to read the attempt's account."""
     w = after("open")
@@ -744,6 +1137,15 @@ def test_what_is_kept_already_is_not_called_unread_when_a_later_reading_fails(af
     assert (r["verdict"], r.get("could_not_be_kept") or []) == ("valid", [])
 
 
+def test_a_follow_up_that_read_the_settlement_and_was_then_refused_for_the_rate_limit_names_the_other_two(after):
+    w = after("open")
+    w.settle()
+    w.k.faults[("*", "GET", "/historical/fills")] = 429
+    f = prodcheck.follow_up(w.api, w.led, w.led.intents()[0]["order_id"])["proof_recheck"]
+    assert f["verdict"] == "incomplete" and w.kept()["settlement"] and w.k.log[-1][2].endswith("/historical/fills")
+    assert [x.split(" record: ")[0] for x in f["could_not_be_kept"]] == ["the settled position", "the market"]
+
+
 def test_the_recheck_of_a_follow_up_names_what_it_could_not_read(after):
     w = after("open")
     w.settle()
@@ -762,7 +1164,7 @@ def test_a_reinstatement_keeps_the_rows_it_judged_and_a_refused_one_keeps_nothin
         rec.reinstate(w.api, w.led, "REINSTATE nothing")
     assert ev.entries(w.led) == []
     assert rec.reinstate(w.api, w.led, shown["approval_phrase"])["reinstated"] and w.kept()["settlement"]
-    assert {(e["by"], e["what"]) for e in ev.entries(w.led)} == {("reinstate-proof", x) for x in (ev.ORDER, ev.FILL, ev.SETTLEMENT)}
+    assert {(e["by"], e["what"]) for e in ev.entries(w.led)} == {("reinstate-proof", x) for x in (ev.ORDER, ev.FILL, ev.SETTLEMENT, ev.SETTLED_POSITION, ev.MARKET)}
 
 
 def test_a_recovery_that_is_applied_keeps_the_rows_it_judged(tmp_path, monkeypatch):
@@ -795,7 +1197,7 @@ def test_the_owner_sees_what_is_kept_and_what_is_not(tmp_path, monkeypatch):
     h.k.settled[h.T] = "yes"
     h.k.view = lambda route, rows: [{k: v for k, v in r.items() if k != "revenue_dollars"} for r in rows] if route == "/portfolio/settlements" else rows
     rc, out, err = h.run("kt-exec", "prodcheck", "recheck")
-    assert rc == 1 and "  settlement       NOT KEPT WHOLE: read " in out and "; it does not state revenue_dollars\n" in out
+    assert rc == 1 and "  settlement       NOT KEPT WHOLE: read " in out and "; it gives no usable revenue_dollars\n" in out
     h.k.view = None
     rc, out, err = h.run("kt-exec", "prodcheck", "recheck")
     assert rc == 0 and "NOT KEPT" not in out and "VALID: the order, its fills and the market's settlement or position" in out
@@ -806,9 +1208,11 @@ def test_the_owner_sees_what_is_kept_and_what_is_not(tmp_path, monkeypatch):
     h.k.handed_off[h.T] = "archive"
     rc, out, err = h.run("kt-exec", "prodcheck", "recheck")
     assert rc == 1 and "INCOMPLETE" in out and "is not accepted in its place" in out
+    later = out.split("Code of everything kept: ")[1][:12]           # the archive's own copies are kept beside the others: another code
     rc, out, err = h.run("kt-exec", "status")
-    assert '"verdict": "incomplete"' in out and code in out         # the archive shows the same records: the code stays
+    assert '"verdict": "incomplete"' in out and later in out and code not in out
+    assert "Code of everything kept: " + later in h.run("kt-exec", "prodcheck", "recheck")[1]      # nothing new was read: the code stays
     h.k.settled_position = {"fees_paid_dollars": "0.0300"}
     h.run("kt-exec", "prodcheck", "recheck")
     rc, out, err = h.run("kt-exec", "status")
-    assert code not in out                                          # a record that differs is kept beside it: another code
+    assert later not in out                                         # a record that differs is kept beside it: another code
