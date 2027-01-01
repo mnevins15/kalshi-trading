@@ -23,7 +23,7 @@ import uuid
 from decimal import Decimal
 
 from .. import fees as fee_rules
-from .. import fivepm, guards, pilot_record, safety
+from .. import fivepm, guards, order_answers, pilot_record, safety
 from .. import ledger as L
 from ..engine import Engine, WritePermit
 from ..exchange import ExchangeError
@@ -248,6 +248,9 @@ def session(api, pilot_ledger: L.Ledger, fees, permit: WritePermit, stored: dict
         raise PilotBlocked(f"the strategy reports a minimum edge of {required_margin}, not {REQUIRED_MARGIN}; refusing to guess")
     run_id, ticker = stored["run_id"], stored["ticker"]
     scopes = {f"pilot:{run_id}": PILOT_TOTAL_CAP, f"market:{ticker}": PER_MARKET_CAP}
+    # What the exchange answers to each order is kept as it came, beside this ledger and for its owner alone
+    # (`order_answers`): evidence only, written after the answer has arrived; it never changes an order's course.
+    order_answers.keep_beside(pilot_ledger, api, mode="pilot")
     engine = Engine(ledger=pilot_ledger, api=api, mode="pilot", account=stored["account"], fees=fees, scopes=scopes, permit=permit,
                     stop_file=stop_file, run_id=run_id, model_pin=model_pin, expected_user_id=expected_user_id, pre_send=pre_send,
                     before_reserve=lambda intent: pilot_record.reserve(pilot_ledger, intent, scopes, run_id=run_id, ticker=ticker))

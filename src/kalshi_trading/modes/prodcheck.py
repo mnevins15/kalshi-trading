@@ -30,7 +30,7 @@ import uuid
 from decimal import Decimal
 from typing import NamedTuple
 
-from .. import finality, guards, keyscope, reconcile, stage_b_record, stage_b_switch
+from .. import finality, guards, keyscope, order_answers, reconcile, stage_b_record, stage_b_switch
 from . import prodread, stage_b_recovery
 from .. import ledger as L
 from ..engine import Engine, PreSendRefused, Signal, WritePermit
@@ -343,6 +343,9 @@ def execute(api, ledger: L.Ledger, fees: FeeBook, *, run_id: str, approval: str,
         api.open_write_gate(stage_a, ledger.now())      # schema gate: recent read-only verification of this account
     try:
         folder = os.path.dirname(os.path.abspath(ledger.path))
+        # What the exchange answers to the order is kept as it came, beside this record and for its owner alone
+        # (`order_answers`): evidence only, which never changes what becomes of the order.
+        answers = order_answers.keep_beside(ledger, api, mode="prodcheck")
         engine = Engine(ledger=ledger, api=api, mode="prodcheck", account=account, fees=fees,
                         scopes={SCOPE: HARD_CEILING}, permit=permit, stop_file=stop_file, run_id=run_id,
                         model_pin="none (connectivity check; no strategy)", stop_files=stop_files,
@@ -355,6 +358,10 @@ def execute(api, ledger: L.Ledger, fees: FeeBook, *, run_id: str, approval: str,
         ledger.revoke_authorizations()          # durable disarm after the attempt, whatever happened
     res = dict(outcome(ledger, run_id), engine_status=out.status, reason=out.reason)
     row = ledger.intent(out.intent_id) if out.intent_id else None
+    if row is not None and answers is not None and (answers.kept or answers.failed):
+        # Said, never acted on: how many answers were kept for the owner, and whether one could not be written.
+        res["exchange_answers"] = dict(kept=answers.kept, file=os.path.join(answers.folder, order_answers.NAME),
+                                       **({"could_not_be_kept": answers.failed} if answers.failed else {}))
     try:
         if row is not None and row["status"] in (L.FILLED, L.PARTIAL):
             # Stage B's proof, while the market is still open: the position (data key) against the reconciled fills.

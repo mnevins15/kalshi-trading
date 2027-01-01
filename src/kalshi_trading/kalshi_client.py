@@ -43,7 +43,7 @@ from collections import deque
 from datetime import datetime
 from decimal import Decimal
 
-from . import CODE_ROOT, fivepm, guards, keyscope
+from . import CODE_ROOT, fivepm, guards, keyscope, order_answers
 from .engine import NotYet, PermitError, WritePermit
 from .exchange import (AmbiguousSubmit, ExchangeError, Fill, MarketInfo, NotSent, OfflineError, OrderAck, OrderRequest, OrderState,
                        RateLimited, Rejected, hand_over)
@@ -485,6 +485,24 @@ class KalshiClient:
             raise PermitError("Stage A read-only verification is older than 24 hours; run it again")
         self._write_gate = dict(stage_a)
 
+    def keep_order_answers(self, keep, also_remove=()) -> None:
+        """`keep` is called once for every answer to an order of this client, and for every order that got none, with
+        the answer as it came (`order_answers.Keeper`: an owner-only file beside the sender's ledger). It is evidence
+        only. Nothing of the request is handed over, and the ids of this machine's keys are named so that the keeper
+        cuts them out of the answer should the exchange ever repeat one."""
+        self._order_answers = keep
+        self._answers_remove = tuple(x for x in (self._key_id, *also_remove) if isinstance(x, str) and x)
+
+    def _answered(self, req: OrderRequest, status, data, no_answer: str = "") -> None:
+        keep = getattr(self, "_order_answers", None)
+        if keep is None:
+            return
+        try:
+            keep(client_order_id=req.client_order_id, ticker=req.ticker, status=status, body=data, no_answer=no_answer,
+                 remove=getattr(self, "_answers_remove", ()))
+        except Exception:  # noqa: BLE001 - evidence only: it never changes what becomes of the order
+            pass
+
     def bind_permit(self, permit: WritePermit):
         if self.reads is not None:
             raise PermitError("this client only reads: no permit is ever bound to it")
@@ -666,14 +684,21 @@ class KalshiClient:
         except OfflineError as e:
             raise Rejected(str(e)) from e                  # nothing left this machine
         except (OSError, socket.timeout, http.client.HTTPException) as e:
+            self._answered(req, None, b"", type(e).__name__)
             raise AmbiguousSubmit(f"transport failure during submit: {type(e).__name__}") from e
+        # The answer as it came goes to the owner's record first (`keep_order_answers`); then it is judged, exactly as
+        # before. What the exchange said (its code and message, made plain and bounded: `order_answers.words`) is shown
+        # beside the status; which answers count as a refusal, a rate limit or unknown does not depend on it.
+        self._answered(req, status, data)
+        ids = getattr(self, "_answers_remove", (self._key_id,))      # never shown, should an answer repeat one
         if status == 429:
-            raise RateLimited("429 rate limited")
+            raise RateLimited("429 rate limited" + order_answers.words(status, data, ids)[len(f"HTTP {status}"):])
         if status in REFUSED_STATUSES:
-            raise Rejected(f"HTTP {status}")
+            raise Rejected(order_answers.words(status, data, ids))
         if status not in (200, 201):                      # 408, 409, any 5xx, and any status the documentation does not name: unknown
             code = _error_code(data) if status == 409 else ""
-            raise AmbiguousSubmit(f"HTTP {status} on submit" + (f" ({code})" if code else ""), refused=code if code in REFUSALS else "")
+            shown = code or order_answers.said(data, ids)["code"]
+            raise AmbiguousSubmit(f"HTTP {status} on submit" + (f" ({shown})" if shown else ""), refused=code if code in REFUSALS else "")
         try:
             o = json.loads(data, parse_float=Decimal)
             oid = o["order_id"]
@@ -1008,6 +1033,13 @@ class TwoKeyClient:
 
     def open_write_gate(self, stage_a: dict | None, now_ms: int | None = None):
         self.execution.open_write_gate(stage_a, now_ms)
+
+    def keep_order_answers(self, keep) -> None:
+        """The execution key's client sends the orders, so it is the one that hands their answers over; both keys' ids
+        are cut out of what is kept."""
+        hook = getattr(self.execution, "keep_order_answers", None)
+        if hook is not None:                              # a stand-in without the hook keeps nothing, and sends as ever
+            hook(keep, also_remove=(getattr(self.data, "_key_id", ""),))
 
     def create_order(self, req: OrderRequest, handoff=None) -> OrderAck:
         return self.execution.create_order(req, handoff=handoff) if handoff is not None else self.execution.create_order(req)

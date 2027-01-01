@@ -238,6 +238,18 @@ engine therefore never takes "not found" or "no fill listed" as an order's outco
 an order's outcome final" below): an order whose fills are not yet readable stays unresolved, its reservation is kept and
 the run halts (`engine.py`); `kt prodcheck recover` and `kt pilot recover` read again later, with the data key.
 
+**An order's answer is kept as it came (1 January 2027).** Order Errors gives three shapes for an error body: the usual
+`{"error": {"code", "message", "details"}}`; some 400s with the same three fields at the TOP level; and a top-level `msg`
+alone ("Read `error.code` first and fall back to a top-level `code`"). Codes are matched case-sensitively and come in
+lower case (`insufficient_balance`), upper case (`TRADING_BLOCKED`) and as sentences with underscores. The build before
+kept only the status number of a refusal and dropped an acknowledgement it could not read. Now (`order_answers.py`,
+`KalshiClient.create_order`; tests: `tests/test_order_answers.py`) every answer to an order, and every order that got
+none, is one owner-only line beside the sender's ledger, and a refusal's code and message are shown and kept in the
+order's detail, made plain and bounded. What counts as refused, rate limited or unknown is exactly as before: 400, 401,
+403, 404, 410 refused; 429 refused and halted; a 409 refused only with one of the three codes `finality.REFUSALS` names,
+read from `error.code` alone (a top-level code on a 409 is shown and not trusted); every other answer unknown. NOT SEEN ON
+THE EXCHANGE: no real refusal has been read by this build; the first one will show which shape Kalshi actually sends.
+
 **The account's own lists are read strictly (1 January 2027).** What the account holds is never inferred from an answer
 that is not the documented one. `KalshiClient` reads the account's orders, fills, positions, settlements and balance
 with `_object`, `_page` and `_every`: HTTP 200, a JSON object, the documented list, every page to the empty cursor, every

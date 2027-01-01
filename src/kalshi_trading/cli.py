@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from . import guards, importer, owner_terminal, qualify, reconcile, stage_b_record, stage_b_switch
 from .engine import PermitError
 from .fees import FeeBook
-from .ledger import NON_TERMINAL, TERMINAL, UNSENT, Ledger, LedgerError, SingleWriterError, is_ledger
+from .ledger import NON_TERMINAL, REJECTED, TERMINAL, UNSENT, Ledger, LedgerError, SingleWriterError, is_ledger
 from .money import dec
 
 DEFAULT_FIXTURE = os.path.join(os.path.dirname(__file__), "..", "..", "fixtures", "synthetic", "basic.json")
@@ -1039,6 +1039,22 @@ def cmd_timing_diagnostic(a, cfg):
     return 0 if r["stopped"] is None else 1
 
 
+def _show_order_answers(led) -> None:
+    """What the exchange answered to this record's orders, as it was kept when each was sent (`order_answers`): the
+    status, and the exchange's own code and words, made plain. No id and no body is shown; the file holds the rest and
+    is the owner's alone. Evidence for the owner's eye: nothing here is judged by it, and it never fails a command."""
+    from . import order_answers
+    try:
+        folder = os.path.dirname(os.path.abspath(led.path))
+        lines = order_answers.lines_for(folder, [r["client_order_id"] for r in led.intents()])
+    except Exception:  # noqa: BLE001
+        return
+    if lines:
+        print("\nWhat the exchange answered when the order was sent (kept for you in " + os.path.join(folder, order_answers.NAME) + "):")
+        for text in lines:
+            print("  " + text)
+
+
 def _prodcheck_recover(a, cfg) -> int:
     """`kt prodcheck recover`: read-only on the exchange, with the DATA key only; with STOP set and Stage B switched off.
     Alone it shows what became of Stage B's one attempt and what an apply would write, and changes nothing; with
@@ -1078,6 +1094,7 @@ def _prodcheck_recover(a, cfg) -> int:
             print("\nNOTHING WAS CHANGED, and there is nothing to apply.")
         if r["halted"]:
             print(f"\nThe record is halted ({r['halted']}). Nothing clears it but you, after your review: `kt clear-halt`.")
+        _show_order_answers(led)
         if r["unresolved"] and not (look.after and look.after["status"] in TERMINAL):      # what is offered above would settle it
             print("\nStill unresolved: " + ", ".join(r["unresolved"]) + ". Its whole reservation stays held and nothing is ever resent. Run this again "
                   "later; if it stays so, see docs/RUNBOOK.md, \"An order whose outcome is not proven\".")
@@ -1699,6 +1716,12 @@ def _prodcheck(a, cfg, attempt: dict | None = None):
                   "from the exchange's records, read-only: kt --config <cfg> prodcheck recover. It is never sent again.")
         else:
             print(f"\nNo order was sent ({r.get('reason')}): there is nothing to keep, and this approval is used up.")
+        if r.get("status") == REJECTED:
+            print(f"\nTHE EXCHANGE REFUSED THIS ORDER: {r.get('reason')}\nNothing was bought. The order was on record by then, so the one "
+                  "attempt is spent, and no second attempt is authorized.")
+        if (kept := r.get("exchange_answers")):
+            print(f"\nWhat the exchange answered is kept as it came, for this record's owner alone: {kept['file']}"
+                  + ("" if not kept.get("could_not_be_kept") else "\n(one answer could not be written there; the order's own record above is complete all the same)"))
         if r.get("status") in NON_TERMINAL:
             print("\nHOW THIS ORDER ENDED IS NOT PROVEN YET. Its whole reservation stays held, the record is halted and the one attempt is spent. "
                   "Nothing is sent again. Read docs/RUNBOOK.md, \"An order whose outcome is not proven\".")

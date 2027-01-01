@@ -74,6 +74,17 @@ A fill that shows no fee keeps its order open as well, until the fee shows: the 
 since it can be behind too. The one exception is a very small fill whose fee the rounding of the others' already covers
 (`KALSHI_API_NOTES.md`).
 
+**What the exchange answered to an order.** Every answer to an order this engine sends, and every order that got no
+answer, is kept as one line in `order-answers.jsonl` beside the ledger of the process that sent it (on a migrated server:
+`/var/lib/kt-exec/state/order-answers.jsonl`, owner-only, mode 0600; `order_answers.py`). A line holds the time, the
+order's own client id, the market, the HTTP status, the exchange's code, message and details, and the answer's body (at
+most 4,096 characters, with its whole length and hash). It never holds anything of the request: no key id, signature or
+header, and a key id or a field named like a secret is cut out of the body too. `prodcheck recover` shows the lines of
+Stage B's attempt in plain words under its report ("What the exchange answered when the order was sent"), without ids or
+the body; the file holds the rest (`sudo -u kt-exec cat` on the server; treat it as private). It is evidence for your eye
+and for a question to Kalshi. No judgment above rests on it: what is final is decided from the exchange's own records as
+before, a line that could not be written changes nothing of the order, and nothing is ever sent again because of it.
+
 **These do not end it, alone or together:** the time that has passed, an empty page, a 404, a canceled order that shows
 nothing filled, a position of zero, the archive, and what Kalshi's website shows. Each of them can be a record that is behind.
 
@@ -1018,6 +1029,7 @@ connected to a host.
 | intent `ACKED`, halted | accepted, and the exchange's records do not yet show a final state that agrees with the order's own answer | the same |
 | `external_activity_or_drift` | exchange position differs from ledger, or a foreign resting order; or, with the detail `cannot read account state`, the account's position or its resting orders in that market could not be read at the engine's last look (an error status, a 404, a page that is not the documented one). Nothing was put on record, reserved or sent | investigate manually; this engine never cancels anything. The record is halted: once you have looked, `kt clear-halt` is yours alone. For Stage B the one attempt is not spent by it, and a new preview is needed |
 | `REFUSED ... could not be read from the exchange` (Stage B's review, preview or execute) | what the account already holds or has resting in the market could not be read: an error status, a 404, a page without its list or its cursor, a record that cannot be read. That is never taken for "nothing" | nothing was stored, put on record, reserved or sent, and the one attempt is not used. Run the command again later; if it repeats, stop and keep the message (it names the read and the status). After a refused execute the approval you typed was not used: it expires five minutes after its preview, or `prodcheck off` revokes it |
+| `THE EXCHANGE REFUSED THIS ORDER: HTTP 400 (code: message)` (Stage B's execute), or an intent `REJECTED` whose detail holds a code | the exchange answered the order with a refusal. Its status, its own code and its words are shown, kept in the order's detail, and the answer as it came is kept in `order-answers.jsonl` ("What the exchange answered to an order" below) | nothing was bought. For Stage B the order was on record by then, so the one attempt is spent and no second attempt is authorized. The code says why: `insufficient_balance` or `insufficient_shard_balance` (the market's exchange shard does not hold the money; `KALSHI_API_NOTES.md`, "Exchange shards"), `market_inactive`, `trading_is_paused`, `exchange_is_paused`, `TRADING_BLOCKED` ("Contact support."), a scope or location code. Read it again later, read-only: `prodcheck recover` |
 | `cap` | reservation would exceed an immutable cap | expected end of a pilot; budgets never reset |
 | `fee_schedule_missing` | no `[[fees]]` row for that series | add one after re-checking the schedule |
 | `StorageLost` | ledger unavailable | process refuses all orders; restore storage, restart, reconcile |
