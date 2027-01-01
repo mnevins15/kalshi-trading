@@ -357,8 +357,8 @@ def test_an_answer_that_cannot_be_read_or_a_trade_the_history_never_shows_is_not
     (200, b"<html>This service is not available in your region.</html>", od.PLACE),
     (451, b"Unavailable for legal reasons", od.REFUSED),                          # legal, and it does not say that it is the place
     (403, b"", od.REFUSED), (401, b"", od.REFUSED), (403, b"Forbidden", od.REFUSED), (403, b"error code: 1020", od.REFUSED),
-    (403, b"Your country is supported. Access is denied.", od.REFUSED),           # two sentences
-    (403, b"Access denied\nRegion: us-east-2", od.REFUSED),                       # a region of its own, not the asker's
+    (403, b"Your country is supported. Access is denied.", od.UNDETERMINED),      # two sentences: a place is mentioned, and not given as the reason
+    (403, b"Access denied\nRegion: us-east-2", od.UNDETERMINED),                  # a region of its own, perhaps
     (403, b"<script>var t='country',u='blocked';</script><p>Access denied</p>", od.REFUSED),
     (403, b"Your IP address has been blocked.", od.REFUSED),                      # an address is not a place
     (200, b'{"error": {"code": 13778, "message": "raw_subscriptions_not_available_for_unauthorized"}}', od.REFUSED),
@@ -369,7 +369,13 @@ def test_an_answer_that_cannot_be_read_or_a_trade_the_history_never_shows_is_not
     (503, b"<p>The service is temporarily unavailable in your region.</p>", od.OUTAGE), (503, b"Not available in your country.", od.PLACE),
     (200, b'{"error": {"code": 13028, "message": "temporarily_unavailable", "data": {"reason": "not available in this region"}}}', od.OUTAGE),
     (400, b'{"error": {"code": -32602, "message": "Invalid params"}}', od.INCOMPATIBLE), (404, b"", od.INCOMPATIBLE),
-    (200, b"<html>hello</html>", od.INCOMPATIBLE), (200, b"[]", od.INCOMPATIBLE), (200, b'{"result": ', od.INCOMPATIBLE),
+    (200, b"<html>hello</html>", od.INCOMPATIBLE), (200, b"[]", od.INCOMPATIBLE), (200, b'{"result": ', od.OUTAGE), (200, b"", od.OUTAGE),
+    (200, b"<html>Access denied</html>", od.REFUSED), (200, b"<html>You are being rate limited.</html>", od.RATE),
+    (503, b"Too many requests", od.RATE), (403, b"<h1>Access from your region is temporarily blocked</h1>", od.PLACE),
+    (503, b"Access from your region is temporarily blocked", od.PLACE),           # it will pass, and it blocks: no outage
+    (405, b"Method Not Allowed", od.INCOMPATIBLE), (400, b"region_not_supported", od.UNDETERMINED),
+    (403, b'{"message": "Service unavailable from a restricted location according to our terms."}', od.PLACE),     # a JSON answer that is not in the venue's form
+    (None, "what is this", None), (None, '{"jsonrpc": "2.0", "error": {"code": 97012, "message": "odd"}}', od.REFUSED),
     (302, b"", od.UNDETERMINED), (None, '{"id": 2, "error": {"code": 11052, "message": "subscribe_error"}}', od.SUBSCRIPTION),
     (200, b'{"result": {"trades": [], "has_more": false}}', None), (None, '{"id": 2, "result": []}', None)])
 def test_what_an_answer_says(status, body, outcome):
@@ -377,6 +383,75 @@ def test_what_an_answer_says(status, body, outcome):
     assert (s.outcome if s else None) == outcome, s
     if s is not None:                                           # this engine's words, the status and the number: never the venue's text
         assert "made.up" not in s.why and "raw_subs" not in s.why and "busy" not in s.why and len(s.why) < 160
+        # the sentence says what was recognised, and nothing of a reason that was not: "names no place" would claim too much
+        assert (s.outcome == od.REFUSED) is ("no word for a place was recognised in it" in s.why) and "names no place" not in s.why
+        assert s.refusal is ("mentions a place" in s.why) and (not s.refusal or s.outcome == od.UNDETERMINED and s.final)
+
+
+# Made-up refusals for the place, as a server could word them, and whether one speaks to or of the asker ("you", "your", "from ..."). In a page,
+# which can say things to everyone, one that does not is no finding; the venue's own error, its closing reason or a text on its stream is said to
+# this asker alone.
+WORDINGS = [
+    ("This service isn't available in your country.", True), ("Our services aren't offered to residents of the United States.", False),
+    ("We do not offer our services to residents of the United States.", False), ("We do not accept customers from the United States.", True),
+    ("Deribit does not accept users from your country.", True), ("We are not able to offer this service in your region.", True),
+    ("We are unable to offer this service in your region.", True), ("We are unable to provide services to persons located in the United States.", False),
+    ("Access from the United States has been disabled.", True), ("Access from your location is not possible.", True),
+    ("Requests from your country are not accepted.", True), ("This website is not intended for persons in the United States.", False),
+    ("Service not available in Ohio.", False), ("Users in the United States may not use this service.", False),
+    ("Users in the United States can\u2019t use this service.", False), ("US IP addresses are blocked.", False), ("Your region is not supported.", True),
+    ("Unsupported region", False), ("unsupported_region", False), ("region_not_supported", False), ("restricted_region", False), ("forbidden_region", False),
+    ("location_forbidden", False), ("country_blocked", False), ("Access denied: region US", False), ("Denied by geo policy", False),
+    ("Access is not available from US", True), ("Your IP address is located in a prohibited jurisdiction.", True), ("Access from this location is blocked.", True),
+    ("The service is not available to you because of where you are located.", True), ("Sorry, you are in a country we do not serve.", True),
+    ("We don't serve your country.", True), ("Country not supported.", False), ("Location not allowed.", False), ("Region not allowed.", False),
+    ("Your country is not on the list of countries we support.", True), ("US persons are excluded from using this service.", False),
+    ("Use of this service from the U.S. is illegal and has been stopped.", True), ("This service is not available in your area.", True),
+    ("You are located in one of the jurisdictions that we cannot serve.", True), ("Not available in your region; write to us if you believe this is an error.", True)]
+
+
+@pytest.mark.parametrize("text,asker", WORDINGS, ids=[t for t, _ in WORDINGS])
+def test_a_plain_refusal_for_the_place_is_never_told_as_one_in_which_no_place_was_recognised(text, asker):
+    for body in (text.encode(), f"<html><body><h1>Sorry</h1><p>{text}</p></body></html>".encode()):
+        s = od.said(403, body)
+        assert (s.outcome, s.refusal) == ((od.PLACE, False) if asker else (od.UNDETERMINED, True)), s
+        assert s.final and ("speaks to the asker" if asker else "does not say that it is the asker's") in s.why
+    for s in (od.said(403, json.dumps({"error": {"code": 13021, "message": text}})), od.said(None, text), od.said(None, text.encode(), closing=4003),
+              od.said(None, json.dumps({"jsonrpc": "2.0", "error": {"code": 13021, "message": "forbidden", "data": {"reason": text}}})), ):
+        assert s.outcome == od.PLACE and ("is said to this asker alone" in s.why), s
+
+
+@pytest.mark.parametrize("status,text,outcome", [
+    (401, "Restricted Area", od.REFUSED), (403, "You are attempting to access a restricted area.", od.REFUSED),
+    (403, "Access to this area is restricted to staff.", od.REFUSED), (403, "You are not authorized to view this location.", od.REFUSED),
+    (404, "The resource you requested is not available at this location.", od.INCOMPATIBLE),
+    (404, "The page you requested could not be found. This location is not available.", od.INCOMPATIBLE),
+    (403, "Access denied. Your IP was blocked by the firewall rule geolocation-service-health.", od.REFUSED),
+    (403, "<html><body><h1>Forbidden</h1><p>Invalid signature.</p><footer><a href='/t'>Terms</a> <a href='/r'>Restricted countries</a></footer></body></html>", od.UNDETERMINED),
+    (403, "<html><body>Your signature is not accepted <a href='/r'>Supported region</a></body></html>", od.UNDETERMINED),     # the link's text is not the sentence's
+    (403, "<html><body><h1>Checking your browser</h1><div><a href='/'>Home</a><a href='/legal'>Restricted jurisdictions</a></div></body></html>", od.UNDETERMINED),
+    (403, "<html><body><h1>Login required</h1><div>Deribit is not available to persons in certain jurisdictions, see the terms.</div></body></html>", od.UNDETERMINED),
+    (403, "Your request was blocked. Geographic distribution of edge nodes: see status page.", od.UNDETERMINED),
+    (403, "If you are in a restricted country, you may not use this service.", od.UNDETERMINED),
+    (403, "By logging in you confirm that you are not located in a restricted jurisdiction.", od.UNDETERMINED),
+    (403, "You will find the list of restricted countries in our terms.", od.UNDETERMINED)])
+def test_what_says_nothing_of_the_asker_s_place_is_never_told_as_a_refusal_for_it(status, text, outcome):
+    """A legal notice, a link, a part of a site, the name of a firewall's rule: a page with one of these is no refusal for the place."""
+    s = od.said(status, text.encode())
+    assert s.outcome == outcome and s.final and s.refusal is (outcome == od.UNDETERMINED), s
+
+
+def test_a_long_sentence_and_a_text_after_a_long_script_are_read_too():
+    long = "Access to this website and to every service, product, interface, feed, document and tool offered on it or through it, " * 4
+    for end, outcome in (("is not available to persons who are located in, or are residents of, the United States.", od.UNDETERMINED),
+                         ("is not available from your country.", od.PLACE)):
+        assert len(long + end) > od.SENTENCE_MAX and od.said(403, (long + end).encode()).outcome == outcome
+    page = b"<html><head><script>" + b"x" * 70_000 + b"</script></head><body><p>This service is not available in your country.</p></body></html>"
+    assert len(page) > od.TEXT_MAX and od.said(403, page).outcome == od.PLACE
+    begun = time.monotonic()                                    # a hostile text costs no more than a moment
+    for hostile in (b"country " * 500_000, b"not " * 1_000_000, b"<script " * 500_000, b"<" * 4_000_000, b"your country is not one of " * 150_000, b".\n" * 2_000_000):
+        od.said(403, hostile)
+    assert time.monotonic() - begun < 10
 
 
 @pytest.mark.parametrize("where", ["handshake", "instrument list", "history", "subscription", "closing message"])
@@ -395,7 +470,7 @@ def test_a_refusal_that_names_the_place_is_told_as_one_and_ends_the_check_at_onc
     rep = check(world, v)
     route, other = ("history", "stream") if where in ("instrument list", "history") else ("stream", "history")
     assert rep[route]["outcome"] == od.PLACE and rep["diagnostic_result"]["success"] is False
-    assert ("your region" if where == "closing message" else "country") in rep[route]["why"]
+    assert ("region" if where == "closing message" else "country") in rep[route]["why"]
     assert rep["ended"] == f"the {route}: {od.PLACE}" and rep["seconds_run"] <= 5 and rep["ran_its_whole_time"] is False
     assert len(v.sockets) == 1 and len(v.asked) == {"instrument list": 1, "history": 4}.get(where, 0)
     assert rep[other]["outcome"] == od.UNDETERMINED                               # what was not asked, or not for long enough, is not judged
@@ -415,16 +490,146 @@ def test_a_bare_refusal_is_never_called_geographic_and_is_not_asked_again(world,
     assert len(v.sockets) == 1 and len(v.history()) == (0 if route == "stream" else 1)
 
 
-def test_a_closing_message_for_a_policy_is_a_refusal_and_any_other_is_a_dropped_connection(world):
+def test_an_opening_the_pump_will_not_try_again_ends_the_check_and_shows_only_its_number(world):
+    """HTTP 408 is an outage, and the pump opens nothing more after any 4xx: the check does not run on without its stream."""
     v = Venue(Sim())
-    v.drops, v.closing = [T0 + MIN], (1008, b"policy")
+    v.on_connect = lambda n: WsRefused("HTTP/1.1 408 SECRET")
     rep = check(world, v)
-    assert outcomes(rep)[0] == od.REFUSED and rep["stream"]["why"] == "closing code 1008: a refusal that names no place" and len(v.sockets) == 1
-    for closing in ((1001, b"server restart"), (4000, b"no message from the client"), (None, b"")):
+    assert outcomes(rep) == (od.OUTAGE, od.UNDETERMINED) and rep["stream"]["why"] == "HTTP 408" and rep["ended"] == f"the stream: {od.OUTAGE}"
+    assert len(v.sockets) == 1 and rep["seconds_run"] <= 2 and "SECRET" not in json.dumps(rep)
+
+
+@pytest.mark.parametrize("code,reason,outcome", [
+    (1008, b"policy", od.REFUSED), (1008, b"", od.REFUSED), (3000, b"unauthorized", od.REFUSED), (3003, b"", od.REFUSED), (4003, b"forbidden", od.REFUSED),
+    (4003, b"access denied", od.REFUSED), (1002, b"not permitted here", od.REFUSED), (1008, b"your IP is temporarily banned", od.REFUSED),
+    (4003, b"We do not accept connections from your region", od.PLACE), (4003, b"region_not_supported", od.PLACE),
+    (4003, b"blocked in certain countries", od.UNDETERMINED),
+    (1008, b"too_many_requests", od.RATE), (1008, b"rate limit exceeded", od.RATE), (4029, b"too many requests", od.RATE)])
+def test_a_closing_message_that_refuses_or_limits_ends_the_check_and_nothing_is_opened_again(world, code, reason, outcome):
+    """By the same rules as an HTTP answer; a code that refuses by itself needs no words."""
+    v = Venue(Sim())
+    v.drops, v.closing = [T0 + MIN], (code, reason)
+    rep = check(world, v)
+    assert rep["stream"]["outcome"] == outcome and rep["stream"]["why"].startswith(f"closing code {code}"), rep["stream"]
+    assert len(v.sockets) == 1 and rep["seconds_run"] <= 62 and rep["ended"].startswith("the stream: ") and rep["history"]["outcome"] == od.UNDETERMINED
+    assert outcome != od.REFUSED or "no word for a place was recognised in it" in rep["stream"]["why"]
+
+
+@pytest.mark.parametrize("closing", [(1001, b"server restart"), (4000, b"no message from the client"), (None, b""), (1000, b""), (1013, b"try again later"),
+                                     (1008, b"maintenance, try again later"), (1011, b"service temporarily unavailable in your region")])
+def test_any_other_closing_message_is_a_dropped_connection_and_is_opened_again(world, closing):
+    v = Venue(Sim())
+    v.drops, v.closing = [T0 + 7 * MIN], closing
+    rep = check(world, v)
+    assert outcomes(rep) == (od.OUTAGE, od.USABLE) and len(v.sockets) == 2 and rep["ran_its_whole_time"] is True, rep["stream"]
+
+
+@pytest.mark.parametrize("text,outcome", [
+    ("This service is not available in your country.", od.PLACE), ("Access denied for your region", od.PLACE), ("Access denied", od.REFUSED),
+    ("too many requests", od.RATE),
+    (json.dumps({"jsonrpc": "2.0", "error": {"code": 13780, "message": "not available in your country"}}), od.PLACE),
+    (json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": 13780, "message": "not available in your country"}}), od.PLACE),
+    (json.dumps({"jsonrpc": "2.0", "method": "error", "params": {"message": "not available in your country"}}), od.PLACE),
+    (json.dumps({"jsonrpc": "2.0", "method": "notice", "params": {"message": "not available in your country"}}), od.PLACE),
+    (json.dumps({"jsonrpc": "2.0", "error": {"code": 10028, "message": "too_many_requests"}}), od.RATE),
+    (json.dumps({"jsonrpc": "2.0", "error": {"code": 13021, "message": "forbidden"}}), od.REFUSED)])
+def test_a_refusal_told_in_the_data_s_place_is_judged_as_one_and_ends_the_check(world, text, outcome):
+    """The connection opens, and the first thing it says is this: a text, or an error that answers no command."""
+    v = Venue(Sim())
+    real = v.connect
+
+    def connect(host, path, headers=None):
+        ws = real(host, path, headers=headers)
+        ws.send_text, ws.q = lambda text: None, [text]
+        return ws
+    v.connect = connect
+    rep = check(world, v)
+    assert rep["stream"]["outcome"] == outcome, rep["stream"]
+    assert len(v.sockets) == 1 and rep["seconds_run"] <= 2 and v.asked == [] and rep["ended"] == f"the stream: {outcome}"
+
+
+def test_a_text_that_says_nothing_known_is_no_refusal(world):
+    for odd in ("made up", json.dumps({"jsonrpc": "2.0", "method": "error", "params": {"code": 5}}), "[1, 2]"):
         v = Venue(Sim())
-        v.drops, v.closing = [T0 + 7 * MIN], closing
+        v.on_connect = lambda n: None
+        real = v.connect
+        v.connect = lambda *a, odd=odd, real=real, **kw: (lambda ws: (ws.q.append(odd), ws)[1])(real(*a, **kw))
+        rep = check(world, v, seconds=60)
+        assert rep["stream"]["outcome"] == od.INCOMPATIBLE and rep["stream"]["why"] == "a message that cannot be read x1" and rep["ran_its_whole_time"] is True
+
+
+def test_an_opening_answered_with_a_page_or_with_json_is_no_websocket(world):
+    for body in (b"", b'{"result": "ok"}', b"<html>hello</html>"):
+        v = Venue(Sim())
+        v.on_connect = lambda n, body=body: WsRefused("HTTP/1.1 200 OK", body)
+        rep = check(world, v, seconds=60)
+        assert rep["stream"]["outcome"] == od.INCOMPATIBLE and rep["stream"]["why"] == "HTTP 200: the opening was answered, and not as a WebSocket"
+        assert len(v.sockets) == 1 and v.asked == []
+
+
+@pytest.mark.parametrize("body", [b"", b'{"jsonrpc": "2.0", "result": {"trades": [{"trade_'])
+def test_an_answer_cut_off_on_its_way_is_an_outage_and_asked_again_until_it_is_no_accident(world, body):
+    for n in (5, 27):                                           # one of the start's, and the second update's
+        v = Venue(Sim())
+        v.script = lambda method, params, i, n=n: (200, body) if i == n else None
         rep = check(world, v)
-        assert outcomes(rep) == (od.OUTAGE, od.USABLE) and len(v.sockets) == 2
+        assert outcomes(rep) == (od.USABLE, od.OUTAGE) and rep["ran_its_whole_time"] is True, rep["history"]
+        assert rep["history"]["why"] == "HTTP 200: an answer that was empty, or cut off on its way x1, and another request worked"
+    v = Venue(Sim())
+    v.script = lambda method, params, i: (200, body) if method == deribit.HISTORY_METHOD else None
+    rep = check(world, v)
+    assert rep["history"]["outcome"] == od.INCOMPATIBLE and rep["history"]["why"] == "HTTP 200: 3 answers were empty or no whole JSON"
+    assert len(v.history()) == 3 and rep["ended"] == f"the history: {od.INCOMPATIBLE}"
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_a_closed_interval_of_the_permission_inside_the_day_ends_the_check_with_its_reason(world, this_boot, closed):
+    """The owner's permission for diagnostics, as the server needs it, with two hours of the evening before left out: this engine's
+    own gate refuses the ninth hour before it is asked. The check once ran its whole time after that, and said that the start was
+    not complete."""
+    this_boot.every_ledger_reads(lambda: T0)
+    this_boot.give(world.control, "diagnostic", clock=lambda: T0, until_ts=T0 + 3 * HOUR,
+                   closed=[(START - 1 + 8 * HOUR, START - 1 + 10 * HOUR)] if closed else ())
+    health(world)
+    v = Venue(Sim())
+    rep = check(world, v)
+    if not closed:
+        assert outcomes(rep) == (od.USABLE, od.USABLE)
+        return
+    assert len(v.history()) == 8 and rep["seconds_run"] <= 8 and outcomes(rep) == (od.UNDETERMINED, od.UNDETERMINED)
+    assert rep["ended"].startswith("a gate of this engine's own refused (") and "a closed interval of the permission in force" in rep["ended"]
+    assert rep["ended"] in rep["history"]["why"]
+
+
+@pytest.mark.parametrize("where", ["error text", "error text with a place", "page with a place", "a word glued to a value", "not JSON", "an odd row", "an odd id",
+                                   "names as keys", "a code that is a text", "subscription", "closing", "a text on the stream", "opening"])
+def test_nothing_of_the_venue_s_text_reaches_the_report_or_the_screen(world, where, capsys, caplog):
+    v, row = Venue(Sim()), trade(START + HOUR, 77777, seq=77777)
+    text = "SECRET 97012.5 BTC-27FEB27-90000-C 52.5 is not available in your country SECRET"
+    answer = {"error text": (200, {"error": {"code": 13009, "message": text, "data": {"reason": text}}}),
+              "error text with a place": (403, {"error": {"code": 13009, "message": text, "data": [text]}}),
+              "a code that is a text": (400, {"error": {"code": text, "message": text}}),
+              "an odd row": (200, {"result": {"trades": [{**row, "instrument_name": text}], "has_more": False}}),
+              "an odd id": (200, {"result": {"trades": [{**row, "block_rfq_id": text}], "has_more": False}}),
+              "names as keys": (200, {"result": {"trades": [{text: text}], "has_more": False}}),
+              "page with a place": (403, f"<p>{text} is blocked in your country {text}</p>"), "not JSON": (200, text),
+              "a word glued to a value": (403, "geoblocked97012 in your country; geographSECRET restricted; geo-restrictSECRET97 blocked")}.get(where)
+    if answer is not None:
+        v.script = lambda method, params, n: (answer[0], json.dumps(answer[1]) if isinstance(answer[1], dict) else answer[1]) if n >= 3 else None
+    elif where == "subscription":
+        v.on_command = lambda m: {"error": {"code": 13009, "message": text}} if m["method"] == "public/subscribe" else None
+    elif where == "closing":
+        v.drops, v.closing = [T0 + 30_000], (1008, text.encode())
+    elif where == "opening":
+        v.on_connect = lambda n: WsRefused(f"HTTP/1.1 403 {text}", text.encode())
+    else:
+        real = v.connect
+        v.connect = lambda *a, **kw: (lambda ws: (ws.q.append(text), ws)[1])(real(*a, **kw))
+    rep = check(world, v)
+    out = capsys.readouterr()
+    everything = json.dumps(rep) + out.out + out.err + caplog.text
+    assert not [m for m in ("SECRET", "97012", "BTC-27", "52.5", "77777", "90000-C") if m in everything], rep
+    assert rep["diagnostic_result"]["success"] is False
 
 
 @pytest.mark.parametrize("answer", [(429, b""), (200, b'{"error": {"code": 10028, "message": "too_many_requests"}}'),

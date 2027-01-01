@@ -18,18 +18,23 @@ WHAT IT IS NOT. No strategy process, model, parity, key, other source or order p
 adapter's own record (`deribit.attach`, unchanged), in memory, and what it would hand to the rule is dropped. It writes
 no file but the feed lock (`shadow.lock`, empty; SQLite may leave empty side files beside the control ledger, opened
 read-only). It shows counts, durations, outcomes and error numbers: no price, volatility, trade id, instrument, expiry,
-and of the venue's text only the words that `names_a_place` matched. Nothing reads its result.
+and none of the venue's text (a word for a place is named in this engine's own word). Nothing reads its result.
 
 ONE OUTCOME FOR EACH ROUTE, each from what was seen (`stream_outcome`, `history_outcome`):
   usable for diagnosis only                     whole, in time, and enough of it, for the whole time asked
-  refused for the place it was asked from       the server SAID so: a refusal (or a page in the data's place, or a closing
-                                                message) with a word of refusal and a word of place in ONE sentence, or the
-                                                country-ban number of a common front server (Cloudflare 1009). An HTTP 5xx
-                                                or an outage code that says it will pass is an outage, region named or not
-  refused, no place named                       any other refusal, a bare 401, 403 or 451 among them: whether the place is
-                                                the reason is unknown, and is not guessed
-  rate limited                                  HTTP 429, or the venue's own codes for it
-  outage or no answer                           no connection, a timeout, TLS, HTTP 5xx, "try again" codes, a drop
+  refused for the place it was asked from       the server SAID so: ONE sentence with a word of refusal, one place, and a
+                                                word to or of the asker ("you", "your", "from ..."), which the venue's own
+                                                error, a closing message and a text on the stream do not need: they are said
+                                                to this asker alone. Or the country-ban number of a common front server
+                                                (Cloudflare 1009). An HTTP 5xx, an outage code, a closing message or a text
+                                                on the stream that says it will pass, and neither blocks nor denies, is an
+                                                outage, region named or not
+  refused, no word for a place recognised       any other refusal, a bare 401, 403 or 451 among them: whether the place is
+                                                the reason is unknown, and is not guessed. A refusal that only MENTIONS a
+                                                place (a legal notice, a link, another sentence) is undetermined, and says so
+  rate limited                                  HTTP 429, the venue's own codes for it, or the words for it
+  outage or no answer                           no connection, a timeout, TLS, an answer cut off on its way, HTTP 5xx, "try
+                                                again" codes, a drop
   incomplete subscription                       never confirmed, confirmed without the channel, trades missed or late
   incompatible data                             an answer not in the shape, or a field not in the form, the adapter reads
                                                 (which), or a request of ours that the venue did not understand
@@ -37,9 +42,13 @@ ONE OUTCOME FOR EACH ROUTE, each from what was seen (`stream_outcome`, `history_
   undetermined                                  too little was seen: silence, only empty answers, an early end
 Silence, an empty page and a failed connection are never a refusal for a place; an answer is never proof of a right.
 
-IT ENDS AT ONCE, and asks nothing more, at an explicit refusal, a rate limit or a history it cannot read, at a STOP
-lifted, at a permission or a grant that stops holding, and at `MAX_REQUESTS` requests in all. The other route is then judged on what
-it had shown, and is never called usable. Nothing is run again by itself.
+ONE JUDGE for every form in which a server says no (`said`): an HTTP answer, a refused opening of the stream, a closing
+message, a message in the data's place. A dropped connection that says none of it is opened again, as a feed's is.
+
+IT ENDS AT ONCE, and opens and asks nothing more, at any refusal, a rate limit or a history it cannot read, at a STOP
+lifted, at a permission or a grant that stops holding, where a gate of this engine's own refuses (a closed interval of the
+permission, with its reason), and at `MAX_REQUESTS` requests in all. The other route is then judged on what it had shown,
+and is never called usable. Nothing is run again by itself.
 
 PROVISIONAL: the words of a refusal and of a place (no page found says how this venue words one), `CLOCK_MS`,
 `IV_LOW_PERCENT`, and the five trades a stream must bring (`feed_check.ENOUGH`).
@@ -67,7 +76,7 @@ from . import series
 
 WHAT = ("OPTIONS HEALTH CHECK: Deribit's two public routes, read-only and bounded. Counts and outcomes only. It runs no strategy, holds no key, "
         "sends no order and qualifies nothing.")
-USABLE, PLACE, REFUSED = "usable for diagnosis only", "refused for the place it was asked from", "refused, no place named"
+USABLE, PLACE, REFUSED = "usable for diagnosis only", "refused for the place it was asked from", "refused, no word for a place recognised"
 RATE, OUTAGE, SUBSCRIPTION = "rate limited", "outage or no answer", "incomplete subscription"
 INCOMPATIBLE, HISTORY, UNDETERMINED = "incompatible data", "incomplete history", "undetermined"
 OUTCOMES = (USABLE, PLACE, REFUSED, RATE, OUTAGE, SUBSCRIPTION, INCOMPATIBLE, HISTORY, UNDETERMINED)
@@ -81,7 +90,8 @@ IV_LOW_PERCENT = 5.0                             # PROVISIONAL: volatilities tha
 OUTAGE_CODES = (10040, 11051, 11094, 13028, -32603)      # retry, system_maintenance, internal_server_error, temporarily_unavailable
 REQUEST_CODES = (-32700, -32600, -32601, -32602, 11050)  # not parsed, unknown method, invalid parameters, bad_request
 NOT_SUBSCRIBED_CODE = 11052                              # subscribe_error_unsubscribed
-POLICY_CLOSE = 1008                                      # RFC 6455: a closing message for "a policy" of the server's
+REFUSING_CLOSES = (1008, 3000, 3003)                     # closing codes that refuse by themselves: a policy (RFC 6455), unauthorized, forbidden (IANA's list)
+CUT_OFF_TIMES = 3                                        # answers cut off on their way: with this many, it is the form and no accident
 NOT_SHOWN = ("the right to use the data: an answer is not a permission",
              "that the history is complete, or equal to research's record: only that it held what the stream brought",
              "the next hour, another day, or a longer run", "anything about the strategy: no value was computed")
@@ -94,50 +104,92 @@ class CheckOver(guards.IsolationError):
 # ------------------------------------------------------------------------------------------------ what an answer says
 @dataclass(frozen=True)
 class Said:
-    """What an answer that is not the data asked for says: an outcome, and why, in this engine's own words."""
+    """What an answer that is not the data asked for says: an outcome, and why, in this engine's own words. `refusal`: it
+    refuses and mentions a place, without saying that the place is the asker's: undetermined, and a refusal all the same."""
     outcome: str
     why: str
+    refusal: bool = False
+
+    @property
+    def final(self) -> bool:
+        """Is nothing more asked or opened after it?"""
+        return self.refusal or self.outcome in FINAL
 
 
-_REFUSE = re.compile(r"""\b(?:
-      (?:not|no\ longer|never)\ (?:currently\ |yet\ )?(?:be\ |been\ )?
-        (?:available|allowed|permitted|supported|accessible|offered|authori[sz]ed|served?|eligible|provided?|open)
-    | (?:cannot|can\ not|can't|unable\ to|may\ not|must\ not)\ (?:be\ )?(?:access|use|serve|provide|offer|connect|trade)(?:d|ed)?
-    | unavailable | disallowed | ineligible | restrict(?:s|ed|ions?) | prohibit(?:s|ed)? | bann?(?:s|ed)? | block(?:s|ed|ing)?
-    | den(?:y|ies|ied) | forbid(?:s|den)? | refus(?:e|es|ed) | reject(?:s|ed)? | geo-?(?:block|restrict)\w{0,8}
-)\b""", re.I | re.X)
-_PLACE = re.compile(r"""\b(?:
-      countr(?:y|ies) | jurisdictions? | territor(?:y|ies) | united\ states | us\ (?:persons?|residents?|citizens?|customers?|users?|ips?)
-    | (?:your|this|these|certain|some|restricted|prohibited|unsupported)\ (?:current\ |ip\ )?(?:regions?|locations?|area)
-    | geo(?:-?(?:block|restrict|fenc)\w{0,8}|graph\w{0,8}|location)
-)\b""", re.I | re.X)
-_COUNTRY_BAN = re.compile(r"\berror(?: code)?:? ?1009\b", re.I)     # Cloudflare: country or region banned, with HTTP 403
-_PASSING = re.compile(r"(?<![a-z])temporar(?:y|ily)|maintenance|outage|try[ _]again", re.I)
-_US = re.compile(r"\bU\.\s?S\.(?:\s?A\.)?|\bUSA\b|(?<=\bin )US\b|(?<=\bfrom )US\b|(?<=\bthe )US\b|(?<=\bwithin )US\b")
+CUT_OFF = Said(OUTAGE, "HTTP 200: an answer that was empty, or cut off on its way")
+
+
+# Every text is read in small letters, one space between words, "_" as a space, "isn't" as "is not" (`_sentences`).
+_GAP = r"(?:\ [\w'-]+){0,3}?\ "                           # up to three words between "not" and what is not done
+_DENIES = rf"""(?:not|never){_GAP}(?:allowed|permitted|authori[sz]ed|accept(?:ed)?|eligible)
+    | (?:do|does|will|can)\ not(?:\ [\w'-]+){{0,2}}?\ (?:allow|permit)
+    | unauthori[sz]ed | disallowed | ineligible | restricted | prohibited | bann?ed | blocked | denied | forbidden | refused | rejected"""
+_STATES = "|".join(("alabama alaska arizona arkansas california colorado connecticut delaware florida georgia hawaii idaho illinois indiana iowa kansas kentucky louisiana "
+                    "maine maryland massachusetts michigan minnesota mississippi missouri montana nebraska nevada new-hampshire new-jersey new-mexico new-york "
+                    "north-carolina north-dakota ohio oklahoma oregon pennsylvania rhode-island south-carolina south-dakota tennessee texas utah vermont virginia "
+                    "washington wisconsin wyoming").split()).replace("-", r"\ ")
+# A word that refuses by itself; and, wider, a word that refuses when it stands in one sentence with a place.
+_DENIED = re.compile(rf"\b(?:{_DENIES})\b", re.X)
+_REFUSE = re.compile(rf"""\b(?:{_DENIES}
+    | (?:not|never|no\ longer|unable\ to){_GAP}(?:available|accessible|supported?|access(?:ed)?|offer(?:ed)?|served?|provided?|open|possible|intended
+        |used?|connect|trade|operate|enabled|welcome|on\ (?:the|our)\ list)
+    | unavailable | unsupported | disabled | excluded | illegal | unlawful | stopped | suspended | restrict(?:s|ions?)? | prohibits? | bans?
+    | block(?:s|ing)? | den(?:y|ies) | forbids? | refuses? | rejects? | geo[- ]?(?:block|restrict)\w*)\b""", re.X)
+_PLACE = re.compile(rf"""\b(?:
+      (?P<country>countr(?:y|ies)) | (?P<region>regions?) | (?P<jurisdiction>jurisdictions?) | (?P<territory>territor(?:y|ies))
+    | (?P<location>(?<!this\ )(?<!that\ )(?<!the\ )(?<!requested\ )(?<!following\ )(?<!new\ )locations?
+        | (?<=from\ )this\ location | (?<=in\ )your\ area | (?<=from\ )your\ area | where\ you\ are)
+    | (?P<united_states>united\ states | us\ (?:persons?|residents?|citizens?|customers?|clients?|users?|visitors?|traffic|ips?|ip\ address(?:es)?))
+    | (?P<state>{_STATES} | (?:in|from)\ your\ state)
+    | (?P<geographic>geo[- ]?(?:block|restrict|fenc)\w* | geo(?:graph\w*|[- ]?(?:location|ip|policy))?(?![\w-]))
+)\b""", re.X)
+_MANY = ("countries", "regions", "jurisdictions", "territories", "locations")     # said of places in general, unless "one of" them
+_ONE_OF, _FROM = re.compile(r"\bone of\b.{0,40}$"), re.compile(r"\b(?:from|within)(?: (?:the|this|a|an|your))?(?: \w+)? $")
+_ASKER = re.compile(r"\byou(?:r|rs|'re)?\b")
+# A rule for everyone, not what became of this asker: "if you are in ...", "you confirm that you are not ...".
+_RULE = re.compile(r"""\b(?:(?:if|unless|whether)\ (?:you|your|they|their|the|a|an|any|it)\b(?!\ (?:believe|think|feel|need|want|have|see|would|wish)\b)
+    | must | agree | confirm | certify | represent | warrant | declare | acknowledge)\b""", re.X)
+_COUNTRY_BAN = re.compile(r"\berror(?: code)?:? ?1009\b")       # Cloudflare: country or region banned, with HTTP 403
+_RATE = re.compile(r"""\b(?:too\ many\ (?:[\w-]+\ ){0,2}(?:requests?|connections?|subscriptions?|attempts?|sessions?|messages?)
+    | rate[- ]?limit(?:ed|\ (?:(?:was|is|has\ been)\ )?(?:exceeded|reached|hit)) | (?:exceed(?:ed|s|ing)?|over|reached|hit)\ (?:[\w-]+\ ){0,3}rate[- ]?limits?
+    | throttled)\b""", re.X)
+_PASSING = re.compile(r"\b(?:temporar(?:y|ily)|maintenance|outage|try again|retry|restart(?:ing|ed)?)\b")
+_US = re.compile(r"\bU\.\s?S\.(?:\s?A\.)?|\bUSA\b|(?<=\bin )US\b|(?<=\bfrom )US\b|(?<=\bthe )US\b|(?<=\bwithin )US\b|(?<=\()US(?=\))")
 _CODE = re.compile(r"<(script|style)\b.*?(?:</\1\s*>|\Z)", re.I | re.S)
-_INLINE, _TAG = re.compile(r"</?(?:a|b|i|em|strong|span|code|small|u|font)\b[^<>]*>", re.I), re.compile(r"<[^<>]*>")
-TEXT_MAX, SENTENCE_MAX = 65_536, 400                      # what is read of an answer; a longer run without an end is no sentence
+_INLINE, _TAG = re.compile(r"</?(?:b|i|em|strong|span|code|small|u|font)\b[^<>]*>", re.I), re.compile(r"<[^<>]*>")   # a link's text stands alone
+TEXT_MAX, SENTENCE_MAX = 65_536, 400                      # what is read of an answer's text; a longer run without an end is read in pieces
 
 
 def _sentences(text: str) -> list[str]:
-    """The sentences of an answer's text. In a page the tags end them and its line breaks do not; elsewhere they do."""
-    text = _CODE.sub("\n", text[:TEXT_MAX])
+    """The sentences of an answer's text, as the words above are written. In a page the tags end them and its line breaks
+    do not; elsewhere they do. Scripts and styles are taken out before the text is cut to its first `TEXT_MAX`."""
+    text = _CODE.sub("\n", text)[:TEXT_MAX]
     if _TAG.search(text):
         text = _TAG.sub("\n", _INLINE.sub(" ", re.sub(r"\s+", " ", text)))
-    text = _US.sub("United States", html.unescape(text).replace("_", " ").replace("\u2019", "'"))
-    return [s for s in (" ".join(s.split()) for s in re.split(r"[\r\n]+|(?<=[.!?;])\s", text)) if s and len(s) <= SENTENCE_MAX]
+    text = _US.sub("United States", html.unescape(text).replace("_", " ").replace("\u2019", "'")).lower()
+    text = re.sub(r"\bwon't\b", "will not", re.sub(r"\bcan(?:'t|not)\b", "can not", text)).replace("n't ", " not ")
+    whole = [s for s in (" ".join(s.split()) for s in re.split(r"[\r\n]+|(?<=[.!?;])\s", text)) if s]
+    return [p for s in whole for p in ([s] if len(s) <= SENTENCE_MAX else [s[i:i + SENTENCE_MAX] for i in range(0, len(s), 150)])]
 
 
-def names_a_place(text: str) -> str | None:
-    """Why `text` is a refusal for the place it was asked from, or None: one sentence of it with a word of refusal and a
-    word of place, or the front server's own number for a country ban."""
-    for s in _sentences(text):
+def _place(sentences: list[str], to_us: bool) -> tuple[str | None, str]:
+    """What the sentences say of a place, the strongest first: "the asker's" (one of them refuses, names one place, and
+    speaks to or of whoever asked, or all of it is said to this asker alone: `to_us`), "a place" (one refuses and names
+    one, and no more), "mentioned" (a word for a place stands in it); with what was recognised, in words of this engine."""
+    found = (None, "")
+    for s in sentences:
         if _COUNTRY_BAN.search(s):
-            return "the front server's country-ban number, 1009"
-        no, place = _REFUSE.search(s), _PLACE.search(s)
-        if no and place:
-            return f"one sentence of it says \"{no.group(0).lower()}\" and \"{place.group(0).lower()}\""
-    return None
+            return "the asker's", "the front server's country-ban number, 1009"
+        refuses = _REFUSE.search(s) is not None
+        for m in _PLACE.finditer(s):
+            word, before = m.lastgroup.replace("_", " ").replace("united states", "United States"), s[:m.start()]
+            if refuses and (m.group(0) not in _MANY or _ONE_OF.search(before)):
+                if (to_us or _ASKER.search(s) or _FROM.search(before)) and not _RULE.search(s):
+                    return "the asker's", f"one sentence of it refuses, names a place (\"{word}\") and {'is said to this asker alone' if to_us else 'speaks to the asker'}"
+                found = ("a place", word)
+            elif found[0] is None and word != "state":
+                found = ("mentioned", word)
+    return found
 
 
 def _texts(v) -> list[str]:
@@ -147,40 +199,56 @@ def _texts(v) -> list[str]:
     return [t for x in (v.values() if isinstance(v, dict) else v if isinstance(v, list) else ()) for t in _texts(x)]
 
 
-def said(status: int | None, body) -> Said | None:
-    """What an answer says when it is not the data asked for; None when it is a JSON answer without an error.
-    `status` is its HTTP status, or None for an answer on the WebSocket."""
-    try:
-        d, readable = json.loads(body), True
-    except (ValueError, TypeError, RecursionError):
-        d, readable = None, False
+def said(status: int | None, body, *, closing: int | None = None, opening: bool = False) -> Said | None:
+    """What an answer says when it is not the data asked for. The one judge of them all: an HTTP answer (`status`), an opening
+    of the stream that was refused (`opening` too), a closing message (`closing`: its code; `body`: its reason), and a
+    message on the stream in the data's place (none of these). None when it says nothing of the kind: a JSON answer
+    without an error, a closing that is only a dropped connection, a message without a word that is known here."""
+    raw, d, whole = body.decode("utf-8", "replace") if isinstance(body, bytes) else str(body or ""), None, False
+    if closing is None:
+        try:
+            d, whole = json.loads(body), True
+        except (ValueError, TypeError, RecursionError):
+            pass
     e = d.get("error") if isinstance(d, dict) else None
-    code = e.get("code") if isinstance(e, dict) and type(e.get("code")) is int else None
-    if status in (200, None) and isinstance(d, dict) and e is None:
+    if status == 200 and not opening and isinstance(d, dict) and e is None:
         return None
-    label = ", ".join([f"HTTP {status}"] * (status is not None) + [f"error {code}"] * (code is not None)) or "an error"
-    if status == 429 or code in deribit.RATE_LIMIT_CODES:
+    code, to_us = deribit.error_code(e), whole or status is None        # the venue's own error, its closing reason or a message of its stream
+    label = ", ".join([f"HTTP {status}"] * (status is not None) + [f"closing code {closing}"] * (closing is not None) + [f"error {code}"] * (code is not None)
+                      ) or ("an error" if e is not None else "a message in the data's place")
+    s = _sentences("\n".join(_texts(d)) if whole else raw)
+    if status == 429 or deribit.rate_limited(e) or any(_RATE.search(x) or to_us and "rate limit" in x and len(x.split()) <= 3 for x in s):
         return Said(RATE, label)
-    text = "\n".join(_texts(d)) if readable else body.decode("utf-8", "replace") if isinstance(body, bytes) else str(body or "")
-    where = names_a_place(text)
-    if where is not None and not (((status or 0) >= 500 or code in OUTAGE_CODES) and _PASSING.search(text)):
-        return Said(PLACE, f"{label}: {where}")
+    (kind, word), denied = _place(s, to_us), any(_DENIED.search(x) for x in s)
+    passes, down = not denied and any(_PASSING.search(x) for x in s), status is not None and (status >= 500 or status == 408)
+    if kind == "the asker's" and not (passes and (down or status is None or code in OUTAGE_CODES)):
+        return Said(PLACE, f"{label}: {word}")
+    refused = (Said(REFUSED, f"{label}: a refusal, and no word for a place was recognised in it" + ("" if s else " (it came without a text)")) if kind is None
+               else Said(UNDETERMINED, f"{label}: a refusal that mentions a place (\"{word}\") and does not say that it is the asker's: the reason is not known", True))
     if code in OUTAGE_CODES:
         return Said(OUTAGE, label)
     if code == NOT_SUBSCRIBED_CODE:
         return Said(SUBSCRIPTION, label)
     if code in REQUEST_CODES:
         return Said(INCOMPATIBLE, f"{label}: the venue did not understand the request's method or parameters")
-    if e is None and status is not None:
-        if 200 <= status < 300:
-            return Said(INCOMPATIBLE, f"{label}: an answer that is not the venue's JSON")
-        if status >= 500 or status == 408:
-            return Said(OUTAGE, label)
-        if status < 400:
+    if status is None:
+        return (refused if denied else Said(OUTAGE, f"{label}: it says that this will pass") if passes
+                else refused if e is not None or closing in REFUSING_CLOSES else None)
+    if down:
+        return Said(OUTAGE, label)
+    if e is None and status < 400:
+        if status >= 300:
             return Said(UNDETERMINED, f"{label}: a redirect, which is never followed")
-        if status in (400, 404, 405):
-            return Said(INCOMPATIBLE, f"{label}: nothing answers at the path, or to the method, asked")
-    return Said(REFUSED, f"{label}: a refusal that names no place")
+        if denied or kind == "a place":
+            return refused
+        if opening:
+            return Said(INCOMPATIBLE, f"{label}: the opening was answered, and not as a WebSocket")
+        if status == 200 and not whole and raw.strip()[:1] in ("", "{", "["):
+            return CUT_OFF
+        return Said(INCOMPATIBLE, f"{label}: an answer that is not the venue's JSON")
+    if e is None and status in (400, 404, 405) and kind != "a place":
+        return Said(INCOMPATIBLE, f"{label}: nothing answers at the path, or to the method, asked")
+    return refused
 
 
 # ------------------------------------------------------------------------------------------------ what was seen
@@ -227,6 +295,7 @@ class Watch:
     def __init__(self, clock, *, ceiling: int):
         self.clock, self.ceiling, self.lock = clock, ceiling, threading.RLock()
         self.feed, self.over = None, None                    # the adapter; why nothing more is asked
+        self.gate: str | None = None                         # why a gate of this engine's own refused to open or to ask, once one did
         self.stream, self.history, self.n = Route(), Route(), Counter()
         self.up: list[list] = []                             # [subscribed, ended or None] (ms): when the stream was delivering
         self.lags: list[tuple] = []                          # (receipt - stamp in ms, a block trade?) of each trade of the stream
@@ -256,9 +325,9 @@ class Watch:
     def _said(self, name: str, s: Said, *, final: bool = False) -> None:
         with self.lock:
             route = getattr(self, name)
-            if final or s.outcome in FINAL:
+            if final or s.final:
                 route.refusal = route.refusal or s
-                self.end(f"the {name}: {s.outcome}")
+                self.end(f"the {name}: {'a refusal that mentions a place' if s.refusal else s.outcome}")
             else:
                 route.failures[s] += 1
 
@@ -269,8 +338,9 @@ class Watch:
             try:
                 ws = real(host, path, headers=headers or {})
             except (OSError, WsClosed) as e:
-                known = isinstance(e, WsRefused) and e.status is not None
-                self._said("stream", said(e.status, e.body) if known else Said(OUTAGE, f"no connection ({type(e).__name__})"))
+                known = isinstance(e, WsRefused) and e.status is not None     # after an HTTP 4xx the pump opens it no more, whatever it says
+                self._said("stream", said(e.status, e.body, opening=True) if known else Said(OUTAGE, f"no connection ({type(e).__name__})"),
+                           final=known and 400 <= e.status < 500)
                 raise
             self.n["opened"] += 1
             recv = ws.recv
@@ -279,10 +349,9 @@ class Watch:
                 try:
                     return recv(timeout)
                 except WsClosed as e:                        # a closing message can be where the server says why
-                    where = names_a_place(e.reason.decode("utf-8", "replace"))
-                    if where is not None or e.code == POLICY_CLOSE:
-                        self._said("stream", Said(PLACE, f"closing code {e.code}: {where}") if where is not None
-                                   else Said(REFUSED, f"closing code {e.code}: a refusal that names no place"))
+                    s = None if e.code is None else said(None, e.reason, closing=e.code)
+                    if s is not None:
+                        self._said("stream", s)
                     raise
             ws.recv = heard
             return ws
@@ -302,11 +371,14 @@ class Watch:
             try:
                 status, body = real(host, path, timeout)
             except Exception as e:                           # the adapter fails the window; what the venue did is unknown
-                self._said("history", Said(OUTAGE, f"no answer ({type(e).__name__})"))
+                self._said("history", Said(OUTAGE, f"no whole answer ({type(e).__name__})"))
                 raise
             got, s = self.clock(), said(status, body)
             with self.lock:
                 self.took.append(got - sent)
+                self.n["cut off"] += s == CUT_OFF
+                if s == CUT_OFF and self.n["cut off"] >= CUT_OFF_TIMES:
+                    s = Said(INCOMPATIBLE, f"HTTP 200: {self.n['cut off']} answers were empty or no whole JSON")
                 if s is not None:
                     self._said("history", s)
                 else:
@@ -317,7 +389,7 @@ class Watch:
     def _answer(self, method: str, params: dict, status: int, body, sent: int, got: int) -> None:
         d, bad = json.loads(body), self.history.bad
         came, left = d.get("usIn"), d.get("usOut")           # the venue's own stamps of the request and its answer (microseconds)
-        if _int(came) and _int(left):
+        if all(_int(x) and 0 <= x < 10 ** 18 for x in (came, left)):
             self.n["clock"] += 1
             span = (left / 1000 - got, came / 1000 - sent)
             if self.offset is None or span[1] - span[0] < self.offset[1] - self.offset[0]:
@@ -364,6 +436,8 @@ class Watch:
     def observe(self, source, kind, payload, stamp_ns, wall_ns) -> None:
         if kind == "gave_up" and str(payload).startswith("the source's thread failed"):
             self.end("a thread of this engine failed")
+        if kind == "refused" and self.over is None:          # by no answer (that ends the check by itself): the run says so at its next second
+            self.gate = self.gate or str(payload)
         if source != "deribit":
             return
         now = stamp_ns // deribit.MS
@@ -378,10 +452,16 @@ class Watch:
     def _message(self, raw: str, now: int) -> None:
         try:
             d = json.loads(raw)
-            params = d.get("params") if isinstance(d.get("params"), dict) else {}
-        except (ValueError, AttributeError, RecursionError):
-            self.stream.bad["a message that cannot be read"] += 1
+        except (ValueError, RecursionError):
+            d = None
+        if not isinstance(d, dict) or d.get("method") == "error":    # a text in the data's place: a refusal can come as one
+            s = said(None, raw)
+            if s is None:
+                self.stream.bad["a message that cannot be read"] += 1
+            else:
+                self._said("stream", s)
             return
+        params = d.get("params") if isinstance(d.get("params"), dict) else {}
         if d.get("method") == "subscription":
             if params.get("channel") != deribit.CHANNEL:
                 return
@@ -395,8 +475,9 @@ class Watch:
                     self.n["future"] += row["timestamp"] > now + CLOCK_MS
                     self.lags.append((now - row["timestamp"], deribit.option_record.is_block(row)))
                     self._number(self.stream, row, k)
-        elif "id" in d:
-            s, ours = said(None, raw), d["id"] == self.feed._sub_ids.get(self.feed.conn)
+        elif d.get("method") != "heartbeat":
+            ours = d.get("id") is not None and d["id"] == self.feed._sub_ids.get(self.feed.conn)
+            s = said(None, raw) if d.get("error") is not None or d.get("id") is None else None      # an error, whatever it answers, or a notice
             if ours and s is None and not (isinstance(d.get("result"), list) and deribit.CHANNEL in d["result"]):
                 s = Said(SUBSCRIPTION, "the subscription was answered without the channel asked for")
             if s is not None:                                # an error to the subscription is final: the adapter asks for it once a connection
@@ -599,6 +680,8 @@ def run(*, state_dir: str, stop_files, options_route, permission: str, seconds: 
                 route_holds()
             except guards.IsolationError as e:
                 watch.end(f"its permission stopped holding while it ran ({fc.redact(e)})")
+            if watch.gate is not None:
+                watch.end(f"a gate of this engine's own refused ({fc.redact(watch.gate)})")
             if second >= start_ms // 1000 + seconds:
                 watch.end(TIME_UP)
             if watch.over is not None:
