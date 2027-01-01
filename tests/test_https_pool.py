@@ -165,7 +165,7 @@ def test_a_read_refused_for_the_rate_limit_is_known_by_its_status_even_when_its_
     server.handle = lambda m, path, h, b, n: (429, b'{"error":{"code":"too_many_requests"}}', {})
     assert get(p) == (429, b"") and p.stats[-1]["status"] == 429
     server.cut_short, server.handle = False, ok
-    assert get(p)[0] == 200 and server.connections == 4 and p.counts["reused"] == 0
+    assert get(p)[0] == 200 and server.connections == 4 and (p.counts["reused"], p.counts["read_retried"]) == (0, 0)
 
 
 # ------------------------------------------------------------------------------------------- orders

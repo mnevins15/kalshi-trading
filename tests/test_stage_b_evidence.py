@@ -467,6 +467,18 @@ def test_a_settlement_listed_twice_alike_is_one(after):
     assert w.check()["verdict"] == "valid" and ["nth" in e for e in ev.entries(w.led, ev.SETTLEMENT)] == [True, True, False]
 
 
+def test_the_pages_of_one_list_are_one_reading(after):
+    """Two unlike settlements of the market on two pages are one list that gives both, and never a first reading and a newer one."""
+    w = after("open")
+    w.settle()
+    good = w.k._settlement(w.k.keys[DATA], 0, T, "yes")
+    w.k.raw[("GET", "/portfolio/settlements")] = lambda q: (200, json.dumps(
+        {"settlements": [dict(good, market_result="no")], "cursor": "more"} if not q.get("cursor") else {"settlements": [good], "cursor": ""}).encode())
+    r = w.check()
+    assert r["verdict"] == "incomplete" and not w.kept()["settlement"] and len(ev.entries(w.led, ev.SETTLEMENT)) == 2
+    assert [(e["nth"], e["of"]) for e in ev.entries(w.led, ev.SETTLEMENT)] == [(1, 2), (2, 2)]
+
+
 @pytest.mark.parametrize("first", [dict(revenue=0, revenue_dollars="0.0000"), dict(market_result="no", revenue=0, revenue_dollars="0.0000"),
                                    dict(revenue_dollars="1.0001")], ids=["nothing paid yet", "the other result", "another payout"])
 def test_what_is_listed_first_of_a_settlement_can_be_corrected_by_the_owners_reinstatement(after, first):
@@ -490,6 +502,18 @@ def test_what_is_listed_first_of_a_settlement_can_be_corrected_by_the_owners_rei
     assert was == dict(wrong)
     w.led.clear_halt("owner")
     assert w.check()["verdict"] == "valid" and prodcheck.stage_b_passed(w.led) and w.pilot() == "valid"
+
+
+def test_nothing_is_reinstated_while_the_settlement_counts_more_than_the_orders_fills(after):
+    """It paid what the order's own contract earns, and counts a second one: the record as the plan would leave it contradicts it still."""
+    w = after("open")
+    w.settle()
+    w.k.view = lambda route, rows: [dict(r, yes_count_fp="2.00") for r in rows] if route == "/portfolio/settlements" else rows
+    assert w.check()["verdict"] == "invalid"
+    shown = rec.review(w.api, w.led)
+    assert len(shown["cannot_reinstate"]) == 1 and "counts 2.00 YES and 0.00 NO" in shown["cannot_reinstate"][0] and "approval_phrase" not in shown
+    w.k.view = None
+    assert rec.review(w.api, w.led)["cannot_reinstate"] == []
 
 
 def test_nothing_is_reinstated_while_the_markets_own_record_says_another_result(after):
@@ -659,6 +683,15 @@ def test_a_settlement_that_is_not_whole_yet_is_waited_for_and_is_no_contradictio
     assert r["verdict"] == "incomplete" and say in r["incomplete"][0] and not w.led.halted() and prodcheck.stage_b_passed(w.led)
     w.k.view = None
     assert w.check()["verdict"] == "valid"
+
+
+@pytest.mark.parametrize("dollars, cents, agree", [("0.9960", "99", True), ("0.9960", "100", False), ("0.9999", "99", True), ("1.0000", "99", False), ("1.0000", "100", True)])
+def test_a_payout_in_cents_is_the_one_in_dollars_without_its_fraction(dollars, cents, agree):
+    """Documented as "rounded down to a whole cent": rounded to the nearest one it would be another figure."""
+    r = rec._nothing_read()
+    raw = dict(yes_count_fp=dollars, no_count_fp="0.00", fee_cost="0.0100", yes_total_cost_dollars=str(D(dollars) / 10), no_total_cost_dollars="0.0000", revenue=cents)
+    rec._settlement(r, dict(result="yes", payout=D(dollars), raw=raw), [dict(side="yes", count=dollars, price="0.10", fee="0.0100")], None, T)
+    assert r["material"] == [] and [f"{cents} cents by another" in x for x in r["incomplete"]] == ([] if agree else [True])
 
 
 def test_while_an_invalidation_stands_the_check_says_whether_it_could_read_everything(after):
