@@ -5,6 +5,7 @@ message is made up.
 import base64
 import glob
 import hashlib
+import http.client
 import json
 import os
 import queue
@@ -646,6 +647,39 @@ def test_a_refusal_sent_in_chunks_is_read_without_the_chunk_lines_and_no_longer_
     assert e.body == parts[0] + b"not the whole chu"
     e, _ = refused(refusing(head + b"said without chunks"), refusal_wait_s=0.05)                   # left as it came
     assert e.body == b"said without chunks"
+
+
+# ---- the one HTTP transport of the candle history and the options history (`live.https_get`)
+def answered(monkeypatch, raw: bytes):
+    """What the transport returns when the server sends `raw` and then ends the connection. No network: a socket pair."""
+    a, b = socket.socketpair()
+    threading.Thread(target=lambda: (b.recv(65536), b.sendall(raw), b.shutdown(socket.SHUT_WR)), daemon=True).start()
+    monkeypatch.setattr(http.client.HTTPSConnection, "connect", lambda self: setattr(self, "sock", a))
+    return live.https_get("made.up", "/", 5)
+
+
+WHOLE = b'{"result": {"trades": [], "has_more": false}}'
+
+
+@pytest.mark.parametrize("head, body, kept", [
+    (b"Content-Length: %d\r\n" % len(WHOLE), WHOLE[:30], WHOLE[:30]), (b"Content-Length: %d\r\n" % len(WHOLE), b"", b""),
+    (b"Transfer-Encoding: chunked\r\n", b"1e\r\n" + WHOLE[:30] + b"\r\n", WHOLE[:30]),
+    (b"Transfer-Encoding: chunked\r\n", b"40\r\n" + WHOLE[:30], b"")],                  # Python drops the part of a chunk
+    ids=["short of its length", "nothing of it", "between two chunks", "within a chunk"])
+def test_an_answer_that_ends_before_its_own_length_is_a_failed_request_never_a_short_answer(monkeypatch, head, body, kept):
+    """Python returns what came, without an error, when a body that is read with a limit ends before its length: half an answer was
+    handed on as a whole one. A refusal or a rate limit stays what it is, however little of its text came."""
+    with pytest.raises(http.client.IncompleteRead):
+        answered(monkeypatch, b"HTTP/1.1 200 OK\r\n" + head + b"\r\n" + body)
+    for status in (429, 403, 503):
+        assert answered(monkeypatch, b"HTTP/1.1 %d x\r\n" % status + head + b"\r\n" + body) == (status, kept)
+
+
+def test_an_answer_that_came_whole_or_gave_no_length_or_is_over_the_limit_is_returned_as_before(monkeypatch):
+    assert answered(monkeypatch, b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(WHOLE) + WHOLE) == (200, WHOLE)
+    assert answered(monkeypatch, b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n" % len(WHOLE) + WHOLE + b"\r\n0\r\n\r\n") == (200, WHOLE)
+    assert answered(monkeypatch, b"HTTP/1.1 200 OK\r\n\r\n" + WHOLE[:30]) == (200, WHOLE[:30])          # nothing says how long it should be
+    assert answered(monkeypatch, b"HTTP/1.1 200 OK\r\nContent-Length: 4000001\r\n\r\n" + b"x" * 4_000_001) == (200, b"x" * 4_000_000)
 
 
 def test_the_opener_reads_the_acknowledgment_from_the_file_at_every_attempt_and_in_any_thread(tmp_path, monkeypatch):

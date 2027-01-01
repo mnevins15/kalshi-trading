@@ -106,13 +106,24 @@ def gates_open(control_path: str, check=None, permits=()) -> permissions.Pass:
 
 
 def https_get(host: str, path: str, timeout: float) -> tuple[int, bytes]:
-    """One unauthenticated GET: one attempt, no redirect followed, at most 4 MB read."""
+    """One unauthenticated GET: one attempt, no redirect followed, at most 4 MB read. A 200 answer that ends before the length
+    the server gave is `http.client.IncompleteRead`, as one cut off within its chunks is: a failed request, never a short
+    answer. Any other status is returned with what came of its text, so that a rate limit or a refusal counts all the same."""
     import http.client
     conn = http.client.HTTPSConnection(host, timeout=timeout)
     try:
         conn.request("GET", path, headers={"Accept": "application/json", "User-Agent": "kt-engine"})
         resp = conn.getresponse()
-        return resp.status, resp.read(4_000_000)
+        most = 4_000_000
+        try:
+            body = resp.read(most)
+            if resp.length and len(body) < most:                          # `length`: what the server announced and did not send
+                raise http.client.IncompleteRead(body, resp.length)
+        except (http.client.IncompleteRead, OSError) as e:
+            if resp.status == 200:
+                raise
+            body = getattr(e, "partial", b"")
+        return resp.status, body
     finally:
         conn.close()
 
