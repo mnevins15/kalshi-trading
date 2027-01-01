@@ -5,9 +5,13 @@
 # one small file of closed facts (src/kalshi_trading/watch_facts.py) that only the watcher's group may read. It is not one
 # of the processes it speaks of, so the facts go on when the sender or a command was killed in the middle of an order.
 #
-# For kt-exec this is a process that runs all the time as the sender's user. It is given no key and can reach none: the key
-# files are root's own, the credential folders and /etc/kt are hidden from it, it has no network, and its group is not
-# kt-sender, without which Linux does not let it open a running sender's /proc entries.
+# For kt-exec this is a process that runs all the time as the sender's user. It is given no key and has no network, and no path
+# leads it to a key: /etc/kt, the credential folders and a waiting approval are hidden from it. One way stays open, through
+# /proc: Linux lets a process open what another of the same user AND group can. If this one were taken over, it could read the
+# read-only data key there (for kt-exec the copy of a `kt-exec-run` command that does not sign, while one runs; for kt the key's
+# file, through the engine's own process). On a migrated server it could not read the order key: every process that holds a copy
+# runs in the group kt-sender, and the file is root's. Before the migration, or after its rollback, that file is user kt's own,
+# and open to kt's step the same way while a `kt` command runs.
 [Unit]
 Description=Kalshi trading: health facts of user %i for the watcher (reads its ledgers; no key, no network)
 Documentation=file:/opt/kalshi-trading/docs/RUNBOOK.md
@@ -22,6 +26,12 @@ WorkingDirectory=/
 Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 # Its file's folder: this user writes, the watcher's group reads (every file in it is given to that group), nobody else enters.
 ExecStartPre=+/usr/bin/install -d -m 2750 -o %i -g kt-watch /run/kt-watch-facts/%i
+# The two folders of /run that are hidden from it below, made here as systemd and kt-pilot-start make them: what these two later
+# put there belongs to the sender's user, and a folder that was not there when this step started would not be hidden. (The
+# first is one that systemd itself closes to this unit, to root's commands too: only made, never changed. The second fails, and
+# may, on a server without the user kt-exec.)
+ExecStartPre=+/bin/mkdir -p -m 0755 /run/credentials
+ExecStartPre=-+/usr/bin/install -d -m 0700 -o kt-exec -g kt-exec /run/kt-exec
 ExecStart=/opt/kalshi-trading/.venv/bin/kt watch facts --side %i
 Restart=always
 RestartSec=5
@@ -33,7 +43,7 @@ SyslogIdentifier=kt-watch-facts
 PrivateNetwork=yes
 IPAddressDeny=any
 RestrictAddressFamilies=AF_UNIX
-InaccessiblePaths=-/etc/kt -/run/credentials -/var/lib/kt/incoming -/var/lib/kt-deploy
+InaccessiblePaths=-/etc/kt -/run/credentials -/run/kt-exec -/var/lib/kt/incoming -/var/lib/kt/artifacts -/var/lib/kt-deploy
 ProtectSystem=strict
 # Its own state folder, because SQLite keeps a small index file (-shm) beside a ledger it reads; and the folder above.
 ReadWritePaths=/var/lib/%i/state -/run/kt-watch-facts/%i

@@ -350,9 +350,10 @@ def test_the_watchers_units_can_set_a_stop_and_do_nothing_else(capsys):
     assert stop["Service"]["User"] == ["%i"] and stop["Service"]["Type"] == ["oneshot"]
     assert stop["Service"]["ExecStart"] == ["""/bin/sh -c ': >> "/var/lib/%i/state/STOP"'"""]
     assert stop["Service"]["ExecStartPost"] == ["+/bin/rm -f /run/kt-watch-stop/%i"] and path["Path"] == {"PathExists": ["/run/kt-watch-stop/%i"]}
-    root = [v for u in (main, facts, stop) for k, vs in u["Service"].items() if k.startswith("Exec") for v in vs if v.startswith("+")]
+    root = [v for u in (main, facts, stop) for k, vs in u["Service"].items() if k.startswith("Exec") for v in vs if v.lstrip("-@:").startswith("+")]
     assert sorted(root) == sorted(["+/usr/bin/install -d -m 1730 -o root -g kt-watch /run/kt-watch-stop",
                                    "+/usr/bin/install -d -m 2750 -o %i -g kt-watch /run/kt-watch-facts/%i", "+/bin/rm -f /run/kt-watch-stop/%i",
+                                   "+/bin/mkdir -p -m 0755 /run/credentials", "-+/usr/bin/install -d -m 0700 -o kt-exec -g kt-exec /run/kt-exec",
                                    "+/bin/rm -f /run/kt-watch-stop/kt /run/kt-watch-stop/kt-exec"])
     assert main["Service"]["ExecStopPost"] == ["+/bin/rm -f /run/kt-watch-stop/kt /run/kt-watch-stop/kt-exec"]      # no request outlives the watcher
     # the watcher: its own user, no network, no key, no ledger; it may write its own two folders and the requests
@@ -361,6 +362,12 @@ def test_the_watchers_units_can_set_a_stop_and_do_nothing_else(capsys):
     assert {"-/etc/kt", "-/var/lib/kt/state", "-/var/lib/kt-exec/state", "-/run/credentials"} <= set(svc["InaccessiblePaths"][0].split())
     assert svc["ReadWritePaths"] == ["-/run/kt-watch-stop"] and svc["StateDirectory"] == svc["RuntimeDirectory"] == ["kt-watch"]
     assert facts["Service"]["User"] == ["%i"] and facts["Service"]["ReadWritePaths"] == ["/var/lib/%i/state -/run/kt-watch-facts/%i"]
+    # a sender's credentials and the approval that waits for it belong to the sender's facts step's own user: hidden by path, and the
+    # folders are made first, for one that is made after the step has started would not be
+    hidden = facts["Service"]["InaccessiblePaths"][0].split()
+    assert {"-/etc/kt", "-/run/credentials", "-/run/kt-exec", "-/var/lib/kt/artifacts", "-/var/lib/kt/incoming"} <= set(hidden)
+    made = [re.search(r"(?:install -d|mkdir -p) .*?(/run/\S+)$", v).group(1) for v in facts["Service"]["ExecStartPre"]]
+    assert set(made) == {p[1:] for p in hidden if p.startswith("-/run/")} | {"/run/kt-watch-facts/%i"}
     for name in ("kt-watch.service", "kt-watch-facts@.service", "kt-watch-stop@.service"):
         svc = unit(name)["Service"]
         for key, want in dict(PrivateNetwork="yes", IPAddressDeny="any", RestrictAddressFamilies="AF_UNIX", ProtectSystem="strict", NoNewPrivileges="yes",
