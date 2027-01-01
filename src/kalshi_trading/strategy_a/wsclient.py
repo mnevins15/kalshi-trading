@@ -33,7 +33,10 @@ REFUSED_BODY, REFUSED_WAIT_S = 16_384, 1.0    # a refused opening: how much of i
 
 
 class WsClosed(ConnectionError):
-    pass
+    """The connection ended. `code` and `reason`: what the server's closing message said (RFC 6455 5.5.1), when that is
+    how it ended, on the exception alone and never in its text, as a refusal's `body`."""
+    code: int | None = None
+    reason: bytes = b""
 
 
 class WsRefused(WsClosed):
@@ -206,7 +209,10 @@ class WsClient:
                     self._send(0x8, data[:2])
                 except OSError:
                     pass
-                raise WsClosed("closed by the server")
+                e = WsClosed("closed by the server")
+                if len(data) >= 2:
+                    e.code, e.reason = int.from_bytes(data[:2], "big"), bytes(data[2:])
+                raise e
             elif opcode in (0x1, 0x2, 0x0):
                 self._kind = opcode if opcode else self._kind
                 self._parts.append(data)

@@ -676,6 +676,18 @@ def test_a_read_that_runs_out_of_time_loses_no_part_of_a_message():
     b.close()
 
 
+@pytest.mark.parametrize("sent,code,reason", [(b"", None, b""), (struct.pack(">H", 1001), 1001, b""),
+                                              (struct.pack(">H", 1008) + b"a policy of the made-up server", 1008, b"a policy of the made-up server")])
+def test_a_server_s_closing_message_keeps_its_code_and_reason_on_the_exception_alone(sent, code, reason):
+    a, b = socket.socketpair()
+    threading.Thread(target=_serve, args=(b, [lambda frame, sock: frame(0x8, sent)]), daemon=True).start()
+    ws = WsClient("example.invalid", "/x", sock=a)
+    with pytest.raises(WsClosed) as e:
+        ws.recv(2)
+    assert (e.value.code, e.value.reason) == (code, reason) and str(e.value) == "closed by the server" and ws.open is False
+    b.close()
+
+
 def test_a_connection_opens_with_the_index_alone_until_a_market_is_known(tmp_path, monkeypatch):
     monkeypatch.delenv("KT_OFFLINE")
     control = released(tmp_path)
