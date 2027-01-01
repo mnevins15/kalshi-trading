@@ -325,8 +325,12 @@ def test_the_watcher_is_installed_off_and_one_that_is_on_goes_on_with_the_new_co
     assert sorted(u["Unit"]["Wants"][0].split()) == ["kt-watch-facts@kt-exec.service", "kt-watch-facts@kt.service", "kt-watch-stop@kt-exec.path", "kt-watch-stop@kt.path"]
     for name in ("kt-watch-facts@.service", "kt-watch-stop@.path"):
         assert unit(name)["Unit"]["PartOf"] == ["kt-watch.service"]
-    for rel in ("kt-update", "kt-emergency-stop", "kt-offline", "kt-set-key", "kt-exec-run", "kt-pilot-start"):
+    for rel in ("kt-emergency-stop", "kt-offline", "kt-set-key", "kt-exec-run", "kt-pilot-start"):
         assert "kt-watch" not in open(os.path.join(DEPLOY, "bin", rel)).read(), rel
+    for rel in ("bin/kt-update", "admin/kt-exec-migrate"):                  # these two ask whether it is on, and name the owner's command to turn it off
+        text = open(os.path.join(DEPLOY, rel)).read()
+        assert set(re.findall(r"systemctl ([a-z-]+(?: --now)?) kt-watch", text)) <= {"is-active", "is-enabled", "disable --now"}, rel
+        assert re.findall(r"sudo systemctl disable --now kt-watch", text) and not re.search(r"^\s*systemctl disable", text, re.M), rel
 
 
 def test_the_watchers_units_can_set_a_stop_and_do_nothing_else(capsys):
@@ -375,15 +379,17 @@ def test_the_server_check_reads_the_watcher_as_off_running_or_broken(tmp_path):
     (tmp_path / "there").write_text("")
     bins = tmp_path / "bin"
     bins.mkdir()
-    for name, body in (("systemctl", 'case "$1" in is-active) echo "$IS"; [ "$IS" = active ];; is-enabled) [ "$ENABLED" = yes ];; *) exit 9;; esac'),
+    os.makedirs(tmp_path / "lib" / "kt" / "state")
+    for name, body in (("systemctl", 'case "$1 $2" in "is-active kt-watch.service") echo "$IS"; [ "$IS" = active ];; "is-enabled "*) [ "$ENABLED" = yes ];;\n'
+                                     '"is-active kt-watch-"*) case " $DOWN " in *" $2 "*) echo inactive; exit 3;; esac; echo active;; *) exit 9;; esac'),
                        ("sudo", '[ "$*" = "-u kt -H timeout -k 5 20 /x/kt watch status" ] || exit 9\necho "a line the check does not repeat"; exit "$WATCH"')):
         (bins / name).write_text(f"#!/bin/sh\n{body}\n")
         (bins / name).chmod(0o755)
 
-    def says(there="there", IS="inactive", ENABLED="no", WATCH="9"):
+    def says(there="there", IS="inactive", ENABLED="no", WATCH="9", DOWN=""):
         prog = ('pass() { echo "PASS $*"; }; fail() { echo "FAIL $*"; }; warn() { echo "WARN $*"; }; skip() { echo "SKIP $*"; }\nKT=/x/kt\n'
-                + fn.replace(unit_file, str(tmp_path / there)) + "\nwatcher_check")
-        r = subprocess.run(["bash", "-c", prog], capture_output=True, text=True, env=dict(PATH=f"{bins}:/usr/bin:/bin", IS=IS, ENABLED=ENABLED, WATCH=WATCH))
+                + fn.replace(unit_file, str(tmp_path / there)).replace("/var/lib/$side/state", f"{tmp_path}/lib/$side/state") + "\nwatcher_check")
+        r = subprocess.run(["bash", "-c", prog], capture_output=True, text=True, env=dict(PATH=f"{bins}:/usr/bin:/bin", IS=IS, ENABLED=ENABLED, WATCH=WATCH, DOWN=DOWN))
         assert r.returncode == 0 and r.stderr == ""
         return r.stdout
     assert says(there="absent") == ""                                    # an earlier build: the layout section has said so
@@ -394,6 +400,14 @@ def test_the_server_check_reads_the_watcher_as_off_running_or_broken(tmp_path):
     assert says(IS="active", WATCH="1") == "WARN the watcher is running and something is open: kt watch status\n"
     assert says(IS="active", WATCH="2").startswith("FAIL the watcher is running but its status is missing or old (exit 2)")
     assert says(IS="active", WATCH="124").startswith("FAIL the watcher is running but its status is missing or old (exit 124)")      # no answer in 20 s
+    # its own parts, of each side that is there: without one, a fault or a STOP of that side does not get through
+    for part in ("kt-watch-facts@kt.service", "kt-watch-stop@kt.path"):
+        assert says(IS="active", WATCH="0", DOWN=part).splitlines()[1:] == [f"FAIL the watcher's part {part} is not running: sudo systemctl restart kt-watch"]
+        assert says(DOWN=part).startswith("SKIP")                         # turned off: with all of them
+    senders = "kt-watch-facts@kt-exec.service kt-watch-stop@kt-exec.path"
+    assert says(IS="active", WATCH="0", DOWN=senders) == "PASS the watcher is running and has nothing open\n"      # no sender's folder, no parts
+    os.makedirs(tmp_path / "lib" / "kt-exec" / "state")
+    assert len(says(IS="active", WATCH="0", DOWN=senders).splitlines()) == 3 and says(IS="active", WATCH="0").count("\n") == 1
 
 
 def test_the_strategy_unit_has_no_network_no_credentials_and_runs_the_approved_folder_only():

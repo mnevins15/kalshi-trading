@@ -276,7 +276,7 @@ def test_the_set_up_never_ignores_its_final_check_and_retries_rolls_back_or_loos
 
 
 # ---------------------------------------------------------------------------------------------------- kt-update
-def updater(tmp_path, text: str, *, fetch=0, checkout=0, setup_rc=4, ref="target", armed="0"):
+def updater(tmp_path, text: str, *, fetch=0, checkout=0, setup_rc=4, ref="target", armed="0", args=(), in_target=True, watcher=("inactive", "disabled")):
     """kt-update's own text with its repository moved to a temporary folder and stand-ins for sudo, git, systemctl
     and the set-up it starts (which records how it was started)."""
     repo = tmp_path / "repo"
@@ -290,11 +290,11 @@ def updater(tmp_path, text: str, *, fetch=0, checkout=0, setup_rc=4, ref="target
     stub(bins, "git", f'shift 2; echo "git $*" >> {log}\ncase "$1" in\n'
                       f'  fetch) exit {fetch} ;;\n  checkout) exit {checkout} ;;\n  status) exit 0 ;;\n'
                       '  rev-parse) case "$*" in *HEAD*) echo 1111 ;; *--quiet*) exit 1 ;; *) echo 2222 ;; esac ;;\n'
-                      '  log) echo "a commit" ;;\nesac')
-    stub(bins, "systemctl", f'echo "systemctl $*" >> {log}')
+                      f'  log) echo "a commit" ;;\n  cat-file) exit {0 if in_target else 128} ;;\nesac')
+    stub(bins, "systemctl", f'echo "systemctl $*" >> {log}\ncase "$1" in is-active) echo {watcher[0]} ;; is-enabled) echo {watcher[1]} ;; *) exit 0 ;; esac\nexit 3')
     script = tmp_path / "kt-update"
     script.write_text(text.replace("REPO=/opt/kalshi-trading", f"REPO={repo}", 1))
-    r = subprocess.run(["bash", str(script), *([ref] if ref else [])], capture_output=True, text=True,
+    r = subprocess.run(["bash", str(script), *([ref] if ref else []), *args], capture_output=True, text=True,
                        env={"PATH": f"{bins}:/usr/bin:/bin"}, timeout=60)
     return r, (log.read_text() if log.exists() else "")
 
@@ -308,6 +308,27 @@ def test_the_update_says_refused_when_nothing_was_changed(tmp_path):
     r, log = updater(tmp_path / "fetch", (DEPLOY / "bin" / "kt-update").read_text(), fetch=128)
     assert r.returncode == 3 and last(r.stdout) == "kt-update: RESULT=refused EXIT=3 (nothing was changed)"
     assert "systemctl stop" not in log and "checkout" not in log and "setup" not in log
+
+
+@needs_root
+@pytest.mark.parametrize("watcher, args", [(("active", "enabled"), ()), (("active", "disabled"), ()), (("activating", "enabled"), ()), (("failed", "enabled"), ()),
+                                           (("active", "enabled"), ("--even-if-armed",))])
+def test_a_build_from_before_the_watcher_is_refused_while_the_watcher_is_on(tmp_path, watcher, args):
+    """It would fail to start under that build, over and over, and that build's check does not know it. Nothing is stopped for it here."""
+    r, log = updater(tmp_path, (DEPLOY / "bin" / "kt-update").read_text(), in_target=False, watcher=watcher, args=args)
+    assert r.returncode == 3 and last(r.stdout) == "kt-update: RESULT=refused EXIT=3 (nothing was changed)"
+    assert r.stderr.splitlines() == ["REFUSED: the watcher is turned on, and that commit is from before it. Turn it off, then run this again:",
+                                     "  sudo systemctl disable --now kt-watch"]
+    assert "git cat-file -e 2222:deploy/systemd/kt-watch.service" in log
+    assert "systemctl stop" not in log and "checkout" not in log and "setup" not in log
+
+
+@needs_root
+@pytest.mark.parametrize("in_target, watcher", [(False, ("inactive", "disabled")), (False, ("inactive", "not-found")), (False, ("failed", "disabled")),
+                                                (True, ("active", "enabled")), (True, ("inactive", "disabled"))])
+def test_any_other_update_goes_on_as_before(tmp_path, in_target, watcher):
+    r, log = updater(tmp_path, (DEPLOY / "bin" / "kt-update").read_text(), in_target=in_target, watcher=watcher, setup_rc=0)
+    assert r.returncode == 0 and "REFUSED" not in r.stderr and "git checkout --quiet --detach 2222" in log and "setup KT_UPDATE_STARTED=1" in log
 
 
 @needs_root

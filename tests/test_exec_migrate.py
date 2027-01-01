@@ -2,6 +2,7 @@
 on this machine changed), the sender's unit, kt-pilot-start and kt-exec-run. What they do under a real systemd is
 tests/systemd/sender_isolation.sh (CI, a disposable machine); this file checks only what can be read or dry-run."""
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -52,6 +53,34 @@ def mode(path):
 
 def would_run(root):
     return (root / ".would-run").read_text().splitlines()
+
+
+@pytest.mark.parametrize("state, refused", [("active", True), ("activating", True), ("inactive", False), ("failed", False)])
+def test_neither_way_while_the_watcher_is_on(tmp_path, state, refused):
+    """Its parts for the sender's side are started, or left out, only together with it: migrated under it, that side would never be
+    seen, both switches would be set, and the sender's could not be confirmed. The script's own text, with the one line that keeps
+    a dry run from asking systemd left out, and systemd stood in for."""
+    root, bins = tmp_path / "root", tmp_path / "bin"
+    server(root)
+    shutil.copytree(DEPLOY, tmp_path / "src" / "deploy")
+    script = tmp_path / "src" / "deploy" / "admin" / "kt-exec-migrate"
+    text = script.read_text()
+    body = text[text.index("watcher_on() {"):]
+    guard = '    [ -z "$ROOT" ] || return 1\n'
+    assert body.index(guard) < body.index("}")
+    script.write_text(text[:text.index("watcher_on() {")] + body.replace(guard, "", 1))
+    bins.mkdir()
+    (bins / "systemctl").write_text(f'#!/bin/sh\n[ "$*" = "is-active kt-watch.service" ] || exit 9\necho {state}\n[ {state} = active ]\n')
+    (bins / "systemctl").chmod(0o755)
+    env = dict(os.environ, KT_MIGRATE_DRYROOT=str(root), KT_MIGRATE_KT=launcher(root), PATH=f"{bins}:{os.environ['PATH']}")
+    before = sorted(str(p) for p in root.rglob("*"))
+    for way in ("apply", "rollback"):
+        r = subprocess.run(["bash", str(script), way], capture_output=True, text=True, env=env)
+        if refused:
+            assert r.returncode == 2 and "the watcher is turned on" in r.stderr and "sudo systemctl disable --now kt-watch" in r.stderr
+            assert sorted(str(p) for p in root.rglob("*")) == sorted([*before, str(root / ".would-run")]) and would_run(root) == []
+        else:
+            assert r.returncode == 0, r.stderr
 
 
 def test_apply_gives_the_key_to_root_and_its_settings_to_kt_exec_and_rollback_puts_everything_back(tmp_path):

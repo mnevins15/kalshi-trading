@@ -28,7 +28,8 @@ from kalshi_trading import ledger as L
 REPO = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
 S = 1000
 WALL = 1_900_000_000_000                     # the invented wall clock's start (2030): far from every protected date
-ALIVE = {"kt.service": "active"}
+PARTS = {side: (f"kt-watch-facts@{side}.service", f"kt-watch-stop@{side}.path") for side in ("kt", "kt-exec")}      # the watcher's own
+ALIVE = {name: "active" for name in ("kt.service", *PARTS["kt"], *PARTS["kt-exec"])}
 
 
 def stop_command(side: str, lib: str) -> str:
@@ -289,6 +290,42 @@ def test_a_lost_engine_is_told_and_asks_for_nothing(bench, how):
     bench.w.states["kt.service"], bench.w.answered = "active", {}
     bench.go(70)
     assert bench.told("ended") == [("ENGINE_SILENT", "")]
+
+
+@pytest.mark.parametrize("side", ["kt", "kt-exec"])
+@pytest.mark.parametrize("part", [0, 1])
+@pytest.mark.parametrize("state", ["failed", "inactive", "activating"])
+def test_a_part_of_the_watcher_that_is_down_is_told_before_it_is_needed(bench, side, part, state):
+    """Without it the facts of that side do not come, or its switch would not be set. That a STOP does not get through is otherwise
+    noticed only when one is asked for."""
+    bench.go(60)
+    bench.w.states[PARTS[side][part]] = state
+    bench.go(25)
+    assert bench.codes() == set(), "it may just be starting again"
+    bench.go(10)
+    assert bench.told("began") == [("PART_NOT_RUNNING", side)] and bench.w.asks == 0
+    bench.w.states[PARTS[side][part]] = "active"
+    bench.go(70)
+    assert bench.told("ended") == [("PART_NOT_RUNNING", side)]
+
+
+def test_the_parts_of_a_side_that_is_not_there_are_not_missed(tmp_path):
+    b = Bench(tmp_path, sides=("kt",))
+    for name in PARTS["kt-exec"]:
+        b.w.states[name] = "inactive"
+    b.go(300)
+    assert b.codes() == set()
+
+
+def test_a_side_is_there_when_its_state_folder_is(tmp_path):
+    """The same question its parts ask (ConditionPathExists). The watcher's user may not enter the sender's folder (a real user
+    and the real modes: further below): to be refused the answer is not to be told that there is none."""
+    w = World(tmp_path, sides=("kt",))
+    assert w.sides() == ["kt"]
+    os.mkdir(os.path.join(w.LIB, "kt-exec"))
+    assert w.sides() == ["kt"], "its parts are left out of this too"
+    os.symlink("state", os.path.join(w.LIB, "kt-exec", "state"))  # points at itself: an error for everyone that is not "no such file"
+    assert w.sides() == ["kt", "kt-exec"]
 
 
 def test_a_condition_that_comes_and_goes_is_one_alert(bench):
@@ -1560,9 +1597,29 @@ def test_the_watchers_user_can_ask_and_can_clear_nothing():
         allowed = {line.rsplit(" ", 1)[0] for line in r.stdout.splitlines() if line.endswith("ALLOWED")}
         assert len(r.stdout.splitlines()) == 2 * 11 + 4
         assert allowed == {"kt:ask", "kt-exec:ask", "kt:read facts", "kt-exec:read facts"}
+        w = watch.World()
+        w.LIB = f"{root}/lib"
+        assert as_user(WATCHER_UID, WATCHERS, w.sides) == ["kt", "kt-exec"], "it may not look into the sender's folder, and still knows it is there"
         assert all(os.path.exists(f"{root}/lib/{s}/state/STOP") and os.path.exists(f"{root}/requests/{s}") for s in ("kt", "kt-exec"))
     finally:
         shutil.rmtree(root)
+
+
+def as_user(uid: int, gid: int, f):
+    """What f() answers in a process of that user."""
+    out, into = os.pipe()
+    if (pid := os.fork()) == 0:
+        try:
+            os.setgroups([])
+            os.setgid(gid)
+            os.setuid(uid)
+            os.write(into, json.dumps(f()).encode())
+        finally:
+            os._exit(0)
+    os.close(into)
+    os.waitpid(pid, 0)
+    with os.fdopen(out) as fh:
+        return json.loads(fh.read())
 
 
 def unit_folder(name: str, path: str, owner: int) -> None:

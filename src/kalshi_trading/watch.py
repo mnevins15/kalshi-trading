@@ -85,6 +85,7 @@ KINDS = {
     "FEED_AGES_UNKNOWN": Kind("An observation is open and how old its data is cannot be told.", hold_ms=180_000),
     "FACTS_STALE": Kind("The health facts are missing or too old ({subject}).", hold_ms=30_000),
     "FACTS_BAD": Kind("The health facts cannot be relied on ({subject}): unreadable, malformed or dated wrongly.", hold_ms=30_000),
+    "PART_NOT_RUNNING": Kind("A part of the watcher is not running ({subject}): its health facts, or a request for its STOP switch, may not get through.", hold_ms=30_000),
     "SYSTEMD_SILENT": Kind("The service manager does not answer: no process's heartbeat can be judged.", hold_ms=30_000),
     "DISK_LOW": Kind("The disk is filling up.", hold_ms=30_000),
     "DISK_FULL": Kind("The disk is full or refuses to be written."),
@@ -192,11 +193,14 @@ class Look:
     clock_ok: bool
 
 
+PARTS = {s: (f"kt-watch-facts@{s}.service", f"kt-watch-stop@{s}.path") for s in SIDES}      # its own, for each side: the facts, and the way to the switch
+
+
 class World:
     """Everything outside this process, in one place."""
     FACTS, REQUESTS, LIB = "/run/kt-watch-facts", "/run/kt-watch-stop", "/var/lib"
     UNITS = ("systemctl", "show", "--no-pager", "-p", "Id,ActiveState,ActiveEnterTimestampMonotonic,WatchdogTimestampMonotonic",
-             "kt.service", "kt-shadow.service", "kt-exec-sender@*", "kt-exec-run-*")
+             "kt.service", "kt-shadow.service", "kt-exec-sender@*", "kt-exec-run-*", *(name for names in PARTS.values() for name in names))
 
     def wall_ms(self) -> int:
         return time.time_ns() // 1_000_000
@@ -209,8 +213,18 @@ class World:
             return fh.read().strip()
 
     def sides(self) -> list[str]:
-        """The engine's side always; the sender's once its folder exists (kt-exec-migrate makes it)."""
-        return [s for s in SIDES if s == "kt" or os.path.isdir(os.path.join(self.LIB, s))]
+        """The engine's side always; the sender's once its state folder exists (kt-exec-migrate makes it), which is also what
+        the parts of each side ask for. This user may not enter the folder above it, and is then refused the answer: only
+        "there is none" means that there is none."""
+        def there(side: str) -> bool:
+            try:
+                os.stat(os.path.join(self.LIB, side, "state"))
+            except FileNotFoundError:
+                return False
+            except OSError:
+                pass
+            return True
+        return [s for s in SIDES if s == "kt" or there(s)]
 
     def uid(self, side: str) -> int:
         try:
@@ -280,7 +294,7 @@ OF_THE_LEDGERS = ("ORDER_UNKNOWN", "RECORD_HALTED", "OVER_LIMIT")            # (
 OF_A_RUN = ("SENDER_SILENT", "SENDER_NOT_SEEN", "RUN_PAST_END")
 OF_THE_AGES = tuple(("FEED_STALE", s) for s in SOURCES) + (("ALL_FEEDS_STALE", ""),)
 OF_AN_OBSERVATION = (*OF_THE_AGES, ("FEED_AGES_UNKNOWN", ""), ("FEED_OWNER_SILENT", ""))
-OF_SYSTEMD = (("SENDER_SILENT", ""), ("FEED_OWNER_SILENT", ""), ("ENGINE_SILENT", ""))
+OF_SYSTEMD = (("SENDER_SILENT", ""), ("FEED_OWNER_SILENT", ""), ("ENGINE_SILENT", ""), *(("PART_NOT_RUNNING", s) for s in SIDES))
 
 
 def conditions(look: Look, last: dict, no_sender_since_ms: int | None) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
@@ -334,8 +348,10 @@ def conditions(look: Look, last: dict, no_sender_since_ms: int | None) -> tuple[
     if look.units is None:
         out.add(("SYSTEMD_SILENT", ""))
         unseen |= set(OF_SYSTEMD)
-    elif silent(units.get("kt.service"), ENGINE_ANSWER_MS):
-        out.add(("ENGINE_SILENT", ""))
+    else:
+        if silent(units.get("kt.service"), ENGINE_ANSWER_MS):
+            out.add(("ENGINE_SILENT", ""))
+        out |= {("PART_NOT_RUNNING", side) for side in look.facts if any(n not in units or units[n].state != "active" for n in PARTS[side])}
     if look.disk:
         out.add((look.disk, ""))
     if look.disk == "DISK_FULL" and sending:

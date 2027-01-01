@@ -88,6 +88,7 @@ sign of life every minute, and the recipient raises its own alarm after five min
 | `FEED_AGES_UNKNOWN` | an observation is open and the age of its data cannot be told | no |
 | `FACTS_STALE` | the health facts of one side are missing or older than 30 s | no |
 | `FACTS_BAD` | the health facts of one side, or a ledger behind them, cannot be read | no |
+| `PART_NOT_RUNNING` | one of the watcher's own parts is down (`systemctl status 'kt-watch*'`): its facts, or a STOP, may not get through | no |
 | `SYSTEMD_SILENT` | systemd does not answer, so no heartbeat can be judged (under an armed run: `SENDER_NOT_SEEN` as well) | no |
 | `DISK_LOW` | less than 2 GB free | no |
 | `DISK_FULL` | less than 200 MB free, or a write was refused | no |
@@ -109,7 +110,8 @@ sign of life every minute, and the recipient raises its own alarm after five min
 - It is a second look, not the first: every stop the engine makes by itself is faster. From a cause to the switch takes about
   ten seconds for an unknown order, and up to 50 for a sender that stopped answering.
 - It does not see when the account was last compared with Kalshi: this build has no such comparison outside a run.
-- Turn it off before `kt-exec-migrate` and before going back to an earlier build, which does not know it.
+- Turn it off before `kt-exec-migrate`, and before `kt-update` to a build from before the watcher, which does not know it. Both
+  refuse while it is on, and name the command.
 
 ### Going back to an earlier build
 

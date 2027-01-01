@@ -149,7 +149,7 @@ clock_check() {
 }
 
 watcher_check() {   # the independent watcher (docs/RUNBOOK.md): off until the owner turns it on, which is not a failure
-    local is rc
+    local is rc side part
     [ -e /etc/systemd/system/kt-watch.service ] || return 0                 # the layout section says it is not installed
     is=$(systemctl is-active kt-watch.service 2>/dev/null)
     if [ "$is" != active ]; then
@@ -166,6 +166,12 @@ watcher_check() {   # the independent watcher (docs/RUNBOOK.md): off until the o
         1) warn "the watcher is running and something is open: kt watch status" ;;
         *) fail "the watcher is running but its status is missing or old (exit $rc): journalctl -u kt-watch -n 20 --no-pager" ;;
     esac
+    for side in kt kt-exec; do                                              # its parts: without one, a fault or a STOP of that side does not get through
+        [ -d "/var/lib/$side/state" ] || continue
+        for part in "kt-watch-facts@$side.service" "kt-watch-stop@$side.path"; do
+            [ "$(systemctl is-active "$part" 2>/dev/null)" = active ] || fail "the watcher's part $part is not running: sudo systemctl restart kt-watch"
+        done
+    done
 }
 
 echo "== machine =="

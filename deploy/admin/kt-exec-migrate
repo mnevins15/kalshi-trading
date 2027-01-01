@@ -53,6 +53,11 @@ running() {
     systemctl list-units --no-legend --state=active,activating,deactivating 'kt-exec-sender@*' 'kt-exec-run-*' 2>/dev/null | grep -q .
 }
 
+watcher_on() {      # its parts for the sender's side are started, and left out, only together with it
+    [ -z "$ROOT" ] || return 1
+    case "$(systemctl is-active kt-watch.service 2>/dev/null)" in active | activating | reloading | deactivating) ;; *) return 1 ;; esac
+}
+
 KT_BIN=/opt/kalshi-trading/.venv/bin/kt
 [ -z "$ROOT" ] || KT_BIN="${KT_MIGRATE_KT:-}"
 EXEC=/etc/kt/exec
@@ -175,6 +180,7 @@ preflight() {
     [ -f "$ROOT$STATE/.kt-state" ] || die "$STATE is not the engine's folder: run deploy/bootstrap.sh first"
     [ -e "$ROOT$STATE/STOP" ] || die "the STOP switch is not set: set it first (sudo kt-emergency-stop), then run this again"
     ! running || die "a sender or a kt-exec-run command is running (systemctl status 'kt-exec-sender@*' 'kt-exec-run-*'): stop it first"
+    ! watcher_on || die "the watcher is turned on, and this changes what it has to look at: turn it off first (sudo systemctl disable --now kt-watch), and on again afterwards"
     [ ! -e "$ROOT$EXEC/pending.key" ] || die "an execution key is half made ($EXEC/pending.key): finish it or remove it with sudo kt-exec-key, first"
     [ -f "$SRC/deploy/systemd/kt-exec-sender@.service" ] || die "this checkout has no sender unit"
 }
