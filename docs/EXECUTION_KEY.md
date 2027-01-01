@@ -983,7 +983,7 @@ other than `data` or `execution`, before anything runs.
 | The binding equals the one the execution key's Stage A recorded | yes | yes |
 | The market: not crypto, not a protected 5 pm event, unrelated, open, its ticks; no position and no resting order (this subaccount and account-wide) | yes | yes |
 | The wire terms (YES perspective, never worse than the limit); the fee rule (verified row, the exchange's fee type and multiplier, membership); the expected fee and, apart from it, the reservation; the $5 ceiling | yes | yes |
-| The money on the market's exchange shard, read with the data key: the shard is told by the exchange's own answers (the market's `exchange_index`; its event's must agree), and the balance there, in this subaccount, covers the order's maximum total cost (since 1 January 2027) | yes | yes |
+| The money on the market's exchange shard, read with the data key: the shard is told by the exchange's own answers (the market's `exchange_index`; its event's must agree), and the balance there, in this subaccount, covers the order's maximum total cost, both as the balance asked for that shard and as that shard's row in the same answer's list of every shard (since 1 January 2027) | yes | yes |
 | The guard above, again, after the last read | yes | no (the preview has its own refusals) |
 | An approval, a phrase, a run id, a hash | **no** | stored |
 | Execute's own checks (the approval and its expiry, the binding and terms read again, both STOP switches, the reservation, the last look) | no | no (execute runs them) |
@@ -993,8 +993,9 @@ otherwise (`kalshi_client.ReviewClient`, which has no order, permit or write-gat
 list, the execution key's balance read, then the data key's market, event, series, position and two order lists
 (this subaccount, then account-wide), and last the data key's read of the balance on the market's exchange shard
 (the ninth, since 1 January 2027; it is the command's second balance request, asked no sooner than 1.25 seconds after
-the first was ANSWERED: Kalshi's balance limit of one request a second, kept with a margin). An order is impossible in a review: the client cannot make one, the record is opened read-only,
-nothing is stored for execute to accept, and the review runs only while Stage B is off and both switches are set.
+the first was ANSWERED: Kalshi's balance limit of one request a second, kept with a margin). An order is impossible in a
+review: the client cannot make one, the record is opened read-only, nothing is stored for execute to accept, and the
+review runs only while Stage B is off and both switches are set.
 
 **What it shows.** The exact terms (the order, the wire price, the count), the maximum purchase cost, the expected fee,
 the fee reservation (labelled as the conservative bound a real order would reserve, not a cost) and the maximum

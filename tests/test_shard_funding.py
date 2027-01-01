@@ -6,7 +6,9 @@ and Balances, read 1 January 2027; docs/KALSHI_API_NOTES.md, "Exchange shards").
 (`404 insufficient_shard_balance`, `400 insufficient_balance`) costs no money, but it comes after the order is on
 record, and Stage B has one attempt. So a review, a preview and an execute read the market's shard and the account's
 available balance there, with the data key, and refuse before anything is stored where the shard is not known, the
-balance cannot be read, or it does not cover the order's maximum total cost.
+balance cannot be read, or it does not cover the order's maximum total cost. What the shard holds is taken from two
+statements of the same answer, the balance asked for that shard and that shard's row in the answer's list of every shard,
+and both must cover the order: were the parameter ever passed over, the first would be every shard's money together.
 
 Three layers: the rule that tells a market's shard from the exchange's objects; the client's two reads on scripted
 answers; Stage B as its owner runs it, on the migrated-server rig and the strict stand-in (`tests/strict_kalshi.py`).
@@ -99,8 +101,13 @@ def test_get_market_keeps_the_shard_the_three_objects_show():
     assert c.get_market(T).exchange_index is None
 
 
+def shards(**of):
+    """A balance answer's own list of every shard: shards(_0="1.0000", _2="25.0000")."""
+    return [{"exchange_index": int(k[1:]), "balance": v} for k, v in of.items()]
+
+
 def test_the_balance_of_one_shard_names_the_subaccount_and_the_shard_and_goes_to_the_read_host():
-    c, tr = data_client([answer(200, {"balance": 2500, "balance_dollars": "25.0000"}),
+    c, tr = data_client([answer(200, {"balance": 2500, "balance_dollars": "25.0000", "balance_breakdown": shards(_0="0.0000", _2="25.0000")}),
                          answer(200, {"balance": 2500, "balance_dollars": "25.0000"})])
     assert c.get_balance(exchange_index=2) == D("25.0000")
     assert c.get_balance() == D("25.0000")
@@ -122,9 +129,39 @@ def test_a_shard_that_is_not_a_whole_number_is_refused_before_anything_is_sent(b
     (200, {"balance": 2500}), (200, {"balance_dollars": "a lot"}), (200, []), (200, {"balance_dollars": None}),
 ])
 def test_a_shard_balance_answer_that_is_not_a_balance_is_an_error_never_zero_and_never_enough(status, doc):
+    if status == 200 and isinstance(doc, dict):
+        doc = dict(doc, balance_breakdown=shards(_0="25.0000"))             # its list is whole: the balance asked for is what is missing
     c, _ = data_client([answer(status, doc)])
     with pytest.raises(ExchangeError):
         c.get_balance(exchange_index=0)
+
+
+@pytest.mark.parametrize("asked,listed,counts", [("25.0000", "25.0000", "25.0000"), ("525.0000", "0.0000", "0.0000"), ("525.0000", "25.0000", "25.0000"),
+                                                 ("5.0000", "25.0000", "5.0000"), ("0.1800", "0.1799", "0.1799")])
+def test_what_a_shard_holds_is_the_smaller_of_the_answers_two_statements(asked, listed, counts):
+    """The second row is an exchange that passes over the parameter: $525 on other shards, nothing on this one."""
+    c, _ = data_client([answer(200, {"balance_dollars": asked, "balance_breakdown": shards(_0="500.0000", _1="0.0000", _2=listed)})])
+    assert c.get_balance(exchange_index=2) == D(counts)
+
+
+@pytest.mark.parametrize("listed,why", [
+    (ABSENT, "there is no such list"), (None, "there is no such list"), ({"0": "25.0000"}, "there is no such list"), ("25.0000", "there is no such list"),
+    ([], "it has no row for shard 2"), (shards(_0="25.0000", _3="25.0000"), "it has no row for shard 2"),
+    (shards(_2="25.0000") * 2, "listed twice"), (shards(_2="25.0000", _3="1.0000", _4="1.0000") + shards(_3="1.0000"), "listed twice"),
+    ([{"exchange_index": "2", "balance": "25.0000"}], "no whole number"), ([{"exchange_index": True, "balance": "25.0000"}], "no whole number"),
+    ([{"exchange_index": 2.0, "balance": "25.0000"}], "no whole number"), ([{"exchange_index": None, "balance": "25.0000"}], "no whole number"),
+    (["x"], "cannot be read"), ([None], "cannot be read"), ([{"balance": "25.0000"}], "cannot be read"), ([{"exchange_index": 2}], "cannot be read"),
+    ([{"exchange_index": 2, "balance": None}], "cannot be read"), ([{"exchange_index": 2, "balance": "a lot"}], "cannot be read"),
+    (shards(_2="25.0000") + [{"exchange_index": 0, "balance": "?"}], "cannot be read"),      # another shard's row: the list is not whole either
+])
+def test_an_answer_whose_list_of_shards_cannot_confirm_this_one_is_an_error_and_shows_no_amount(listed, why):
+    doc = {"balance_dollars": "25.0000"} if listed is ABSENT else {"balance_dollars": "25.0000", "balance_breakdown": listed}
+    c, _ = data_client([answer(200, doc)])
+    with pytest.raises(ExchangeError, match=why) as e:
+        c.get_balance(exchange_index=2)
+    assert "balance_breakdown" in str(e.value) and "25" not in str(e.value)
+    c, _ = data_client([answer(200, doc)])                                 # every shard together is asked as before: no list is needed
+    assert c.get_balance() == D("25.0000")
 
 
 def test_the_execution_key_never_asks_a_shards_balance_and_the_review_clients_keep_to_their_reads():
@@ -134,7 +171,8 @@ def test_the_execution_key_never_asks_a_shards_balance_and_the_review_clients_ke
 
     def transport(method, host, path, headers, body, handoff=None):
         calls.append((headers["KALSHI-ACCESS-KEY"], method, path))
-        return answer(200, {"balance": 2500, "balance_dollars": "25.0000"})
+        locked = headers["KALSHI-ACCESS-KEY"] == EXEC                      # "Omitted when access is restricted to a subaccount"
+        return answer(200, dict({"balance": 2500, "balance_dollars": "25.0000"}, **({} if locked else {"balance_breakdown": shards(_3="25.0000")})))
     data = kc.KalshiClient("prod", "prod-key-a-sub0", DATA, lambda m: "sig", transport=transport)
     ex = kc.KalshiClient("prod", "prod-key-b-sub0", EXEC, lambda m: "sig", transport=transport, key_role="execution", data_key_id=DATA)
     for api in (kc.TwoKeyClient(data, ex), kc.ReviewClient(data, ex)):
@@ -175,6 +213,11 @@ def shard_balance_answers(host, fn):
     host.k.raw[("GET", BALANCE)] = lambda query: fn(query) if "exchange_index" in query else None
 
 
+def passes_over(host, money):
+    """Get Balance as it would be if it knew no `exchange_index`: every shard's money together, whichever is asked for."""
+    host.k.shard_money, host.k.shard_parameter_ignored = money, True
+
+
 # What can be wrong, each with the words its refusal must carry. (name, change, words)
 WRONG = [
     ("no object shows the shard", lambda h: objects(h), NOT_TOLD),
@@ -188,6 +231,11 @@ WRONG = [
     ("the shard's balance answer has no balance", lambda h: shard_balance_answers(h, lambda q: answer(200, {})), NOT_READ),
     ("the shard's balance answer is not a number", lambda h: shard_balance_answers(h, lambda q: answer(200, {"balance_dollars": "n/a"})), NOT_READ),
     ("the data key may not read the balance", lambda h: h.k.faults.update({(DATA, "GET", BALANCE): 403}), NOT_READ),
+    ("the answer lists no shards", lambda h: shard_balance_answers(h, lambda q: answer(200, {"balance_dollars": "25.0000"})), NOT_READ),
+    ("the answer's list has no row for the shard",
+     lambda h: shard_balance_answers(h, lambda q: answer(200, {"balance_dollars": "25.0000", "balance_breakdown": shards(_2="25.0000")})), NOT_READ),
+    ("the exchange passes over the shard parameter and the money is on other shards", lambda h: passes_over(h, {2: D("25"), 3: D("500")}), NOT_COVERED),
+    ("the same, and the shard has a hundredth of a cent too little", lambda h: passes_over(h, {0: D("0.1799"), 3: D("500")}), NOT_COVERED),
     ("the market's shard was never funded", lambda h: setattr(h.k, "shard_money", {2: D("25")}), NOT_COVERED),
     ("the market's shard holds nothing now", lambda h: setattr(h.k, "shard_money", {0: D("0"), 2: D("25")}), NOT_COVERED),
     ("the market's shard is a hundredth of a cent short", lambda h: setattr(h.k, "shard_money", {0: D("0.1799"), 3: D("500")}), NOT_COVERED),
@@ -233,7 +281,7 @@ def test_an_execute_refuses_before_its_approval_is_used_and_the_attempt_is_still
     assert record(host) == dict(NOTHING, armed=1, approvals=1) and not writes(host, n)
     host.k.raw.clear()                                                # put right, as the owner would on Kalshi's website
     host.k.faults.clear()
-    host.k.shard_money = None
+    host.k.shard_money, host.k.shard_parameter_ignored = None, False
     host.k.market, host.k.event, host.k.series = market, event, series
     rc, out, err = host.execute("kt-exec", p["approval_phrase"])
     assert rc == 0, out + err
@@ -318,6 +366,29 @@ def test_why_the_check_exists_without_it_the_exchanges_refusal_spends_the_one_at
     assert [o for o in host.k.orders if o["ticker"] == host.T] == []  # nothing was bought
     rc, text = host.preview_now("0.15")                               # the attempt is spent
     assert rc == 2 and "one attempt" in text, text
+
+
+@pytest.mark.parametrize("money", [{2: D("25")}, {0: D("0.10"), 2: D("25")}])
+def test_why_the_second_statement_is_asked_for_without_it_a_passed_over_parameter_spends_the_one_attempt(host, monkeypatch, money):
+    """NOT SEEN ON THE EXCHANGE whether Get Balance honours `exchange_index`. If it did not, the balance alone would say that
+    the shard holds what other shards hold; the order would go out and be refused, and the one attempt would be spent."""
+    with monkeypatch.context() as m:
+        m.setattr(kc.KalshiClient, "_on_shard", staticmethod(lambda d, shard: D("999")))     # taken out: the balance alone counts
+        armed_host(host)
+        passes_over(host, money)
+        rc, p = host.preview_now("0.15")
+        assert rc == 0, p
+        rc, out, err = host.execute("kt-exec", p["approval_phrase"])
+        assert rc == 0 and "THE EXCHANGE REFUSED THIS ORDER" in out and record(host)["intents"] == [L.REJECTED], out + err
+
+
+def test_an_exchange_that_passes_over_the_parameter_is_no_obstacle_where_the_shard_does_hold_the_money(host):
+    armed_host(host)
+    passes_over(host, {0: D("25"), 2: D("500")})
+    rc, p = host.preview_now("0.15")
+    assert rc == 0, p
+    rc, out, err = host.execute("kt-exec", p["approval_phrase"])
+    assert rc == 0 and record(host)["intents"] == [L.FILLED], out + err
 
 
 def test_the_same_account_with_the_check_in_place_spends_nothing(host):

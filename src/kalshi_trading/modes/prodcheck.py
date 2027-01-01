@@ -109,8 +109,9 @@ def _funded_shard(api, m, need: Decimal) -> int:
     (docs/KALSHI_API_NOTES.md, "Exchange shards"). That rejection would come after the order is on record, and so
     spend Stage B's one attempt on an order that could never have been paid. So it is looked at here, where a review, a
     preview and an execute all pass, before an approval is stored or used and before anything is reserved. Nothing is
-    guessed: a shard the exchange's answers do not tell, or a balance that cannot be read, refuses as well. The data key
-    reads it; this engine never moves money between shards."""
+    guessed: a shard the exchange's answers do not tell, or a balance that cannot be read, refuses as well, and so does one
+    that only one of the answer's two statements covers (`KalshiClient.get_balance`). The data key reads it; this engine
+    never moves money between shards."""
     unused = "Nothing was put on record or reserved, and the one attempt is not used"
     shard = getattr(m, "exchange_index", None)
     if shard is None:
@@ -132,7 +133,8 @@ def _funded_shard(api, m, need: Decimal) -> int:
                            f"cover this order's maximum total cost of ${need}. An order sent through the API is not funded "
                            "from the account's other shards, so the exchange would refuse it. Kalshi's website shows each "
                            "shard's balance and moves money between them (the account's exchange indexes page); this "
-                           f"engine never moves money. {unused}")
+                           "engine never moves money. Money that was moved or paid in a moment ago can take a while to show: "
+                           f"then run the same command again later. {unused}")
     return shard
 
 
@@ -283,6 +285,9 @@ REVIEW_CHECKS = (
     "the fee rule: in the configured schedule, marked verified, the exchange's fee type and multiplier agree, membership "
     "confirmed; the expected fee and, apart from it, the fee reservation",
     "the $5 ceiling: the maximum purchase cost plus the fee reservation",
+    "the money on the market's own exchange shard (data key, at least 1.25 seconds after the execution key's read): the "
+    "shard as the market and its event show it, and the balance there, by both of the exchange's statements, covering "
+    "the maximum total cost",
     "the guard again, after the last read and before this was reported",
 )
 REVIEW_NOT_DONE = (

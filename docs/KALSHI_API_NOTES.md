@@ -349,6 +349,10 @@ is rejected." Orders placed in the app or on the website are funded across shard
   locked to a subaccount "always reads that subaccount: with `exchange_index` its `balance` is that subaccount's balance
   on the index". The balance endpoint has its own limit (Basic: one request a second, no burst). NOT STATED: whether
   that limit counts per key or per account. This build takes it as the account's, both keys together.
+* The same answer lists every shard: `balance_breakdown`, rows of `exchange_index` and `balance`, "Balance for every
+  exchange index, summed across all subaccounts, including zero balances. Unaffected by the `subaccount` and
+  `exchange_index` parameters. Omitted when access is restricted to a subaccount" (the data key's is not). "The breakdown
+  uses portfolio valuation snapshots; separate requests may reflect different stages of transfer processing."
 * An order a shard cannot pay is refused: `404 insufficient_shard_balance` ("The account has never been funded on the
   exchange shard the request reached"; since 12 November 2026 its `details` say that API orders are not funded
   automatically) or `400 insufficient_balance` ("The account's balance on the market's exchange shard does not cover
@@ -387,13 +391,18 @@ command's second balance request after the execution key's own read, so it is as
 that one was answered (`kalshi_client.owner_balance_spacing`; Stage A, the review, the preview and the execute all keep
 it, in one file of the machine). As first written on 1 January the preview and the execute asked both inside one second,
 which the exchange's limit would have refused on any fast link, every time: found by review before any use, and pinned
-against the project's model of a Basic account in `tests/test_balance_limit.py`. Where the shard is not known, the balance cannot
-be read, or it does not cover the order's maximum total cost, the review, the preview and the execute refuse, which is
-before an approval is stored or used and before anything is on record: the one attempt is not spent on an order the
-exchange would have refused. The terms shown and approved name the shard (`exchange_shard`). The balance itself is
-never printed. NOT SEEN ON THE EXCHANGE: neither field has been read from Kalshi by this build; the first read-only
-`prodcheck review` on the server is the first time. If a field is not there as documented, that review refuses and its
-message says what each object showed.
+against the project's model of a Basic account in `tests/test_balance_limit.py`. What the shard holds is the smaller of
+the answer's two statements: the balance asked for that shard, and that shard's row in `balance_breakdown`. Were
+`exchange_index` ever passed over, the first would be every shard's money together and could not be told from one
+shard's; the second does not depend on the parameter. An answer without that list, or whose list has no readable row for
+the shard, is not a balance this can be read from. The list counts every subaccount together, so an account that keeps
+money in numbered subaccounts is protected by the first statement alone. Where the shard is not known, the balance
+cannot be read, or it does not cover the order's maximum total cost, the review, the preview and the execute refuse,
+which is before an approval is stored or used and before anything is on record: the one attempt is not spent on an order
+the exchange would have refused. The terms shown and approved name the shard (`exchange_shard`). The balance itself is
+never printed. NOT SEEN ON THE EXCHANGE: none of these fields (the shard on a market, the balance of one shard, the list
+of shards) has been read from Kalshi by this build; the first read-only `prodcheck review` on the server is the first
+time. If a field is not there as documented, that review refuses and its message says what was missing.
 
 **The BTC pilot is not changed by this, and needs it before it can trade.** KXBTC15M is a Crypto series: shard 2. The
 pilot's balance reads ask for every shard together, and it sends without `exchange_index`. On an account whose shard 2

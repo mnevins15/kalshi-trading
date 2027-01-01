@@ -1002,10 +1002,15 @@ class KalshiClient:
             raise ExchangeError("read /portfolio/positions: the position in this market does not read as one row with its count") from None
 
     def get_balance(self, exchange_index: int | None = None) -> Decimal:
-        """The balance, strictly: HTTP 200 with `balance_dollars`, a number. Nothing else is an answer. With
-        `exchange_index`, the available balance on that exchange shard alone, which is what pays an order sent through
-        the API in a market of that shard; without it, every shard together (Get Balance: "It includes all exchange
-        indexes when `exchange_index` is omitted")."""
+        """The balance, strictly: HTTP 200 with `balance_dollars`, a number. Nothing else is an answer. Without
+        `exchange_index` it is every shard together (Get Balance: "It includes all exchange indexes when `exchange_index`
+        is omitted").
+
+        With it, what this account surely has on that exchange shard alone, which is what pays an order sent through the
+        API in a market of that shard: the SMALLER of the answer's two statements, the balance asked for that shard and
+        that shard's row in the answer's list of every shard (`_on_shard`). Were the parameter ever passed over, the
+        balance would be every shard's money together, and could not be told from one shard's; the list does not depend
+        on the parameter, so the two together can. An answer without that list is not one this can be read from."""
         query = {"subaccount": self.subaccount}
         if exchange_index is not None:
             if not isinstance(exchange_index, int) or isinstance(exchange_index, bool) or exchange_index < 0:
@@ -1015,9 +1020,33 @@ class KalshiClient:
         try:
             if d.get("balance_dollars") is None:
                 raise ValueError("no balance_dollars")
-            return dec(str(d["balance_dollars"]))
+            asked = dec(str(d["balance_dollars"]))
         except (TypeError, ValueError, ArithmeticError):
             raise ExchangeError("read /portfolio/balance: the answer holds no balance that can be read") from None
+        return asked if exchange_index is None else min(asked, self._on_shard(d, exchange_index))
+
+    @staticmethod
+    def _on_shard(d: dict, exchange_index: int) -> Decimal:
+        """One shard's row in a balance answer's own list (`balance_breakdown`: "Balance for every exchange index, summed
+        across all subaccounts, including zero balances. Unaffected by the `subaccount` and `exchange_index` parameters.
+        Omitted when access is restricted to a subaccount", which the data key's is not). One readable row per shard,
+        and a row for this one; anything else is an error that names what was missing and never an amount."""
+        rows, by = d.get("balance_breakdown"), {}
+        try:
+            if not isinstance(rows, list):
+                raise ValueError("there is no such list")
+            for r in rows:
+                i = r["exchange_index"]
+                if type(i) is not int or i in by:
+                    raise ValueError("a shard of it is no whole number, or is listed twice")
+                by[i] = dec(str(r["balance"]))
+            if exchange_index not in by:
+                raise ValueError(f"it has no row for shard {exchange_index}")
+            return by[exchange_index]
+        except (KeyError, TypeError, AttributeError, ValueError, ArithmeticError) as e:
+            why = str(e) if type(e) is ValueError else "a row of it cannot be read"
+            raise ExchangeError("read /portfolio/balance: the answer's list of every exchange shard's balance (balance_breakdown) does not "
+                                f"confirm what shard {exchange_index} holds: {why}") from None
 
     def get_settlement(self, ticker: str) -> dict | None:
         """This subaccount's settlement of one market, or None where the exchange's list, read strictly and to its end,

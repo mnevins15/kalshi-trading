@@ -132,6 +132,7 @@ class StrictKalshi:
         # cannot pay is refused as documented: 404 `insufficient_shard_balance` (never funded) or 400
         # `insufficient_balance` (funded, and short). "An order sent through the API is not funded from your other balances."
         self.shard_money: dict[int, Decimal] | None = None
+        self.shard_parameter_ignored = False     # a fault: Get Balance passes over `exchange_index` and says every shard's money together
         self.more: dict[str, dict] = {}          # route -> payload: other markets, their events and series (`add_market`)
         self.series_fee_changes: list[dict] = []     # raw rows of Get Series Fee Changes (none scheduled, by default)
         self.event_fee_changes: list[dict] = []      # raw rows of Get Event Fee Changes, served `fee_change_page` a page
@@ -333,14 +334,19 @@ class StrictKalshi:
                 return 400, {"error": {"code": "invalid_subaccount"}}
             if r == "/portfolio/balance":
                 b = self.balances.get((k.user, 0 if sub == "all" else sub), Decimal(0))
-                if "exchange_index" in query:                # that shard alone; omitted: "includes all exchange indexes"
+                if "exchange_index" in query and not self.shard_parameter_ignored:   # that shard alone; omitted: "includes all exchange indexes"
                     if not query["exchange_index"].isdigit():
                         return 400, {"error": {"code": "invalid_parameters"}}
                     shard = int(query["exchange_index"])
                     b = (b if shard == 0 else Decimal(0)) if self.shard_money is None else self.shard_money.get(shard, Decimal(0))
                 elif self.shard_money is not None:
                     b = sum(self.shard_money.values(), Decimal(0))
-                return 200, {"balance": int(b * 100), "balance_dollars": f"{b:.4f}"}
+                out = {"balance": int(b * 100), "balance_dollars": f"{b:.4f}"}
+                if not k.restricted:                        # every shard, whatever was asked; "Omitted when access is restricted to a subaccount"
+                    on = self.shard_money if self.shard_money is not None else {
+                        0: sum((v for (user, _sub), v in self.balances.items() if user == k.user), Decimal(0))}
+                    out["balance_breakdown"] = [{"exchange_index": i, "balance": f"{on.get(i, Decimal(0)):.4f}"} for i in sorted({0, 1, 2, 3, *on})]
+                return 200, out
             if r == "/portfolio/orders":
                 # the search of one market's orders (how an order is found by its client id) uses up a count; no other list does
                 search = "ticker" in query and "status" not in query
