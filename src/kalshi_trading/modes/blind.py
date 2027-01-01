@@ -5,8 +5,9 @@ What differs is where the answers go.
 
   SEALED    (`blind_log.py`: this machine can write it and cannot read it) every decided second of every market: the row as
             the strategy process returned it, with the health of the feed and of the options input, the ladder read, the
-            look-backs and the lateness; every market's whole report, with its result, settlement value, strike, counts and
-            evidence; the frozen contract check; the run's whole last status; and what an error said.
+            look-backs and the lateness; the quotes each ladder read was made of; every market's whole report, with its result,
+            settlement value, strike, counts and evidence; the frozen contract check; the run's whole last status; and what an
+            error said.
   VISIBLE   `SHOWN`, wherever something is shown: the status file, the log, every command, the ledgers, the gates, the alerts.
 
 WHAT THIS FILE KEEPS: nothing visible depends on anything the strategy process ANSWERS, only on whether it answers at all,
@@ -15,12 +16,21 @@ of a report that holds the rest; a reason given in words becomes the name of a s
 its type (`closed`). There is no market log, no ladder record, no comparison with published candles, no pilot evaluator
 and no credit toward any gate.
 
+WHEN IT IS DONE tells nothing either. The more the rule answers, the longer its answers take to record. So what a second
+leaves to be seen (the records on the disk, the status file, the line of the log, the sign of life) is done at the START of
+the next one, before the rule is asked anything in it (`series.assemble`), and what a process leaves at its end, at the next
+whole second (`Sealer.end`). One thing is left: a second whose work takes longer than a second delays all that follow it.
+How many were late is shown. And the spot minutes of the interval, which the run needs at a restart, stand on the disk in
+clear, as in any run: they are public prices, and how a market ended follows from them.
+
 It does not say that an interval is blind, eligible or usable in any research: that is Research's to say. Nor does it know
 who holds the key that opens the log: nothing here makes, asks for or stores one."""
 from __future__ import annotations
 
 import json
 import os
+import sqlite3
+import time
 
 from .. import blind_log, guards
 from ..engine import PermitError
@@ -38,9 +48,12 @@ NOTE = ("BLIND OBSERVATION: what the rule answers, and how each market ended, is
 VISIBLE = ("whether the process runs; how many seconds it handled, how many of them late and how many with an unhealthy feed, and which source "
            "made it so; when each source last gave data, how often it connected, whether it ended; whether the options input is current and the "
            "hourly ladder connected; how many markets were begun, on how many the second strategy process failed, and how many records were "
-           "sealed; the minutes in the spot record; the number of events the 5 pm policy left out")
-SEALED = ("every second's answer of the rule (value, side, limit and what led to them), every market's result, settlement value, strike, counts, "
-          "look-backs and evidence, the check of the strike and the settlement value, the messages of errors, and the run's full status")
+           "sealed; the minutes in the spot record; the number of events the 5 pm policy left out. Also what ended the run or a process of it, an "
+           "error by its type alone; the second each record was written in; and the spot minutes themselves: public prices, from which anyone can "
+           "work out how a market ended")
+SEALED = ("every second's answer of the rule (value, side, limit and what led to them), the quotes of the hourly strikes it read, every market's "
+          "result, settlement value, strike, counts, look-backs and evidence, the check of the strike and the settlement value, the messages of "
+          "errors, and the run's full status")
 PERMISSION_OVER = "its permission ended, was revoked or came to a closed interval"
 WINDOW_OVER = "the authorization's window is over"
 SECOND = ("second", "row", "health", "options", "ladder_read", "look_backs_short", "late_ms")       # what one second of a sealed market is, in order
@@ -49,6 +62,11 @@ NAMES = ("kalshi", "kalshi_index", "kalshi_rest", "kalshi_hourly", "kalshi_hourl
 
 class BlindFault(RuntimeError):
     """A fault of a blind run, told by its type alone."""
+
+
+def pause(clock) -> None:
+    """To the next whole second, once: a process's end is seen then, however long what it had left took to record."""
+    time.sleep((1000 - clock() % 1000) / 1000)
 
 
 # ------------------------------------------------------------------------------------------- the key
@@ -90,47 +108,77 @@ def statement(key: str) -> dict:
 
 # ------------------------------------------------------------------------------------------- what is sealed
 class Sealer:
-    """What one process of a blind run seals, as it goes (`series.SeriesRun` hands it over, in the pump's thread)."""
+    """What one process of a blind run seals, as it goes (`series.SeriesRun` hands it over, in the pump's thread). A record is
+    made when there is something to record (`_make`), and is on the disk only later (`write`)."""
 
     def __init__(self, folder: str, permit, clock):
         self.log = blind_log.SealedLog(os.path.join(folder, f"{permit.run_id}.sealed"), permit.run_id, key_of(permit), clock)
-        self.permit, self.rows = permit, {}                      # market -> its seconds so far, each as the text it is sealed as
-        self.second_process_failures, self.failed = 0, False
+        self.permit, self.clock = permit, clock
+        self.before = {"counted": _counted(os.path.join(folder, "status.json"), permit.run_id), "found": self.log.count}
+        self.rows: dict = {}                                     # market -> its seconds so far, each as the text it is sealed as
+        self.quotes: dict = {}                                   # market -> minute's end -> strike -> [bid, ask, state of its book], as read then
+        self.made: list[bytes] = []                              # records not yet on the disk, in order
+        self.second_process_failures = 0
+        self.failed = self.ended = False                         # something it had to record is lost; its last record is on the disk
 
-    def _seal(self, kind: str, rest: dict, ticker: str | None = None, rows=()) -> None:
+    def _make(self, kind: str, rest: dict, ticker: str | None = None) -> None:
         """One record. The last key is the seconds', already text: they are not parsed again to be written."""
-        head = json.dumps(dict(rest, kind=kind, ticker=ticker, columns=SECOND), default=str)
-        self.log.add(f'{head[:-1]}, "seconds": [{", ".join(rows)}]}}', dict(kind=kind, ticker=ticker))
+        head = json.dumps(dict(rest, kind=kind, ticker=ticker, made_at_ms=int(self.clock()), columns=SECOND), default=str)
+        self.made.append(blind_log.pack(f'{head[:-1]}, "seconds": [{", ".join(self.rows.get(ticker, ()))}]}}', dict(kind=kind, ticker=ticker)))
+
+    def write(self, _second: int | None = None) -> None:
+        """Everything made so far, on the disk. Raises `SealError` when it cannot be: the run ends, and never goes on unrecorded."""
+        while self.made:
+            self.log.add(self.made[0])
+            del self.made[0]
 
     def start(self, **about) -> None:
         """Before a source is opened: what runs, and the proof that this folder and this key can be written to."""
-        self._seal("start", dict(about, window_from_ms=self.permit.start_ts, window_until_ms=self.permit.end_ts))
+        self._make("start", dict(about, window_from_ms=self.permit.start_ts, window_until_ms=self.permit.end_ts, records_before=self.before))
+        self.write()
 
-    def second(self, ticker: str, s: int, row, health, options, ladder_read, short, late_ms) -> None:
+    def second(self, ticker: str, s: int, row, health, options, ladder_read, quotes, short, late_ms) -> None:
         self.rows.setdefault(ticker, []).append(json.dumps(
             [s, row, [health.ok, health.reason], None if options is None else [options.ok, options.reason], ladder_read, short, late_ms], default=str))
+        if ladder_read is not None:
+            self.quotes.setdefault(ticker, {}).setdefault(ladder_read["minute"], {}).update(quotes)
 
-    def market(self, rep: dict, contract) -> None:
-        """A market's whole report, as an open observe run writes it, and its seconds. Raises when it cannot be written."""
-        self._seal("market", dict(report=rep, contract_check=contract, cut_short=False), rep["ticker"], self.rows.get(rep["ticker"], ()))
-        self.rows.pop(rep["ticker"], None)
+    def market(self, ticker: str, report: dict, contract, *, cut_short: bool = False) -> None:
+        """A market's whole report, as an open observe run writes it, the quotes its ladder reads were made of, and its seconds."""
+        self._make("market", dict(report=report, contract_check=contract, cut_short=cut_short, ladder_quotes=self.quotes.get(ticker, {})), ticker)
+        self.rows.pop(ticker, None)
+        self.quotes.pop(ticker, None)
 
     def cut_short(self, markets: list[tuple]) -> None:
         """The process ends with these markets, as (ticker, what is known), unreported. What they have is sealed too. Never
         raises: an end is under way, perhaps for a reason that must not be lost (`failed` says it to whoever comes next)."""
         for ticker, known in markets:
             try:
-                self._seal("market", dict(report=known, contract_check=None, cut_short=True), ticker, self.rows.get(ticker, ()))
-                self.rows.pop(ticker, None)
+                self.market(ticker, known, None, cut_short=True)
             except Exception:  # noqa: BLE001 - whatever it was, this market's record is not there
                 self.failed = True
 
     def end(self, whole_status, failure: BaseException | None) -> None:
-        """The process's last record: everything its status does not show, and what ended it in its own words. Never raises."""
+        """The process's last record: everything its status does not show, and what ended it in its own words. There is one only
+        when nothing before it is lost: a log without it says so to whoever opens it. Never raises, as above."""
         try:
-            self._seal("end", dict(status=whole_status(), failure=None if failure is None else [type(failure).__name__, str(failure)]))
+            if not self.failed:
+                self._make("end", dict(status=whole_status(), failure=None if failure is None else [type(failure).__name__, str(failure)]))
+            pause(self.clock)
+            self.write()
+            self.ended = not self.failed
         except Exception:  # noqa: BLE001 - as above
             self.failed = True
+
+
+def _counted(path: str, run_id: str) -> int | None:
+    """How many records of this run the last status written counts; None when there is none."""
+    try:
+        with open(path) as fh:
+            last = json.load(fh)
+        return int(last["records_sealed"]) if last["run_id"] == run_id else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 # ------------------------------------------------------------------------------------------- what is shown
@@ -148,7 +196,7 @@ def identity(run) -> dict:
     return dict(run_id=run.run_id, phase=run.phase, series=run.series.series, blind=True, what_this_is=NOTE, can_send_orders=False)
 
 
-def facts(a) -> dict:
+def facts(a, *, spot: bool = True) -> dict:
     """THE CLOSED LIST: all that a blind run's `series.Assembly` ever says of itself (`SHOWN`; the writer adds the time and
     whether it stopped). Each fact is of the feeds, the machine, this process or the clock."""
     run, p, options = a.run, a.pump.report(), a.run.hub.options_judged(a.run.clock())
@@ -162,14 +210,14 @@ def facts(a) -> dict:
                 sources_ended=sorted({source_of(name) for name in p["ended"]}), markets_begun=run.counts["markets_begun"],
                 markets_the_second_process_failed_on=run.sealer.second_process_failures,
                 records_sealed=run.sealer.log.count, a_record_could_not_be_sealed=run.sealer.failed, sealed_to_key_sha256=run.sealer.log.key_sha256,
-                spot_record=None if a.store is None else a.store.coverage(a.pump.clock.now_ns() // 1_000_000_000),
+                spot_record=None if a.store is None or not spot else a.minutes or a.store.coverage(a.pump.clock.now_ns() // 1_000_000_000),
                 candle_history=None if a.backfill is None else a.backfill.report(),
                 five_pm_exclusion=None if a.five_pm is None else a.five_pm.report())
 
 
 def line(a, second: int) -> str:
     """The log's line of a blind run."""
-    f = facts(a)
+    f = facts(a, spot=False)                                     # (not in it, and slow to count: `series.Assembly.count_minutes`)
     return json.dumps(dict({k: f[k] for k in IN_THE_LOG}, at_s=second), sort_keys=True)
 
 
@@ -178,13 +226,17 @@ def shown(last: dict) -> dict:
     return {k: last[k] for k in SHOWN if k in last}
 
 
-def closed(e: BaseException) -> Exception:
+def closed(e: BaseException, sealer: Sealer) -> Exception:
     """What leaves a blind run in place of `e`, once it has begun: the same class of refusal or fault, so that the process ends
-    as any run's would, and its type's name. What it said may hold the rule's own numbers, and is in the sealed record."""
+    as any run's would, and its type's name. What it said may hold the rule's own numbers: it is in the process's last record,
+    or, when that one could not be written, nowhere."""
     kind = next((k for k in (shadow.ShadowBlocked, guards.NotReleased, guards.IsolationError, PermitError) if isinstance(e, k)), BlindFault)
-    return kind(f"the blind observation ended on {type(e).__name__}"
-                + (": a file of its own could not be written. Look at the disk (df -h) and at who owns the state folder"
-                   if isinstance(e, (blind_log.SealError, OSError)) else "; what it said is in the sealed record only"))
+    look = "Look at the disk (df -h) and at who owns the state folder"
+    if isinstance(e, (blind_log.SealError, OSError, sqlite3.Error)):
+        why = f": a file of its own could not be written. {look}" + ("" if sealer.ended else ". The end of its sealed log is missing")
+    else:
+        why = "; what it said is in the sealed record only" if sealer.ended else f"; what it said is lost, and so is the end of its sealed log. {look}"
+    return kind(f"the blind observation ended on {type(e).__name__}{why}")
 
 
 def report(run_id: str, folder: str) -> dict:

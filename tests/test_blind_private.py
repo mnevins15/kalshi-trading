@@ -44,6 +44,7 @@ def test_a_whole_market_fits_its_record_three_times_over_and_the_key_opens_every
     monkeypatch.setattr(series_rehearsal, "rehearsal_problems", lambda out, *, phase: [])              # it reads the open report. A blind run has none
     out = series_rehearsal.rehearse(os.path.join(ROOT, "artifacts"), str(tmp_path / "state"), repo_root=ROOT, phase="observe")
     assert out["markets"] == [] and out["blind"] is True and "strategy_process" not in out
+    made[0].write()                                              # (the rehearsal has no run around it that does, at the start of each second)
     markets = [r for _n, r, _why in blind_log.read_log(str(tmp_path / "blind-rehearsal.sealed"), keys.private) if r is not None and r["kind"] == "market"]
     assert len(markets) == 2 and all(r["report"]["result"] in ("yes", "no") for r in markets)
     for r in markets:

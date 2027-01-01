@@ -39,7 +39,8 @@ SOURCES = {
         "carries": "books of the hourly ladder (KXBTCD), ten strikes around the 15-minute strike; live.HourlyQuotes turns them into minute-end quotes",
         "rights": "as above",
         "status": "REPLACEMENT of the research input (public minute candles fetched a day later). Whether a book read at the minute's last instant "
-                  "equals the candle's close is not verified; shadow must measure it (strategy_a/ladder.py keeps the record and makes the comparison)",
+                  "equals the candle's close is not verified; a shadow run whose results are seen must measure it (strategy_a/ladder.py keeps the "
+                  "record and makes the comparison); a blind one only seals the quotes it read",
     },
     "kalshi_hourly_candles": {
         "stream": None, "transport": "rest", "host": KALSHI_READ_HOST, "path": "/trade-api/v2/markets/candlesticks", "auth": "Kalshi API key (read scope)",

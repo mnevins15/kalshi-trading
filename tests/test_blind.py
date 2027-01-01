@@ -3,10 +3,14 @@
 THE DECISIVE TEST IS NON-INTERFERENCE: two servers get the same inputs at the same instants. On one the rule answers loudly,
 with a value and a signal every second; on the other it answers nothing, and the markets end the other way. Everything anyone
 on this side can see of the two is then the same, byte for byte, except for the ciphertext: what every command prints, its
-exit code, every file with its name, size and mode, every row of every ledger, what systemd and the watcher are told. It is
-played to a market's result, through a failure of the strategy process, a restart inside a market, a revocation, a closed
-interval, the end of the window, a withdrawn grant, the STOP switch and a full disk. An ordinary observe run shown the same
-way differs at once (`test_the_comparison_sees...`), so the comparison can fail.
+exit code, every file with its name, size and mode, every row of every ledger, what systemd and the watcher are told, and THE
+MOMENT of each of these. It is played to a market's result, through a failure of the strategy process, a restart inside a
+market, a revocation, a closed interval, the end of the window, a withdrawn grant, the STOP switch and a full disk. An
+ordinary observe run shown the same way differs at once (`test_the_comparison_sees...`), so the comparison can fail.
+
+WORK TAKES TIME HERE (`Server.spend`), unlike in the other tests on this timeline: the loud rule needs longer for its answer,
+and a record longer the more is in it. Both end before the venues send (a tenth of a second into each second), as their threads
+would receive at the same instants on a host.
 
 Everything is made up: the venues and the clock (`btc_world.py`, `vtime.py`), the rule (the suite's scripted stand-in), the
 keys, the permissions. The commands, the run, the ledgers and the sealing are the production code. The approved strategy's own
@@ -23,6 +27,7 @@ import sqlite3
 import sys
 import time
 import uuid
+import zlib
 from types import SimpleNamespace
 
 import pytest
@@ -30,18 +35,18 @@ from btc_world import World, window_average
 from conftest import ThisBoot, grant_all
 from test_series import Approved
 from test_vtime_run import DIGEST, utc, write
-from vtime import NS, Halt, VTime, attach
+from vtime import MS, NS, Halt, VTime, attach
 
 from kalshi_trading import blind_log, cli, guards, permissions, watch, watch_facts
 from kalshi_trading import ledger as L
 from kalshi_trading.modes import blind, series, shadow, shadow_run
-from kalshi_trading.strategy_a import client
+from kalshi_trading.strategy_a import client, pump, store
 
 T0 = utc(2027, 6, 14, 19, 58)                       # a made-up Monday after the 5 pm block. The market that closes at 20:00 is first
 END_OF_ONE = T0 + 205                               # listed after its open; its result is published at 20:01:00 and its record made then
 A_WHOLE_ONE = T0 + 1110                             # 20:16:30: the market of 20:00 was seen from its listing to its result
 WORDS = ("SENTINEL", "61803", "424242", "313131", "0.7700", "0.9300", "414141", "12345.67", "271828")       # what only an answer or a result holds
-START = shadow_run.start
+START, PACK, WRITE, PAUSE, REPLACE = shadow_run.start, blind_log.pack, blind_log.SealedLog._write, blind.pause, os.replace
 
 
 # ------------------------------------------------------------------------------------------------ two rules, two endings
@@ -49,6 +54,7 @@ class Said(Approved):
     """The stand-in, answering in the shape of the real process: the fields the hourly ladder reads are the same in every
     variant, what the rule says is the variant's. `said` keeps each answer, for the comparison with what was sealed."""
     FAULT, fails_at = "the strategy process died", None
+    TAKES_MS, spend = 3, staticmethod(lambda ms: None)           # how long an answer takes, and where that time passes (`Server.run`)
 
     def __init__(self):
         super().__init__({})
@@ -61,6 +67,7 @@ class Said(Approved):
         t, fresh = ts // 1000, self.stepped is None or ts // 1000 > self.stepped
         if self.fails_at is not None and t >= self.fails_at:
             self.fault = self.FAULT
+        self.spend(self.TAKES_MS)
         rows = super().step(ts)
         if rows is None or not fresh:
             return rows
@@ -77,6 +84,7 @@ class Said(Approved):
 
 class Loud(Said):
     FAULT = "SENTINEL-FAULT: S3=0.61803 at the second of a yes at 0.7700"
+    TAKES_MS = 47
 
     def rule(self, t):
         return dict(S3=0.61803, ladder_value=0.424242, flow_30=-313131.5, side="yes" if t % 2 else "no", limit="0.7700", fair="0.9300", value_blocker=None,
@@ -151,6 +159,7 @@ class Server:
         self.vt, self.ids = VTime(T0 * NS), itertools.count(1)
         (folder / "boot").mkdir()
         self.boot, self.world, self.told, self.seen = ThisBoot(folder / "boot", mp), world(self.vt), [], []
+        self.moments: list = []                                  # of everything that can be seen from outside, in ns of the timeline
         mp.delenv("KT_OFFLINE", raising=False)                   # conftest still forbids every socket: the transports are fakes
         self.here()
         os.makedirs(self.state)
@@ -172,13 +181,48 @@ class Server:
 
     def here(self) -> None:
         """What happens from now on happens on this server (a test has two of them, and takes turns)."""
-        set_ = self.mp.setattr
+        if vars(self.mp).get("server") is self:                  # (what a test replaces for a while, `no_room`, stays replaced)
+            return
+        self.mp.server, set_ = self, self.mp.setattr
         set_(uuid, "uuid4", lambda: uuid.UUID(int=(n := next(self.ids)) << 64 | n))         # the same ids on both: nothing has to be replaced before comparing
         set_(time, "time", self.vt.time)
         set_(guards, "BOOT_ID_PATH", self.boot.id_path)
         set_(permissions, "RUN_DIR", self.boot.run)
         set_(cli, "_connect", lambda cfg, env, **kw: self.world)
-        set_(cli, "_sd_notify", self.told.append)
+        set_(cli, "_sd_notify", lambda said: (self.told.append(said), self.moment(said)))
+        set_(blind_log, "pack", self.packing)
+        set_(blind_log.SealedLog, "_write", lambda log, name, data: self.writing(log, name, data))
+        set_(blind, "pause", self.pausing)
+        set_(os, "replace", self.replacing)
+
+    # ---- time passes where a host would need some
+    def spend(self, ms: float) -> None:
+        if not self.vt.live:
+            with self.vt.cv:
+                self.vt._t += int(ms * MS)
+                self.vt.cv.notify_all()
+
+    def moment(self, what: str) -> None:
+        self.moments.append((what, self.vt.now_ns()))
+
+    def packing(self, text, brief):
+        if brief.get("kind") != "start":                         # (before the sources start: their polls keep the phase an open run's have)
+            self.spend(len(text) / 20_000)                       # the loud rule's whole market: some 20 ms
+        return PACK(text, brief)
+
+    def writing(self, log, name, data):
+        self.spend(0 if log.count == 0 else 1)
+        self.moment(name)
+        return WRITE(log, name, data)
+
+    def replacing(self, src, dst):
+        self.moment(os.path.basename(dst))
+        return REPLACE(src, dst)
+
+    def pausing(self, clock):
+        if self.vt.live:
+            return PAUSE(clock)
+        self.vt.set((self.vt.now_ns() // NS + 1) * NS)
 
     def arm(self) -> int:
         return self.kt("shadow", "arm", "--run-id", self.run_id, "--approve", self.preview["approval_phrase"])
@@ -202,7 +246,7 @@ class Server:
     def run(self, until_s: int, *, core=None, reader=None, each=None) -> int:
         """`kt shadow run` in this process, to `until_s` of the timeline (the harness stops it then, as SIGTERM would)."""
         halt, core = Halt(self.vt), core or self.core()
-        self.last_core = core
+        self.last_core, core.spend = core, self.spend
 
         def ready(a):
             attach(self.vt, a)
@@ -214,9 +258,12 @@ class Server:
                 if second >= until_s:
                     self.status, self.report = a.status(), a.run.report()
                     halt.set()
-            a.run.after.append(every)
+            a.seen.append(every)                                 # where whoever looks or types is: at a moment of their own, not after the rule's answer
+        def say(line):
+            self.moment(line)
+            print(line, flush=True)
         self.mp.setattr(shadow_run, "start", lambda **kw: START(**kw, halt=halt, signals=False, clock=self.vt, connect=self.world.connect, get=self.world.get,
-                                                                core=core, sim=series.InlineSim(reader or self.reader), on_ready=ready))
+                                                                core=core, sim=series.InlineSim(reader or self.reader), on_ready=ready, say=say))
         return self.kt("shadow", "run")
 
     def ended(self) -> str:
@@ -233,7 +280,7 @@ class Server:
             self.kt(*words)
         now = SimpleNamespace(wall_ms=self.vt, mono_ms=lambda: 1, boot_id=lambda: "this boot")
         w = self.world
-        out = dict(commands=self.seen, told_to_systemd=self.told, told_to_the_watcher=watch_facts.facts("kt", self.state, now), disk=self.disk(),
+        out = dict(commands=self.seen, moments=self.moments, told_to_systemd=self.told, told_to_the_watcher=watch_facts.facts("kt", self.state, now), disk=self.disk(),
                    asked_of_the_venues=[sorted([ws.name, ws.sent] for ws in w.sockets), sorted(w.listings, key=json.dumps), w.coinbase_gets, w.candle_requests])
         return json.loads(json.dumps(out, sort_keys=True, default=str).replace(self.folder, "<server>"))
 
@@ -245,10 +292,11 @@ class Server:
     def sealed(self) -> str:
         return os.path.join(self.state, "shadow", f"{self.run_id}.sealed")
 
-    def records(self, keys, *, whole=True) -> list[dict]:
-        """The sealed log, opened with the private key: every record in order, with nothing wrong in it (`whole`: to its end)."""
+    def records(self, keys, *, wrong: dict | None = None) -> list[dict]:
+        """The sealed log, opened with the private key: every record in order, and nothing wrong in it but `wrong` (where -> what it begins with)."""
         got = list(blind_log.read_log(self.sealed(), keys.private))
-        assert [n for n, _r, why in got if why is not None] == ([] if whole else ["the end of the log"])
+        said = {n: why for n, _r, why in got if why is not None}
+        assert set(said) == set(wrong or {}) and all(said[n].startswith(w) for n, w in (wrong or {}).items()), said
         return [r for _n, r, _why in got if r is not None]
 
 
@@ -334,12 +382,51 @@ def test_nothing_visible_tells_what_the_rule_answered_or_how_a_market_ended_and_
     last, alike = got[-1]["status"], ("counts", "feed", "strategy_process", "spot_record", "five_pm_exclusion")
     assert got[-1]["failure"] is None and {k: last[k] for k in alike} == {k: whole[k] for k in alike} and last["counts"]["markets_settled"] == 2
     assert got[0]["model_pin"] == loud.last_core.MODEL_PIN and got[0]["wrapper_sha256"] == client.wrapper_sha256() and got[0]["parity_verified"] is True
+    assert got[0]["records_before"] == {"counted": None, "found": 0} and {type(r["written_at_s"]) for r in got} == {int}
+    # a record is made when it is known and written at the start of a later second, whose number alone is outside the seal
+    assert all(r["written_at_s"] * 1000 <= r["made_at_ms"] < r["written_at_s"] * 1000 + 1000 for r in got[:1])
+    assert all(1000 < r["written_at_s"] * 1000 + 1000 - r["made_at_ms"] <= 2000 for r in got[1:])
+    moments = [(what, ns % NS // MS) for what, ns in loud.moments if what.endswith(".sealed") or what == "status.json"]
+    assert len(moments) > 20 and all(ms <= 12 for _what, ms in moments[1:]), moments                 # all but the first, which is before anything is asked
+    # every quote a ladder read was made of, as the open run keeps it in its ladder record (a blind one has no such file)
+    db, read = sqlite3.connect(f"file:{os.path.join(folder, 'ladder.db')}?mode=ro", uri=True), {r["ticker"]: {} for r in markets}
+    for market, end_s, tickers in db.execute("SELECT market, end_s, tickers FROM reads"):
+        kept = {t: list(q) for t, *q in db.execute("SELECT ticker, bid, ask, state FROM quotes WHERE end_s = ?", (end_s,))}
+        read[market].setdefault(str(end_s), {}).update({t: kept[t] for t in (x if isinstance(x, str) else x[0] for x in json.loads(tickers)) if t in kept})
+    db.close()
+    assert {r["ticker"]: r["ladder_quotes"] for r in markets} == read and "ladder.db" not in os.listdir(os.path.join(loud.state, "shadow"))
+    quotes = [q for of_market in read.values() for of_minute in of_market.values() for q in of_minute.values()]
+    assert len(quotes) > 50 and {len(q) for q in quotes} == {3} and any(q[2] == "two-sided" for q in quotes), quotes[:3]
     # the second strategy process is handed the messages of each finished market and never an order, whatever the rule said
     assert [r["orders"] for r in loud.reader.asked] == [{r["ticker"]: []} for r in markets[:2]] and loud.reader.asked == quiet.reader.asked
     assert all(r["ws"] > 100 for r in loud.reader.asked)
     # and the other server's log tells the other story
     (_first, second) = [r for r in quiet.records(keys) if r["kind"] == "market" and not r["cut_short"]]
     assert second["report"]["result"] != markets[1]["report"]["result"] and second["report"]["listed"]["expiration_value"] == "12345.67"
+
+
+def test_what_a_blind_run_writes_at_the_start_of_a_second_leaves_the_rule_its_time(server, keys, monkeypatch):
+    """The account of the spot minutes is the slow part of a status (77 ms with 63 days on hand, and a server is slower). It is
+    made after the rule's answer, so no second is decided late for it, and the log's line does without."""
+    short, s, coverage = server(), server(), store.MinuteStore.coverage
+    monkeypatch.setattr(store.MinuteStore, "coverage", lambda self, now_s, **kw: (vars(monkeypatch)["server"].spend(400), coverage(self, now_s, **kw))[1])
+
+    def run(one, until_s):                                       # {the second a status was written in: the minutes it shows}
+        shown, path = {}, os.path.join(one.state, "shadow", "status.json")
+
+        def look(_second=None):
+            with open(path) as fh:
+                st = json.load(fh)
+            shown[st["at_s"] - T0] = st["spot_record"]["minutes"]
+        assert one.run(until_s, each=look) == 0
+        look()
+        return shown
+    assert run(short, T0 + 100) == {1: 0, 61: 0, 101: 1}         # the last one counts anew: the minute 19:58 came after the one before it
+    assert run(s, T0 + 190) == {1: 0, 61: 0, 121: 2, 181: 3, 191: 3}
+    late = [dict(zip(r["columns"], x, strict=True))["late_ms"] for r in s.records(keys) if r["kind"] == "market" for x in r["seconds"]]
+    usual = pump.GRACE_MS + Loud.TAKES_MS
+    assert len(late) == 190 and set(late) == {usual, usual + 1} and late.count(usual + 1) == 1, set(late)      # (the one in which a record was written)
+    assert s.status["seconds_decided_late"] == 0
 
 
 def test_every_market_begun_has_one_record_whatever_happened_in_it(server, keys):
@@ -453,6 +540,7 @@ def the_stop_switch_is_set(s):
 
 def no_room(s, mp, *calls, from_s=T0 + 150):
     """These calls fail on this server from that second on, as on a full disk; to be undone with `mp`."""
+    s.here()
     def full(real):
         def call(*a, **kw):
             if s.vt.time() >= from_s:
@@ -465,7 +553,7 @@ def no_room(s, mp, *calls, from_s=T0 + 150):
 
 def _ended_for_want_of_room(s):
     assert s.seen[-1][3] == ("SHADOW RUN FAILED: BlindFault: the blind observation ended on SealError: a file of its own could not be written. Look at the "
-                             "disk (df -h) and at who owns the state folder\n"), s.seen[-1]
+                             "disk (df -h) and at who owns the state folder. The end of its sealed log is missing\n"), s.seen[-1]
     assert blind_log.UNFINISHED not in os.listdir(s.sealed())
 
 
@@ -475,8 +563,8 @@ def the_disk_is_full(s):
         assert s.run(END_OF_ONE + 60) == 3                       # it ends; it never goes on unrecorded
     _ended_for_want_of_room(s)
     assert s.vt.time() < END_OF_ONE
-    s.vt.set((END_OF_ONE + 30) * NS)                             # there is room again: the next process goes on after the last whole record
-    assert s.run(END_OF_ONE + 60) == 0
+    s.vt.set((END_OF_ONE + 30) * NS)                             # there is room again: the next process goes on after the last whole record,
+    assert s.run(END_OF_ONE + 60) == 0                           # and where it began the log says that the one before it recorded no end
     return [NO_END, None]
 
 
@@ -501,6 +589,8 @@ def its_last_records_cannot_be_written(s):
 
 
 NO_END = "no last record"
+WRONG = {"the_disk_is_full": {"000002.sealed": "a process began here, and the one before it recorded no end"}}
+AT_THE_END = {"the end of the log": "the last record is no end record"}
 WITHOUT_A_WHOLE_MARKET = (the_disk_is_full, a_market_s_record_cannot_be_written)
 
 
@@ -512,7 +602,8 @@ def test_nothing_tells_them_apart_when(play, server, keys):
     both = [server(kind, **kw) for kind in (LOUD, QUIET)]
     for s in both:
         endings = play(s)
-        got = s.records(keys, whole=endings[-1] != NO_END)       # one chain, whatever happened, and each process's last record says what did
+        wrong = dict(WRONG.get(play.__name__, {}), **(AT_THE_END if endings[-1] == NO_END else {}))
+        got = s.records(keys, wrong=wrong)                       # one chain, whatever happened, and each process's last record says what did
         assert [r["kind"] for r in got].count("start") == len(endings)
         for r, why in zip((r for r in got if r["kind"] == "end"), (w for w in endings if w != NO_END), strict=True):
             assert r["failure"] is None if why is None else r["failure"] == list(why) if isinstance(why, tuple) else r["failure"][0] == why, (r["failure"], why)
@@ -522,15 +613,20 @@ def test_nothing_tells_them_apart_when(play, server, keys):
 
 @pytest.mark.parametrize("blind_run", [True, False], ids=["blind", "visible"])
 def test_a_permission_that_closes_ends_the_run_for_good_on_a_full_disk_too(server, blind_run):
-    """The last status cannot be written then: that never takes the place of the reason the run is over for."""
+    """The last status cannot be written then. That never takes the place of the reason the run is over for, which is on record;
+    and it is no success either: the command fails, and a blind run says where to look."""
     s = server(blind_run=blind_run)
     with s.mp.context() as mp:
         no_room(s, mp, (os, "replace"), (blind_log.SealedLog, "_write"), from_s=T0 + 90)
-        assert s.run(END_OF_ONE, each=at(T0 + 100, lambda: s.boot.revoke(s.control, "blind" if blind_run else "paper", clock=s.vt))) == 0
-    assert s.ended().startswith(blind.PERMISSION_OVER if blind_run else "its permission closed: ") and s.vt.time() < T0 + 103
+        assert s.run(END_OF_ONE, each=at(T0 + 100, lambda: s.boot.revoke(s.control, "blind" if blind_run else "paper", clock=s.vt))) == 3
+    said = s.seen[-1][3]
+    assert ("SealError: a file of its own could not be written. Look at the disk (df -h)" if blind_run else "SHADOW RUN FAILED: OSError: [Errno 28]") in said, said
+    assert ("SENTINEL" in said) is not blind_run and s.vt.time() < T0 + 103
     led = L.Ledger(os.path.join(s.state, "shadow.db"), readonly=True, clock=s.vt)
-    assert shadow.active(led) is None
+    ended = led.get_meta("shadow_ended")
+    assert shadow.active(led) is None and ended.startswith(blind.PERMISSION_OVER if blind_run else "its permission closed: "), ended
     led.close()
+    assert s.run(END_OF_ONE) == 2                                # which systemd never tries again
 
 
 @pytest.mark.parametrize("blind_run", [True, False], ids=["blind", "visible"])
@@ -542,6 +638,47 @@ def test_a_last_status_that_cannot_be_written_is_a_failure_when_nothing_else_end
     said = s.seen[-1][3]
     assert said.startswith("SHADOW RUN FAILED: BlindFault: the blind observation ended on OSError: a file of its own could not be written." if blind_run else
                            "SHADOW RUN FAILED: OSError: [Errno 28]") and ("SENTINEL" in said) is not blind_run, said
+
+
+def test_a_market_lost_while_the_process_ends_is_a_failure_and_the_log_has_no_end(server, keys):
+    """The markets under way are recorded last of all. When one of them cannot be, nobody is told that the log is whole."""
+    s = server()
+
+    def pack(text, brief):
+        if brief["kind"] == "market":
+            raise MemoryError("SENTINEL-PACK")
+        return PACK(text, brief)
+    with s.mp.context() as mp:
+        mp.setattr(blind_log, "pack", pack)
+        assert s.run(T0 + 90) == 3                               # before the end of any market
+    said = s.seen[-1][3]
+    assert said.startswith("SHADOW RUN FAILED: BlindFault: the blind observation ended on SealError: a file of its own could not be written."), said
+    assert "The end of its sealed log is missing" in said and "SENTINEL" not in said, said
+    with open(os.path.join(s.state, "shadow", "status.json")) as fh:
+        st = json.load(fh)
+    assert (st["a_record_could_not_be_sealed"], st["records_sealed"], st["stopped"]) == (True, 1, True) and st["markets_begun"] >= 1
+    assert [r["kind"] for r in s.records(keys, wrong={"the end of the log": "the last record is no end record"})] == ["start"]
+
+
+def test_a_record_the_disk_refused_once_is_not_dropped_and_the_run_is_over_all_the_same(server, keys):
+    """A log that ends in order holds everything: what could not be written comes before the end, or there is no end."""
+    s, refused = server(), []
+
+    def once(log, name, data):
+        if log.count == 1 and not refused:
+            refused.append(name)
+            raise OSError(28, "SENTINEL-DISK")
+        return s.writing(log, name, data)
+    with s.mp.context() as mp:
+        mp.setattr(blind_log.SealedLog, "_write", once)
+        assert s.run(A_WHOLE_ONE) == 3
+    said, got = s.seen[-1][3], s.records(keys)
+    assert refused == ["000002.sealed"] and s.vt.time() < T0 + 210
+    assert "ended on SealError: a file of its own could not be written" in said and "is missing" not in said and "SENTINEL" not in said, said
+    with open(os.path.join(s.state, "shadow", "status.json")) as fh:
+        begun = json.load(fh)["markets_begun"]
+    assert [r["kind"] for r in got] == ["start", *["market"] * begun, "end"] and [r["cut_short"] for r in got[1:-1]] == [False, *[True] * (begun - 1)]
+    assert got[-1]["failure"] == ["SealError", "a sealed record could not be written (OSError)"]
 
 
 @pytest.mark.parametrize("what", ["the folder", "the first record"])
@@ -616,14 +753,19 @@ def test_every_field_that_is_shown_is_one_of_these(server):
 def test_a_status_file_that_holds_more_is_shown_without_it(server):
     """Nothing in this build writes more into it. Should anything ever, no command and no end of a run passes it on."""
     s = server(until="2027-06-14T19:59:30")
-    path = os.path.join(s.state, "shadow", "status.json")
+    path, replace = os.path.join(s.state, "shadow", "status.json"), s.replacing
 
-    def more(second):                                            # shortly before the window ends, and the run's last status cannot be written
-        if second == T0 + 65:
-            with open(path, "w") as fh:
-                json.dump(dict(s.a.status(), at_s=second, counts={"SENTINEL": 5}, markets_running=["SENTINEL"], paper={"SENTINEL": 1}), fh, default=str)
-            s.a.status_path = os.path.join(s.state, "no such folder", "status.json")
-    assert s.run(T0 + 300, each=more) == 0 and s.ended() == blind.WINDOW_OVER
+    def more(src, dst):
+        with open(src) as fh:
+            whole = json.load(fh)
+        with open(src, "w") as fh:
+            json.dump(dict(whole, counts={"SENTINEL": 5}, markets_running=["SENTINEL"], paper={"SENTINEL": 1}), fh)
+        return replace(src, dst)
+    s.here()
+    s.mp.setattr(os, "replace", more)
+    assert s.run(T0 + 300) == 0 and s.ended() == blind.WINDOW_OVER
+    with open(path) as fh:
+        assert "SENTINEL" in fh.read()
     for printed in (s.seen[-1][2], s.kt("shadow", "status") or s.seen[-1][2]):
         assert "SENTINEL" not in printed and '"records_sealed"' in printed, printed
 
@@ -654,10 +796,15 @@ def test_a_reason_given_in_words_is_shown_as_the_name_of_a_source_and_an_error_a
         assert blind.source_of(reason) == name, reason
     for e, kind in ((series.SeriesFault("SENTINEL 0.61803"), blind.BlindFault), (guards.NotReleased("SENTINEL"), guards.NotReleased),
                     (permissions.NotPermitted("SENTINEL"), guards.NotReleased), (guards.DataNotGranted("SENTINEL"), guards.IsolationError),
-                    (shadow.ShadowBlocked("SENTINEL"), shadow.ShadowBlocked), (KeyError("SENTINEL"), blind.BlindFault), (OSError(28, "SENTINEL"), blind.BlindFault)):
-        out = blind.closed(e)
-        assert type(out) is kind and "SENTINEL" not in str(out) and type(e).__name__ in str(out) and out.__cause__ is None and out.__context__ is None
-        assert ("df -h" in str(out)) is isinstance(e, OSError)
+                    (shadow.ShadowBlocked("SENTINEL"), shadow.ShadowBlocked), (KeyError("SENTINEL"), blind.BlindFault), (OSError(28, "SENTINEL"), blind.BlindFault),
+                    (sqlite3.OperationalError("database or disk is full SENTINEL"), blind.BlindFault), (blind_log.SealError("SENTINEL"), blind.BlindFault)):
+        for ended in (True, False):                              # whether the process's last record, which has the error's own words, is on the disk
+            out = blind.closed(e, SimpleNamespace(ended=ended))
+            assert type(out) is kind and "SENTINEL" not in str(out) and type(e).__name__ in str(out) and out.__cause__ is None and out.__context__ is None
+            own = isinstance(e, (OSError, sqlite3.Error, blind_log.SealError))
+            assert ("a file of its own could not be written" in str(out)) is own and ("df -h" in str(out)) is (own or not ended), (e, str(out))
+            assert ("is in the sealed record only" in str(out)) is (ended and not own) and ("what it said is lost" in str(out)) is (not ended and not own)
+            assert ("the end of its sealed log" in str(out).lower()) is not ended
 
 
 # ------------------------------------------------------------------------------------------------ the sealed log by itself
@@ -668,7 +815,11 @@ def log(tmp_path, keys):
 
 def put(log, *kinds):
     for k in kinds:
-        log.add(json.dumps({"kind": k, "n": log.count + 1}), {"kind": k})
+        log.add(blind_log.pack(json.dumps({"kind": k, "n": log.count + 1}), {"kind": k}))
+
+
+NO_END_BEFORE = ("a process began here, and the one before it recorded no end: it was stopped hard, or its last records are missing. What it had not "
+                 "sealed yet is lost")
 
 
 def problems(folder, keys, **kw):
@@ -678,9 +829,9 @@ def problems(folder, keys, **kw):
 def test_every_record_has_the_same_size_and_one_too_large_says_so_only_inside(log, tmp_path, keys):
     import random
     s, noise = log(), random.Random(1).randbytes(2 * blind_log.FILE_BYTES).hex()
-    s.add("{}", {})
-    s.add(json.dumps({"kind": "market", "x": "y" * 50_000_000}), {"kind": "market"})      # very large, and small once compressed
-    s.add(json.dumps({"kind": "market", "x": noise}), {"kind": "market", "ticker": "T"})
+    put(s, "start")
+    s.add(blind_log.pack(json.dumps({"kind": "market", "x": "y" * 50_000_000}), {"kind": "market"}))        # very large, and small once compressed
+    s.add(blind_log.pack(json.dumps({"kind": "market", "x": noise}), {"kind": "market", "ticker": "T"}))
     put(s, "end")
     folder = tmp_path / "run-1.sealed"
     assert {os.stat(folder / n).st_size for n in os.listdir(folder)} == {blind_log.FILE_BYTES} and os.stat(folder).st_mode & 0o777 == 0o700
@@ -705,7 +856,8 @@ def test_a_record_is_on_the_disk_before_it_has_its_name_and_its_name_before_it_c
                     ("next.tmp", ["000001.sealed", "next.tmp"], 1), ("run-1.sealed", ["000001.sealed", "000002.sealed"], 1)]
     heads = [json.loads((folder / f"00000{n}.sealed").read_bytes()[:blind_log.HEADER_BYTES]) for n in (1, 2)]
     assert heads[0]["ephemeral"] != heads[1]["ephemeral"]        # a key of its own for each record
-    assert set(heads[0]) == {"form", "run_id", "number", "sealed_at_ms", "key_sha256", "ephemeral", "previous"}         # all that is in the clear
+    assert set(heads[0]) == {"form", "run_id", "number", "written_at_s", "key_sha256", "ephemeral", "previous"}         # all that is in the clear
+    assert heads[0]["written_at_s"] == 1_800_000_000             # a whole second: the exact one is inside
 
     def full(fd):
         raise OSError(errno.ENOSPC, "No space left on device", str(folder))
@@ -715,7 +867,7 @@ def test_a_record_is_on_the_disk_before_it_has_its_name_and_its_name_before_it_c
     assert sorted(os.listdir(folder)) == ["000001.sealed", "000002.sealed"] and made[0].count == 2                  # nothing half written stays
     monkeypatch.setattr(os, "fsync", fsync)
     put(made[0], "end")
-    assert problems(folder, keys) == {} and [r["kind"] for _n, r, _why in blind_log.read_log(str(folder), keys.private)] == ["start", "end", "end"]
+    assert [r["kind"] for _n, r, _why in blind_log.read_log(str(folder), keys.private)] == ["start", "end", "end"]
 
 
 def test_a_wrong_key_and_an_altered_missing_moved_or_foreign_record_are_each_named(log, tmp_path, keys):
@@ -764,17 +916,87 @@ def test_a_wrong_key_and_an_altered_missing_moved_or_foreign_record_are_each_nam
     assert set(problems(folder, keys, run_id="run-9")) == {"next.tmp", *whole}
 
 
+def test_what_is_lost_between_two_processes_is_named_where_the_second_began(log, tmp_path, keys):
+    """A machine that lost its last seconds (a power cut, a copy put back) goes on in the same log. Nobody can say what was in
+    them, and whoever opens it is told that they were there."""
+    def began(s, **before):
+        s.add(blind_log.pack(json.dumps({"kind": "start", "records_before": before}), {}))
+
+    folder = tmp_path / "run-1.sealed"
+    s = log()
+    began(s, counted=None, found=0)
+    put(s, "market", "end")
+    began(s, counted=3, found=3)                                 # one process after the other, each to its end: nothing wrong
+    put(s, "end")
+    assert problems(folder, keys) == {}
+    for n in (4, 5):                                             # the second process's files are gone, and the last status still counts five
+        os.unlink(folder / f"00000{n}.sealed")
+    s = log()
+    began(s, counted=5, found=3)
+    put(s, "end")
+    assert problems(folder, keys) == {"000004.sealed": "the run had sealed 5 records before this process began, and 3 were here"}
+    os.unlink(folder / "000005.sealed")
+    os.unlink(folder / "000004.sealed")
+    os.unlink(folder / "000003.sealed")                          # the first one's end as well
+    s = log()
+    began(s, counted=5, found=2)
+    put(s, "end", "market")                                      # and a record after the end, which no process writes
+    assert problems(folder, keys) == {"000003.sealed": f"the run had sealed 5 records before this process began, and 2 were here; {NO_END_BEFORE}",
+                                      "000005.sealed": "no process had begun here: a beginning is missing",
+                                      "the end of the log": "the last record is no end record: the process was stopped hard, or what came after is missing"}
+    for before in ([5], 5, "5", {"counted": "5"}, {}, None):     # of someone else's making: read without a fault
+        t = log(f"run-9{len(str(before))}")
+        began(t) if before is None else t.add(blind_log.pack(json.dumps({"kind": "start", "records_before": before}), {}))
+        put(t, "end")
+        assert problems(t.folder, keys) == {}
+
+
+def test_each_process_records_what_its_run_had_sealed_before_it(tmp_path, keys):
+    """As the run's last status counted it, and as the folder holds it. Another run's status says nothing of this one."""
+    permit, status = SimpleNamespace(run_id="run-1", phase="observe", blind=True, seal_key=keys.public, start_ts=0, end_ts=1), tmp_path / "status.json"
+
+    def process():
+        s = blind.Sealer(str(tmp_path), permit, lambda: 0)
+        s.start()
+        return s.before
+    assert process() == {"counted": None, "found": 0}
+    for i, left in enumerate(("", "[]", '{"run_id": "run-1"}', '{"run_id": "run-2", "records_sealed": 7}', '{"run_id": "run-1", "records_sealed": 7}'), 1):
+        status.write_text(left)
+        assert process() == {"counted": 7 if i == 5 else None, "found": i}, left
+    got = [r["records_before"] for _n, r, _why in blind_log.read_log(str(tmp_path / "run-1.sealed"), keys.private) if r is not None]
+    assert got == [{"counted": None, "found": i} for i in range(5)] + [{"counted": 7, "found": 5}]
+
+
+def test_a_long_run_of_missing_records_is_one_line_and_an_unreadable_one_stops_nothing(log, tmp_path, keys, monkeypatch):
+    folder = tmp_path / "run-1.sealed"
+    put(log(), "start", *["market"] * 6, "end")
+    for n in (3, 4, 5):
+        os.unlink(folder / f"00000{n}.sealed")
+    assert problems(folder, keys) == {"000003.sealed to 000005.sealed": "missing", "000006.sealed": "it does not follow the record before it"}
+    os.rename(folder / "000008.sealed", folder / "900000.sealed")
+    os.unlink(folder / "000002.sealed")
+    os.mkdir(folder / "000002.sealed")
+    others = ("000000.sealed", "\u0660\u0660\u0660\u0660\u0660\u0667.sealed", "0000007.sealed")           # none is a record's name: 7 in digits of another script
+    for name in others:
+        (folder / name).write_bytes(b"x")
+    got = problems(folder, keys)
+    assert got == {**dict.fromkeys(others, "not a record of this log"),
+                   "000002.sealed": "cannot be read (IsADirectoryError)", "000003.sealed to 000005.sealed": "missing",
+                   "000006.sealed": "it does not follow the record before it", "000008.sealed to 899999.sealed": "missing",
+                   "900000.sealed": "out of its place: it was sealed as record 8; it does not follow the record before it"}
+
+
 def test_what_someone_else_sealed_to_the_same_key_is_named_and_not_trusted(log, tmp_path, keys, monkeypatch):
     """Whoever knows the public key can seal: such a file opens, and is told by what is in it."""
     folder = tmp_path / "run-1.sealed"
     s = log()
-    for text in ('[1, 2]', '5', '{"kind": '):                    # no record: a list, a number, half an object
-        s.add(text, {})
-    monkeypatch.setattr(blind_log.zlib, "compress", lambda data, level: b"not compressed at all")
-    s.add("{}", {})
-    monkeypatch.undo()
+    nested, endless = zlib.compress(("[" * 1_000_000).encode(), 9), zlib.compress(b'{"x": "' + b"y" * (1 << 20) + b'"}', 6)
+    monkeypatch.setattr(blind_log, "MOST_BYTES", 1 << 19)
+    for packed in (b"not compressed at all", nested, endless, zlib.compress(b'{"kind": "start"}')[:-4], zlib.compress(b'{"kind": "start"}') + b"more",
+                   *(blind_log.pack(text, {}) for text in ('[["kind", "end"]]', '[1, 2]', '5', '{"kind": '))):       # no record: lists, a number, half of one
+        s.add(packed)
     got = problems(folder, keys)
-    assert [got[f"00000{i}.sealed"].split(":")[0] for i in range(1, 5)] == ["altered or foreign"] * 4 and "the end of the log" in got
+    assert [got[f"00000{i}.sealed"].split(":")[0] for i in range(1, 10)] == ["altered or foreign"] * 9 and "the end of the log" in got, got
 
 
 def test_it_goes_on_after_its_last_record_and_never_on_another_log(log, tmp_path, keys):
@@ -785,7 +1007,11 @@ def test_it_goes_on_after_its_last_record_and_never_on_another_log(log, tmp_path
     s = log()
     assert s.count == 2
     put(s, "start", "end")
-    assert problems(folder, keys) == {} and sorted(os.listdir(folder)) == [f"00000{i}.sealed" for i in range(1, 5)]
+    assert sorted(os.listdir(folder)) == [f"00000{i}.sealed" for i in range(1, 5)]
+    assert problems(folder, keys) == {"000003.sealed": NO_END_BEFORE}       # the reader is told what was stopped, and nothing else is wrong
+    raw = bytes.fromhex(keys.private)                            # a private key is as good in the form in which some programs write it
+    unclamped = bytes([raw[0] | 7]) + raw[1:31] + bytes([raw[31] | 0x80])
+    assert [why for _n, _r, why in blind_log.read_log(str(folder), unclamped.hex())] == [None, None, NO_END_BEFORE, None]
     with pytest.raises(blind_log.SealError, match="of another run or key"):
         log(key=X25519PrivateKey.generate().public_key().public_bytes_raw().hex())
     with pytest.raises(blind_log.SealError, match="of another run or key"):
@@ -817,11 +1043,12 @@ def test_without_a_phase_or_a_key_to_seal_to_nothing_is_opened_or_asked(tmp_path
         path.write_text(f'state_dir = "{state}"\nartifacts_dir = "{tmp_path}"\n[production]\nread_enabled = true\n{setting}')
         code = cli.main(["--config", str(path), "shadow", *words])
         return code, capsys.readouterr().err
-    a_key, until = '[blind]\nseal_public_key = "' + "ab" * 32 + '"\n', ("--until", "2027-06-14T22:00")
+    a_key, until = '[blind]\nseal_public_key = "' + "ab" * 31 + '2b"\n', ("--until", "2027-06-14T22:00")
     for words in (("check", "--blind"), ("preview", "--blind", *until), ("check", "--blind", "--phase", "paper")):
         code, err = kt(a_key, *words)
         assert code == 2 and "ShadowBlocked: only an observe run can be blind" in err, err
     for setting, why in (("", "there is none"), ('[blind]\nseal_public_key = ""\n', "it is not 64 characters of 0-9 and a-f"),
+                         ('[blind]\nseal_public_key = "' + "ab" * 32 + '"\n', "its last byte is 80 or more"),
                          ('[blind]\nseal_public_key = "' + "AB" * 32 + '"\n', "it is not 64 characters")):
         for words in (("check", "--blind", "--phase", "observe"), ("preview", "--blind", "--phase", "observe", *until)):
             code, err = kt(setting, *words)

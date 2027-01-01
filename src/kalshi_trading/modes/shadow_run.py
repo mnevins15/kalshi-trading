@@ -78,7 +78,8 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
     extra = fakes.pop("on_ready", None)
     lock = open(os.path.join(state_dir, "shadow.lock"), "a+")
     control = led = None
-    hides, closed = {"now": False}, None                         # from a blind run's beginning on, no error leaves here in its own words
+    begun: dict = {"assembly": None}                             # from a blind run's beginning on, no error leaves here in its own words
+    closed = None
     try:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -125,7 +126,7 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
             # The run begins HERE, once: everything local is in place (the strategy process, the spot record, the
             # assembly) and the sources are about to be attached. A start that failed before this point connected
             # to nothing and read nothing, so it is not the run's one beginning and may be tried again.
-            hides["now"] = permit.blind
+            begun["assembly"] = a
             if not restart:
                 led.set_meta("shadow_started", led.now())
             waiting = {} if waits_for is None else {"waiting_for": waits_for}
@@ -138,7 +139,7 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
             say(json.dumps(dict(shadow_run=permit.run_id, phase=permit.phase, series=permit.series, began="after a restart" if restart else "now",
                                 until_ts=permit.end_ts, can_send_orders=False, **waiting, **({"blind": True} if permit.blind else {})), sort_keys=True))
 
-            def watch(second: int) -> None:                      # in the pump's thread, which is this one
+            def watch(second: int) -> None:                      # in the pump's thread, which is this one (`Assembly.seen`)
                 if second % LOG_EVERY_S == 0:
                     say(_line(a, second))
                 if second % WATCH_EVERY_S:
@@ -170,7 +171,7 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
                     say(json.dumps(dict(shadow_wait_over=done, can_send_orders=False), sort_keys=True))
                 else:
                     a.run.waiting = left
-            a.run.after.append(watch)
+            a.seen.append(watch)
             notify("READY=1")
             if extra is not None:
                 extra(a)
@@ -203,6 +204,8 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
             status = _last_of(state_dir, permit)
         finally:
             notify("STOPPING=1")
+        if begun["assembly"] is not None and begun["assembly"].unwritten is not None:    # over, for good where its permission ended, and on record as
+            raise begun["assembly"].unwritten                                            # that; but the last of its own files is not there: no success
         ended = why["ended"] or "stopped"
         led.journal("shadow_process_stopped", {"run_id": permit.run_id, "why": ended})
         return dict(status, ended=ended, restart=restart)
@@ -212,9 +215,9 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
                 led.journal("shadow_process_failed_before_it_began", {"error": f"{type(e).__name__}: {e}"[:300]})
             except Exception:  # noqa: BLE001 - the record is a courtesy; the fault itself is what is raised
                 pass
-        if not hides["now"]:
+        if begun["assembly"] is None or begun["assembly"].run.sealer is None:
             raise
-        closed = blind.closed(e)
+        closed = blind.closed(e, begun["assembly"].run.sealer)
     finally:
         for x in (control, led):
             if x is not None:

@@ -249,6 +249,12 @@ class Coverage:
             self.store.put_second(market, int(row["t_s"]), row)
         return v
 
+    def quotes_of(self, v: dict) -> dict:
+        """The quotes of a verdict's strikes as they stood at its minute's end, {ticker: [bid, ask, state]}. A strike whose book
+        was not known then is not in it (`v["unknown"]` says why)."""
+        known = (self.minutes.get(v["minute"]) or {"quotes": {}})["quotes"]
+        return {t: list(known[t]) for t, _ in v["read"] if t in known}
+
     def _count(self, v: dict) -> None:
         c = self.counts
         c["market_minutes_judged"] += 1

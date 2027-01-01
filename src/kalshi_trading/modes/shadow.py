@@ -354,9 +354,9 @@ def arm(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, run_id: 
         shadow_ledger.set_meta("candle_history_from_s", int(stored["candle_history_from_s"]))
     shadow_ledger.journal("shadow_armed", {"run_id": run_id, "end_ts": permit.end_ts, "phase": permit.phase,
                                            "previous_run": json.loads(previous)["run_id"] if previous else None, "previous_ended": ended})
-    control_ledger.record_exposure(now, permit.end_ts, SERIES,
-                                   f"shadow interval ({permit.phase} phase{', blind' if permit.blind else ''}): observed read-only; exposed; "
-                                   "exclude from any future untouched test window")
+    control_ledger.record_exposure(now, permit.end_ts, SERIES, f"shadow interval ({permit.phase} phase{', blind' if permit.blind else ''}): observed "
+                                   "read-only; exposed; " + ("what it may be used for is Research's to say" if permit.blind else
+                                                             "exclude from any future untouched test window"))
     return permit
 
 

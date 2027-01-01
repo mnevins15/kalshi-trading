@@ -397,7 +397,8 @@ class SeriesRun:
             in_life += 1
             e["watch"].on_second(rows.get(m["ticker"]), health, self.ladder_reads.get(m["ticker"]), short, s, options, late_ms)
             if self.sealer is not None:
-                self.sealer.second(m["ticker"], s, rows.get(m["ticker"]), health, options, self.ladder_reads.get(m["ticker"]), short, late_ms)
+                v = self.ladder_reads.get(m["ticker"])
+                self.sealer.second(m["ticker"], s, rows.get(m["ticker"]), health, options, v, None if v is None else self.ladder.quotes_of(v), short, late_ms)
             if e["run"] is not None:
                 e["run"].tick(now_ms)                            # the rule's last second is 897 and its paper order arrives at 898
         self.counts["seconds_without_a_market"] += not in_life
@@ -592,9 +593,9 @@ class SeriesRun:
             self._add(rep, r, note is None)
         got = self.core.ask({"op": "contract", "last": 0}) if hasattr(self.core, "ask") else None
         contract = got["contract"] if got is not None and "contract" in got else None
-        if self.sealer is not None:                              # first of all: a record that cannot be written ends the run
+        if self.sealer is not None:
             self.sealer.second_process_failures += isinstance(frozen, Exception)
-            self.sealer.market(rep, contract)
+            self.sealer.market(ticker, rep, contract)
         elif contract is not None:
             self.contract = contract
         self.counts["markets_reported"] += 1
@@ -720,6 +721,9 @@ class Assembly:
         self.options_route = None                                # the feed check's route: {"attached": ...}, or None when not asked
         self.evaluator = None                                    # the pilot's evaluator, on a feed owner configured with one
         self.five_pm: fivepm.Policy | None = None
+        self.seen = run.after                                    # each `second -> None` whose doing can be seen from outside (`assemble`)
+        self.minutes: dict | None = None                         # a blind run's: the spot record's account, as of a second ago (`count_minutes`)
+        self.unwritten: Exception | None = None                  # why the last of this run's own files is not on the disk (`live_run`)
         self.status_path: str | None = None
         self._status_s, self._began_ms = 0, run.clock()
 
@@ -756,6 +760,12 @@ class Assembly:
                                         record=None if self.ladder_store is None else self.ladder_store.sizes(),
                                         published_candles=None if self.backcheck is None else self.backcheck.report())
         return out
+
+    def count_minutes(self, second: int) -> None:
+        """The one slow part of a status (77 ms with 63 days on hand, measured), for the next second's: a blind run writes its
+        status before the rule is asked, and this must not make that second's answer late."""
+        if self.store is not None and second + 1 - self._status_s >= STATUS_EVERY_S:
+            self.minutes = self.store.coverage(second)
 
     def write_status(self, second: int) -> None:
         if self.status_path is None or second - self._status_s < STATUS_EVERY_S:
@@ -919,7 +929,12 @@ def assemble(run: SeriesRun, clock, *, openers: dict, fetchers: dict, ladder_ser
     # the look-backs of every decision, judged from this run's start: the frozen ones (`lookback.REQUIRED`), or a test's
     # own for a synthetic series (`look_backs`), as the evaluator takes them
     run.look_backs = lookback.InputCoverage(hub, ladder=a.ladder_feed, required=look_backs)
-    run.after.append(a.write_status)
+    if run.sealer is not None:                                   # a blind observation: what a second leaves to be seen is done at the start of the
+        a.seen = [run.sealer.write]                              # next, before the rule is asked. After it, the moment would tell how much it answered
+        p.before_tick.insert(0, lambda second: [fn(second) for fn in a.seen])
+        run.after.append(a.count_minutes)
+        a.count_minutes(clock() // 1000)                         # (for the first status)
+    a.seen.append(a.write_status)
     return a
 
 
@@ -1430,7 +1445,7 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
         try:
             a.pump.run_forever(halt)
         finally:
-            left, ending = run.close(), sys.exc_info()[1] is not None
+            left, a.minutes = run.close(), None
             if blinded:
                 sealer.end(a._whole_status, sys.exc_info()[1])
             status = dict(a.status(), **({} if blinded else {"markets_left_unreported": left}), stopped=True)
@@ -1439,11 +1454,12 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
                 with open(tmp, "w") as fh:
                     json.dump(dict(status, at_s=clock() // 1000), fh, default=str)
                 os.replace(tmp, a.status_path)
-            except OSError:                                      # a full disk never takes the place of what ended the run: a permission
-                if not ending:                                   # that closed must still end it for good (`shadow_run.start`)
-                    raise
-        if blinded and sealer.failed:
-            raise blind_log.SealError("the last of the sealed log could not be written")
+            except OSError as e:                                 # a full disk never takes the place of what ended the run: a permission
+                a.unwritten = e                                  # that closed must still end it for good first (`shadow_run.start`)
+            if blinded and sealer.failed:
+                a.unwritten = blind_log.SealError("the last of the sealed log could not be written")
+        if a.unwritten is not None:
+            raise a.unwritten
         return status
     finally:
         if own_sim and sim is not None:

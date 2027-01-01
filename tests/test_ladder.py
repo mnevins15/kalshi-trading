@@ -249,6 +249,10 @@ def test_an_empty_or_one_sided_book_is_known_and_is_written_as_the_candles_write
     v = r.judge(A, E + 1, 51600.0)
     assert [k for _, k in v["read"]] == [50500.0, 50750.0, 51000.0, 51250.0, 51500.0, 51750.0, 52000.0]     # five at or below 51600; only two are listed above
     assert v["whole"] is True and v["states"] == {"two-sided": 3, "no bid": 1, "no ask": 1, "empty": 1, "crossed": 1}
+    quotes = r.cov.quotes_of(v)                                                     # what a blind run seals of this read: each strike of it, whatever its book was
+    assert list(quotes) == [t for t, _ in v["read"]] and {k: quotes[tk(k)] for k in (51000, 51250, 51500, 51750, 52000)} == {
+        51000: ["0.4000", "0.5000", "two-sided"], 51250: ["0.0000", "0.0100", "no bid"], 51500: ["0.9900", "1.0000", "no ask"],
+        51750: ["0.0000", "1.0000", "empty"], 52000: ["0.6000", "0.5500", "crossed"]}
 
 
 def test_the_minute_read_holds_what_had_been_received_by_its_last_instant_and_nothing_later(tmp_path):
