@@ -12,6 +12,7 @@ migrated layout, real clients signed by made-up keys, the strict stand-in for Ka
 and no request leaves the process."""
 import json
 import os
+import resource
 import stat
 import time
 
@@ -166,6 +167,40 @@ def test_the_file_is_the_owners_alone_appended_and_never_a_followed_link(tmp_pat
     assert target.read_text() == "untouched"
 
 
+@pytest.mark.parametrize("read", [False, True], ids=["nobody reads it", "somebody reads it"])
+def test_a_pipe_of_that_name_is_not_waited_for_and_gets_nothing(tmp_path, read):
+    """Opened as a plain file is, a pipe would have held the order's path, after the order was sent, until somebody read it."""
+    os.mkfifo(tmp_path / oa.NAME)
+    reader = os.open(tmp_path / oa.NAME, os.O_RDONLY | os.O_NONBLOCK) if read else None
+    try:
+        k, since = oa.Keeper(str(tmp_path), mode="prodcheck", now=lambda: 5), time.monotonic()
+        k(client_order_id="kt-1", ticker="T", status=400, body=b"{}")
+        assert time.monotonic() - since < 5 and (k.kept, k.failed) == (0, ["OSError"])
+        if read:
+            assert os.read(reader, 1000) == b""
+    finally:
+        if reader is not None:
+            os.close(reader)
+
+
+def test_a_line_of_which_only_part_could_be_written_is_taken_off_again_and_counted(tmp_path):
+    """A disk with room for half a line (here: a file that may not grow further). Left there, the half could not be read,
+    was counted as kept, and the next line was written onto it and was lost as well."""
+    folder, path = str(tmp_path), tmp_path / oa.NAME
+    k = oa.Keeper(folder, mode="prodcheck", now=lambda: 5)
+    k(client_order_id="kt-1", ticker="T", status=400, body=b"{}")
+    first = path.read_bytes()
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (len(first) + 40, hard))
+    try:
+        k(client_order_id="kt-2", ticker="T", status=400, body=b"{}")
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+    assert (k.kept, k.failed) == (1, ["OSError"]) and path.read_bytes() == first
+    k(client_order_id="kt-3", ticker="T", status=400, body=b"{}")
+    assert [r["client_order_id"] for r in oa.entries(folder)] == ["kt-1", "kt-3"] and k.kept == 2
+
+
 def test_the_keeper_never_raises_and_counts_what_it_could_not_write(tmp_path):
     missing = oa.Keeper(str(tmp_path / "no-such-folder"), mode="prodcheck", now=lambda: 5)
     missing(client_order_id="kt-1", ticker="T", status=400, body=b"{}")
@@ -186,8 +221,8 @@ def test_reading_the_file_never_fails_and_the_owners_lines_hold_no_id_and_no_bod
     oa.append(folder, oa.line(at_ms=1_798_800_001_000, mode="prodcheck", client_order_id="kt-2", ticker="T", status=201, body=b'{"order_id":"ORDER-ID-1"}'))
     oa.append(folder, oa.line(at_ms=1_798_800_002_000, mode="prodcheck", client_order_id="kt-1", ticker="T", status=None, body=None, no_answer="TimeoutError"))
     with open(tmp_path / oa.NAME, "a") as fh:
-        fh.write("not a line of this file\n{\"v\": 99}\n")
-    assert [bool(r.get("unreadable")) for r in oa.entries(folder)] == [False, False, False, True, True]
+        fh.write("not a line of this file\n{\"v\": 99}\n" + "[" * 200_000 + "\n")
+    assert [bool(r.get("unreadable")) for r in oa.entries(folder)] == [False, False, False, True, True, True]
     mine = oa.lines_for(folder, ["kt-1"])
     assert mine == ["2027-01-01 10:40:00 UTC: HTTP 404; code: insufficient_shard_balance; message: never funded here; "
                     "details: API orders are not funded automatically. Fund the exchange index.",

@@ -22,10 +22,12 @@ it never changes how the order is handled. `prodcheck recover` shows the owner t
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import re
+import stat
 
 NAME = "order-answers.jsonl"
 BODY_MOST = 4096                     # characters of the body kept; its whole length and SHA-256 are kept beside it
@@ -170,13 +172,21 @@ def line(*, at_ms: int, mode: str, client_order_id: str, ticker: str, status: in
 
 
 def append(folder: str, record: dict) -> None:
-    """One line, synced with its folder. The file is the owner's alone (0600); one that is a link is never followed."""
+    """One whole line, synced with its folder, or an error and no line. The file is the owner's alone (0600); one that is a
+    link is never followed, and nothing but a plain file is waited for or written to (a pipe of that name would hold the
+    order's path until somebody read it). Part of a line (a disk that is nearly full) is taken off again: it could not be
+    read, and the next line would be written onto it. One process writes here at a time, the one that holds the ledger."""
     path = os.path.join(folder, NAME)
     data = (json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode()
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), 0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
     try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a plain file", path)
         os.fchmod(fd, 0o600)
-        os.write(fd, data)
+        wrote = os.write(fd, data)
+        if wrote != len(data):
+            os.ftruncate(fd, os.fstat(fd).st_size - wrote)
+            raise OSError(errno.ENOSPC, "only part of the line could be written", path)
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -236,7 +246,7 @@ def entries(folder: str) -> list[dict]:
         try:
             rec = json.loads(row)
             out.append(rec if isinstance(rec, dict) and rec.get("v") == 1 else {"unreadable": True})
-        except ValueError:
+        except (ValueError, RecursionError):
             out.append({"unreadable": True})
     return out
 
