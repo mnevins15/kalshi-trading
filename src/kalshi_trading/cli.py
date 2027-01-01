@@ -21,7 +21,7 @@ import sys
 import threading
 from contextlib import contextmanager
 
-from . import guards, importer, owner_terminal, permissions, qualify, reconcile, stage_b_record, stage_b_switch
+from . import guards, importer, owner_terminal, permissions, qualify, reconcile, stage_b_record, stage_b_switch, stopping
 from .engine import PermitError
 from .fees import FeeBook
 from .ledger import NON_TERMINAL, REJECTED, TERMINAL, UNSENT, Ledger, LedgerError, SingleWriterError, is_ledger
@@ -1082,14 +1082,15 @@ def cmd_feed_check(a, cfg):
     if not cfg["production"].get("read_enabled"):
         print("REFUSED: production read access is disabled (production.read_enabled is false in config). Nothing was opened.")
         return 2
+    last = stopping.LastWords(2) if getattr(a, "whole_process", False) else None      # 2: a report that was not given is a run that failed
     try:
         if a.options_health:
             rep = options_diagnostic.run(state_dir=cfg["state_dir"], stop_files=_stop_files(cfg), seconds=a.seconds, permission=a.permission,
-                                         options_route=_options_route(cfg, "options_health"), to_the_end=getattr(a, "whole_process", False))
+                                         options_route=_options_route(cfg, "options_health"), last_words=last)
         else:
             rep = fc.run(state_dir=cfg["state_dir"], artifacts_dir=cfg["artifacts_dir"], connect_api=lambda: _connect(cfg, "prod"),
                          stop_files=_stop_files(cfg), seconds=a.seconds, permission=a.permission, options_route=_options_route(cfg),
-                         to_the_end=getattr(a, "whole_process", False))
+                         last_words=last)
     except (fc.FeedCheckBlocked, guards.IsolationError, shadow.ShadowBlocked) as e:
         print(f"REFUSED: {fc.redact(e)}")
         return 2
@@ -1099,7 +1100,11 @@ def cmd_feed_check(a, cfg):
     _p(rep)
     if a.options_health:                                 # the two lines to read, after the counts
         _say("".join(f"{route}: {rep[route]['outcome']} ({rep[route]['why']})\n" for route in ("stream", "history")) + f"ended: {rep['ended']}", "stderr")
-    return 0 if rep["diagnostic_result"]["success"] else 3
+    sys.stdout.flush()
+    code = 0 if rep["diagnostic_result"]["success"] else 3
+    if last is not None:
+        last.code = code
+    return code
 
 
 def cmd_timing_diagnostic(a, cfg):
@@ -1736,7 +1741,7 @@ def _witnessed(led) -> bool:
         return False
 
 
-LAST_WORDS_S = 5          # after a first signal: how long the command may take to say how it ends
+LAST_WORDS_S = stopping.LAST_WORDS_S
 
 
 @contextmanager

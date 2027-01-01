@@ -16,9 +16,9 @@ from decimal import Decimal as D
 
 import pytest
 import test_pilot_live as tpl
-from kit import MS, Interrupted
+from kit import MS, Interrupted, signal_that_can_start_no_thread
 
-from kalshi_trading import guards
+from kalshi_trading import guards, stopping
 from kalshi_trading import ledger as L
 from kalshi_trading.engine import NotYet
 from kalshi_trading.kalshi_client import BalanceSpacing
@@ -232,6 +232,17 @@ def finish(w, t, box, peer, *, within_s=15.0):
     assert not t.is_alive(), "the sender did not end"
     assert peer.ep is not None or not isinstance(peer.error, ConnectionError), f"the test's own evaluator never connected: {peer.error!r}"
     return box
+
+
+def in_the_main_thread(w: World, p, peer: Peer, *, second_s: int) -> dict:
+    """The sender where its signal handlers are set, with one instruction, for `second_s`."""
+    threading.Thread(target=lambda: at_open(w, second_s - w.open_s) or peer.todo.put(dict(second_s=second_s)), daemon=True).start()
+    peer.start()
+    try:
+        return w.run(p, signals=True)
+    finally:
+        peer.quit.set()
+        peer.join(2)
 
 
 def blocks(w) -> list:
@@ -681,6 +692,47 @@ def test_a_signal_waits_for_no_lock_that_the_thread_it_interrupts_may_hold(tmp_p
     led = L.Ledger(os.path.join(w.state, "pilot.db"), readonly=True)
     try:
         assert led.get_meta("pilot_armed") and led.get_meta("pilot_stopped") and led.armed() == []
+    finally:
+        led.close()
+
+
+@pytest.mark.parametrize("thread", ["started", "none can be started"])
+def test_a_signal_stops_the_order_that_was_read_in_the_same_turn(tmp_path, gates, handlers, monkeypatch, thread):
+    """The sender has the order's line in its hand when the signal comes. The event of its end is set by another thread, a few
+    milliseconds later or, where none can be started, never: the order of that very turn is not sent all the same."""
+    w = World(tmp_path)
+    p = w.preview()
+    peer, real, sent = Peer(w, hold=True), link.Endpoint.wait, []
+    monkeypatch.setattr(stopping._thread, "start_new_thread", (lambda *a: None) if thread == "started" else (lambda *a: (_ for _ in ()).throw(RuntimeError("can't start new thread"))))
+
+    def wait(self, timeout_s):
+        got = real(self, timeout_s)
+        if threading.current_thread() is threading.main_thread() and any(m.get("type") == "order" for m in got) and not sent:
+            sent.append(w.ex.create_calls)
+            signal.raise_signal(signal.SIGTERM)
+        return got
+    monkeypatch.setattr(link.Endpoint, "wait", wait)
+    out = in_the_main_thread(w, p, peer, second_s=w.open_s + 1)
+    assert sent == [0] and out["ended"] == "stopped by a signal" and out["orders_sent"] == 0 and w.ex.create_calls == 0 and not out["unresolved"]
+    assert blocks(w) == [("pilot_stopped:sender", "stopped by a signal")]
+
+
+def test_a_signal_during_the_order_s_answer_costs_neither_the_answer_nor_its_booking(tmp_path, gates, handlers):
+    """Even where the handler can start no thread: what it raised there was booked as an order of unknown outcome."""
+    w = World(tmp_path)
+    p = w.preview()
+    peer, real = Peer(w, hold=True), w.ex.create_order
+
+    def create(*a, **kw):
+        answer = real(*a, **kw)
+        signal_that_can_start_no_thread(signal.SIGTERM)
+        return answer
+    w.ex.create_order = create
+    out = in_the_main_thread(w, p, peer, second_s=w.open_s + 1)
+    assert out["ended"] == "stopped by a signal" and out["orders_sent"] == 1 and w.ex.create_calls == 1 and not out["unresolved"]
+    led = L.Ledger(os.path.join(w.state, "pilot.db"), readonly=True)
+    try:
+        assert [i["status"] for i in led.intents()] == [L.FILLED] and not led.halted() and led.get_meta("pilot_stopped")
     finally:
         led.close()
 

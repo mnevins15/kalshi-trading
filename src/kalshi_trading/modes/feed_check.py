@@ -61,7 +61,7 @@ themselves and the others are named. It qualifies no market, opens no gate and g
 which this build cannot attach, is named as not covered."""
 from __future__ import annotations
 
-import _thread
+import contextlib
 import fcntl
 import json
 import os
@@ -75,7 +75,7 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime
 
-from .. import fivepm, guards, permissions
+from .. import fivepm, guards, permissions, stopping
 from ..ledger import Ledger
 from ..strategy_a import live, pump, roll, sources, store
 from . import series, shadow
@@ -557,12 +557,15 @@ def frozen_reader(artifacts_dir: str, repo_root: str | None):
         try:
             return worker.request({"op": "simulate", "ws": rows, "orders": {t: [] for t in markets},
                                    "markets": {t: [o * 1_000_000, c * 1_000_000] for t, (o, c) in markets.items()}}, timeout=FROZEN_TIMEOUT_S)
+        except stopping.Enough:
+            worker._drop()                                       # busy with that question, it would not answer `close`
+            raise
         finally:
             worker.close()
     return read
 
 
-def frozen_reading(tally: Tally, frozen) -> dict:
+def frozen_reading(tally: Tally, frozen, asking=None) -> dict:
     """What the frozen fill reader makes of Kalshi's book text exactly as this check received it (`Tally.sample`).
 
     `frozen(rows, markets)` is the strategy process's `simulate` answer for the sample with no order (`frozen_reader`):
@@ -579,7 +582,8 @@ def frozen_reading(tally: Tally, frozen) -> dict:
       not readable         some were not for another reason: a snapshot it did not find (the text's spacing), a
                            change without the exchange's stamp, a failure of the reader, a text that differs
       too little to judge  fewer than `ENOUGH_READABLE_S` such seconds in the sample
-      not checked          nothing to hand over, or no approved strategy process (a test's stand-in)
+      not checked          nothing to hand over, no approved strategy process (a test's stand-in), or a signal ended it
+                           (`asking`, a `stopping.LastWords`)
     No market is named: they are numbered in the order of their opening."""
     from ..strategy_a import client
     k = tally.sample
@@ -606,9 +610,12 @@ def frozen_reading(tally: Tally, frozen) -> dict:
     if frozen is None:
         return done("not checked", "no approved strategy process was at hand for it (a stand-in stood in for the run's own)")
     try:
-        answer = frozen(rows, followed)
+        with asking or contextlib.nullcontext():
+            answer = frozen(rows, followed)
         if not isinstance(answer, dict) or not isinstance(answer.get("book"), dict):
             raise ValueError("the strategy process gave no book states")
+    except stopping.Enough:
+        return done("not checked", "a signal ended this before the frozen reader had answered")
     except Exception as e:  # noqa: BLE001 - whatever the reader could not do with the text is the finding
         return done("not readable", f"the frozen reader failed on the text as it was received ({type(e).__name__}: {redact(e)})")
     tape = answer.get("tape") if isinstance(answer.get("tape"), dict) else {}
@@ -669,13 +676,12 @@ def frozen_reading(tally: Tally, frozen) -> dict:
 
 
 def run(*, state_dir: str, artifacts_dir: str, connect_api, stop_files, seconds: int = DEFAULT_SECONDS, permission: str,
-        repo_root: str | None = None, clock=None, halt: threading.Event | None = None, signals: bool = True, to_the_end: bool = False,
+        repo_root: str | None = None, clock=None, halt: threading.Event | None = None, signals: bool = True, last_words: stopping.LastWords | None = None,
         options_route: dict | None = None, frozen=None, **fakes) -> dict:
     """Run the feed check and return its report. Every refusal is raised (`FeedCheckBlocked`) before anything is
     started or opened. `stop_files`: every STOP switch (the feed owner's first), each of which must be set, and stay
-    set. `to_the_end`: the caller is `kt` itself and only prints the report: a signal that still comes then (a lost
-    terminal sends more than one) is ignored, or the report would be lost with the process. `options_route` is the
-    `[options_diagnostic]` settings when they switch the options route on (None, the default, leaves the venue
+    set. `last_words`: the caller is `kt` itself and only prints the report: what a signal does once the feeds are closed
+    (`stopping.LastWords`). `options_route` is the `[options_diagnostic]` settings when they switch the options route on (None, the default, leaves the venue
     unopened). `frozen` is the frozen reader to ask (`frozen_reading`); None starts the approved one
     (`frozen_reader`), unless a test stood a stand-in in for the run's strategy process (`core`), in which case the
     reading is "not checked". `**fakes` goes on to `series.live_run` so that a test can stand fake
@@ -735,7 +741,7 @@ def run(*, state_dir: str, artifacts_dir: str, connect_api, stop_files, seconds:
                 if lifted is not None and not held.get("stop_lifted"):
                     held["stop_lifted"], held["ended"] = True, f"a STOP switch was lifted while it ran, and it stopped at once ({lifted})"
                     halt.set()
-                if second >= start_s + seconds:
+                if second >= start_s + seconds or held["ended"] == stopping.BY_SIGNAL:
                     halt.set()
             a.run.after.append(each)
             extra = fakes.get("on_ready_extra")
@@ -745,10 +751,8 @@ def run(*, state_dir: str, artifacts_dir: str, connect_api, stop_files, seconds:
         old = {}
 
         def on_signal(*_):
-            # It interrupts the main thread wherever it is, with the locks it holds, and a lost terminal sends more than one signal:
-            # nothing is waited for here. `halt` has a plain lock of its own, so another thread sets it.
-            held["ended"] = "stopped by a signal"
-            _thread.start_new_thread(halt.set, ())
+            held["ended"] = stopping.BY_SIGNAL
+            stopping.ask(halt)
         if signals:
             for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
                 try:
@@ -780,12 +784,12 @@ def run(*, state_dir: str, artifacts_dir: str, connect_api, stop_files, seconds:
                 status = json.load(fh)
         finally:
             for sig, h in old.items():
-                signal.signal(sig, signal.SIG_IGN if to_the_end else h)
+                signal.signal(sig, h) if last_words is None else last_words.take(sig)
         tally.finish(clock())
         markets = series.read_markets(os.path.join(tmp, FOLDER, f"{window.run_id}.markets.jsonl"))
         # The feeds are closed. Now, and only now, the frozen reader is asked what it makes of the text as received.
         reader = frozen if frozen is not None else (None if "core" in fakes else frozen_reader(artifacts_dir, repo_root))
-        reading = frozen_reading(tally, reader) if "kalshi" in attach else None
+        reading = frozen_reading(tally, reader, last_words) if "kalshi" in attach else None
         return report(status, tally, markets, before=before, after=_coverage(copy, clock() // 1000), seconds=seconds,
                       ran_s=held["last_s"] - start_s, ended=held["ended"], permission=permission,
                       left_out=left_out, why_left=why_left, options_route=options_route, lost=held.get("lost"),

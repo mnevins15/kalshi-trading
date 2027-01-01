@@ -8,20 +8,24 @@ import fcntl
 import hashlib
 import json
 import os
+import pty
 import queue
 import signal
+import socket
+import sys
+import threading
 import time
 from datetime import datetime, timezone
 
 import pytest
-from kit import Interrupted
+from kit import Interrupted, signal_that_can_start_no_thread
 from test_series import BTC, Approved, FakeWorld, FakeWs, jan
 
-from kalshi_trading import cli, guards
+from kalshi_trading import cli, guards, stopping
 from kalshi_trading import ledger as L
 from kalshi_trading.modes import feed_check as fc
 from kalshi_trading.modes import shadow
-from kalshi_trading.strategy_a import sources, store
+from kalshi_trading.strategy_a import client, sources, store
 
 DIGEST = "ab" * 32
 PERMISSION = "the owner's own statement of the basis for this use (test)"
@@ -339,18 +343,146 @@ def test_a_dropped_connection_is_counted_with_its_reconnection_and_its_reason_is
 def test_a_signal_waits_for_no_lock_that_the_thread_it_interrupts_may_hold(tmp_path, gates, monkeypatch, handlers, sig):
     """The owner runs this check on a terminal, and a page that goes away sends more than one signal: see the same test of the
     options check (test_options_diagnostic.py), where it was found. Its report is still given, and `kt` itself lets no later
-    signal cost it (`to_the_end`)."""
+    signal cost it (`last_words`)."""
     monkeypatch.setattr(fc, "MIN_SECONDS", 3)
     monkeypatch.setattr(fc, "GRACE_S", 1)
     w, seconds = World(tmp_path), []
     halt = Interrupted(sig, lambda: len(seconds) >= 2)
-    rep = start(w, seconds=60, signals=True, to_the_end=True, halt=halt, on_ready_extra=lambda a: a.run.after.append(seconds.append))
+    was, last = signal.getsignal(signal.SIGALRM), stopping.LastWords(2)
+    rep = start(w, seconds=60, signals=True, last_words=last, halt=halt, on_ready_extra=lambda a: a.run.after.append(seconds.append))
     assert halt.returned and rep["ended"] == "stopped by a signal" and rep["seconds_run"] <= 5 and all(ws.closed for ws in w.sockets)
-    assert {signal.getsignal(s) for s in handlers} == {signal.SIG_IGN}
-    for s, handler in handlers.items():
+    assert {signal.getsignal(s) for s in handlers} == {last.first} and last.seen == []
+    for s, handler in (*handlers.items(), (signal.SIGALRM, was)):
         signal.signal(s, handler)
     start(w, seconds=3, signals=True)
     assert {s: signal.getsignal(s) for s in handlers} == handlers                 # for any other caller, as it was
+
+
+def test_a_signal_whose_handler_can_start_no_thread_ends_it_all_the_same(tmp_path, gates, monkeypatch, handlers):
+    monkeypatch.setattr(fc, "MIN_SECONDS", 3)
+    monkeypatch.setattr(fc, "GRACE_S", 1)
+    w, seconds = World(tmp_path), []
+
+    def second(s):
+        seconds.append(s)
+        if len(seconds) == 2:
+            signal_that_can_start_no_thread(signal.SIGTERM)
+    rep = start(w, seconds=60, signals=True, on_ready_extra=lambda a: a.run.after.append(second))
+    assert rep["ended"] == "stopped by a signal" and rep["seconds_run"] <= 5
+
+
+def on_a_terminal(tmp_path, monkeypatch, *, reads_it: bool, answers_in_s: float, at: bytes, send):
+    """`kt feed-check` itself, in a process with a terminal of its own, and `send(pid, terminal)` once it says `at`. It is over within ten
+    seconds of that: (its exit code, or None for one that had to be killed; how long it took; what the terminal showed)."""
+    said, tell = os.pipe()
+    pid, tty = pty.fork()
+    if pid == 0:
+        code = 99
+        try:
+            os.write(tell, b"started ")
+            monkeypatch.setattr(stopping, "LAST_WORDS_S", 1)
+            monkeypatch.setattr(fc, "MIN_SECONDS", 3)
+            monkeypatch.setattr(fc, "GRACE_S", 1)
+            w, real, show = World(tmp_path), fc.run, cli._p
+
+            def frozen(rows, markets):
+                os.write(tell, b"reading ")
+                time.sleep(answers_in_s)
+                return {"book": {}, "tape": {}}
+
+            def report(obj):                                       # three times, which is surely more than a terminal holds
+                os.write(tell, b"report ")
+                for _ in range(3):
+                    show(obj)
+            monkeypatch.setattr(cli, "_p", report)
+            monkeypatch.setattr(cli, "_connect", lambda *a, **k: w.connect_api())
+            monkeypatch.setattr(cli, "_stop_files", lambda cfg: w.stops)
+            monkeypatch.setattr(fc, "run", lambda **kw: real(**dict(kw, artifacts_dir=w.art, clock=w.clock, connect=w.connect, get=w.get, core=Approved(), frozen=frozen)))
+            settings = os.path.join(w.state_dir, "local.toml")
+            with open(settings, "w") as f:
+                f.write(f'state_dir = "{w.state_dir}"\n[production]\nread_enabled = true\n')
+            sys.stdin, sys.stdout, sys.stderr = open(0, closefd=False), open(1, "w", closefd=False), open(2, "w", closefd=False)
+            monkeypatch.setattr(sys, "argv", ["kt", "--config", settings, "feed-check", "--seconds", "3", "--permission", PERMISSION])
+            code = cli.main()
+        except BaseException as e:  # noqa: BLE001
+            os.write(tell, repr(e).encode())
+        finally:
+            os._exit(code)
+    os.close(tell)
+    for fd in (said, tty):
+        os.set_blocking(fd, False)
+    heard, shown, sent, status, end = b"", b"", None, None, time.monotonic() + 60
+    while time.monotonic() < end and (sent is None or time.monotonic() < sent + 10):
+        try:
+            heard += os.read(said, 4096)
+        except BlockingIOError:
+            pass
+        if reads_it or b"report" not in heard:
+            try:
+                shown += os.read(tty, 65536)
+            except (BlockingIOError, OSError):
+                pass
+        if sent is None and at in heard:
+            time.sleep(0.5)
+            send(pid, tty)
+            sent = time.monotonic()
+        done, st = os.waitpid(pid, os.WNOHANG)
+        if done:
+            status = st
+            break
+        time.sleep(0.005)
+    took = time.monotonic() - (sent or end)
+    if status is None:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+    elif reads_it:
+        try:
+            while more := os.read(tty, 65536):
+                shown += more
+        except (BlockingIOError, OSError):
+            pass
+    for fd in (said, tty):
+        os.close(fd)
+    assert sent is not None, heard
+    return None if status is None else os.waitstatus_to_exitcode(status), took, shown.decode()
+
+
+WAYS = {"Ctrl-C": lambda pid, tty: os.write(tty, b"\x03"), "SIGTERM": lambda pid, tty: os.kill(pid, signal.SIGTERM),
+        "a lost page": lambda pid, tty: [os.kill(pid, signal.SIGHUP) for _ in range(3)]}
+
+
+@pytest.mark.parametrize("how", WAYS)
+def test_a_signal_ends_the_question_to_the_frozen_reader_and_the_report_is_given(tmp_path, gates, monkeypatch, handlers, how):
+    """Its feeds are closed, and the strategy process may take five minutes to answer. The report says that this was not checked."""
+    code, took, shown = on_a_terminal(tmp_path, monkeypatch, reads_it=True, answers_in_s=30, at=b"reading", send=WAYS[how])
+    assert code == 3 and took < 2 and '"verdict": "not checked"' in shown and "a signal ended this before the frozen reader had answered" in shown
+
+
+@pytest.mark.parametrize("how", ["Ctrl-C", "SIGTERM"])
+def test_a_report_that_the_terminal_does_not_take_does_not_keep_it_for_ever(tmp_path, gates, monkeypatch, handlers, how):
+    """Held by Ctrl-S, or a page that is open and not read. A report that was not given is a run that failed: exit 2."""
+    code, took, _shown = on_a_terminal(tmp_path, monkeypatch, reads_it=False, answers_in_s=0, at=b"report", send=WAYS[how])
+    assert code == 2 and 0.8 < took < 3
+
+
+def test_a_signal_ends_a_strategy_process_that_is_busy_with_the_question(monkeypatch, handlers):
+    """It is not asked to close: it would not answer that before the question, and the check would wait five seconds for it."""
+    ours, theirs = socket.socketpair()
+    worker = object.__new__(client.Worker)
+    worker.proc, worker.sock, worker._buf, worker._rfd, worker._wfd = None, ours, b"", ours.fileno(), ours.fileno()
+    monkeypatch.setattr(client, "start_verified", lambda *a, **kw: (worker, {}))
+    was, last, t0 = signal.getsignal(signal.SIGALRM), stopping.LastWords(2), time.monotonic()
+    try:
+        last.take(signal.SIGTERM)
+        threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGTERM)).start()
+        with pytest.raises(stopping.Enough), last:
+            fc.frozen_reader("made-up", None)([["row"]], {BTC: (0, 900)})
+        assert time.monotonic() - t0 < 2 and worker.sock is None
+        assert [json.loads(line)["op"] for line in theirs.recv(65536).splitlines()] == ["simulate"]
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, was)
+        theirs.close()
 
 
 def test_redaction_replaces_every_market_and_strike_name():

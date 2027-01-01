@@ -27,7 +27,7 @@ from kalshi_trading.modes import backfill, pilot, pilot_keys, pilot_live, prodch
 from kalshi_trading.money import TickTable
 from kalshi_trading.strategy_a import ladder, roll, sources, store
 from kalshi_trading.strategy_a import lookback
-from kit import NS, HeldMono, Interrupted, listing
+from kit import NS, HeldMono, Interrupted, listing, signal_that_can_start_no_thread
 
 BTC, jan = ts.BTC, ts.jan
 T0 = standin.T0_S
@@ -1028,6 +1028,17 @@ def test_a_signal_waits_for_no_lock_that_the_thread_it_interrupts_may_hold(tmp_p
     led = w.ledger()
     assert led.get_meta("pilot_armed") and led.armed() == [] and led.get_meta("pilot_stopped")
     led.close()
+
+
+def test_a_signal_whose_handler_can_start_no_thread_ends_the_run_all_the_same(tmp_path, gates_open, handlers):
+    w, seconds = PilotWorld(tmp_path), []
+
+    def second(s):
+        seconds.append(s)
+        if len(seconds) == 2:
+            signal_that_can_start_no_thread(signal.SIGTERM)
+    out = w.start(w.preview(), lambda a: False, ready=lambda a: a.run.after.append(second), signals=True)
+    assert out["ended"] == "stopped by a signal" and out["pilot_stopped"] and out["unresolved"] == [] and len(seconds) <= 4
 
 
 def test_an_armed_pilot_whose_process_died_is_stopped_by_the_next_start(tmp_path, gates_open, capsys):

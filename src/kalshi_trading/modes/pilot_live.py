@@ -57,7 +57,6 @@ ms after its second) and the block is recorded. That is an execution effect of t
 """
 from __future__ import annotations
 
-import _thread
 import fcntl
 import glob
 import json
@@ -69,7 +68,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from .. import fivepm, guards, keyscope, measure, qualify, reconcile
+from .. import fivepm, guards, keyscope, measure, qualify, reconcile, stopping
 from .. import ledger as L
 from ..fees import FeeScheduleMissing, exchange_terms
 from ..importer import REAL_MONEY
@@ -842,6 +841,8 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
             say(json.dumps(dict(pilot_run=run_id, ticker=ticker, armed=True, env=api.env, until_ts=stored["end_ts"], can_send_orders=True), sort_keys=True))
 
             def watch(second: int) -> None:                      # in the pump's thread, which is this one
+                if state["why"]:
+                    halt.set()
                 if second % WATCH_EVERY_S:
                     return
                 notify("WATCHDOG=1")
@@ -867,10 +868,8 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
                 extra_ready(a)
 
         def on_signal(*_):
-            # It interrupts the main thread wherever it is, with the locks it holds, and a lost terminal sends more than one signal:
-            # nothing is waited for here. `halt` has a plain lock of its own, so another thread sets it.
-            state["why"] = state["why"] or "stopped by a signal"
-            _thread.start_new_thread(halt.set, ())
+            state["why"] = state["why"] or stopping.BY_SIGNAL
+            stopping.ask(halt)
         if signals:
             for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
                 try:

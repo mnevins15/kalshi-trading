@@ -54,7 +54,6 @@ read-only; the pilot's exposure is recorded in the sender's own ledger); whether
 verified handoff (the model's approval records, read only, as the strategy sandbox reads them)."""
 from __future__ import annotations
 
-import _thread
 import fcntl
 import json
 import os
@@ -64,7 +63,7 @@ import threading
 import time
 from decimal import Decimal, InvalidOperation
 
-from .. import fivepm, guards, qualify
+from .. import fivepm, guards, qualify, stopping
 from .. import ledger as L
 from ..engine import Health, NotYet
 from ..fees import FeeScheduleMissing, exchange_terms
@@ -565,10 +564,8 @@ def run(*, state_dir: str, feed_state_dir: str, published_dir: str, artifacts_di
         notify("READY=1")
 
         def on_signal(*_):
-            # It interrupts the main thread wherever it is, with the locks it holds, and a lost terminal sends more than one signal:
-            # nothing is waited for here. `halt` has a plain lock of its own, so another thread sets it.
-            st["why"] = st["why"] or "stopped by a signal"
-            _thread.start_new_thread(halt.set, ())
+            st["why"] = st["why"] or stopping.BY_SIGNAL
+            stopping.ask(halt)
         if signals:
             for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
                 try:
@@ -577,7 +574,7 @@ def run(*, state_dir: str, feed_state_dir: str, published_dir: str, artifacts_di
                     pass
         loop = _Loop(led=led, ep=ep, session=session, hand=hand, view=view, guard=guard, token=token, run_id=run_id, ticker=ticker,
                      open_ms=open_ms, close_ms=close_ms, armed_ms=armed_ms, clock=clock, mono=mono, stops=stops, notify=notify,
-                     ended=stands.ended)
+                     ended=stands.ended, asked=lambda: st["why"])
         try:
             st["why"] = loop.run(pending, halt) or st["why"]
         except BaseException as e:  # noqa: BLE001 - armed: whatever happened, the pilot is stopped, reconciled and reported
@@ -620,11 +617,11 @@ class _Loop:
     """The armed sender's one thread: read the link, latch what ends the pilot, act on each instruction in order."""
 
     def __init__(self, *, led, ep, session, hand, view, guard, token, run_id, ticker, open_ms, close_ms, armed_ms, clock, mono, stops, notify,
-                 ended=None):
+                 ended=None, asked=lambda: None):
         self.led, self.ep, self.session, self.hand, self.view, self.guard = led, ep, session, hand, view, guard
         self.token, self.run_id, self.ticker = token, run_id, ticker
         self.open_ms, self.close_ms, self.armed_ms = open_ms, close_ms, armed_ms
-        self.clock, self.mono, self.stops, self.notify, self.ended = clock, mono, stops, notify, ended
+        self.clock, self.mono, self.stops, self.notify, self.ended, self.asked = clock, mono, stops, notify, ended, asked
         self.offset_ns = clock.offset_ns
         self.last_ts: int | None = None
         self.counts = {"instructions": 0, "submitted_to_the_engine": 0, "late_at_the_sender": 0, "after_the_stop": 0, "health_lines": 0}
@@ -663,8 +660,8 @@ class _Loop:
                     why = why or f"violation: an unexpected {t!r} message"
             if self.ep.closed is not None:
                 why = why or f"the link to the evaluator ended ({self.ep.closed})"
-            if halt.is_set():
-                why = why or "stopped by a signal"
+            if halt.is_set() or self.asked():                    # a signal of this very turn has only noted itself yet, and stops the order read in it
+                why = why or stopping.BY_SIGNAL
             if why is None and self.view.void is not None:
                 why = f"feed: {self.view.void}"
             stale = self.view.stale()

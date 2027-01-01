@@ -33,7 +33,7 @@ from test_feed_check import PERMISSION, World, files
 from test_options_route import BASIS, ROUTE, grant, withdraw
 from test_pump import _client_frame, _serve
 
-from kalshi_trading import cli, guards, permissions
+from kalshi_trading import cli, guards, permissions, stopping
 from kalshi_trading import ledger as L
 from kalshi_trading.exchange import RateLimited
 from kalshi_trading.modes import feed_check as fc
@@ -1159,12 +1159,13 @@ def test_a_signal_waits_for_no_lock_that_the_thread_it_interrupts_may_hold(world
 def test_the_command_s_report_is_not_lost_to_the_next_signal(world, monkeypatch):
     """Between the end of the check and its report on the screen or in the file, a signal had its usual effect again: the process was
     gone, and the report with it (10 of 127 lost pages)."""
-    was = {sig: signal.getsignal(sig) for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)}
+    was = {sig: signal.getsignal(sig) for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGALRM)}
     try:
-        check(world, Venue(Sim()), seconds=10, signals=True, to_the_end=True)
-        assert {signal.getsignal(sig) for sig in was} == {signal.SIG_IGN}
-        for sig in was:
+        last = stopping.LastWords(2)
+        check(world, Venue(Sim()), seconds=10, signals=True, last_words=last)
+        for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
             os.kill(os.getpid(), sig)
+        assert last.seen == [signal.SIGHUP] and 0 < signal.setitimer(signal.ITIMER_REAL, 0)[0] <= stopping.LAST_WORDS_S    # and it is not held for ever
     finally:
         for sig, h in was.items():
             signal.signal(sig, h)
@@ -1175,14 +1176,14 @@ def test_the_command_s_report_is_not_lost_to_the_next_signal(world, monkeypatch)
         f.write(f'state_dir = "{world.state_dir}"\n[production]\nread_enabled = true\n')
 
     def run(**kw):
-        asked.append(kw["to_the_end"])
+        asked.append(isinstance(kw["last_words"], stopping.LastWords) and kw["last_words"].code)
         raise fc.FeedCheckBlocked("made up")
     monkeypatch.setattr(od, "run", run)
     monkeypatch.setattr(fc, "run", run)
     for check_s in (["--options-health"], []):                                        # this check, and the plain one
         argv = ["--config", settings, "feed-check", *check_s, "--permission", PERMISSION]
         monkeypatch.setattr(sys, "argv", ["kt", *argv])
-        assert [cli.main(), cli.main(argv)] == [2, 2] and asked == [True, False]      # `kt` itself asks for it, nothing else does
+        assert [cli.main(), cli.main(argv)] == [2, 2] and asked == [2, False]         # `kt` itself asks for it, nothing else does
         asked.clear()
 
 

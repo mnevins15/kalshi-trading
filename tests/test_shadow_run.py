@@ -11,7 +11,7 @@ import threading
 import time
 
 import pytest
-from kit import Interrupted
+from kit import Interrupted, signal_that_can_start_no_thread
 from test_series import BTC, Approved, FakeWorld, jan
 from test_shadow_auth import World
 
@@ -210,6 +210,19 @@ def test_a_signal_waits_for_no_lock_that_the_thread_it_interrupts_may_hold(tmp_p
     halt = Interrupted(sig, lambda: len(seconds) >= 2)
     st = go(w, fw, state, signals=True, halt=halt, after=lambda a: a.run.after.append(seconds.append))
     assert halt.returned and st["ended"] == "stopped by a signal" and st["stopped"] is True and all(ws.closed for ws in fw.sockets) and len(seconds) <= 4
+
+
+def test_a_signal_whose_handler_can_start_no_thread_ends_the_run_all_the_same(tmp_path, monkeypatch, handlers):
+    """At the next look of the run at itself, five seconds away at most."""
+    w, fw, state = armed(tmp_path, monkeypatch)
+    seconds = []
+
+    def second(s):
+        seconds.append(s)
+        if len(seconds) == 2:
+            signal_that_can_start_no_thread(signal.SIGTERM)
+    st = go(w, fw, state, signals=True, after=lambda a: a.run.after.append(second))
+    assert st["ended"] == "stopped by a signal" and st["stopped"] is True and all(ws.closed for ws in fw.sockets) and len(seconds) <= 2 + shadow_run.WATCH_EVERY_S
 
 
 def test_the_engines_own_commands_work_beside_a_running_shadow_run_and_its_spot_record(tmp_path, monkeypatch, capsys):

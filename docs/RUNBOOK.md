@@ -617,6 +617,10 @@ adapter is enabled; in this build it is not, and the report says so (`modes/feed
   check counts it as set and says so in the report (`stop_switches`: "cannot be examined by this user: counted as
   set, not verified here"). `sudo kt-server-check` is the independent check that shows both. The switches are read
   again every second, and the check ends within a second if one is lifted.
+* **Ctrl-C ends it at any time**, and so do `kill` and a page that goes away. While it listens: within a second, and the
+  report of what it had counted follows. During the frozen reader's reading at the end, which may take minutes: at once, and
+  the report says `not checked` there. While it prints: what is left has five seconds, and then it ends, with exit 2 where
+  the report was not given whole.
 * **It changes nothing a gate reads.** It sends no order, creates no approval, phrase or run, and writes no ledger.
   It works with Stage B off. Its run lives in a temporary folder that is removed at the end, beside a COPY of the
   spot record. `<state>/shadow/`, the spot record and every ledger are unchanged; SQLite leaves only its empty side
@@ -763,7 +767,7 @@ times and what you state here: no price, no trade, no text of the venue.
 
 It ends with five lines: the stream's outcome, the history's outcome, why it ended, the report's file and the exit code.
 Exit 0: both routes usable, for diagnosis only. 3: not both. 2: it refused or failed, and one line says why in place of
-the outcomes. Ctrl-C ends it early, with the same five lines.
+the outcomes. Ctrl-C ends it early, with the same five lines (it has five seconds for its report then).
 
 If the page goes away, the check ends as soon as the server notices, and the file holds what it had counted until then
 (or nothing, if it had not begun to count). If the server does not notice, the check runs to its end. After a new

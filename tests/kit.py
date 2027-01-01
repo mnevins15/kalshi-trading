@@ -3,9 +3,11 @@ source's thread would hand to the pump. Everything is made up; nothing here open
 import json
 import os
 import queue
+import signal
 import threading
 import time
 
+from kalshi_trading import stopping
 from kalshi_trading.modes import standin
 from kalshi_trading.strategy_a import live, pump
 
@@ -139,6 +141,16 @@ class Interrupted(threading.Event):
     def wait(self, timeout: float | None = None) -> bool:
         self._look()
         return super().wait(timeout)
+
+
+def signal_that_can_start_no_thread(sig: int) -> None:
+    """`sig`, handled while the process can start no further thread (its limit is reached, or it has no memory)."""
+    real = stopping._thread.start_new_thread
+    stopping._thread.start_new_thread = lambda *a: (_ for _ in ()).throw(RuntimeError("can't start new thread"))
+    try:
+        signal.raise_signal(sig)
+    finally:
+        stopping._thread.start_new_thread = real
 
 
 class Recorder:

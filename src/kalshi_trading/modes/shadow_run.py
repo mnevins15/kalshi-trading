@@ -21,7 +21,6 @@ NEVER RUN AGAINST A HOST by this engine. Tests call `start` with fake transports
 """
 from __future__ import annotations
 
-import _thread
 import fcntl
 import json
 import os
@@ -29,7 +28,7 @@ import signal
 import threading
 import time
 
-from .. import fivepm, guards
+from .. import fivepm, guards, stopping
 from .. import ledger as L
 from . import blind, series, shadow
 
@@ -147,6 +146,7 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
                     return
                 notify("WATCHDOG=1")
                 if why["ended"]:                                 # a process some seconds behind still works through them: the first reason stays
+                    halt.set()
                     return
                 now = shadow.active(led)
                 if os.path.exists(stop_file):
@@ -178,10 +178,8 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
                 extra(a)
 
         def on_signal(*_):
-            # It interrupts the main thread wherever it is, with the locks it holds, and a lost terminal sends more than one signal:
-            # nothing is waited for here. `halt` has a plain lock of its own, so another thread sets it.
-            why["ended"] = why["ended"] or "stopped by a signal"
-            _thread.start_new_thread(halt.set, ())
+            why["ended"] = why["ended"] or stopping.BY_SIGNAL
+            stopping.ask(halt)
         if signals:
             for sig in (signal.SIGTERM, signal.SIGINT):
                 try:
