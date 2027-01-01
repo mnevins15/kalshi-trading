@@ -8,6 +8,7 @@ real pump, adapter, record, paces and windows, take about a second and do not de
 from __future__ import annotations
 
 import bisect
+import contextlib
 import fcntl
 import functools
 import json
@@ -1365,8 +1366,12 @@ class Terminal:
 
 
 def test_the_runbook_s_pastes_are_valid_shell_without_anything_to_lose_or_to_fill_in():
-    assert len(steps()) == 6
+    """Each is ONE command for the shell. In a terminal that does not mark what is pasted, the first `sudo` of a paste reads
+    what stands after its own command, and the shell never runs it (tried on a terminal, with Ubuntu 24.04's own sudo)."""
+    assert len(steps()) == 7
     for block in steps():
+        lines = block.splitlines()
+        assert len(lines) == 1 or (lines[0], lines[-1]) == ("(", ")") and all(line.startswith("  ") for line in lines[1:-1]), block
         run = subprocess.run(["bash", "-n"], input=block, capture_output=True, text=True)
         assert run.returncode == 0, block + run.stderr
         assert "\t" not in block and "\\\n" not in block and not re.search(r"<[a-z]|\bPUT-|\b(nano|vim?)\b", block), block
@@ -1377,7 +1382,7 @@ def test_the_runbook_s_pastes_are_valid_shell_without_anything_to_lose_or_to_fil
 def test_the_runbook_s_steps_open_this_check_and_close_it_again(world, this_boot, tmp_path, server):
     """A server's settings file is written once, at its first installation: one set up before this build has no table for the
     check, which is off. The steps work on both, change nothing else there, and what they give is what the gate asks for."""
-    (switch, permit, give, stops, run, after), control = steps(), world.control
+    (switch, permit, give, stops, run, look, after), control = steps(), world.control
     with open(os.path.join(REPO, "deploy", "etc", "local.toml")) as f:
         shipped = f.read()
     settings = re.sub(r"^\[options_health\]\n(?:.+\n)+", "", shipped, flags=re.M) if server.startswith("older") else shipped
@@ -1426,6 +1431,23 @@ def test_the_runbook_s_steps_open_this_check_and_close_it_again(world, this_boot
         assert said.returncode == 0 and last == f"exit: {code}" and shown == (["report 2"] if code == 2 else []) and "three lines" in said.stderr
         assert os.path.dirname(kept) == str(t.home) and oct(os.stat(kept).st_mode & 0o777) == "0o600" and open(kept).read() == f"report {code}\n"
         os.remove(kept)
+    # after a lost page: is one still running, and what the reports hold, each line with its file's name; nothing is started
+    whole, early = (str(t.home / f"options-health-20270202T12{m}40Z.txt") for m in ("01", "30"))
+    held = {path: check(world, Venue(Sim()), seconds=seconds) for path, seconds in ((whole, 900), (early, 10))}
+    assert outcomes(held[whole]) == (od.USABLE, od.USABLE) and outcomes(held[early]) == (od.UNDETERMINED, od.HISTORY)
+    for path, rep in held.items():
+        with open(path, "w") as f, contextlib.redirect_stdout(f):
+            cli._p(rep)
+    for still, says in ((0, "a check is still running"), (1, "no check is running")):
+        (t.bin / "pgrep").write_text(f'#!/bin/sh\n[ "$*" = "-u kt -f feed-check --options-health" ] || exit 9\nexit {still}\n')
+        (t.bin / "pgrep").chmod(0o755)
+        first, *shown = t.paste(look).stdout.splitlines()
+        assert first == says and t.called() == []
+        for path, rep in held.items():
+            lines = [line.removeprefix(path + ":").strip().rstrip(",") for line in shown if line.startswith(path + ":")]
+            assert [line.split('"')[1] for line in lines] == ["ended", "history", "outcome", "why", "started_utc", "stream", "outcome", "why"], lines
+            assert lines[0] == f'"ended": "{od.TIME_UP}"' and (lines[6], lines[2]) == tuple(f'"outcome": "{x}"' for x in outcomes(rep))
+        assert len(shown) == 16
     # and closed again: the switch, the grant, the permission
     shown = t.paste(after, "the owner")
     withdrawn, revoked = t.called()

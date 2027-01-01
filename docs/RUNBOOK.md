@@ -696,12 +696,14 @@ Paste one block at a time.
 "Stage B's switch, recorded").
 
 ```sh
-if sudo grep -q '^\[options_health\]' /etc/kt/local.toml; then
-  sudo sed -i '/^\[options_health\]/,/^server_region/ { s/^enabled = false/enabled = true /; s/^server_region = ""/server_region = "US-OH"/ }' /etc/kt/local.toml
-else
-  printf '\n[options_health]\nenabled = true\nserver_region = "US-OH"\n' | sudo tee -a /etc/kt/local.toml > /dev/null
-fi
-sudo grep -A2 '^\[options_health\]' /etc/kt/local.toml
+(
+  if sudo grep -q '^\[options_health\]' /etc/kt/local.toml; then
+    sudo sed -i '/^\[options_health\]/,/^server_region/ { s/^enabled = false/enabled = true /; s/^server_region = ""/server_region = "US-OH"/ }' /etc/kt/local.toml
+  else
+    printf '\n[options_health]\nenabled = true\nserver_region = "US-OH"\n' | sudo tee -a /etc/kt/local.toml > /dev/null
+  fi
+  sudo grep -A2 '^\[options_health\]' /etc/kt/local.toml
+)
 ```
 
 It shows three lines that begin with `[options_health]`, `enabled = true` and `server_region = "US-OH"`. If not, stop.
@@ -755,8 +757,22 @@ times and what you state here: no price, no trade, no text of the venue.
 
 It ends with five lines: the stream's outcome, the history's outcome, why it ended, the report's file and the exit code.
 Exit 0: both routes usable, for diagnosis only. 3: not both. 2: it refused or failed, and one line says why in place of
-the outcomes. If the page goes away, the check ends with it: the file then holds what it had counted until then, or
-nothing, which says nothing.
+the outcomes. Ctrl-C ends it early, with the same five lines.
+
+If the page goes away, the check ends as soon as the server notices, and the file holds what it had counted until then
+(or nothing, if it had not begun to count). If the server does not notice, the check runs to its end. After a new
+connection, this only looks; it starts nothing:
+
+```sh
+(
+  if pgrep -u kt -f 'feed-check --options-health' > /dev/null; then echo "a check is still running"; else echo "no check is running"; fi
+  grep -HE '^  "(ended|started_utc|history|stream)"|^    "(outcome|why)"' ~/options-health-*.txt
+)
+```
+
+If a check is still running, wait: none runs longer than 15 minutes. Below that it shows the outcomes of every report you
+have. Each line begins with its file's name, which holds the time (UTC) at which that check began. A file that shows no
+line holds no result.
 
 | It says | Then |
 |---|---|
