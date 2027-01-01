@@ -7,7 +7,8 @@ ADDED="/etc/tmpfiles.d/kt.conf=deploy/systemd/tmpfiles-kt.conf"
 for n in kt-watch.service kt-watch-facts@.service kt-watch-stop@.path kt-watch-stop@.service; do ADDED="$ADDED /etc/systemd/system/$n=deploy/systemd/$n"; done
 one_line()   { printf '%s\n' "$@" | tr ' ' '\n' | grep . | sort -u | tr '\n' ' ' | sed 's/ $//'; }     # words, sorted, each once
 added_has()  { at "$1" "$2" > /dev/null 2>&1; }                                           # commit $1 has the file $2
-added_user() { at "$1" deploy/bootstrap.sh 2> /dev/null | grep -q ' kt-watch:/nonexistent'; }      # its set-up makes the user
+# (grep reads to the end: with -q it would stop at the first match, and under pipefail the sudo in at() then fails for the closed pipe.)
+added_user() { at "$1" deploy/bootstrap.sh 2> /dev/null | grep ' kt-watch:/nonexistent' > /dev/null; }      # its set-up makes the user
 added_snap() {      # for snap(): each of them, there (owner, mode, contents) or absent
     local pair f
     for pair in $ADDED; do

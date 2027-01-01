@@ -359,7 +359,7 @@ rm -f "$REPO/.git/index.lock"
 systemctl start kt-strategy.socket kt.service
 check "recovered by hand: the lock removed, the services started again (STOP stays set)" test "$(active kt.service)" = active -a -e "$OLD/STOP"
 cp "$W/base.snap" "$W/from.snap"
-makes_key_holders() { at "$1" deploy/admin/kt_layout.py 2>/dev/null | grep -q '^KEY_HOLDERS = "kt-sender"'; }   # does that commit's set-up make the group?
+makes_key_holders() { at "$1" deploy/admin/kt_layout.py 2>/dev/null | grep '^KEY_HOLDERS = "kt-sender"' > /dev/null; }   # does that commit's set-up make the group?
 no_key_holders_group() { ! getent group kt-sender > /dev/null; }
 key_holders_alone() {   # the group kt-sender exists and has no member; kt-exec is not in it
     local g; g=$(getent group kt-sender) || { echo "           (there is no group kt-sender)"; return 1; }

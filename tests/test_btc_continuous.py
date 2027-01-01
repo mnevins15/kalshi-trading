@@ -335,7 +335,9 @@ verified = true
         for use in ("diagnostic", "history", "paper", "pilot"):
             self.permit(use)
         code, out = self.kt("permit", "status")
-        assert code == 0 and {u: v["open"] for u, v in json.loads(out).items()} == {u: u != "blind" for u in permissions.USES}, out
+        said = json.loads(out)
+        assert code == 0 and said.pop("closed_intervals_every_permission_keeps") == [], out
+        assert {u: v["open"] for u, v in said.items()} == {u: u != "blind" for u in permissions.USES}, out
 
     def permit(self, use: str) -> None:
         """`kt permit give`: the terms are shown on the owner's terminal, and the line shown there is typed back. Its process
