@@ -478,6 +478,35 @@ def test_the_local_check_asks_nothing_and_the_execution_key_never_signs_market_d
     assert len(w.k.log) == n and w.api.data.ws_headers()["KALSHI-ACCESS-KEY"] == DATA
 
 
+# ------------------------------------------------------------------------------------------------ what was answered is kept
+def test_what_the_exchange_answered_to_each_order_of_a_pilot_is_kept_beside_its_ledger_and_changes_nothing(tmp_path):
+    """The pilot's session has every answer to an order written down as it came (`order_answers`), for the owner alone: a
+    fill, a refusal with the exchange's own words, an answer that never came. No read leaves a line, and the orders end
+    exactly as they do without it: filled, refused, unknown and halted, each sent once."""
+    import stat
+
+    from kalshi_trading import order_answers as oa
+    w = ready(tmp_path)
+    w.arm()
+    w.session.engine.sleep = lambda s: None                      # the lookups of an order without an answer
+    assert not os.path.exists(os.path.join(w.state, oa.NAME)) and len(w.k.log) > 0       # the arm's reads left none
+    first = w.decide()
+    w.k.raw[("POST", "/portfolio/events/orders")] = lambda query: (400, b'{"error": {"code": "insufficient_balance", "message": "made up"}}')
+    second = w.decide()
+    w.k.raw.clear()
+    w.k.lose_ack_after_create = True
+    third = w.decide()
+    assert [first.status, second.status, third.status] == [L.FILLED, L.REJECTED, L.UNKNOWN] and w.led.halted()
+    rows = oa.entries(w.state)
+    assert [(r["mode"], r["ticker"], r["http_status"], r["code"], r["no_answer"]) for r in rows] == [
+        ("pilot", BTC, 201, "", ""), ("pilot", BTC, 400, "insufficient_balance", ""), ("pilot", BTC, None, "", "TimeoutError")]
+    assert [r["client_order_id"] for r in rows] == [w.led.intent(x.intent_id)["client_order_id"] for x in (first, second, third)]
+    assert stat.S_IMODE(os.stat(os.path.join(w.state, oa.NAME)).st_mode) == 0o600
+    assert sum(1 for _k, m, *_ in w.k.log if m == "POST") == 3 and w.decide().status == "BLOCKED" and len(oa.entries(w.state)) == 3
+    text = open(os.path.join(w.state, oa.NAME)).read()
+    assert EXEC not in text and DATA not in text and "user-A" not in text
+
+
 # ------------------------------------------------------------------------------------------------ the last check
 def test_a_first_order_refused_at_its_last_check_sent_nothing_so_the_next_is_proven_again(tmp_path):
     """The market's first order is proven (key list, balance), then refused at its handoff (here: late). It never

@@ -110,8 +110,8 @@ class Host(tsr.Server):
     def review(self, ticker=None, side="yes", count="1", limit="0.05", user="kt-exec"):
         return self.run(user, "prodcheck", "review", "--ticker", ticker or self.T, "--side", side, "--count", count, "--limit", limit)
 
-    def preview_now(self, limit="0.05"):
-        rc, out, err = self.run("kt-exec", "prodcheck", "preview", "--ticker", self.T, "--side", "yes", "--count", "1", "--limit", limit)
+    def preview_now(self, limit="0.05", side="yes", count="1"):
+        rc, out, err = self.run("kt-exec", "prodcheck", "preview", "--ticker", self.T, "--side", side, "--count", count, "--limit", limit)
         if rc != 0:
             return rc, out + err
         p = shown(out)

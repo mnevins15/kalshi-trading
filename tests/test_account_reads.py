@@ -605,6 +605,52 @@ def test_a_position_list_behind_the_fill_for_a_moment_is_read_again_and_the_proo
     assert [x[2] for x in writes(host, n)] == ["/portfolio/events/orders"]  # one order, nothing sent again
 
 
+# A NO contract is held as a negative position. (side, count, [(YES price, size) the order can take], filled, position,
+# what a list that is behind shows first)
+KINDS_OF_FILL = {
+    "YES, part of the order": ("yes", "3", [(D("0.10"), D("2"))], "2.00", "2", ("0", "1.00")),
+    "NO, the whole order": ("no", "1", [(D("0.90"), D("5"))], "1.00", "-1", ("0", "0")),
+    "NO, part of the order": ("no", "3", [(D("0.90"), D("1")), (D("0.87"), D("1.50"))], "2.50", "-2.50", ("0", "-1.00")),
+}
+
+
+@pytest.mark.parametrize("name", KINDS_OF_FILL)
+def test_a_list_behind_the_fill_is_read_again_for_a_no_order_and_a_partly_filled_one_too(host, waits, name):
+    """The same as above, end to end, for the other three kinds of fill: the proof is made from the read that equals the
+    fills (a NO order's is negative), and what the order did not buy is not waited for."""
+    from kalshi_trading.modes import stage_b_recovery
+    side, count, book, filled, position, first = KINDS_OF_FILL[name]
+    armed_host(host)
+    (host.k.asks if side == "yes" else host.k.bids)[host.T] = book
+    host.k.partial_status = "canceled"                                      # the rest of an IOC order is cancelled
+    rc, p = host.preview_now("0.15", side=side, count=count)
+    assert rc == 0, p
+    broken(host, POSITIONS, positions(*first, None), from_read=3)
+    n = len(host.k.log)
+    rc, out, err = host.execute("kt-exec", p["approval_phrase"])
+    assert rc == 0 and "HALTED" not in out, out + err
+    now, proof = record(host), sbr_proof(host)
+    assert now["halted"] is None and len(now["intents"]) == 1 and now["intents"] != [L.UNKNOWN]
+    assert proof["proven"] is True and D(proof["position"]) == D(position) and D(proof["filled"]) == D(filled) == abs(D(position))
+    assert proof_reads(host, n) == 3 and waits == [stage_b_recovery.POSITION_WAIT_S] * 2
+    assert [x[2] for x in writes(host, n)] == ["/portfolio/events/orders"]
+
+
+@pytest.mark.parametrize("shown,why", [("1.00", "the other side"), ("-2.00", "more than the fills make")])
+def test_a_no_orders_position_on_the_other_side_or_beyond_the_fills_halts_at_the_first_read(host, waits, shown, why):
+    armed_host(host)
+    host.k.bids[host.T] = [(D("0.90"), D("5"))]
+    rc, p = host.preview_now("0.15", side="no")
+    assert rc == 0, p
+    broken(host, POSITIONS, positions(shown), from_read=3)
+    n = len(host.k.log)
+    rc, out, err = host.execute("kt-exec", p["approval_phrase"])
+    now = record(host)
+    assert rc == 1 and "STAGE B'S RECORD IS HALTED" in out, out + err
+    assert f"is {shown} and the reconciled fills make -1.00" in now["halted"]
+    assert sbr_proof(host) is None and proof_reads(host, n) == 1 and waits == []
+
+
 @pytest.mark.parametrize("shown,why", [("2.00", "more than the fills make"), ("-1.00", "the other side"), ("1.50", "more, by a fraction")])
 def test_a_position_that_is_not_merely_behind_halts_at_the_first_read(host, waits, shown, why):
     """A list that is catching up can only show less of what was bought. More than the fills, or the other side, is
