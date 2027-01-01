@@ -331,7 +331,7 @@ led.set_meta("stage_a:execution", json.dumps(rec)); led.close()' "$RECORD")
     wait "$C1"; r1=$?; wait "$C2"; r2=$?
     check "both reviews passed (exit $r1, $r2): the record's lock is shared" test "$r1" = 0 -a "$r2" = 0
     check "  the same terms" test "$(terms "$W/c1.out")" = "$EXPECTED" -a "$(terms "$W/c2.out")" = "$EXPECTED"
-    check "  sixteen reads between them" is "$(( $(n_req) - n0 ))" 16
+    check "  eighteen reads between them (nine each)" is "$(( $(n_req) - n0 ))" 18
     check "  nothing stored" nothing_stored
     hold /portfolio/balance
     review "$W/c3.out" & RV=$!
