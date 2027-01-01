@@ -247,8 +247,11 @@ verified = true
         self.venue.asks[self.venue.ticker] = [(D("0.10"), D("5"))]           # Stage B's unrelated market
         m = self.world.market(self.PILOT_OPEN, self.PILOT_OPEN - 3600)                  # the pilot's market as listed ahead of its open
         self.btc = {k: m[k] for k in ("ticker", "event_ticker", "open_time", "close_time", "price_ranges")}
-        self.btc.update(status="initialized", title="Bitcoin price up in 15 minutes?")
-        self.venue.add_market(self.btc, {"event_ticker": self.btc["event_ticker"], "series_ticker": "KXBTC15M", "title": "Bitcoin in 15 minutes"},
+        # the market's own exchange shard, another than Stage B's (`Get Market` and `Get Event` give it: docs/KALSHI_API_NOTES.md)
+        self.btc.update(status="initialized", title="Bitcoin price up in 15 minutes?", exchange_index=2)
+        self.venue.shard_money = {0: D("60"), 2: D("40")}
+        self.venue.add_market(self.btc, {"event_ticker": self.btc["event_ticker"], "series_ticker": "KXBTC15M", "title": "Bitcoin in 15 minutes",
+                                         "exchange_index": 2},
                               {"ticker": "KXBTC15M", "category": "Crypto", "fee_type": "quadratic", "fee_multiplier": 1})
         self.opened = False
         self.key_file = {}

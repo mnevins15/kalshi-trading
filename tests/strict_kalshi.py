@@ -562,6 +562,8 @@ class StrictKalshi:
                                "yes_price_dollars": f"{price:.4f}", "no_price_dollars": f"{1 - price:.4f}",
                                "fee_cost": f"{fee:.4f}", "created_time": "2030-01-01T00:00:00Z"})
             self.balances[(k.user, sub)] = self.balances.get((k.user, sub), Decimal(0)) - take * paid - fee
+            if self.shard_money is not None:
+                self.shard_money[self._shard_of(o["ticker"])] -= take * paid + fee
         if self.lag_new_orders:
             self.lag[o["order_id"]] = dict(self.lag_new_orders)
         # The answer as documented (Create Order V2): `order_id`, `fill_count`, `remaining_count`, `ts_ms`. The two `_fp`

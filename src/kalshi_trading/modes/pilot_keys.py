@@ -42,7 +42,8 @@ STOPPED = "key_binding"                # the pilot's stop reason when the bindin
 # Kalshi's balance request has its own limit: one a second at the Basic tier, its bucket holding one second (no burst)
 # (https://docs.kalshi.com/getting_started/rate_limits). Whether it counts per key or per account is not documented:
 # ASSUMED per account, shared by both keys, until shown otherwise. The first order's proof asks the balance; it is not
-# asked within this spacing of the last balance request of either key (`request_budget`).
+# asked within this spacing of the last balance request of either key (`request_budget`); the isolated sender keeps the
+# machine's own, a quarter second more and from the answer (`kalshi_client.owner_balance_spacing`).
 BALANCE_SPACING_MS = 1_000
 
 
@@ -233,7 +234,7 @@ class Guard:
             return
         since = getattr(self.api, "since_balance_read_s", None)
         gap = since() if since is not None else None
-        if gap is not None and round(gap * 1000) < BALANCE_SPACING_MS:
+        if gap is not None and round(gap * 1000) < max(BALANCE_SPACING_MS, getattr(self.api, "balance_spacing_ms", 0)):
             self.not_yet += 1
             raise NotYet(f"the first order's proof asks the balance, which was asked {max(0, round(gap * 1000))} ms ago; Kalshi allows one "
                          f"balance request a second (taken as shared by both keys): this signal is blocked, a later one makes the proof")

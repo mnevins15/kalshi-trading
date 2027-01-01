@@ -627,9 +627,11 @@ def test_the_preview_needs_stage_a_a_reconciled_account_a_verified_fee_rule_and_
                              "data_key_fingerprint": keyscope.fingerprint("mock-data-key"), "data_key_scopes": ["read"], "data_key_lock": "absent"}
     assert kb["subaccount"] == 0 and kb["account_identity"] == pilot_keys.fingerprint("mock-user") and "mock-user" not in json.dumps(p)
     assert w.by("execution") == ["get_balance"]
-    # (one balance request: the execution key's own read is the account check's; the balance is never asked twice in a second)
+    # (two balance requests: the execution key's own read, which is the account check's, and last of all the data key's read
+    # of the money on the market's exchange shard; the client keeps them a second apart, tests/test_pilot_funding.py)
     # The market's scheduled fee changes are read once, with the data key, after its terms and before the flat check.
-    assert w.by("data") == ["get_market", "list_api_keys", "account_identity", "get_market", "fee_changes", "get_position", "resting_orders", "resting_orders"]
+    assert w.by("data") == ["get_market", "list_api_keys", "account_identity", "get_market", "fee_changes", "get_position", "resting_orders", "resting_orders",
+                            "get_balance"]
     assert p["fee_evidence"]["scheduled_changes"] == {"before_close": "none", "after_close": []}
     led = w.ledger()
     assert led.get_meta("pilot_armed") is None and len(led.armed()) == 1
@@ -683,7 +685,9 @@ def test_the_armed_process_sends_its_markets_orders_through_the_engine_and_ends_
     ex_calls, data_calls = w.by("execution", since=mark), w.by("data", since=mark)
     assert ex_calls == ["get_balance", "bind_permit", "open_write_gate", "get_balance"] + ["create_order"] * sent
     assert data_calls.count("list_api_keys") == 2 and data_calls.count("ws_headers") == 2 and "create_order" not in data_calls
-    assert "get_balance" not in data_calls[:data_calls.index("list_api_keys")]   # the arm asks the balance once: the execution key's own read
+    # The data key asks a balance once in the whole run: the money on the market's shard, before the sources start and so
+    # before the arm, whose own one is the execution key's. None is asked at a decision.
+    assert data_calls[0] == "get_balance" and data_calls.count("get_balance") == 1
     assert {s.headers["KALSHI-ACCESS-KEY"] for s in w.sockets if s.host == sources.KALSHI_WS_HOST} == {"mock-data-key"}
     led = w.ledger()
     intents = led.intents()
@@ -813,7 +817,8 @@ def test_a_reconnection_is_signed_by_the_data_key_alone_and_adds_no_remote_check
     assert data.count("ws_headers") == 4                                         # two connections, and each reopening asked anew
     # The execution key: the arm's own read, the permit, the write gate, the first order's own read and the one order. Nothing else.
     assert ex == ["get_balance", "bind_permit", "open_write_gate", "get_balance", "create_order"] and w.ex.create_calls == 1
-    assert data.count("list_api_keys") == 2 and "get_balance" not in data       # the arm and the first order; no reopening asked either
+    assert data.count("list_api_keys") == 2                                      # the arm and the first order; no reopening asked it
+    assert data[0] == "get_balance" and data.count("get_balance") == 1           # the shard's money, before the sources; no reopening asked it
     assert out["orders_sent"] == 1 and out["blocked_signals"] == 1 and out["unresolved"] == [] and out["pilot_stopped"] == "fault"
     assert not out["ended"].startswith("key binding")                            # a feed fault, not a key failure
     # Not reconciled for one reason only: the halt, which the owner reads. The one order and its fill are accounted for.

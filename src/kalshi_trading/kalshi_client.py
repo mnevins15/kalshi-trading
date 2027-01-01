@@ -445,6 +445,15 @@ class BalanceSpacing:
             fh.flush()
             os.fsync(fh.fileno())
 
+    def wait_out(self) -> None:
+        """Waits until a balance request could be made again, at most `wait_s`, and makes none: for a caller whose next
+        balance request comes at a moment that must not wait (the pilot's arm)."""
+        since = self.since_s()
+        rest = 0.0 if since is None else min(self.spacing_ns / 1e9 - since, self.wait_s)
+        if rest > 0:
+            self.sleep(rest)
+            self.waited_s += rest
+
     def answered(self) -> None:
         """After a balance request has been answered, or has failed: with `from_answer`, the file holds this moment
         from now on, and the next request of any process waits from here. Never raises: the answer is already here,
@@ -478,8 +487,8 @@ OWNER_BALANCE_WAIT_S = 1.5
 
 
 def owner_balance_spacing(stamp_path: str) -> "BalanceSpacing":
-    """The machine's balance limit as a person's command keeps it (above). The pilot's isolated sender keeps its own
-    (`modes/sender.py`: one second from the request, and no wait once it is armed); both write the same file."""
+    """The machine's balance limit as a person's command keeps it (above), and the pilot's isolated sender too
+    (`modes/sender.py`), which waits for nothing once it is armed (`wait_s = 0`); all of them write the same file."""
     return BalanceSpacing(stamp_path, spacing_ms=OWNER_BALANCE_SPACING_MS, wait_s=OWNER_BALANCE_WAIT_S, from_answer=True)
 
 
@@ -1226,6 +1235,12 @@ class TwoKeyClient:
     def share_balance_limit(self, spacing: BalanceSpacing) -> None:
         """Both keys' balance requests are counted in the machine's one file (`BalanceSpacing`)."""
         self.data.balance_spacing = self.execution.balance_spacing = spacing
+
+    @property
+    def balance_spacing_ms(self) -> float:
+        """The spacing the shared file keeps, for a caller that asks first whether a balance request could be made."""
+        sp = getattr(self.execution, "balance_spacing", None)
+        return 0.0 if sp is None else sp.spacing_ns / 1e6
 
     def execution_read(self) -> Decimal:
         return self.execution.get_balance()

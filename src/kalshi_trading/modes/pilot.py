@@ -21,9 +21,10 @@ import hashlib
 import json
 import uuid
 from decimal import Decimal
+from typing import NamedTuple
 
 from .. import fees as fee_rules
-from .. import fivepm, guards, order_answers, pilot_record, safety
+from .. import fivepm, guards, order_answers, pilot_record, safety, shards
 from .. import ledger as L
 from ..engine import Engine, WritePermit
 from ..exchange import ExchangeError
@@ -45,9 +46,14 @@ ARM_WITHIN_MS = 300_000
 MARKET_LIFE_MS = 900_000      # a KXBTC15M market opens 15 minutes before its close
 # The arm must begin at least this long before the market opens (PROVISIONAL, 22 December 2026). The arm's own proof
 # asks the balance; the market's first order asks it again, and Kalshi allows one balance request a second, taken as
-# shared by both keys (`pilot_keys.BALANCE_SPACING_MS`); the arm's nine requests and the sources' openings follow.
+# shared by both keys (`pilot_keys.BALANCE_SPACING_MS`); the arm's other requests (`request_budget.ARM`) and the
+# sources' openings follow.
 # Refused before any request; a later arm is never armed (the market would open with its first signals blocked).
 ARM_LEAD_MIN_MS = 2_000
+# The arming process reads the money on the market's exchange shard BEFORE its hand-over, and waits its second out there
+# (`modes/sender.py`): a third balance request inside the arm would take a second of the lead above. That reading counts
+# for the arm this long and no longer; the hand-over after it is allowed 30 s (`sender.HANDOVER_WITHIN_S`).
+FUNDED_WITHIN_MS = 60_000
 
 
 class PilotBlocked(Exception):
@@ -83,6 +89,34 @@ def gates(control_ledger, artifacts_dir: str, *, feed_status=None, account_recon
     if not stage_b_passed:
         blockers.append("stage B: no reconciled real-money production execution test on record")
     return blockers
+
+
+class Funded(NamedTuple):
+    """The money on one exchange shard, seen to cover `need` at `at_ms` (`funded`)."""
+    shard: int
+    need: Decimal
+    at_ms: int
+
+
+def funded(api, shard, now_ms: int, need: Decimal = PILOT_TOTAL_CAP) -> Funded:
+    """The account's available balance on the market's own exchange shard covers the pilot's WHOLE cap, fees included, or
+    `PilotBlocked`. One balance request, the data key's (`shards.py`: why the shard, and why nothing is guessed). The
+    whole cap, not one order's cost: a pilot that could run out of its market's money half way would end in refusals
+    by the exchange. Asked at the preview, and by the arming process again before it arms; never at a decision."""
+    try:
+        if type(shard) is not int:
+            raise shards.NotFunded("this preview names no exchange shard for its market: run a new preview")
+        shards.covers(api, shard, need, "the pilot's whole cap")
+    except shards.NotFunded as e:
+        raise PilotBlocked(f"exchange shard: {e}. Nothing was armed, reserved or sent") from e
+    return Funded(shard, need, int(now_ms))
+
+
+def _shard_of(m) -> int:
+    try:
+        return shards.of(m)
+    except shards.NotFunded as e:
+        raise PilotBlocked(f"exchange shard: {e}. Nothing was armed, reserved or sent") from e
 
 
 def _hash(p: dict) -> str:
@@ -180,9 +214,11 @@ def preview(api, control_ledger, pilot_ledger: L.Ledger, artifacts_dir: str, *, 
             raise PilotBlocked("pilot blocked:\n  - " + "\n  - ".join(blockers))
     got = _check_market(api, pilot_ledger, ticker, not_yet_open=not rehearsal, fees=fees)
     m, evidence = got if fees is not None else (got, None)
+    money = funded(api, _shard_of(m), pilot_ledger.now())       # last of all: the one balance request of these checks
     run_id = ("rehearsal-" if rehearsal else "pilot-") + uuid.uuid4().hex[:16]
     p = dict(extra or {}, **({} if evidence is None else {"fee_evidence": evidence}), run_id=run_id, env=api.env, account=account, ticker=ticker, market_count=1, rehearsal=bool(rehearsal),
              max_contracts_per_second="1", per_market_cap=str(PER_MARKET_CAP), pilot_total_cap=str(PILOT_TOTAL_CAP),
+             exchange_shard=money.shard, money_on_that_shard=f"covers the whole cap of ${money.need} now; read again before the arm",
              caps_basis="cumulative gross purchases including fees, both sides; never replenished",
              stop_conditions="first cap, expiry, fault (a restart included) or market close", auto_roll=False,
              required_margin_after_expected_fees=str(REQUIRED_MARGIN), sizing="fixed: 1 contract (Kelly disabled)",
@@ -197,9 +233,10 @@ def preview(api, control_ledger, pilot_ledger: L.Ledger, artifacts_dir: str, *, 
 
 def arm(api, control_ledger, pilot_ledger: L.Ledger, artifacts_dir: str, *, run_id: str, approval: str, account: str,
         feed_status=None, account_reconciled=False, stage_b_passed=False, shadow_blockers: list | None = None,
-        history_blockers: list | None = None, fees=None) -> tuple[WritePermit, dict]:
+        history_blockers: list | None = None, fees=None, money: Funded | None = None) -> tuple[WritePermit, dict]:
     """Consume the single-use authorization for exactly the previewed market. Every gate is checked again, the
-    market's fee evidence too when `fees` is given (read afresh: the preview's is never relied on). Returns the write
+    market's fee evidence too when `fees` is given (read afresh: the preview's is never relied on). `money`: what this
+    process has just read of the market's exchange shard (`funded`); without it, it is read here. Returns the write
     permit and the stored preview; the permit dies with the process (a restart never re-arms)."""
     row = pilot_ledger.db.execute("SELECT * FROM authorizations WHERE run_id=?", (run_id,)).fetchone()
     if row is None or row["kind"] != KIND:
@@ -219,7 +256,8 @@ def arm(api, control_ledger, pilot_ledger: L.Ledger, artifacts_dir: str, *, run_
         if blockers:
             raise PilotBlocked("pilot blocked:\n  - " + "\n  - ".join(blockers))
     guards.assert_ticker_allowed(stored["ticker"])
-    _check_market(api, pilot_ledger, stored["ticker"], not_yet_open=not stored["rehearsal"], fees=fees)
+    got = _check_market(api, pilot_ledger, stored["ticker"], not_yet_open=not stored["rehearsal"], fees=fees)
+    _still_funded(api, _shard_of(got[0] if fees is not None else got), stored, money, pilot_ledger.now())
     try:
         pilot_ledger.consume_authorization(run_id=run_id, kind=KIND, preview_hash=row["preview_hash"], account=account,
                                            env=api.env)
@@ -237,6 +275,18 @@ def arm(api, control_ledger, pilot_ledger: L.Ledger, artifacts_dir: str, *, run_
     if not stored["rehearsal"]:
         record_exposure(control_ledger, now, stored["end_ts"], stored["ticker"])
     return WritePermit(api.env, account, "pilot", frozenset([stored["ticker"]]), authorization_run_id=run_id), stored
+
+
+def _still_funded(api, shard: int, stored: dict, money: Funded | None, now_ms: int) -> None:
+    """At the arm: the market trades on the shard the owner's preview named, and the money there was seen to cover the
+    whole cap by this process, moments ago. `PilotBlocked` otherwise."""
+    if type(stored.get("exchange_shard")) is not int or stored["exchange_shard"] != shard:
+        raise PilotBlocked(f"exchange shard: this preview shows shard {stored.get('exchange_shard', 'none')} for its market, and the exchange "
+                           f"now shows {shard}: preview again. Nothing was armed, reserved or sent")
+    money = money or funded(api, shard, now_ms)
+    if money.shard != shard or money.need < PILOT_TOTAL_CAP or not 0 <= now_ms - money.at_ms <= FUNDED_WITHIN_MS:
+        raise PilotBlocked("exchange shard: the money there was read for another shard or amount, or too long ago, to arm on. Nothing "
+                           "was armed, reserved or sent; run a new preview")
 
 
 def session(api, pilot_ledger: L.Ledger, fees, permit: WritePermit, stored: dict, *, stop_file: str, model_pin: str,

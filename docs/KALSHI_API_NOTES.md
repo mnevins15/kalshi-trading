@@ -415,8 +415,8 @@ read is an error as any read is (not proven, not halted). What was read is kept 
 (`stage_b_position_reads`). Four reads and one second are this build's choice; Kalshi states no bound, and the delay
 has not been measured.
 
-**What this build does with it** (`kalshi_client._shard`, `KalshiClient.get_balance(exchange_index=...)`,
-`prodcheck._funded_shard`; tests: `tests/test_shard_funding.py`). Stage B takes the market's shard from the objects it
+**What this build does with it** (`kalshi_client._shard`, `KalshiClient.get_balance(exchange_index=...)`, and one rule
+for Stage B and the pilot, `shards.py`; tests: `tests/test_shard_funding.py`). Stage B takes the market's shard from the objects it
 reads anyway, and makes no new request for it: the market's own value is the authority; its event's must agree where
 both show one, and stands in where the market shows none; the series' value decides nothing, because it says where NEW
 events are created (changelog, 30 July 2026: "identifying the target exchange instance for new events"), which an
@@ -440,11 +440,19 @@ never printed. NOT SEEN ON THE EXCHANGE: none of these fields (the shard on a ma
 of shards) has been read from Kalshi by this build; the first read-only `prodcheck review` on the server is the first
 time. If a field is not there as documented, that review refuses and its message says what was missing.
 
-**The BTC pilot is not changed by this, and needs it before it can trade.** KXBTC15M is a Crypto series: shard 2. The
-pilot's balance reads ask for every shard together, and it sends without `exchange_index`. On an account whose shard 2
-is not funded, every pilot order would be refused (nothing bought, nothing lost, the run wasted). Before a pilot: fund
-shard 2, check the shard balance at the preview, and consider naming the shard on the order to spare the routing
-latency. Recorded as open work; nothing in the pilot was touched.
+**The BTC pilot makes the same check** (since the second update, 31T; `pilot.funded`, tests: `tests/test_pilot_funding.py`).
+Crypto series are created on shard 2; on which shard a KXBTC15M market is, its own `exchange_index` says, and nothing
+else is taken for it. So **the pilot's $5 must be on that shard, which need not be the one that paid Stage B.** The data
+key asks for it twice: last of all at the preview, and in the arming process before it hands over to the evaluator. It
+must cover the pilot's WHOLE cap of $5.00, fees included, not one order's cost. The preview names the shard; a market that
+reads on another one at the arm is refused, and so is a preview that names none (one made before this build). Nothing of
+it is asked at a decision, and nothing of it is inside the arm: the sender waits the balance limit's second out first
+(`BalanceSpacing.wait_out`), so that the two seconds of the arm and the 300 ms of an order are as they were. Every
+balance request of the sender now keeps the same 1.25 seconds from the last answer as a person's commands. A refusal
+before the hand-over uses nothing up: with the money on the shard, the same approval can be used until it expires.
+Before this, every order of a pilot on an unfunded shard would have been refused by the exchange (nothing bought, nothing
+lost, the one run wasted). The engine still sends without `exchange_index` (see "Order routing" above): naming the shard
+on the order would spare the routing's latency and is not done here, because no order has shown what it costs.
 
 **Other differences this re-read found.**
 

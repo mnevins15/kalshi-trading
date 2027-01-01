@@ -762,6 +762,7 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
         except L.AuthorizationError as e:
             raise pilot.PilotBlocked(str(e)) from e
         _refuse([f"account: {why}" for why in account_blockers(api, state_dir, read_balance=False)])   # the arm's proof reads it
+        money = pilot.funded(api, stored.get("exchange_shard"), led.now())     # the whole cap, on the market's own exchange shard
         ticker = stored["ticker"]
         window = PilotWindow(run_id, api.env, api.account, ticker, led.now(), stored["end_ts"] + READ_ON_S * 1000,
                              five_pm_policy=(stored.get("five_pm_exclusion") or {}).get("policy"))
@@ -812,7 +813,7 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
                     led.journal("key_binding_refused", {"run_id": run_id, "moment": "arm", "why": str(e)[:300]})
                 raise pilot.PilotBlocked(f"key binding: {e}".replace("key binding: key binding: ", "key binding: ")) from e
             permit, _ = pilot.arm(api, control, led, artifacts_dir, run_id=run_id, approval=approval, account=api.account,
-                                  account_reconciled=True, fees=fees, **ev["gate_kw"])
+                                  account_reconciled=True, fees=fees, money=money, **ev["gate_kw"])
             state["permit"], state["local"] = permit, again
             api.bind_permit(permit)
             api.open_write_gate(again["execution"], led.now())   # the execution key's own passing Stage A, within 24 hours

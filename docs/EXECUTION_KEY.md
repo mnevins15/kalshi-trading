@@ -376,7 +376,8 @@ market with any in-market break unclean for the eight-market gate.
 
 A first order refused at its handoff sent nothing, so the next attempt is again the first and is proven again from
 the exchange. The proof asks the balance, which is never asked within 1 second of either key's last balance request
-(`pilot_keys.BALANCE_SPACING_MS`): such a signal is blocked as `not_yet` and recorded, not a fault, and a later one
+(`pilot_keys.BALANCE_SPACING_MS`; in the isolated sender 1.25 seconds from that request's answer, the machine's own
+spacing): such a signal is blocked as `not_yet` and recorded, not a fault, and a later one
 makes the proof. An arm less than 2 seconds before the market opens (`pilot.ARM_LEAD_MIN_MS`, provisional) is
 refused before any request.
 
@@ -392,13 +393,14 @@ answered 401 or 403: it is rejected (nothing bought), the binding is void and th
 for Basic: Read 200 tokens a second with a bucket of 600, Write 100 a second with a bucket of 100, most requests 10
 tokens, and the balance on its own limit of one request a second with no burst. Assumed, the stricter way: all
 buckets are the account's, shared by both keys, and a candle request costs 50 tokens (research's handoff). The pilot
-makes 12 requests at the preview, 9 at the arm, 1 when its engine starts, 6 before every order (8 before the
+makes 15 requests at the preview (the last one the money on the market's exchange shard), 1 in the arming process
+before its hand-over (that money again), 11 at the arm, 1 when its engine starts, 6 before every order (8 before the
 market's first), the POST, 2 after it (more while an order is not final), and 2 at the end; the sender (the production
 path) first checks Stage B's proof again at its preview and at its arm, 6 more data-key reads each (at most 11: two pages
-a list and the key list; `STAGE_B_RECHECK`), so 18 and 15, and none at a decision; plus a listing every
+a list and the key list; `STAGE_B_RECHECK`), so 21 and 17, and none at a decision; plus a listing every
 15 s, a ladder listing every minute and 2 candle requests after the close. On a fake Basic account an order every
-second for a whole market never empties a bucket (Read stays above 400 tokens), and the balance is asked twice, at
-the arm and at the first order. Any 429 halts; nothing is retried. Not verified: the costs at
+second for a whole market never empties a bucket (Read stays above 400 tokens), and the balance is asked three times:
+the shard's money before the hand-over, the arm's proof 1.25 s later, and the first order's. Any 429 halts; nothing is retried. Not verified: the costs at
 `GET /account/endpoint_costs`, and whether the buckets are per key or per account.
 
 **The first bottleneck is time, not tokens.** Until `58e8ea5` each read opened a new HTTPS connection, one after
@@ -1021,7 +1023,8 @@ qualify Stage B or use the attempt.
   the preview, the execute) and again when that request has been answered or has failed. The next balance request of
   any such command waits until 1.25 seconds after that answer (at most 1.25 seconds, before anything is stored or
   used), so that two of them never reach the exchange inside one second whatever their connections take; the pilot's
-  sender keeps the same file with its own rule. No account data. Until 1 January 2027 only the review took it; the
+  sender keeps the same file and the same 1.25 seconds, and once it is armed it waits for nothing: an order's proof that
+  would come too early is not asked, and that signal is recorded as `not_yet`. No account data. Until 1 January 2027 only the review took it; the
   preview and the execute, which since the shard check ask the balance twice each, then asked both inside a second
   (`tests/test_balance_limit.py`). Commands started at the same moment in two terminals are spaced from each other's
   requests only, not from the answers: run Stage B's commands one after the other.

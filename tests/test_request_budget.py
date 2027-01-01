@@ -73,17 +73,19 @@ def test_the_pilots_requests_from_its_preview_to_its_end_are_the_listed_ones(tmp
     named = {("data", "list_api_keys"): ("data", "GET", "/api_keys"), ("execution", "get_balance"): ("execution", "GET", "/portfolio/balance"),
              ("data", "account_identity"): ("data", "GET", "/portfolio/orders"), ("data", "get_position"): ("data", "GET", "/portfolio/positions"),
              ("data", "resting_orders"): ("data", "GET", "/portfolio/orders"), ("execution", "create_order"): ("execution", "POST", "/portfolio/events/orders"),
-             ("data", "get_order"): ("data", "GET", "/portfolio/orders/{id}"), ("data", "get_fills"): ("data", "GET", "/portfolio/fills")}
+             ("data", "get_order"): ("data", "GET", "/portfolio/orders/{id}"), ("data", "get_fills"): ("data", "GET", "/portfolio/fills"),
+             ("data", "get_balance"): ("data", "GET", "/portfolio/balance")}
     as_routes = lambda seq: [x if len(x) == 3 else named[x] for x in seq]   # noqa: E731
-    assert as_routes(preview) == rb.PREVIEW and len(rb.PREVIEW) == 14
+    assert as_routes(preview) == rb.PREVIEW and len(rb.PREVIEW) == 15
     first = rb.BEFORE_EVERY_ORDER + rb.FIRST_ORDER_PROOF + rb.ORDER + rb.AFTER_EVERY_ORDER
     later = rb.BEFORE_EVERY_ORDER + rb.ORDER + rb.AFTER_EVERY_ORDER
     assert out["orders_sent"] == 2
-    assert as_routes(run) == rb.ARM + rb.ENGINE_START + first + later + rb.AT_THE_END[1:]   # the market had not ended: no settlement read
+    assert as_routes(run) == rb.SENDER_START + rb.ARM + rb.ENGINE_START + first + later + rb.AT_THE_END[1:]   # the market had not ended: no settlement read
     assert (len(rb.ARM), len(rb.BEFORE_EVERY_ORDER), len(rb.FIRST_ORDER_PROOF), len(rb.AFTER_EVERY_ORDER)) == (11, 6, 2, 2)
     # The sender's (the production path): Stage B's proof checked again first, at its preview and at its arm, never at
     # a decision (tests/test_stage_b_proof.py, request by request)
-    assert (len(rb.STAGE_B_RECHECK), len(rb.SENDER_PREVIEW), len(rb.SENDER_ARM), rb.STAGE_B_RECHECK_AT_MOST) == (6, 20, 17, 11)
+    assert (len(rb.STAGE_B_RECHECK), len(rb.SENDER_PREVIEW), len(rb.SENDER_ARM), rb.STAGE_B_RECHECK_AT_MOST) == (6, 21, 17, 11)
+    assert rb.SENDER_START == rb.SHARD_MONEY == [("data", "GET", "/portfolio/balance")] and rb.PREVIEW[-1:] == rb.SHARD_MONEY
     assert all(k == "data" and m == "GET" for k, m, _r in rb.STAGE_B_RECHECK)
     # The two listings asked once each at the start (every 15 s and 60 s after): the market data, signed by the data key.
     assert [c for c in w.calls[mark:] if c[1] == "markets_text"] == [("data", "markets_text")] * 2
@@ -91,10 +93,14 @@ def test_the_pilots_requests_from_its_preview_to_its_end_are_the_listed_ones(tmp
 
 def test_one_market_fits_the_basic_buckets_even_with_an_order_every_second():
     """900 orders, one a second, with every poll and the candles: the Read bucket never empties (80 tokens a second
-    for the orders against 200 refilled), nor does Write; the balance is asked twice (the arm, the first order),
-    two seconds apart. The token budget is not the bottleneck; the time is (below)."""
+    for the orders against 200 refilled), nor does Write; the balance is asked three times (the money on the market's
+    shard, then the arm 1.25 s later, then the first order two seconds after that). The token budget is not the
+    bottleneck; the time is (below)."""
     r = rb.simulate_market(range(900))
-    assert r["refused"] == [] and r["requests"]["balance"] == 2 and r["requests"]["write"] == 900
+    assert r["refused"] == [] and r["requests"]["balance"] == 3 and r["requests"]["write"] == 900
+    # Without waiting the shard's second out, the arm's own proof would be the one refused.
+    hurried = rb.simulate_market(range(900), money_before_arm_s=0.3)
+    assert [(x["what"], x["route"]) for x in hurried["refused"]] == [("arm", "/portfolio/balance")]
     assert r["lowest"]["read"] > 400 and r["lowest"]["write"] >= 89
     # On limits a tenth of Basic's, the same market would be refused: each refusal a 429, which halts the pilot.
     tight = rb.simulate_market(range(900), limits=rb.Limits(read_per_s=20, read_bucket=60, write_per_s=10, write_bucket=10))

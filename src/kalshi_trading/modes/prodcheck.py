@@ -30,11 +30,11 @@ import uuid
 from decimal import Decimal
 from typing import NamedTuple
 
-from .. import finality, guards, keyscope, order_answers, reconcile, stage_b_evidence, stage_b_record, stage_b_switch
+from .. import finality, guards, keyscope, order_answers, reconcile, shards, stage_b_evidence, stage_b_record, stage_b_switch
 from . import prodread, stage_b_recovery
 from .. import ledger as L
 from ..engine import Engine, NotYet, PreSendRefused, Signal, WritePermit
-from ..exchange import ExchangeError, RateLimited
+from ..exchange import ExchangeError
 from ..fees import FeeBook
 from ..money import ZERO, dec, to_wire
 
@@ -102,39 +102,16 @@ def _terms(api, fees: FeeBook, ticker: str, side: str, count, limit) -> dict:  #
 
 def _funded_shard(api, m, need: Decimal) -> int:
     """The exchange shard the market trades on, once the account's available balance THERE is seen to cover `need`, the
-    order's maximum total cost (its cost at the limit and the fee reserve).
+    order's maximum total cost (its cost at the limit and the fee reserve): `shards.py`, the pilot's rule as well.
 
-    Kalshi keeps an account's money per exchange shard, and an order sent through the API "is not funded from your other
-    balances: its subaccount must already hold enough on the market's shard, or the order is rejected"
-    (docs/KALSHI_API_NOTES.md, "Exchange shards"). That rejection would come after the order is on record, and so
-    spend Stage B's one attempt on an order that could never have been paid. So it is looked at here, where a review, a
-    preview and an execute all pass, before an approval is stored or used and before anything is reserved. Nothing is
-    guessed: a shard the exchange's answers do not tell, or a balance that cannot be read, refuses as well, and so does one
-    that only one of the answer's two statements covers (`KalshiClient.get_balance`). The data key reads it; this engine
-    never moves money between shards."""
-    unused = "Nothing was put on record or reserved, and the one attempt is not used"
-    shard = getattr(m, "exchange_index", None)
-    if shard is None:
-        raise CheckRefused("the exchange shard this market trades on could not be told from the exchange's answers "
-                           f"(exchange_index: {getattr(m, 'shard_note', '') or 'not shown'}). An order sent through the API is paid "
-                           "only from the market's own shard, so without it the money there cannot be checked, and this "
-                           f"is refused. {unused}")
+    The exchange's own refusal would come after the order is on record, and so spend Stage B's one attempt on an order that
+    could never have been paid. So it is looked at here, where a review, a preview and an execute all pass, before an
+    approval is stored or used and before anything is reserved."""
     try:
-        available = api.get_balance(exchange_index=shard)
-    except (RateLimited, NotYet) as e:
-        raise CheckRefused(f"the account's available balance on exchange shard {shard}, where this market trades, was not "
-                           f"read: the balance limit of one request a second was in the way ({type(e).__name__}: {e}). "
-                           f"That says nothing about the money. Wait a few seconds and run the same command again. {unused}") from e
-    except ExchangeError as e:
-        raise CheckRefused(f"the account's available balance on exchange shard {shard}, where this market trades, could "
-                           f"not be read ({type(e).__name__}: {e}). That is not the same as enough, so this is refused. {unused}") from e
-    if not isinstance(available, Decimal) or available < need:
-        raise CheckRefused(f"the account's available balance on exchange shard {shard}, where this market trades, does not "
-                           f"cover this order's maximum total cost of ${need}. An order sent through the API is not funded "
-                           "from the account's other shards, so the exchange would refuse it. Kalshi's website shows each "
-                           "shard's balance and moves money between them (the account's exchange indexes page); this "
-                           "engine never moves money. Money that was moved or paid in a moment ago can take a while to show: "
-                           f"then run the same command again later. {unused}")
+        shard = shards.of(m)
+        shards.covers(api, shard, need, "this order's maximum total cost")
+    except shards.NotFunded as e:
+        raise CheckRefused(f"{e}. Nothing was put on record or reserved, and the one attempt is not used") from e
     return shard
 
 

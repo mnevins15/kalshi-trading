@@ -99,9 +99,13 @@ class Rig:
         self.venue.asks[self.venue.ticker] = [(D("0.10"), D("5"))]               # Stage B's unrelated market
         self.btc = {"ticker": BTC, "event_ticker": BTC.rsplit("-", 1)[0], "status": pilot.NOT_YET_OPEN, "title": "Bitcoin price up in 15 minutes?",
                     "open_time": iso(OPEN_S), "close_time": iso(CLOSE_S),
-                    "price_ranges": [{"start": "0.0000", "end": "1.0000", "step": "0.0100"}]}
-        self.venue.add_market(self.btc, {"event_ticker": self.btc["event_ticker"], "series_ticker": "KXBTC15M", "title": "Bitcoin in 15 minutes"},
-                              {"ticker": "KXBTC15M", "category": "Crypto", "fee_type": "quadratic", "fee_multiplier": 1})
+                    "price_ranges": [{"start": "0.0000", "end": "1.0000", "step": "0.0100"}], "exchange_index": 2}
+        # The pilot's market is on another exchange shard than Stage B's, and that shard holds the pilot's cap to the cent
+        # (documented: 2 is "Crypto and Commodities", 0 "all other categories"; which one KXBTC15M is on is not stated).
+        self.venue.shard_money = {0: D("60"), 2: pilot.PILOT_TOTAL_CAP}
+        self.venue.add_market(self.btc, {"event_ticker": self.btc["event_ticker"], "series_ticker": "KXBTC15M", "title": "Bitcoin in 15 minutes",
+                                         "exchange_index": 2},
+                              {"ticker": "KXBTC15M", "category": "Crypto", "fee_type": "quadratic", "fee_multiplier": 1, "exchange_index": 2})
         x = dict(self.btc, ticker=EXCLUDED, event_ticker=EXCLUDED.rsplit("-", 1)[0], open_time=iso(EIGHTH_CLOSE - 10800 + 6300), close_time=iso(EIGHTH_CLOSE - 9000))
         self.venue.add_market(x, {"event_ticker": x["event_ticker"], "series_ticker": "KXBTC15M", "title": "Bitcoin in 15 minutes"},
                               {"ticker": "KXBTC15M", "category": "Crypto", "fee_type": "quadratic", "fee_multiplier": 1})
@@ -421,6 +425,13 @@ def test_one_fresh_instruction_is_sent_once_by_the_sender_itself_over_tls_and_re
     assert {who for who, _m, _p in asked} == {"data", "execution"}
     assert all(m == "GET" for who, m, _p in asked if who == "data")
     assert any(path == "/portfolio/fills" for who, m, path in asked if who == "data")   # reconciled read-only, by the data key
+    # Every balance request names what it asks. The execution key its own subaccount; the data key the pilot's market's own
+    # exchange shard, at the preview and again before the hand-over, never at a decision. At the venue no two came within
+    # its limit of one a second.
+    own, there = (EXEC, {"subaccount": "0"}), (DATA, {"subaccount": "0", "exchange_index": "2"})
+    assert [(kid, q) for kid, _m, path, q, *_ in rig.venue.log[rig.mark:] if path == "/portfolio/balance"] == [own, there] + [there, own] + [own] * n
+    at = [t["at_ms"] for t in rig.times if t["path"].endswith("/portfolio/balance")]
+    assert len(at) == 4 + n and min(b - a for a, b in zip(at, at[1:])) >= 1000, at
     # Stage B's proof checked against the venue's records twice, at the preview and at the arm, by the data key alone
     assert [(who, path) for who, m, path in asked if path.startswith("/historical/")] == [
         ("data", "/historical/orders"), ("data", "/historical/fills")] * 2, asked

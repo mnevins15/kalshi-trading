@@ -15,14 +15,17 @@ hands a signature, a header, a request or a key to anyone: the evaluator is told
      every gate that needs no network (the release, the model approved for real money, parity, the safety check, the
      feed owner's published evidence no older than 90 s: the eight clean markets, the ladder comparison, the spot
      history, the evaluator's own coverage; Stage B on the sender's own record); the arm not too late.
-  2. Both keys' local binding (their Stage A records, the keys the preview showed), then the listener on the link's
-     socket, for the feed owner's uid alone (and its systemd unit, where configured).
+  2. Both keys' local binding (their Stage A records, the keys the preview showed); the account's available balance on
+     the market's own exchange shard covering the pilot's whole cap (the data key, one request: `pilot.funded`), its
+     second waited out; then the listener on the link's socket, for the feed owner's uid alone (and its systemd unit,
+     where configured).
   3. The evaluator connects; the sender says `hello` (the run, the market, its open and close, a fresh session
      token); the evaluator makes its own hand-over checks (the market listed with these times and not open, the 5 pm
      policy, its own coverage of every look-back from the market's first second) and accepts, naming its model.
   4. ARMED, once: the binding proven again from the exchange (the data key's key list and identity, the execution
-     key's own balance read), every gate again, the authorization consumed, the write permit bound to this one
-     market, the write gate opened on the execution key's own Stage A record. From here on a balance request never
+     key's own balance read), every gate again, the market still on the exchange shard the preview named, the
+     authorization consumed, the write permit bound to this one market, the write gate opened on the execution key's
+     own Stage A record. From here on a balance request never
      waits (`BalanceSpacing.wait_s = 0`): the first order's proof is blocked instead, and a later signal makes it.
   5. Each instruction, in this order: the session token, the run and the market; a whole second of the market's open
      life, not before the arm, later than the last instruction; a side, a count, a limit and a fair value of the
@@ -64,7 +67,7 @@ from .. import fivepm, guards, qualify
 from .. import ledger as L
 from ..engine import Health, NotYet
 from ..fees import FeeScheduleMissing, exchange_terms
-from ..kalshi_client import BalanceSpacing
+from ..kalshi_client import owner_balance_spacing
 from ..strategy import Decision
 from ..strategy_a import lookback
 from ..strategy_a.pump import SteadyClock
@@ -356,7 +359,7 @@ def preview(*, state_dir: str, feed_state_dir: str, published_dir: str, artifact
         ev, ro = evidence_and_control(state_dir, published_dir, clock(), kw)
         pilot_live._offline_gates(ro, artifacts_dir, ev)
         api = connect_api()
-        api.share_balance_limit(BalanceSpacing(os.path.join(state_dir, BALANCE_STAMP)))
+        api.share_balance_limit(owner_balance_spacing(os.path.join(state_dir, BALANCE_STAMP)))   # two a preview: the execution key's, the shard's
         local = pilot_live._two_keys(state_dir, api, kw)
         pilot_live._refuse([f"account: {why}" for why in pilot_live.account_blockers(api, state_dir, read_balance=False)])
         stage_b_checked(api, state_dir, "preview", clock)
@@ -465,7 +468,7 @@ def run(*, state_dir: str, feed_state_dir: str, published_dir: str, artifacts_di
         pilot_live._refuse(pilot_live.intervening_since_the_eight(ev["shadow"], close_ms))
         pilot_live._refuse(evaluator_blockers(ev, close_ms))
         api = connect_api()
-        spacing = BalanceSpacing(os.path.join(state_dir, BALANCE_STAMP))
+        spacing = owner_balance_spacing(os.path.join(state_dir, BALANCE_STAMP))
         api.share_balance_limit(spacing)
         local = pilot_live._two_keys(state_dir, api, kw, until_ms=close_ms)
         pilot_live._same_as_previewed(stored, local)
@@ -474,6 +477,10 @@ def run(*, state_dir: str, feed_state_dir: str, published_dir: str, artifacts_di
         except L.AuthorizationError as e:
             raise pilot.PilotBlocked(str(e)) from e
         pilot_live._refuse([f"account: {why}" for why in pilot_live.account_blockers(api, state_dir, read_balance=False)])
+        # The money on the market's own exchange shard covers the whole cap: read now, and its second waited out here, so
+        # that nothing of the arm below waits for the balance limit. The approval stays good, until it expires, if not.
+        money = pilot.funded(api, stored.get("exchange_shard"), led.now())
+        spacing.wait_out()
 
         # ---- the hand-over: one peer, the feed owner's, and its evaluator's own checks
         try:
@@ -521,7 +528,7 @@ def run(*, state_dir: str, feed_state_dir: str, published_dir: str, artifacts_di
             pilot_live._same_as_previewed(stored, again)
             proof = pilot_keys.prove(api, again, moment="arm")
             permit, _ = pilot.arm(api, _Control(ro, led), led, artifacts_dir, run_id=run_id, approval=approval, account=api.account,
-                                  account_reconciled=True, fees=fees, **ev["gate_kw"])
+                                  account_reconciled=True, fees=fees, money=money, **ev["gate_kw"])
         except (pilot.PilotBlocked, pilot_keys.BindingRefused, NotYet) as e:
             led.revoke_authorizations()
             with led.tx():

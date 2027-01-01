@@ -329,7 +329,8 @@ def test_the_pilot_s_preview_and_arm_read_the_changes_and_never_a_decision():
         assert "fees=fees" in src, fn.__name__
     assert "fee_changes" not in inspect.getsource(engine) and rb.FEE_CHANGES[0][0] == "data"
     assert rb.FEE_CHANGES not in (rb.BEFORE_EVERY_ORDER, rb.FIRST_ORDER_PROOF)
-    assert rb.PREVIEW[-5:-3] == rb.FEE_CHANGES and rb.ARM[-5:-3] == rb.FEE_CHANGES
+    # (the preview's last request, after the flat check's three, is the money on the market's shard)
+    assert rb.PREVIEW[-6:-4] == rb.FEE_CHANGES and rb.PREVIEW[-1:] == rb.SHARD_MONEY and rb.ARM[-5:-3] == rb.FEE_CHANGES
 
 
 # The same check on the production path, where a change listed between the preview and the arm refuses the arm and
