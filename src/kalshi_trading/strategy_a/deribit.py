@@ -18,9 +18,11 @@ WHAT IT DOES, part by part.
   request starts at least 0.25 s apart, one attempt each, and the caller's `gate` (the release, read afresh) before
   every one. No window that touches the protected December 2026 window is ever asked. A failure is a fault of the
   record at once; the window is asked again later, no sooner than `REREAD_AFTER_MS`, waiting longer after each
-  failure in a row. A rate limit (HTTP 429, or the venue's own error code for one, `RATE_LIMIT_CODES`, under any
-  status) ends the history poller, as it does everywhere in this engine: the run is then unhealthy until a person
-  restarts it. A planned read is asked once, however often the poller wakes.
+  failure in a row. So is a read that was answered and left open what it was asked to settle (an answer that is not
+  clean, a trade of the stream that it does not hold): asking again at once would only repeat it. A rate limit (HTTP
+  429, or the venue's own error code for one, `RATE_LIMIT_CODES`, under any status) ends the history poller, as it does
+  everywhere in this engine: the run is then unhealthy until a person restarts it. A planned read is asked once, however
+  often the poller wakes.
 * Start-up: the stream is subscribed FIRST, so that what arrives during the load is held (pending in the record),
   then the history is read from the record's start (`lookback`: 24 hours before the first grid time served) to now,
   resuming from the record's edge after a failure; the record reconciles the overlap, and each execution is handed
@@ -399,7 +401,7 @@ class OptionFeed:
         self.refused: str | None = None                 # the venue refused the subscription
         self.gaps: list[list] = []                      # [lo, hi or None, the record's event at hi]: what the stream may have missed
         self.listed: dict | None = None                 # the instrument list's expiries -> earliest creation, read once
-        self.failures = 0                               # failed reads in a row
+        self.failures = 0                               # reads in a row that failed, or left open what they were asked to settle
         self.retry_ms = 0                               # nothing is asked before this
         self.send = None                                # (connection, text) -> bool: the pump's send to this source
         self._id = 0
@@ -659,18 +661,22 @@ class OptionFeed:
                 self.listed, self.failures = {int(k): v for k, v in d["listed"].items()}, 0
             return
         self.counts["history reads"] += 1
+        clean = True
         for a, b, rows in d["answers"]:
             try:
-                self.record.answer(a, b, rows, recv)
+                clean = self.record.answer(a, b, rows, recv) and clean
             except guards.IsolationError:               # a row stamped in the protected window: nothing of it is kept
                 self.record.failed(a, b, "an answer naming the protected window")
+                clean = False
         for a, b, why in d["failed"]:
             self.record.failed(a, b, why)
         if d["failed"]:
             self._note_failures(d["failed"])
             self._failed(recv)
-        else:
+        elif clean and not any(a <= lo and hi <= b for lo, hi in self.record.to_reread() for a, b in d["asked"]):
             self.failures = 0
+        else:                                           # answered, and what it was asked to settle is still open
+            self._wait(recv)
         if d["purpose"] == "start-up" and not d["failed"]:
             edge = self.record.edge()
             if edge is not None and edge >= d["asked"][0][1]:
@@ -728,8 +734,12 @@ class OptionFeed:
             self.failed_reads[kind] = self.failed_reads.get(kind, 0) + 1
 
     def _failed(self, now: int) -> None:
-        self.failures += 1
         self.counts["history reads failed"] += 1
+        self._wait(now)
+
+    def _wait(self, now: int) -> None:
+        """Nothing is asked for a while, longer each time in a row."""
+        self.failures += 1
         self.retry_ms = now + min(REREAD_CAP_MS, REREAD_AFTER_MS * 2 ** (self.failures - 1))
 
     def _hand_over(self, recv: int) -> None:

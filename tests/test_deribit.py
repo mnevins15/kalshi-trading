@@ -403,6 +403,46 @@ def test_a_restriction_is_a_fault_at_once_and_is_asked_again_only_after_a_growin
     assert r.feed.health(G + 10_000).ok                            # a clean read covering the failed window resolves it
 
 
+def polled(r, v, lo, hi, every=1_000):
+    """The poller woken every second of [lo, hi): when it asked (seconds from `lo`)."""
+    out = []
+    for at in range(lo, hi, every):
+        n = len(v.asked)
+        r.cycle(at, answer_after_ms=500)
+        out += [(at - lo) // 1000] * (len(v.asked) > n)
+    return out
+
+
+def test_a_start_up_answer_that_is_not_clean_is_asked_again_only_after_the_growing_wait():
+    """One unreadable row in the first hour: the same 24 hours (25 requests) asked again at once, round after round,
+    would spend the warm-up's 600 requests in two and a half minutes and change nothing."""
+    rows = steady(START, G)
+    v = Venue([{**t, "iv": 0.525} if i == 1 else t for i, t in enumerate(rows)])        # a fraction among percents
+    r = Rig(v)
+    r.subscribed(1, G - 30_000)
+    assert polled(r, v, G - 28_000, G - 28_000 + 10 * MIN) == [1, 17, 48, 109, 230, 471]                # 15, 30, 60, 120, 240 s apart
+    assert r.feed.bootstrapped is False and not r.feed.health(G).ok and len(v.asked) == 6 * 25 and r.feed.spent is None
+    v.trades[1]["iv"] = 52.5                                                         # answered cleanly at last: the wait is over at once
+    at = r.feed.retry_ms
+    assert r.cycle((at // 1000 + 1) * 1000)["purpose"] == "start-up" and r.feed.bootstrapped is True and r.feed.failures == 0
+
+
+def test_a_screen_trade_the_history_never_shows_is_asked_for_again_only_after_the_growing_wait():
+    v = Venue(steady(START, G + 20 * MIN))
+    r = Rig(v)
+    r.start(G - 28_000)
+    r.cycle(G - 27_000)
+    lost = trade(G + 3_000, 9_000)
+    r.stream(1, [lost], G + 3_100)                                                   # on the stream, and never in the history
+    first = G + 270_000                                                              # the grid read of G + 5 min covers its stamp
+    assert polled(r, v, G + 5_000, first) == []
+    assert polled(r, v, first, first + 8 * MIN) == [0, 16, 47, 108, 229, 470]
+    assert not r.feed.health(first + 8 * MIN).ok and "does not hold" in r.feed.health(first + 8 * MIN).reason
+    v.add(lost)                                                                      # published at last
+    at = (r.feed.retry_ms // 1000 + 1) * 1000
+    assert r.cycle(at) is not None and r.feed.failures == 0 and r.feed.record.open_faults() == []
+
+
 def test_a_429_ends_the_history_poller_and_any_other_transport_failure_fails_the_window():
     v = Venue(steady(START, G - 10 * MIN))
     r = Rig(v)
