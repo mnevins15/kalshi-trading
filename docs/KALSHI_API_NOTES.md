@@ -320,6 +320,99 @@ asked for one. The error names the read and the answer's top-level field names (
 * The pilot's own market is read within minutes of its close, long before any cutoff; no pre-release BTC request was
   added for any of this.
 
+## Exchange shards, and the re-read of 1 January 2027 (OpenAPI 3.43.0)
+
+Source: docs.kalshi.com pages and its OpenAPI file, read on 1 January 2027 through a separate read-only helper session
+(no API host was contacted, no key was involved). The order path was compared field by field with this build before a
+first real order. What follows is what that comparison changed or added; what it confirmed is listed at the end.
+
+**Exchange shards (Exchange Sharding; new to this build).** "Kalshi's collateralization checks run within the matching
+engine. Programmatic traders normally need to fund the relevant exchange shard before placing an order." An account's
+money is kept per shard ("Subaccount balances are local to a specific exchange shard"), and "An order sent through the
+API is not funded from your other balances: its subaccount must already hold enough on the market's shard, or the order
+is rejected." Orders placed in the app or on the website are funded across shards automatically; API orders are not.
+
+| Shard | What is created there (for NEW events) |
+|---|---|
+| 0 | all other categories: the catch-all |
+| 1 | Exotics (Combos) |
+| 2 | Crypto; Commodities |
+| 3 | Sports with the tags Tennis, Baseball, Basketball |
+
+* A market's shard is `exchange_index` on its Market, its Event and its Series object: "The `exchange_index` field is the
+  authoritative source of truth." "All child markets of an event will live on the same exchange shard." "There is
+  currently no plan to migrate any live market to a new exchange shard." The field is not in the schemas' `required`
+  lists; it is marked `x-omitempty: false` (the reader's inference: always sent, also when 0).
+* The balance of one shard: `GET /portfolio/balance?subaccount=0&exchange_index=N` ("pass `subaccount=0` for the primary
+  account's balance on that index"); with `exchange_index` omitted the balance "include[s] all exchange indexes". A key
+  locked to a subaccount "always reads that subaccount: with `exchange_index` its `balance` is that subaccount's balance
+  on the index". The balance endpoint has its own limit (Basic: one request a second, no burst).
+* An order a shard cannot pay is refused: `404 insufficient_shard_balance` ("The account has never been funded on the
+  exchange shard the request reached"; since 12 November 2026 its `details` say that API orders are not funded
+  automatically) or `400 insufficient_balance` ("The account's balance on the market's exchange shard does not cover
+  the order").
+* Money is moved between shards on Kalshi's website ("Manual transfers are also available through the Kalshi UI", the
+  account's exchange indexes page) or by `POST /portfolio/intra_exchange_instance_transfer` (scope `write::transfer`,
+  amount in centicents). This engine holds no key with that scope and never moves money.
+* Order routing: Create Order's optional `exchange_index` ("If omitted, auto-routes when ticker is provided; otherwise
+  defaults to 0. Use -1 to require auto-routing by ticker"). This build omits it and always names the ticker, so its
+  orders are auto-routed. "Automatic routing will incur an additional latency cost", and auto-routed writes are billed
+  to the unscoped Write bucket and to every nonzero shard's Write bucket.
+* NOT STATED: on which shard a deposit lands; whether a shard with a zero balance counts as "never funded"; how long a
+  transfer between shards takes to show.
+
+**What this build does with it** (`kalshi_client._shard`, `KalshiClient.get_balance(exchange_index=...)`,
+`prodcheck._funded_shard`; tests: `tests/test_shard_funding.py`). Stage B takes the market's shard from the objects it
+reads anyway, and makes no new request for it: the market's own value is the authority; its event's must agree where
+both show one, and stands in where the market shows none; the series' value decides nothing, because it says where NEW
+events are created (changelog, 30 July 2026: "identifying the target exchange instance for new events"), which an
+older event need not share. A value that is shown and is not a whole number, a market and an event that differ, or
+neither showing one, is "not known". Then it reads the account's available balance on that shard, with the data key
+(one more read: `GET /portfolio/balance?subaccount=0&exchange_index=N`, the last of a preview's nine). Where the shard is not known, the balance cannot
+be read, or it does not cover the order's maximum total cost, the review, the preview and the execute refuse, which is
+before an approval is stored or used and before anything is on record: the one attempt is not spent on an order the
+exchange would have refused. The terms shown and approved name the shard (`exchange_shard`). The balance itself is
+never printed. NOT SEEN ON THE EXCHANGE: neither field has been read from Kalshi by this build; the first read-only
+`prodcheck review` on the server is the first time. If a field is not there as documented, that review refuses and its
+message says what each object showed.
+
+**The BTC pilot is not changed by this, and needs it before it can trade.** KXBTC15M is a Crypto series: shard 2. The
+pilot's balance reads ask for every shard together, and it sends without `exchange_index`. On an account whose shard 2
+is not funded, every pilot order would be refused (nothing bought, nothing lost, the run wasted). Before a pilot: fund
+shard 2, check the shard balance at the preview, and consider naming the shard on the order to spare the routing
+latency. Recorded as open work; nothing in the pilot was touched.
+
+**Other differences this re-read found.**
+
+* **Get Positions and Get Settlements may leave `cursor` out** (it is not in their `required` lists; Get Orders and Get
+  Fills require it). Handled: `kalshi_client.CURSOR_OPTIONAL` ("The account's own lists are read strictly", above).
+* **Error bodies come in three shapes**, and codes in lower case, upper case and as sentences ("An order's answer is
+  kept as it came", above).
+* **A 409 on Create Order with a code other than `market_inactive`, `trading_is_paused` or `exchange_is_paused`**
+  (`order_already_exists`, `order_in_progress`, `DECREASE_POSITION_ONLY`, `TRADING_BLOCKED`, ...) leaves the order
+  UNKNOWN and halted here, although Order Errors says to "treat an unknown code as a rejection" on a 409. Kept on
+  purpose: the same page calls `order_in_progress` an unknown outcome, and an order wrongly called refused would free
+  its reservation. The cost is an owner's recovery for a refusal the exchange was clear about. The exchange's code is
+  now kept and shown, which makes that recovery a short one. Changing it is an owner decision.
+* **Reads lag writes, without a stated bound** (`GET /exchange/user_data_timestamp`: "There is typically a short delay
+  before exchange events are reflected in the API endpoints" for balance, orders, fills and positions). The order and
+  its fills are read in a bounded loop; Stage B's position is read right after them.
+* **The fee schedule page and its PDF answered a bot checkpoint again** and were not read ("Not verified", below).
+* The weekly maintenance pause (Thursday 03:00 to 05:00 Eastern) and the 30-second limit on a request's timestamp
+  apply to a first order as to any other.
+
+**Confirmed unchanged** (each against the page named): the Create Order V2 body this build sends, field by field
+(`ticker`, `side` bid/ask, `price` as the YES price, `count`, `time_in_force` `immediate_or_cancel`,
+`self_trade_prevention_type` `taker_at_cross`, `client_order_id`, `subaccount` 0); its 201 answer with `order_id` at
+the top level; the two REST hosts (reads at the read host, writes at the trading host; GET at the trading host ends on
+14 January 2027, which no build since 7b656aa uses); the signature over timestamp, method and path without the query;
+`limit` up to 1,000 on the lists (this build asks 200); "Continue until the cursor is an empty string"; the required
+fields of orders and fills that `_order` and `get_fills` demand; `fee_cost` on every fill; Basic tier budgets (Read 200
+and Write 100 tokens a second, 10 tokens a request); the BRTI channel still on the market-data WebSocket host (a
+separate "external feeds" host is documented, with no date for any move). Not stated anywhere read: whether a zero-fill
+IOC order stays retrievable by its id; any restriction on automated trading by an individual direct member (the member
+agreement and rulebook were not read).
+
 ## Market status: cached reads, scheduled opens and pauses (read 28 December 2026)
 
 Read through a separate read-only helper session (the documentation pages, no API host): Get Market, Get Markets, Market

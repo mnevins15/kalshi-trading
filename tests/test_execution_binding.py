@@ -32,7 +32,8 @@ BINDING = [("data", "GET", "/api_keys", {}), ("execution", "GET", "/portfolio/ba
 TERMS = [("data", "GET", "/markets/{T}", {}), ("data", "GET", "/events/KXHIGHNY-27JAN01", {}), ("data", "GET", "/series/KXHIGHNY", {}),
          ("data", "GET", "/portfolio/positions", {"ticker": "{T}", "subaccount": "0", "limit": "200"}),
          ("data", "GET", "/portfolio/orders", {"ticker": "{T}", "status": "resting", "limit": "200", "subaccount": "0"}),
-         ("data", "GET", "/portfolio/orders", {"ticker": "{T}", "status": "resting", "limit": "200"})]   # every subaccount
+         ("data", "GET", "/portfolio/orders", {"ticker": "{T}", "status": "resting", "limit": "200"}),   # every subaccount
+         ("data", "GET", "/portfolio/balance", {"subaccount": "0", "exchange_index": "0"})]              # the market's shard
 STAGE_A_EXECUTION = BINDING + [
     ("data", "GET", "/portfolio/orders", {"limit": "1"}),                                   # identity, account-wide
     ("data", "GET", "/account/limits", {}),

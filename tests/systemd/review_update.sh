@@ -37,7 +37,7 @@ V=/run/kt-ci-venue
 W=/var/tmp/kt-review-update-ci
 T=KXHIGHNY-27JAN01-T50
 DISABLED="REFUSED: the Stage B production order test is disabled (prodcheck.enabled is false in config)."
-EXPECTED='{"book_side": "bid", "count": "1", "economic_limit": "0.05", "exchange_fee_model": "quadratic x1", "expected_fee_at_limit": "0.003400", "fee_bound": "0.03", "max_payout": "1", "max_purchase_cost": "0.0500", "max_total_cost": "0.0800", "order": "IOC bid (YES-perspective) at 0.0500", "possible_loss": "0.0800", "side": "yes", "ticker": "KXHIGHNY-27JAN01-T50", "wire_price": "0.0500"}'
+EXPECTED='{"book_side": "bid", "count": "1", "economic_limit": "0.05", "exchange_fee_model": "quadratic x1", "exchange_shard": 0, "expected_fee_at_limit": "0.003400", "fee_bound": "0.03", "max_payout": "1", "max_purchase_cost": "0.0500", "max_total_cost": "0.0800", "order": "IOC bid (YES-perspective) at 0.0500", "possible_loss": "0.0800", "side": "yes", "ticker": "KXHIGHNY-27JAN01-T50", "wire_price": "0.0500"}'
 
 if [ "${GITHUB_ACTIONS:-}" != true ] || [ "$(id -u)" != 0 ]; then
     echo "review_update.sh: CI only, as root on a disposable machine (GITHUB_ACTIONS=true)" >&2; exit 2
@@ -358,7 +358,7 @@ n0=$(n_req); t0=$(venue 's["reads_at_the_trading_host"]')
 review "$W/r-cand.out"; rc=$?
 check "sudo kt-exec-run prodcheck review through the installed wrapper (exit $rc)" is "$rc" 0
 check "  the owner's figures: expected fee 0.0034, reservation 0.03, maximum reserved 0.08" is "$(terms "$W/r-cand.out")" "$EXPECTED"
-check "  eight reads, no order" is "$(venue "(len(s['requests']) - $n0, s['posts'])")" "(8, 0)"
+check "  nine reads (the last: the balance on the market's exchange shard), no order" is "$(venue "(len(s['requests']) - $n0, s['posts'])")" "(9, 0)"
 check "  every read of it named the READ host; none went to the trading host; nothing misrouted" \
     is "$(venue "(sorted({r['host'] for r in s['routes'][$n0:]}), s['reads_at_the_trading_host'] - $t0, len(s['misrouted']))")" "(['external-api-read.kalshi.com'], 0, 0)"
 check "  no approval, the records unchanged" test "$(armed)" = 0 -a "$(records)" = "$R1"

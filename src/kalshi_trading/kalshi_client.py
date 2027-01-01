@@ -6,7 +6,8 @@ touch unrelated orders. Writes need a bound WritePermit; a production permit
 only exists after a single-use owner authorization was consumed in the ledger.
 
 Field names follow docs.kalshi.com as read on 2026-12-20 (Create Order V2,
-fixed-point representation, Get Fills/Order/Market/Event/Series, signing).
+fixed-point representation, Get Fills/Order/Market/Event/Series, signing) and
+compared again on 2027-01-01 (docs/KALSHI_API_NOTES.md).
 
 Schema verification before any write (there is no demo prerequisite):
   1. every order body is checked against ORDER_BODY_SCHEMA, the documented
@@ -83,14 +84,15 @@ EXECUTION_REQUESTS = frozenset({("GET", BALANCE_PATH), ("POST", ORDERS_PATH)})
 # the account's key list, the market with its event and series, the position and the resting orders. The execution
 # key: its own balance read. A path ending in "/*" is that folder and one name in it.
 REVIEW_READS = {keyscope.DATA: (API_PREFIX + "/api_keys", API_PREFIX + "/markets/*", API_PREFIX + "/events/*",
-                                API_PREFIX + "/series/*", API_PREFIX + "/portfolio/positions", API_PREFIX + "/portfolio/orders"),
+                                API_PREFIX + "/series/*", API_PREFIX + "/portfolio/positions", API_PREFIX + "/portfolio/orders",
+                                BALANCE_PATH),               # the balance on the market's exchange shard (`get_balance`)
                 keyscope.EXECUTION: (BALANCE_PATH,)}
 # `kt pilot recover` (`RecoveryClient`): the account's own records of the pilot's one market, GET only, the data key
 # alone. No market, event, series, candle, listing or balance is among them.
 RECOVERY_READS = tuple(API_PREFIX + p for p in ("/api_keys", "/portfolio/orders", "/portfolio/fills", "/portfolio/positions",
                                                 "/portfolio/settlements", "/historical/orders", "/historical/fills"))
 WS_PATH = "/trade-api/ws/v2"                                # market data; read only
-SCHEMA_CHECKED_ON = "2026-12-20 (docs read; no host round-trip yet)"
+SCHEMA_CHECKED_ON = "2027-01-01 (docs read again, OpenAPI 3.43.0; no host round-trip yet)"
 STAGE_A_MAX_AGE_MS = 24 * 3600 * 1000
 # The documented filters of `GET /markets` that a listing request here may carry.
 LISTING_KEYS = frozenset({"series_ticker", "event_ticker", "tickers", "status", "limit", "cursor", "min_close_ts", "max_close_ts"})
@@ -890,11 +892,13 @@ class KalshiClient:
         # series-level fee for this event's markets"), and the market's fee waiver, its only fee field (Get Market
         # carries no fee type or multiplier, and none is read from it). Each as shown; `fees` judges them.
         ft_o, fm_o, waiver = ev.get("fee_type_override"), ev.get("fee_multiplier_override"), m.get("fee_waiver_expiration_time")
+        shard, shard_note = _shard(m, ev, ser)
         return MarketInfo(m["ticker"], m.get("status", ""), category, series, title, ticks, _ts(m.get("close_time")),
                           m.get("result") or None, str(ser.get("fee_type", "")), str(ser.get("fee_multiplier", "")),
                           event=str(m.get("event_ticker") or ""), fee_type_override=None if ft_o is None else str(ft_o),
                           fee_multiplier_override=None if fm_o is None else str(fm_o),
-                          fee_waiver_expiration=None if waiver is None else str(waiver))
+                          fee_waiver_expiration=None if waiver is None else str(waiver),
+                          exchange_index=shard, shard_note=shard_note)
 
     def fee_changes(self, series_ticker: str, event_ticker: str, *, pages: int = 20) -> dict:
         """The fee changes scheduled for one market's series and its event, raw (`fees.scheduled_changes` judges
@@ -940,9 +944,17 @@ class KalshiClient:
         except (TypeError, ValueError, ArithmeticError):
             raise ExchangeError("read /portfolio/positions: the position in this market does not read as one row with its count") from None
 
-    def get_balance(self) -> Decimal:
-        """The balance, strictly: HTTP 200 with `balance_dollars`, a number. Nothing else is an answer."""
-        d = self._object("/portfolio/balance", {"subaccount": self.subaccount})
+    def get_balance(self, exchange_index: int | None = None) -> Decimal:
+        """The balance, strictly: HTTP 200 with `balance_dollars`, a number. Nothing else is an answer. With
+        `exchange_index`, the available balance on that exchange shard alone, which is what pays an order sent through
+        the API in a market of that shard; without it, every shard together (Get Balance: "It includes all exchange
+        indexes when `exchange_index` is omitted")."""
+        query = {"subaccount": self.subaccount}
+        if exchange_index is not None:
+            if not isinstance(exchange_index, int) or isinstance(exchange_index, bool) or exchange_index < 0:
+                raise ExchangeError("the exchange shard asked for is not a whole number")
+            query["exchange_index"] = exchange_index
+        d = self._object("/portfolio/balance", query)
         try:
             if d.get("balance_dollars") is None:
                 raise ValueError("no balance_dollars")
@@ -1073,8 +1085,8 @@ class TwoKeyClient:
     def get_limits(self) -> dict:
         return self.data.get_limits()
 
-    def get_balance(self) -> Decimal:
-        return self.data.get_balance()
+    def get_balance(self, exchange_index: int | None = None) -> Decimal:
+        return self.data.get_balance(exchange_index)
 
     def ping_market(self, ticker: str) -> bool:
         return self.data.ping_market(ticker)
@@ -1115,6 +1127,36 @@ class TwoKeyClient:
 
     def get_settlement(self, ticker: str) -> dict | None:
         return self.data.get_settlement(ticker)
+
+
+def _shard(market, event, series) -> tuple[int | None, str]:
+    """The exchange shard a market trades on, and what each object showed of it.
+
+    Kalshi puts `exchange_index` on the market, its event and its series. The market's own value is the authority ("The
+    `exchange_index` field is the authoritative source of truth"). Its event's must agree where both show one, and stands
+    in where the market shows none ("All child markets of an event will live on the same exchange shard"). The series'
+    value decides nothing: it is where NEW events of the series are created ("identifying the target exchange instance
+    for new events"), which an older event need not share; it is kept in the note alone. None where neither the market
+    nor its event shows a whole number, or where the two differ: nothing is guessed, and what needs the shard refuses
+    (Stage B, before anything is stored)."""
+    def whole(o):
+        v = o.get("exchange_index") if isinstance(o, dict) else None
+        return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+    def shown(o):
+        if not isinstance(o, dict) or "exchange_index" not in o:
+            return "absent"
+        v = whole(o)
+        return str(v) if v is not None else "not a whole number"
+    own, ev = whole(market), whole(event)
+    note = f"market {shown(market)}, event {shown(event)}, series {shown(series)}"
+    for o in (market, event):                 # shown, and not a whole number: not known, whatever the other one shows
+        if isinstance(o, dict) and "exchange_index" in o and whole(o) is None:
+            return None, note
+    if own is not None and ev is not None and own != ev:
+        return None, note
+    first = own if own is not None else ev
+    return first, note
 
 
 def _one_of(path: str, reads: tuple[str, ...]) -> bool:
@@ -1160,6 +1202,9 @@ class ReviewClient:
 
     def execution_read(self) -> Decimal:
         return self._two.execution_read()
+
+    def get_balance(self, exchange_index: int | None = None) -> Decimal:
+        return self._two.get_balance(exchange_index)
 
     def get_market(self, ticker: str) -> MarketInfo:
         return self._two.get_market(ticker)

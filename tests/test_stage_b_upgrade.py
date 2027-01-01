@@ -207,11 +207,15 @@ def test_the_outcomes_were_made_by_the_base_commit_s_own_code(made):
 #   event with its fee override and waiver. Stage B reads none of them (it reads the series figures alone).
 # - For the end of an order (Prompt 28): the fees an order's own record shows in all. An order whose record shows more
 #   fees than its fills waits; one that shows none is judged by its fills, as before.
+# - For the exchange-shard funding check (Prompt 30): the shard a market trades on, and what each of the exchange's
+#   objects showed of it. A market record BASE left shows no shard, and that reads as "not known", never as shard 0:
+#   recovery, the recheck and the proof do not use it, and a NEW preview on such a record refuses (the last test).
 # A state BASE left has none of them; each must read as "nothing shown": no scheduled change, no event override, no
-# waiver, no fee total. The test computes the additions from BASE's own lists (recorded by the BASE process) and
-# requires them to be exactly these, so a later addition is looked at, not let by.
+# waiver, no fee total, no shard. The test computes the additions from BASE's own lists (recorded by the BASE process)
+# and requires them to be exactly these, so a later addition is looked at, not let by.
 ADDED_MOCK_ATTRS = {"series_fee_changes", "event_fee_changes"}
-ADDED_MARKET_FIELDS = {"event", "fee_type_override", "fee_multiplier_override", "fee_waiver_expiration"}
+ADDED_MARKET_FIELDS = {"event", "fee_type_override", "fee_multiplier_override", "fee_waiver_expiration",
+                       "exchange_index", "shard_note"}
 ADDED_ORDER_FIELDS = {"fees"}
 ADDED_FIELDS = {MarketInfo: ADDED_MARKET_FIELDS, OrderState: ADDED_ORDER_FIELDS}
 
@@ -262,6 +266,7 @@ def test_the_mock_exchange_left_by_the_base_commit_answers_every_read_the_same_a
             assert base_fields <= set(vars(m)), (name, sorted(base_fields - set(vars(m))))
             assert not (ADDED_MARKET_FIELDS & set(vars(m))), name
             assert m.fee_type_override is None and m.fee_multiplier_override is None and m.fee_waiver_expiration is None and m.event == ""
+            assert m.exchange_index is None and m.shard_note == ""     # no shard shown: not known, and never read as 0
         assert base_order_fields <= order_fields and order_fields - base_order_fields == ADDED_ORDER_FIELDS, (name, sorted(order_fields - base_order_fields))
         assert len(ex.orders) == (0 if name in ("rejected", "stop_before_reserve") else 1), name
         for o in ex.orders.values():
@@ -375,7 +380,15 @@ def test_a_stop_set_before_the_reservation_on_the_base_spent_nothing_and_a_fresh
     led = _ledger(made["stop_before_reserve"], ex, writer=True)
     try:
         assert prodcheck.stage_b_passed(led) is False
+        # The market record in BASE's pickled mock predates the exchange-shard field, so it shows no shard. That is
+        # "not known", and a preview refuses on it before anything is stored; the attempt stays unused.
+        with pytest.raises(prodcheck.CheckRefused, match="exchange shard this market trades on could not be told"):
+            _preview(ex, led)
+        assert len(led.armed()) == 0 and ex.create_calls == 0 and list(led.intents()) == []
+        # The real exchange shows the shard on every market it serves (this commit's mock does too, `add_market`). The
+        # old mock's record is given it here, as this commit's mock would have made it, and nothing else is changed.
+        ex.markets[R.PC] = dataclasses.replace(ex.markets[R.PC], exchange_index=0, shard_note="market 0 (given by this test)")
         p = _preview(ex, led)                                           # a fresh preview, a fresh phrase
-        assert p["run_id"] and len(led.armed()) == 1 and ex.create_calls == 0
+        assert p["run_id"] and len(led.armed()) == 1 and ex.create_calls == 0 and p["exchange_shard"] == 0
     finally:
         led.close()

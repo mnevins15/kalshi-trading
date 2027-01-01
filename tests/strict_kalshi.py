@@ -79,7 +79,7 @@ class Key:
 
 
 class StrictKalshi:
-    QUERY = {"/api_keys": set(), "/account/limits": set(), "/portfolio/balance": {"subaccount"},
+    QUERY = {"/api_keys": set(), "/account/limits": set(), "/portfolio/balance": {"subaccount", "exchange_index"},
              "/portfolio/orders": {"ticker", "status", "cursor", "limit", "subaccount"},
              "/portfolio/fills": {"ticker", "order_id", "cursor", "limit", "subaccount"},
              "/portfolio/positions": {"ticker", "subaccount", "cursor", "limit"},
@@ -119,11 +119,19 @@ class StrictKalshi:
         self.view = None                         # view(path, records) -> what that list shows
         self.restricted_may_list_keys = False    # undocumented; strict: a locked key is refused the key list
         self.ticker, self.user = ticker, user
+        # `exchange_index`: the exchange shard, on the market, its event and its series as the documentation has it
+        # (Exchange Sharding: shard 0 is the one for "all other categories").
         self.market = {"ticker": ticker, "event_ticker": "KXHIGHNY-27JAN01", "status": "active",
                        "title": "Highest temperature in NYC on Jan 1, 2027?", "close_time": "2031-01-01T00:00:00Z",
-                       "price_ranges": [{"start": "0.0000", "end": "1.0000", "step": "0.0100"}]}
-        self.event = {"event_ticker": "KXHIGHNY-27JAN01", "series_ticker": "KXHIGHNY", "title": "NYC high temperature"}
-        self.series = {"ticker": "KXHIGHNY", "category": "Climate and Weather", "fee_type": "quadratic", "fee_multiplier": 1}
+                       "price_ranges": [{"start": "0.0000", "end": "1.0000", "step": "0.0100"}], "exchange_index": 0}
+        self.event = {"event_ticker": "KXHIGHNY-27JAN01", "series_ticker": "KXHIGHNY", "title": "NYC high temperature", "exchange_index": 0}
+        self.series = {"ticker": "KXHIGHNY", "category": "Climate and Weather", "fee_type": "quadratic", "fee_multiplier": 1,
+                       "exchange_index": 0}
+        # None: all of an account's money is on shard 0. A dict {shard: dollars}: what is available on each shard, for
+        # every account alike; a shard it does not name was never funded. With it set, an order the market's shard
+        # cannot pay is refused as documented: 404 `insufficient_shard_balance` (never funded) or 400
+        # `insufficient_balance` (funded, and short). "An order sent through the API is not funded from your other balances."
+        self.shard_money: dict[int, Decimal] | None = None
         self.more: dict[str, dict] = {}          # route -> payload: other markets, their events and series (`add_market`)
         self.series_fee_changes: list[dict] = []     # raw rows of Get Series Fee Changes (none scheduled, by default)
         self.event_fee_changes: list[dict] = []      # raw rows of Get Event Fee Changes, served `fee_change_page` a page
@@ -325,6 +333,13 @@ class StrictKalshi:
                 return 400, {"error": {"code": "invalid_subaccount"}}
             if r == "/portfolio/balance":
                 b = self.balances.get((k.user, 0 if sub == "all" else sub), Decimal(0))
+                if "exchange_index" in query:                # that shard alone; omitted: "includes all exchange indexes"
+                    if not query["exchange_index"].isdigit():
+                        return 400, {"error": {"code": "invalid_parameters"}}
+                    shard = int(query["exchange_index"])
+                    b = (b if shard == 0 else Decimal(0)) if self.shard_money is None else self.shard_money.get(shard, Decimal(0))
+                elif self.shard_money is not None:
+                    b = sum(self.shard_money.values(), Decimal(0))
                 return 200, {"balance": int(b * 100), "balance_dollars": f"{b:.4f}"}
             if r == "/portfolio/orders":
                 # the search of one market's orders (how an order is found by its client id) uses up a count; no other list does
@@ -441,6 +456,12 @@ class StrictKalshi:
         self.orders.append(o)
         return o
 
+    def _shard_of(self, ticker) -> int:
+        if ticker == self.ticker:
+            return self.market.get("exchange_index", 0)
+        other = (self.more.get(f"/markets/{ticker}") or {}).get("market") or {}
+        return other.get("exchange_index", 0)
+
     def _create(self, k, doc):
         """Create Order V2 as this engine sends it: YES-perspective `side` bid/ask and `price`, IOC, taker_at_cross."""
         allowed = {"ticker", "side", "price", "count", "time_in_force", "self_trade_prevention_type", "client_order_id",
@@ -453,6 +474,13 @@ class StrictKalshi:
         if doc["time_in_force"] != "immediate_or_cancel" or doc["side"] not in ("bid", "ask"):
             return 400, {"error": {"code": "invalid_order"}}
         count, limit = Decimal(doc["count"]), Decimal(doc["price"])
+        if self.shard_money is not None:                  # the market's shard pays, and no other (Exchange Sharding, Order Errors)
+            shard = self._shard_of(doc["ticker"])
+            if shard not in self.shard_money:
+                return 404, {"error": {"code": "insufficient_shard_balance", "message": "The account has never been funded on the exchange shard the request reached.",
+                                       "details": "API orders are not funded automatically from other exchange indexes."}}
+            if self.shard_money[shard] < count * (limit if doc["side"] == "bid" else 1 - limit):
+                return 400, {"error": {"code": "insufficient_balance", "message": "The account's balance on the market's exchange shard does not cover the order."}}
         # A bid buys YES from the asks at its price or lower. An ask sells YES into the bids at its price or higher,
         # which is buying NO at 1 - the bid. What is not there at the price is cancelled (IOC).
         buys = "yes" if doc["side"] == "bid" else "no"

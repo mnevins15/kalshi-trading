@@ -100,10 +100,10 @@ class Side:
     def get_position(self, ticker):
         return self._call("get_position", self.ex.get_position, ticker)
 
-    def get_balance(self):
+    def get_balance(self, exchange_index=None):
         if self.key_role == keyscope.EXECUTION:                       # the execution key's own read of its subaccount
             return self._call("get_balance", self.ex.execution_read)
-        return self._call("get_balance", self.ex.get_balance)
+        return self._call("get_balance", lambda: self.ex.get_balance(exchange_index))
 
     def get_settlement(self, ticker):
         return self._call("get_settlement", self.ex.get_settlement, ticker)

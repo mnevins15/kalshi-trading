@@ -127,6 +127,11 @@ class MarketInfo:
     fee_type_override: str | None = None        # its event's fee override as Get Event shows it; None when omitted or null
     fee_multiplier_override: str | None = None  # "Paired with fee_type_override" (the documentation)
     fee_waiver_expiration: str | None = None    # Get Market's `fee_waiver_expiration_time` as shown; None when omitted or null
+    # The exchange shard the market trades on (`exchange_index` of its market, event and series objects), or None where
+    # the exchange's answers do not tell it as one whole number. An order sent through the API is paid from this shard
+    # alone (docs/KALSHI_API_NOTES.md, "Exchange shards"). `shard_note`: what each object showed, for a refusal's text.
+    exchange_index: int | None = None
+    shard_note: str = ""
 
 
 @dataclass
@@ -189,7 +194,8 @@ class MockExchange:
         has it report them; empty, as before, when not."""
         self.markets[ticker] = MarketInfo(ticker, status, category, series or ticker.split("-")[0], title,
                                           ticks or TickTable.linear_cent(), close_ts, None, fee_type, str(fee_multiplier),
-                                          event=ticker.rsplit("-", 1)[0] if "-" in ticker else ticker)
+                                          event=ticker.rsplit("-", 1)[0] if "-" in ticker else ticker,
+                                          exchange_index=0, shard_note="market 0 (the mock has one shard)")
         self.books[ticker] = _Book()
         self.pos[ticker] = {"yes": ZERO, "no": ZERO}
 
@@ -420,8 +426,9 @@ class MockExchange:
         p = self.pos.get(ticker, {"yes": ZERO, "no": ZERO})
         return p["yes"] - p["no"]
 
-    def get_balance(self) -> Decimal:
-        return self.cash
+    def get_balance(self, exchange_index: int | None = None) -> Decimal:
+        """All of the mock's cash is on its one shard, 0; any other shard holds nothing."""
+        return self.cash if exchange_index in (None, 0) else ZERO
 
     def get_settlement(self, ticker) -> dict | None:
         return self.settled.get(ticker)

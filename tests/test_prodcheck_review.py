@@ -211,8 +211,9 @@ def test_a_review_shows_a_previews_terms_after_a_previews_checks_and_stores_noth
     assert (D(t["max_purchase_cost"]), D(t["expected_fee_at_limit"]), D(t["fee_bound"]), D(t["max_total_cost"])) == \
         (D("0.05"), D("0.0034"), D("0.03"), D("0.08"))
     assert t["exchange_fee_model"] == "quadratic x1" and D(t["possible_loss"]) == D("0.08")
-    assert signed(host.k.log[n:]) == expect(PREVIEW, host.T)          # a preview's eight reads, in its order, no more
-    assert r["requests_signed"] == {"data": 7, "execution": 1}
+    assert signed(host.k.log[n:]) == expect(PREVIEW, host.T)          # a preview's nine reads, in its order, no more
+    assert r["requests_signed"] == {"data": 8, "execution": 1}
+    assert t["exchange_shard"] == 0                                   # the shard whose balance was seen to cover $0.08
     assert host.state() == before and host.armed() == (0, 0)          # not a row, not a file: nothing stored
     assert out.rstrip().endswith("Every request it made was a read; nothing was sent to the exchange.")
     assert "REVIEW ONLY: IOC bid" in out and "locks no price and does not qualify Stage B" in out
@@ -634,14 +635,24 @@ def test_the_review_client_has_no_write_and_its_clients_refuse_anything_but_a_pr
         with pytest.raises(PermitError):
             c._call("POST", kc.ORDERS_PATH, body={})
     for c, path in ((data, kc.API_PREFIX + "/portfolio/fills"), (data, kc.API_PREFIX + "/markets/X/orderbook"),
-                    (data, kc.BALANCE_PATH), (data, kc.API_PREFIX + "/account/limits"),
+                    (data, kc.API_PREFIX + "/account/limits"), (data, kc.API_PREFIX + "/portfolio/settlements"),
+                    (data, kc.API_PREFIX + "/portfolio/balance/x"), (data, kc.API_PREFIX + "/portfolio/subaccounts/balances"),
                     (ex, kc.API_PREFIX + "/api_keys"), (ex, kc.API_PREFIX + "/portfolio/orders"), (ex, kc.API_PREFIX + "/markets/X")):
         with pytest.raises(PermitError):
             c._call("GET", path)
+    for c in (data, ex):                                                # no money is moved, by either key
+        with pytest.raises(PermitError):
+            c._call("POST", kc.API_PREFIX + "/portfolio/intra_exchange_instance_transfer", body={})
     assert calls == []                                                  # refused before signing: nothing reached the transport
     with pytest.raises(kc.ExchangeError):
         api.get_market("KXHIGHNY-27JAN01-T50")                         # a permitted read does reach it
     assert calls == [("GET", kc.API_PREFIX + "/markets/KXHIGHNY-27JAN01-T50")]
+    # The data key's one balance read is a preview's read since the exchange-shard check: the available balance on the
+    # market's shard, which alone pays an order sent through the API. It reaches the transport, as a GET, with the shard.
+    del calls[:]
+    with pytest.raises(kc.ExchangeError):
+        api.get_balance(exchange_index=2)
+    assert calls == [("GET", kc.BALANCE_PATH + "?subaccount=0&exchange_index=2")]
 
 
 def test_the_review_refuses_a_ledger_opened_for_writing_or_a_client_that_can_write(tmp_path):
