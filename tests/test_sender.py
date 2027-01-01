@@ -140,9 +140,15 @@ class Peer(threading.Thread):
     def run(self):
         try:
             end = time.monotonic() + 20
-            while not os.path.exists(self.w.sock) and time.monotonic() < end:
-                time.sleep(0.01)
-            self.ep = link.connect(self.w.sock, timeout_s=2.0)
+            while self.ep is None:
+                while not os.path.exists(self.w.sock) and time.monotonic() < end and not self.quit.is_set():
+                    time.sleep(0.01)
+                try:
+                    self.ep = link.connect(self.w.sock, timeout_s=2.0)
+                except OSError:                # its file is there a moment before the sender listens on it: asked again, as the evaluator does
+                    if time.monotonic() >= end or self.quit.is_set():
+                        raise
+                    time.sleep(0.01)
             while self.hello is None and time.monotonic() < end:
                 for m in self.ep.wait(0.1):
                     self.got.append(m)
@@ -222,6 +228,7 @@ def finish(w, t, box, peer, *, within_s=15.0):
     peer.quit.set()
     peer.join(2)
     assert not t.is_alive(), "the sender did not end"
+    assert peer.ep is not None or not isinstance(peer.error, ConnectionError), f"the test's own evaluator never connected: {peer.error!r}"
     return box
 
 
