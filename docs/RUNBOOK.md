@@ -722,7 +722,9 @@ kt --config $CFG prodcheck recover                         # read-only, data key
                                                            # (NOT on a build up to 7b656aa: that one writes at once, and can
                                                            # book a record that is behind as a final zero fill)
 kt --config $CFG prodcheck status --order-id <ORDER_ID>    # read-only; shows the settlement when it happens. `recover` is what records it
-kt --config $CFG prodcheck recheck                         # read-only, data key: the stored proof against the exchange's records now
+kt --config $CFG prodcheck recheck                         # read-only, data key: the stored proof against the exchange's records now; keeps
+                                                           # those records, and shows which are kept. Run it on the day the market settles:
+                                                           # Kalshi has no archive of settlements and states no number of days for them
 kt --config $CFG prodcheck review-proof                    # read-only: after an invalidation, what a reinstatement would write
 kt --config $CFG reconcile --db state/prodcheck.db         # ledger-only report
 kt --config $CFG disarm

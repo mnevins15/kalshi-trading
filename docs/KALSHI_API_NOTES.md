@@ -312,16 +312,47 @@ asked for one. The error names the read and the answer's top-level field names (
 * Orders and fills: BOTH tiers are always read (the live list and the archive), whatever the cutoff says; a record seen
   in both counts once; the cutoff is reported and never relied on. A list that cannot be read whole leaves the result
   `incomplete`, never "no order" or "no fill".
-* Settlement and position: read from the live endpoints only (`GET /portfolio/settlements`, then
-  `GET /portfolio/positions` at its default). KNOWN LIMIT, fail-closed: once the settled position of Stage B's market
-  has been ARCHIVED (35 to 60 days after it settled), the settlement the record holds is no longer in the live list,
-  the check of Stage B's proof at the BTC pilot's preview and arm answers `incomplete` ("not in the settlement list
-  now"), and the pilot is refused. Nothing passes wrongly; the pilot is blocked. It matters only if Stage B's market
-  settles more than about 35 days before the pilot's preview; it does not arise while that position is still open. The
-  archive cannot give the same comparison (no result, payout or settled time there), so the remedy is a decision, not a
-  parser: see `LAUNCH_CRITERIA.md` ("Stage B's proof and the archive").
+* Settlement and position: from the live endpoints (`GET /portfolio/settlements`, and while it lists none
+  `GET /portfolio/positions` at its default). Every row read is kept whole in Stage B's record. KNOWN LIMIT, fail-closed:
+  once the settlement is listed no more, the check of Stage B's proof answers `incomplete` and the BTC pilot is refused;
+  the next part says what is kept, what the archive is compared with, and why that is not accepted in its place. It does
+  not arise while that position is still open.
 * The pilot's own market is read within minutes of its close, long before any cutoff; no pre-release BTC request was
   added for any of this.
+
+## How long the records of a settled market stay readable (read again on 1 January 2027, OpenAPI 3.43.0)
+
+What Kalshi states, per kind of record, and what it does not. Only the first column is a documented period.
+
+| Record | Stays in the live lists | Afterwards |
+|---|---|---|
+| an order that ended | "two weeks before the present" (changelog, 24 September 2026) | `GET /historical/orders`, the same schema |
+| a fill | 60 days, to "gradually shorten" to 35 (changelog, 17 December 2026); `trades_created_ts` | `GET /historical/fills`, the same schema |
+| a settled position | the same 60 to 35 days, counted from the position's last update; longer while "the safety buffer or a market in the same event prevents its handoff" | `GET /historical/positions`: position, profit or loss before fees, fees; no result, payout or time |
+| a settled market | the same 60 to 35 days from its settlement; `market_settled_ts` | `GET /historical/markets/{ticker}`, the same schema, with `result` |
+| **a settlement** | **no number of days is stated** ("settlement records still in the live data set") | **nothing: "there is currently no historical endpoint with the same settlement-record fields"** |
+
+* ASSUMED, not documented: that a settlement is listed as long as its settled position is (35 to 60 days). It may be less:
+  whether a settlement refreshes the position's `last_updated_ts` is not stated, so a market that settles long after its
+  last trade could be archived soon after it settles. So: the settlement is read on the day the market settles.
+* Not stated either: what `realized_pnl_dollars`, `position_fp` and `market_exposure_dollars` hold once a market settled,
+  and whether an archived copy may leave out a field the live one has (`subaccount_number` is optional in both). No
+  settled position, settlement or archived record has been read by this engine yet.
+
+**What Stage B's record keeps** (`stage_b_evidence.py`; tests: `tests/test_stage_b_evidence.py`, with records made by the
+exact build 6db626c). Each row a proof check, the order command or the follow-up reads of this market is stored whole, as it
+came and before anything judged it, with its path, tier, time and SHA-256: the order, each fill, the open position, the
+settlement, and after the settlement the settled position and the market's own record (two more reads, on demand only; the
+pilot's own check does without them). `prodcheck recheck` lists what is kept and shows a 12-character code of all of it.
+
+**What the archive is compared with once the settlement is gone.** The settlement kept is held against the record's fills
+again. Then, each on its own line: where the position's record is now; its fees and its profit or loss before fees beside
+what the settlement kept makes; every field of it beside the settled position kept while it was live; the market's result.
+A result that differs is a contradiction (documented meaning) and invalidates the proof. Anything else, agreement of every
+line included, leaves the check `incomplete` and the pilot refused: `ARCHIVE_ACCEPTED` is False, because what these fields
+say after a real settlement has not been seen. Turning it on is the owner's separate decision (`LAUNCH_CRITERIA.md`,
+"Stage B's proof and the archive"), never a repair of evidence that was not kept: without the settlement itself nothing the
+exchange still serves proves what it paid.
 
 ## Exchange shards, and the re-read of 1 January 2027 (OpenAPI 3.43.0)
 

@@ -907,7 +907,8 @@ def _proof_state(path) -> dict | str:
     pr, inv = st["proof"], st["invalidated"]
     return dict(stored=bool(pr and pr.get("proven")), order_id=pr and pr.get("order_id"),
                 invalidated=inv and {k: inv.get(k) for k in ("id", "ts", "by", "reasons")},
-                reinstated=st["reinstated"], last_check=st["last_check"],
+                reinstated=st["reinstated"], last_check=st["last_check"], last_verdict=st.get("last_verdict"),
+                exchange_records=st.get("evidence"),
                 note="a stored proof cannot see a later fill: `kt prodcheck recheck` reads the exchange (the pilot does at its preview and arm)")
 
 
@@ -1115,6 +1116,19 @@ def _prodcheck_recover(a, cfg) -> int:
             os.close(lock)
 
 
+def _show_kept(r: dict) -> None:
+    """Which of the exchange's own records Stage B's record keeps (`stage_b_evidence`), and the code the owner writes down."""
+    if "kept" not in r:
+        return
+    print("\nThe exchange's own records, as Stage B's record keeps them:")
+    for x in r["kept"]:
+        seen = f"read {x['first_read']}" + (f", last change {x['last_change_read']}" if x.get("versions", 1) > 1 else "") + f", {x['tier']}" if "first_read" in x else x.get("note", "")
+        print(f"  {x['item']:<17}" + ("kept      " + seen if x["kept"] else "NOT KEPT"))
+    for x in r.get("could_not_be_kept", ()):
+        print("  could not be read now: " + x)
+    print(f"Code of everything kept: {r['kept_fingerprint']}. Write it down with today's date: a record restored from an older copy shows another one.")
+
+
 def _prodcheck_proof(a, cfg) -> int:
     """`kt prodcheck recheck`, `review-proof` and `reinstate-proof`: Stage B's stored proof against the exchange's
     records now, read-only on the exchange with the DATA key only; with STOP set and Stage B switched off. `recheck`
@@ -1163,9 +1177,10 @@ def _prodcheck_proof(a, cfg) -> int:
         r["halted"] = led.halted()
         _p({k: v for k, v in r.items() if k != "approval_phrase"})       # a phrase: on the owner's terminal only
         if a.pc_cmd == "recheck":
+            _show_kept(r)
             print({"valid": "\nVALID: every record the exchange shows agrees with Stage B's record.",
-                   "incomplete": "\nINCOMPLETE: something could not be read, or reads as an earlier state. Nothing was concluded and "
-                                 "nothing was changed; the pilot refuses until a check reads VALID. Run this again later.",
+                   "incomplete": "\nINCOMPLETE: something could not be read, reads as an earlier state, or is not shown any more (`incomplete` "
+                                 "says which). Nothing was concluded and the proof is as it was; the pilot refuses until a check reads VALID.",
                    "invalid": "\nINVALID: Stage B's proof is invalidated and the record is halted. Clearing the halt does not restore "
                               "it. Read `kt prodcheck review-proof`; only your reviewed reinstatement can.",
                    "no_proof": "\nThere is no Stage B proof on this record to check."}[r["verdict"]])

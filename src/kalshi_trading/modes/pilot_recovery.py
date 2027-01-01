@@ -51,7 +51,7 @@ import fcntl
 import json
 import os
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -61,11 +61,10 @@ from ..exchange import ExchangeError, RateLimited
 from ..money import ZERO, dec
 from .pilot import KIND as PILOT
 from .pilot_keys import fingerprint
-from .stage_b_recovery import (FIELDS, Incomplete, Inconsistent, Refused, VenueOrder, _d, _fill, _ms, changed, digest, never_sent,
-                               outcome, parse_fill, parse_order)
+from .stage_b_recovery import (FIELDS, FILL_FIELDS, ORDER_FIELDS, Incomplete, Inconsistent, Refused, VenueOrder, _d, _fill, _ms, changed,
+                               digest, joined, never_sent, outcome, parse_fill, parse_order)
 
 JOURNAL = "pilot_recover"
-OPTIONAL = ("fees", "fill_cost")         # an order record may leave these out; its fills carry both
 SETTLEMENT = ("revenue_dollars", "yes_count_fp", "no_count_fp", "fee_cost")      # documented as required in every settlement record
 
 # Verdicts on one order.
@@ -196,8 +195,7 @@ def account_proof(api, preview: dict) -> str:
 
 # --------------------------------------------------------------------------------------------- the exchange's records
 def _tiers(read, ticker: str, parse, key: str, same: tuple) -> tuple[dict, dict]:
-    """One list, live then archived, each to its end, by id. A record seen twice counts once, and must read the same:
-    within a tier a difference means the list moved while it was read (incomplete), between tiers a contradiction."""
+    """One list, live then archived, each to its end, by id. A record seen twice counts once (`stage_b_recovery.joined`)."""
     out, raw = {}, {}
     for tier, historical in (("live", False), ("archive", True)):
         for d in read(ticker=ticker, historical=historical):
@@ -205,15 +203,8 @@ def _tiers(read, ticker: str, parse, key: str, same: tuple) -> tuple[dict, dict]
             k = getattr(r, key)
             if k not in out:
                 out[k], raw[k] = r, d
-                continue
-            if not all(getattr(r, f) == getattr(out[k], f) or (f in OPTIONAL and None in (getattr(r, f), getattr(out[k], f))) for f in same):
-                what = f"{key.replace('_id', '')} {k}"
-                if out[k].tier == tier:
-                    raise Incomplete(f"{what} was listed twice and reads differently: the list changed while it was read")
-                raise Inconsistent(f"{what} differs between the live list and the archive")
-            lacks = [f for f in OPTIONAL if f in same and getattr(out[k], f) is None]
-            if lacks:                            # what only the second copy says is compared with the fills all the same
-                out[k] = replace(out[k], **{f: getattr(r, f) for f in lacks})
+            else:
+                out[k] = joined(out[k], r, same, f"{key.replace('_id', '')} {k}")
     return out, raw
 
 
@@ -228,9 +219,8 @@ def read(api, ticker: str) -> Records:
     """Every record of the market, or an exception: never a partial picture. Reads only; none is repeated. Both tiers
     of the orders and fills are always read whole, so where the archive begins (`/historical/cutoff`) decides nothing."""
     orders, raw = _tiers(lambda *, ticker, historical: api.order_records(ticker, historical=historical), ticker, parse_order, "order_id",
-                         ("client_order_id", "ticker", "side", "book_side", "yes_price", "count", "filled", "fees", "fill_cost", "status",
-                          "subaccount", "user_id"))
-    fills, _ = _tiers(api.fill_records, ticker, parse_fill, "fill_id", ("order_id", "ticker", "side", "count", "paid", "fee"))
+                         ORDER_FIELDS)
+    fills, _ = _tiers(api.fill_records, ticker, parse_fill, "fill_id", FILL_FIELDS)
     if any(x.ticker != ticker for x in (*orders.values(), *fills.values())):
         raise Inconsistent("a list read for this market holds a record of another one")
     st = _of(api.settlement_records(ticker), ticker, "settlements")

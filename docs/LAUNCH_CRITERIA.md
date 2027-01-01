@@ -381,15 +381,23 @@ below is a criterion for counting a market.
 - What the pilot needs: at its preview and again at its arm, Stage B's proof is checked against the exchange with the
   data key (`prodcheck.recheck_before_pilot`). For a proof whose market has settled, the check reads the settlement
   from the live list (`GET /portfolio/settlements`) and compares it with what the record holds.
-- What Kalshi's archive does: a settled position leaves the live endpoints some time after it settles (the lookback is
-  being shortened from 60 to 35 days; `GET /historical/cutoff` gives the current instant). `GET /portfolio/settlements`
-  "does not return archived settlement records", and the archive's own position rows carry no result, payout or
-  settled time (`KALSHI_API_NOTES.md`, "Live and archived records").
-- What the engine does then: the check answers `incomplete` ("not in the settlement list now"), the proof is neither
-  invalidated nor halted, and the pilot's preview and arm are **refused**. Nothing passes on missing evidence. Test:
-  `tests/test_stage_b_proof.py::test_once_the_settled_position_is_archived_the_check_is_incomplete_and_the_pilots_gate_refuses_never_passes`.
-- When it matters: only if Stage B's market settled more than about 35 days before the pilot's preview. It does not
-  arise while that position is still open, or within the lookback after it settles.
+- What Kalshi's archive does: a settlement leaves the live list with its settled position, and no number of days is stated for
+  it (35 to 60 days is what is stated for fills, settled positions and markets). `GET /portfolio/settlements` "does not return
+  archived settlement records", and the archive's own position rows carry no result, payout or settled time
+  (`KALSHI_API_NOTES.md`, "How long the records of a settled market stay readable").
+- What the record keeps: the settlement whole, and the settled position and the market's record beside it, when `kt prodcheck
+  recheck` is run while the settlement is listed. What nobody read then is gone for good: no later build can restore it.
+- What the engine does once it is gone: the check answers `incomplete` ("not in the settlement list now"), says whether the
+  archive agrees with what was kept, and the pilot's preview and arm are **refused**. Nothing passes on missing evidence. Tests:
+  `tests/test_stage_b_proof.py::test_once_the_settled_position_is_archived_the_check_is_incomplete_and_the_pilots_gate_refuses_never_passes`,
+  `tests/test_stage_b_evidence.py`.
+- When it matters: only if Stage B's market settled before the pilot's preview and arm. It does not arise while that position is
+  still open and untouched: the order and its fills are then read from the archive, which has their full records.
+- What would let the archive stand in (`stage_b_evidence.ARCHIVE_ACCEPTED`, False; a reviewed commit, after the owner's separate
+  decision): the record of a REAL settlement kept on the day, the settled position kept with it, and a later check, after the
+  settlement has left the list, in which every line reads `agrees` and the archived position is the same field by field. Both
+  checks only read. If a line differs, the archive does not mean what this build assumes, and the proof stays as it is:
+  `incomplete`, the pilot refused, no second attempt.
 - The remedy is the owner's decision, and none was made: (a) time Stage B so that its market is open or recently
   settled at the pilot's preview; or (b) accept, for an archived settlement only, the record's own reconciled
   settlement together with the archive's order and fill records (which are still read and must still agree) as the

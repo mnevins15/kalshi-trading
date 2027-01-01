@@ -30,7 +30,7 @@ import uuid
 from decimal import Decimal
 from typing import NamedTuple
 
-from .. import finality, guards, keyscope, order_answers, reconcile, stage_b_record, stage_b_switch
+from .. import finality, guards, keyscope, order_answers, reconcile, stage_b_evidence, stage_b_record, stage_b_switch
 from . import prodread, stage_b_recovery
 from .. import ledger as L
 from ..engine import Engine, NotYet, PreSendRefused, Signal, WritePermit
@@ -337,8 +337,24 @@ def review(api, ledger: L.Ledger, fees: FeeBook, *, ticker, side, count, limit, 
                 stored="nothing", requests_signed=api.signed())
 
 
-def execute(api, ledger: L.Ledger, fees: FeeBook, *, run_id: str, approval: str, account: str, stop_file: str,
-            stop_files=(), interrupted=lambda: False) -> dict:
+def execute(api, ledger: L.Ledger, fees: FeeBook, **how) -> dict:
+    """At most one IOC submission (`_execute`), and then the exchange's own records of it, as the reads after the order
+    showed them, kept whole in Stage B's record (`stage_b_evidence`): said in the result, never acted on, whatever
+    becomes of the keeping."""
+    seen = stage_b_evidence.Seen(ledger.now)
+    with seen.reading(api):
+        res = _execute(api, ledger, fees, **how)
+    if res.get("submitted") is not False:
+        try:
+            ticker = ledger.intents("run_id=?", (how["run_id"],))[0]["ticker"]
+            res["exchange_records_kept"] = seen.store(ledger, ticker=ticker, by="execute")
+        except Exception as e:  # noqa: BLE001 - evidence only: it never changes what is said of the order
+            res["exchange_records_kept"] = f"could not be kept ({type(e).__name__}): run `prodcheck recheck`"
+    return res
+
+
+def _execute(api, ledger: L.Ledger, fees: FeeBook, *, run_id: str, approval: str, account: str, stop_file: str,
+             stop_files=(), interrupted=lambda: False) -> dict:
     """At most one IOC submission. No repricing, no retry, no rearm. `stop_files`: every other STOP switch it obeys
     (after the migration: the isolated sender's own and the feed owner's). `interrupted`: whether a signal has come to stop
     the command. It is an exception as well, but Python drops one that is raised while it is freeing an object."""
@@ -564,7 +580,7 @@ def recheck_before_pilot(api, state_dir: str, *, moment: str, clock=None) -> dic
             raise CheckRefused("Stage B has not passed on this record (or its proof is invalidated, or the record is halted)")
         data = getattr(api, "data", api)                         # the two keys' client: its data key alone reads
         try:
-            r = stage_b_recovery.recheck(data, led, by=f"pilot {moment}")
+            r = stage_b_recovery.recheck(data, led, by=f"pilot {moment}", extra=False)      # its requests are counted: no others
         except stage_b_recovery.Refused as e:
             raise CheckRefused(f"its proof could not be checked: {e}") from e
     finally:

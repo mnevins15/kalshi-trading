@@ -1677,6 +1677,7 @@ def test_a_normal_fill_is_closed_and_proven_whichever_record_shows_its_fee_befor
     alone = prodcheck.follow_up_exchange_only(DataKey(ex), i["order_id"])
     assert (alone["filled"], alone["cost"], alone["fee"]) == ("1", "0.15", fill)
     ex.settle(PC, "yes")
+    settlement_fee(ex, order)                                                  # the settlement's own fee, either figure of the two
     assert rec.recheck(DataKey(ex), led, by="test")["verdict"] == "valid" and prodcheck.stage_b_passed(led)
     fees_as("0.0190", fill)(ex)                                                # further apart than any rounding: that is a contradiction still
     again = rec.recheck(DataKey(ex), led, by="test")

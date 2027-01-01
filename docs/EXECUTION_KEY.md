@@ -857,6 +857,12 @@ archived), its fills (live and archived), the settlement, and while there is non
 list, nothing retried, and compares them with the record. Reproduced before the change on 7633eb1: a fill shown after
 the record settled left `stage_b_passed` true (`tests/test_stage_b_proof.py`, its first test).
 
+Every row it reads is kept whole in the record before it is judged (`stage_b_evidence.py`): the exchange serves some of it
+for a limited time only, and a settlement has no archive (`docs/KALSHI_API_NOTES.md`, "How long the records of a settled
+market stay readable"). **Run `kt prodcheck recheck` on the day Stage B's market settles.** It prints what is kept and a
+12-character code to write down with the date; a record restored from an older copy shows another code. A settlement that is
+listed no more leaves every later check `incomplete`, whatever the archive says, until you separately decide otherwise.
+
 | when it reads the exchange | what follows |
 |---|---|
 | `kt prodcheck recheck` (yours, any time; with STOP set and Stage B off) | valid: kept as the last check; incomplete: nothing; invalid: below |
@@ -866,8 +872,9 @@ the record settled left `stage_b_passed` true (`tests/test_stage_b_proof.py`, it
 | never: a decision, an order, a feed, `kt status` | `kt status` shows what the record holds |
 
 A contradiction invalidates the proof (meta `stage_b_proof_invalid`) and halts the record, in one transaction: a fill
-the record lacks or one that reads differently, the order's filled count, cost or fees (beyond rounding), the settlement's payout against
-the record's fills, the position, a second order with its client id. The invalidation survives restarts, and clearing
+the record lacks or one that reads differently, the order's filled count, cost or fees (beyond rounding), the settlement's payout or its
+count of contracts against the record's fills, a result of the market that differs from the settlement kept, the position, a second order
+with its client id. A settlement that leaves out a count or its fee, or whose fee differs from the fills', is `incomplete`. The invalidation survives restarts, and clearing
 the halt does not touch it: `stage_b_passed` stays false, and with it every pilot gate that needs Stage B. Whatever
 could not be read, or reads as an earlier state (a 404, an order or fill listed late, a 429, a position of 0 while the
 settlement is not yet listed), is `incomplete`: nothing is concluded or invalidated, and the pilot refuses until a later
