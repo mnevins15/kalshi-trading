@@ -308,7 +308,8 @@ def test_the_proof_recheck_the_follow_up_and_the_fee_reads_are_reads_at_the_read
     w.api.fee_changes("KXHIGHNY", "KXHIGHNY-27JAN01")
     assert [p for _m, _h, p in w.k.routes[n:]] == ["/series/fee_changes", "/events/fee_changes"] and only_reads_at_the_read_host(w.k, n)
     n = len(w.k.routes)
-    assert set(w.api.historical_cutoff()) == {"orders_updated_ts", "trades_created_ts"} and only_reads_at_the_read_host(w.k, n)
+    assert set(w.api.historical_cutoff()) == {"orders_updated_ts", "trades_created_ts", "market_settled_ts", "market_positions_last_updated_ts"}
+    assert only_reads_at_the_read_host(w.k, n)
     assert [m for m, _h, _p in w.k.routes].count("POST") == 1      # one write in all, ever
 
 

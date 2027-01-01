@@ -82,7 +82,8 @@ class StrictKalshi:
     QUERY = {"/api_keys": set(), "/account/limits": set(), "/portfolio/balance": {"subaccount", "exchange_index"},
              "/portfolio/orders": {"ticker", "status", "cursor", "limit", "subaccount"},
              "/portfolio/fills": {"ticker", "order_id", "cursor", "limit", "subaccount"},
-             "/portfolio/positions": {"ticker", "subaccount", "cursor", "limit"},
+             "/portfolio/positions": {"ticker", "subaccount", "cursor", "limit", "settlement_status"},
+             "/historical/positions": {"ticker", "event_ticker", "subaccount", "cursor", "limit"},
              "/portfolio/settlements": {"ticker", "subaccount", "cursor", "limit"},
              "/historical/cutoff": set(), "/historical/orders": {"ticker", "cursor", "limit", "subaccount"},
              "/historical/fills": {"ticker", "cursor", "limit", "subaccount"},
@@ -115,6 +116,10 @@ class StrictKalshi:
         self.lose_ack_after_create = False       # the order is made, its answer never arrives
         self.settled: dict[str, str] = {}        # ticker -> "yes" or "no": settled, for its open net contracts at $1 (made up: how it counts netted pairs)
         self.archived: dict[str, str] = {}       # order id -> "archive": it and its fills are only in /historical/*; "both": in both tiers
+        self.handed_off: dict[str, str] = {}     # settled ticker -> "archive": its settlement is listed no more (documented: no archive of it), its
+                                                 # position and market are in /historical/* only; "both": the archive shows them too; "neither": a gap
+        self.cutoffs: dict[str, str | None] = {} # a field of GET /historical/cutoff that is not `cutoff`; None: that answer leaves it out
+        self.settled_position = {}               # NOT documented: what a position's record reads once its market settled, where not as below
         self.page = 0                            # 0: every list is one page; n: n records a page
         self.view = None                         # view(path, records) -> what that list shows
         self.restricted_may_list_keys = False    # undocumented; strict: a locked key is refused the key list
@@ -300,7 +305,11 @@ class StrictKalshi:
                 return 200, {"api_keys": [x.entry() for x in self.keys.values() if x.user == k.user]}
             return 200, {"usage_tier": "basic", "read": {}, "write": {}}
         if r == f"/markets/{self.ticker}":
-            return 200, {"market": self.market}
+            return (404, {"error": {"code": "not_found"}}) if self._gone(self.ticker) else (200, {"market": self._market_now(self.market)})
+        if r.startswith("/historical/markets/"):
+            ticker = urllib.parse.unquote(r.rsplit("/", 1)[1])
+            m = self.market if ticker == self.ticker else (self.more.get(f"/markets/{ticker}") or {}).get("market")
+            return (200, {"market": self._market_now(m)}) if m and self.handed_off.get(ticker) in ("archive", "both") else (404, {"error": {"code": "not_found"}})
         if r == f"/events/{self.event['event_ticker']}":
             return 200, {"event": self.event}
         if r == f"/series/{self.series['ticker']}":
@@ -317,7 +326,14 @@ class StrictKalshi:
         if r in self.more:
             return 200, self.more[r]
         if r == "/historical/cutoff":
-            return 200, {"orders_updated_ts": self.cutoff, "trades_created_ts": self.cutoff}
+            at = dict.fromkeys(("orders_updated_ts", "trades_created_ts", "market_settled_ts", "market_positions_last_updated_ts"), self.cutoff)
+            return 200, {k: v for k, v in {**at, **self.cutoffs}.items() if v is not None}
+        if r == "/historical/positions":
+            sub = self._subaccount(k, query, default_all=False)
+            if sub == "bad":
+                return 400, {"error": {"code": "invalid_subaccount"}}
+            return self._listed(r, "market_positions", [self._position(k, sub, t) for t, where in self.handed_off.items()
+                                                        if where in ("archive", "both") and t == query.get("ticker", t)], query)
         if r in ("/historical/orders", "/historical/fills"):
             if self._subaccount(k, query, default_all=True) == "bad":
                 return 400, {"error": {"code": "invalid_subaccount"}}
@@ -375,12 +391,16 @@ class StrictKalshi:
                     self._behind(query["order_id"], "fills_hidden")          # this read asked for that order: one of its count
                 return self._listed(r, "fills", rows, query)
             if r == "/portfolio/positions":
-                net = self._net(k, sub, query.get("ticker"))
-                rows = [{"ticker": query["ticker"], "position_fp": f"{net:.2f}"}] if net and query["ticker"] not in self.settled else []
-                return self._listed(r, "market_positions", rows, query)
+                ticker, which = query["ticker"], query.get("settlement_status", "unsettled")
+                if which not in ("unsettled", "settled", "all"):
+                    return 400, {"error": {"code": "invalid_parameters"}}
+                done = ticker in self.settled
+                shown = (self._net(k, sub, ticker) and not done and which != "settled") or (
+                    done and which != "unsettled" and not self._gone(ticker) and self._settlement(k, sub, ticker, self.settled[ticker]) is not None)
+                return self._listed(r, "market_positions", [self._position(k, sub, ticker)] if shown else [], query)
             if r == "/portfolio/settlements":
                 rows = [self._settlement(k, 0 if sub == "all" else sub, ticker, result) for ticker, result in self.settled.items()
-                        if ticker == query.get("ticker", ticker)]
+                        if ticker == query.get("ticker", ticker) and not self._gone(ticker)]
                 return self._listed(r, "settlements", [x for x in rows if x is not None], query)      # only a market it traded
         return 404, {"error": {"code": "not_found"}}
 
@@ -407,6 +427,32 @@ class StrictKalshi:
                 "no_count_fp": f"{shown['no']:.2f}", "no_total_cost_dollars": f"{paid['no']:.4f}",
                 "revenue": int(net[result] * 100), "revenue_dollars": f"{net[result]:.4f}", "settled_time": "2030-01-01T00:20:00Z",
                 "fee_cost": f"{fees:.6f}", "value": 100 if result == "yes" else 0}
+
+    def _gone(self, ticker) -> bool:
+        """Has the market, with the account's settlement and settled position in it, left the live data set?"""
+        return self.handed_off.get(ticker) in ("archive", "neither")
+
+    def _market_now(self, m: dict) -> dict:
+        """The market's record: with its result once it settled (documented: `result` is "" before)."""
+        result = self.settled.get(m["ticker"])
+        return dict(m, result="") if result is None else dict(m, status="finalized", result=result, settlement_ts="2030-01-01T00:20:00Z",
+                                                            settlement_value_dollars="1.0000" if result == "yes" else "0.0000")
+
+    def _position(self, k, sub, ticker) -> dict:
+        """The account's position record of a market, with the documented fields. What they read once the market settled is
+        NOT documented; here the payout is in `realized_pnl_dollars` and nothing is held any more (`settled_position`)."""
+        by = {o["order_id"]: o for o in self.orders}
+        mine = [f for f in self.fills if f["ticker"] == ticker and by[f["order_id"]]["user"] == k.user and (by[f["order_id"]]["sub"] or 0) == sub
+                and self._visible(f)]
+        cost = sum((Decimal(f["count_fp"]) * Decimal(f.get(f"{f['outcome_side']}_price_dollars", "0")) for f in mine), Decimal(0))
+        fees, net, result = sum((Decimal(f.get("fee_cost", "0")) for f in mine), Decimal(0)), self._net(k, sub, ticker), self.settled.get(ticker)
+        row = {"ticker": ticker, "exchange_index": self._shard_of(ticker), "total_traded_dollars": f"{cost:.4f}", "position_fp": f"{net:.2f}",
+               "market_exposure_dollars": f"{cost:.4f}", "realized_pnl_dollars": "0.0000", "fees_paid_dollars": f"{fees:.4f}",
+               "last_updated_ts": "2030-01-01T00:00:00Z", "netting_enabled": True}
+        if result is None:
+            return row
+        back = max(net, Decimal(0)) if result == "yes" else max(-net, Decimal(0))
+        return {**row, "position_fp": "0.00", "market_exposure_dollars": "0.0000", "realized_pnl_dollars": f"{back - cost:.4f}", **self.settled_position}
 
     def _net(self, k, sub, ticker) -> Decimal:
         """The account's net YES contracts in `ticker`. A fill not listed yet is not in it yet."""

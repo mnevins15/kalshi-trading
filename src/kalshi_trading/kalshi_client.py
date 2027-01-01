@@ -94,6 +94,9 @@ RECOVERY_READS = tuple(API_PREFIX + p for p in ("/api_keys", "/portfolio/orders"
 WS_PATH = "/trade-api/ws/v2"                                # market data; read only
 SCHEMA_CHECKED_ON = "2027-01-01 (docs read again, OpenAPI 3.43.0; no host round-trip yet)"
 STAGE_A_MAX_AGE_MS = 24 * 3600 * 1000
+# `GET /historical/cutoff`, the archive's four dates: of orders (canceled or executed before it), of fills, of markets (settled before
+# it) and of settled positions (last updated before it: the one that is optional in the documentation).
+CUTOFFS = ("orders_updated_ts", "trades_created_ts", "market_settled_ts", "market_positions_last_updated_ts")
 # The documented filters of `GET /markets` that a listing request here may carry.
 LISTING_KEYS = frozenset({"series_ticker", "event_ticker", "tickers", "status", "limit", "cursor", "min_close_ts", "max_close_ts"})
 # Documented Create Order V2 request schema, restricted to what this engine is allowed to send.
@@ -510,6 +513,7 @@ class KalshiClient:
         # Called with (key role, method, path, HTTP status) after every answer. They only look: the pilot's key guard
         # notes a 401 or 403 here, and the next order is then refused before it is reserved (`modes/pilot_keys.py`).
         self.observers: list = []
+        self._keep_rows = None                      # `keep_rows`: what the account's lists showed, handed over as it came
         # None: as above. A tuple of paths (`REVIEW_READS`, `RECOVERY_READS`): this client only reads, only these
         # paths, GET only; it takes no permit, opens no write gate and has no order (`ReviewClient`,
         # `RecoveryClient`). Set once, never cleared.
@@ -558,6 +562,22 @@ class KalshiClient:
                  remove=getattr(self, "_answers_remove", ()))
         except Exception:  # noqa: BLE001 - evidence only: it never changes what becomes of the order
             pass
+
+    def keep_rows(self, keep) -> None:
+        """Until it is called with None, every record this client reads (each row of an account's list, one order by its
+        id, one market's record) is handed to `keep(path, query, row)` as the exchange sent it, before anything here
+        judges it (`stage_b_evidence`). It changes no read, asks for nothing more and cannot refuse one: a `keep` that
+        raises is passed over."""
+        self._keep_rows = keep
+
+    def _hand_over(self, path: str, query: dict | None, rows) -> None:
+        if self._keep_rows is None:
+            return
+        for row in rows:
+            try:
+                self._keep_rows(path, dict(query or {}), row)
+            except Exception:  # noqa: BLE001 - evidence only: it never changes what a read says
+                pass
 
     def bind_permit(self, permit: WritePermit):
         if self.reads is not None:
@@ -807,6 +827,7 @@ class KalshiClient:
             return None
         if not isinstance(d.get("order"), dict):
             raise ExchangeError("read /portfolio/orders/<id>: the answer holds no order")
+        self._hand_over("/portfolio/orders/<id>", None, [d["order"]])
         return self._order(d["order"])
 
     def ping_market(self, ticker: str) -> bool:
@@ -888,6 +909,8 @@ class KalshiClient:
         matters here could hide behind it (one page holds up to 200 rows of one market, and a single resting order
         refuses already), and to refuse it could leave the records of an order that was sent unread."""
         d = self._object(path, query)
+        if isinstance(d.get(key), list):
+            self._hand_over(path, query, d[key])
         cursor = d.get("cursor")
         if (not isinstance(d.get(key), list) or not isinstance(cursor, (str, type(None)))
                 or ("cursor" not in d and path not in CURSOR_OPTIONAL)):
@@ -909,8 +932,8 @@ class KalshiClient:
         raise ExchangeError(f"read {path}: more than {pages} pages")
 
     def historical_cutoff(self) -> dict:
-        """`GET /historical/cutoff`: where the archive begins for orders and for fills (reported, never relied on: both
-        tiers are always read)."""
+        """`GET /historical/cutoff`: where the archive begins for each kind of record, its four documented times as the
+        exchange states them (None for one it leaves out). Reported, never relied on: both tiers are always read."""
         try:
             status, data = self._call("GET", API_PREFIX + "/historical/cutoff")
         except (OSError, http.client.HTTPException) as e:
@@ -922,7 +945,7 @@ class KalshiClient:
         d = json.loads(data, parse_float=Decimal)
         if not isinstance(d, dict):
             raise ExchangeError("read /historical/cutoff: not an object")
-        return {k: d.get(k) for k in ("orders_updated_ts", "trades_created_ts")}
+        return {k: d.get(k) for k in CUTOFFS}
 
     def order_records(self, ticker: str, *, historical: bool = False, pages: int = 100) -> list[dict]:
         """Every order of `ticker` in this subaccount, raw: the live list, or the archive's (orders canceled or executed
@@ -936,6 +959,33 @@ class KalshiClient:
         if not historical:
             q["order_id"] = order_id
         return self._every("/historical/fills" if historical else "/portfolio/fills", q, "fills", pages=pages)
+
+    def position_rows(self, ticker: str, *, settled: bool = False, historical: bool = False) -> list[dict]:
+        """This subaccount's position record of one market, raw: the open one, with `settled` the settled one while it is
+        still live (`settlement_status=settled`: "not yet archived"), or with `historical` the archive's. The list holds
+        none or one of a market; anything else is for the caller to judge. A 404 is an error, never "none"."""
+        q = {"ticker": ticker, "subaccount": self.subaccount}
+        if settled and not historical:
+            q["settlement_status"] = "settled"
+        rows = self._every("/historical/positions" if historical else "/portfolio/positions", q, "market_positions", pages=5)
+        if any(not isinstance(p, dict) or not isinstance(p.get("ticker"), str) for p in rows):
+            raise ExchangeError(f"read {'/historical' if historical else '/portfolio'}/positions: a row of the list cannot be read")
+        return [p for p in rows if p["ticker"] == ticker]
+
+    def market_record(self, ticker: str) -> dict | None:
+        """One market's own record, raw, from the live markets or, where those answer 404, from the archive's. None only
+        where both answer 404. For its result after it settled: nothing that trades reads a market this way."""
+        fivepm.refuse_tickers([ticker])
+        name = urllib.parse.quote(ticker, safe="")
+        for path in (f"/markets/{name}", f"/historical/markets/{name}"):
+            d = self._object(path, not_found=_NOT_FOUND)
+            if d is _NOT_FOUND:
+                continue
+            if not isinstance(d.get("market"), dict) or d["market"].get("ticker") != ticker:
+                raise ExchangeError(f"read {path}: the answer holds no record of this market")
+            self._hand_over(path.rsplit("/", 1)[0] + "/<ticker>", None, [d["market"]])
+            return d["market"]
+        return None
 
     def get_market(self, ticker: str) -> MarketInfo:
         fivepm.refuse_tickers([ticker])                  # the 5 pm policy: a protected event's market is never read
@@ -997,10 +1047,7 @@ class KalshiClient:
         that cannot be read, two rows of the market or one without its count is an error: none of them says that
         nothing is held (the pilot's recovery reads the list by the same rule, `pilot_recovery.read`). The documentation
         leaves this list's cursor optional, so a page without one is its last (`CURSOR_OPTIONAL`)."""
-        rows = self._every("/portfolio/positions", {"ticker": ticker, "subaccount": self.subaccount}, "market_positions", pages=5)
-        if any(not isinstance(p, dict) or not isinstance(p.get("ticker"), str) for p in rows):
-            raise ExchangeError("read /portfolio/positions: a row of the list cannot be read")
-        mine = [p for p in rows if p["ticker"] == ticker]
+        mine = self.position_rows(ticker)
         if not mine:
             return ZERO
         try:
@@ -1154,6 +1201,12 @@ class TwoKeyClient:
         hook = getattr(self.execution, "keep_order_answers", None)
         if hook is not None:                              # a stand-in without the hook keeps nothing, and sends as ever
             hook(keep, also_remove=(getattr(self.data, "_key_id", ""),))
+
+    def keep_rows(self, keep) -> None:
+        """The data key's client makes every list read, so it is the one that hands the rows over."""
+        hook = getattr(self.data, "keep_rows", None)
+        if hook is not None:                              # a stand-in without the hook keeps nothing, and reads as ever
+            hook(keep)
 
     def create_order(self, req: OrderRequest, handoff=None) -> OrderAck:
         return self.execution.create_order(req, handoff=handoff) if handoff is not None else self.execution.create_order(req)
