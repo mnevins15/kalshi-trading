@@ -473,6 +473,8 @@ def test_the_assembly_also_feeds_the_spot_record_the_candle_history_and_the_hour
         status = json.load(fh)
     assert {"spot_record", "candle_history", "hourly_ladder", "spot_minutes_from_the_stream", "subscriptions", "pump", "counts"} <= set(status)
     assert status["can_send_orders"] is False and status["at_s"] % 1 == 0 and status["spot_record"]["minutes"] > 0
+    # For the watcher (watch_facts.py): when each watched source last gave data, in this clock's milliseconds, and nothing of it.
+    assert set(status["last_data_ms"]) == {"kalshi"} and 0 <= status["at_s"] * 1000 - status["last_data_ms"]["kalshi"] <= 2_000   # (the one watched here)
     # A later process is handed the record whole, a day at a time, as received now.
     fresh, now_s = standin.ScriptedCore(), out["last_second"]
     n = series.reload_minutes(fresh, st, now_s)

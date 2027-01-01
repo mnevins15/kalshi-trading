@@ -1,0 +1,77 @@
+# The independent watcher (docs/RUNBOOK.md, "The watcher"). Installed by deploy/bootstrap.sh and NEVER enabled or started
+# by it. Two owner commands turn everything of it on and off, this unit and the four below with it:
+#     on:   sudo systemctl enable --now kt-watch          off:  sudo systemctl disable --now kt-watch
+#
+# It runs as a user of its own, which is in no other group and owns nothing of the engine's. It reads the facts each engine
+# user publishes for it, systemd's record of the units, and the free disk space. The one thing it can do to an engine is ask
+# for its STOP switch, by creating a file in /run/kt-watch-stop: kt-watch-stop@.path and its service, which systemd runs as
+# the owner of each state folder, create the switch. It has no way to remove one, to open a ledger or a key, to arm or to send.
+#
+# It has no network, and this build has no recipient for its alerts: they are in the journal and in `kt watch status`.
+#
+# Logs:  journalctl -u kt-watch        What it sees now:  kt watch status
+[Unit]
+Description=Kalshi trading: the independent watcher (reads health only; can ask for STOP; clears nothing, sends no order)
+Documentation=file:/opt/kalshi-trading/docs/RUNBOOK.md
+Wants=kt-watch-facts@kt.service kt-watch-facts@kt-exec.service kt-watch-stop@kt.path kt-watch-stop@kt-exec.path
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=kt-watch
+Group=kt-watch
+UMask=0077
+WorkingDirectory=/
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+# Its own record, and in /run (memory) what anyone here may read: `kt watch status`. Kept in /run across its own restarts.
+StateDirectory=kt-watch
+StateDirectoryMode=0700
+RuntimeDirectory=kt-watch
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=restart
+# Where it may ask for a STOP: root's folder, in which its group may create and not list, and nobody else may enter.
+ExecStartPre=+/usr/bin/install -d -m 1730 -o root -g kt-watch /run/kt-watch-stop
+ExecStart=/opt/kalshi-trading/.venv/bin/kt watch run
+WatchdogSec=60
+Restart=always
+RestartSec=5
+TimeoutStartSec=60
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=kt-watch
+
+# No network, no credentials, no ledger; nothing writable but its own two folders and the requests.
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+InaccessiblePaths=-/etc/kt -/var/lib/kt/state -/var/lib/kt-exec/state -/var/lib/kt/incoming -/var/lib/kt-deploy -/run/credentials
+ProtectSystem=strict
+ReadWritePaths=-/run/kt-watch-stop
+ProtectHome=yes
+PrivateTmp=yes
+
+# No privileges, now or later.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

@@ -691,10 +691,12 @@ class Assembly:
         self.evaluator = None                                    # the pilot's evaluator, on a feed owner configured with one
         self.five_pm: fivepm.Policy | None = None
         self.status_path: str | None = None
-        self._status_s = 0
+        self._status_s, self._began_ms = 0, run.clock()
 
     def status(self) -> dict:
         out = dict(self.run.report(), pump=self.pump.report(), subscriptions={k: v.report() for k, v in self.subs.items()})
+        # For the watcher: when each source last gave data (while it has given none: when this process began), and nothing of it.
+        out["last_data_ms"] = {s: self.run.hub.last.get(s, self._began_ms) for s in self.run.hub.max_silence_ms}
         if self.five_pm is not None:                             # counts only: no study value, no event or strike named
             out["five_pm_exclusion"] = dict(self.five_pm.report(), fifteen_minute_markets_seen_excluded_by_the_series=self.run.series.excluded,
                                             ladder_records_not_held=None if self.ladder is None else self.ladder.protected_records)

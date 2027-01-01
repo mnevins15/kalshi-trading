@@ -52,6 +52,62 @@ tries again every ten seconds. The switch stays until you remove it. A status th
 heartbeat is a different matter: the beat says `status_error` and the service goes on, because a restart
 would end runs for nothing.
 
+### The watcher (installed, off until you turn it on)
+
+A separate program under its own user (`kt-watch`) that looks every five seconds at the other processes and tells. It can
+SET both STOP switches. The operating system lets it do nothing else to the engine: it cannot remove a switch, open a
+ledger or a key, arm, or send. Its alerts are fixed sentences: no count of orders or signals, no market, price, value or
+result is ever in one, so they can be read during a blind observation.
+
+```
+sudo systemctl enable --now kt-watch      # on, and on again after every reboot
+sudo systemctl disable --now kt-watch     # off, with everything that belongs to it
+kt watch status                           # exit 0: nothing open. 1: something is open. 2: it is not watching
+journalctl -u kt-watch -n 50              # every alert it raised
+```
+
+**This build tells nobody outside the machine.** No channel and no recipient exist yet, so a dead machine goes unnoticed
+until you look. The far end is only simulated, in tests. It is there to show the rule a real one needs: the watcher sends a
+sign of life every minute, and the recipient raises its own alarm after five minutes without a new one.
+
+| Alert | What holds | Sets both STOPs |
+|---|---|---|
+| `ORDER_UNKNOWN` | an order's outcome is not known, or an order is still open 30 s after it was made | yes |
+| `SENDER_SILENT` | a run is armed, and its sender is gone or has not answered for 30 s | yes |
+| `RUN_PAST_END` | a run is still armed two minutes after its end | yes |
+| `OVER_LIMIT` | a ledger charges more to a limit than the limit allows | yes |
+| `ORDERS_NOT_SEEN` | the state of orders has been unreadable for 30 s while something could be sending | yes |
+| `CANNOT_RECORD` | the disk is full or refuses writes while something could be sending | yes |
+| `RECORD_HALTED` | a ledger has halted itself (it already sends nothing new) | no |
+| `CUTOFF_REACHED` | a run reached its spending cutoff (it has already stopped for good) | no |
+| `ENGINE_SILENT` | the engine service is gone or has not answered for 75 s | no |
+| `FEED_OWNER_SILENT` | an observation is open and its feed process is gone or silent | no |
+| `FEED_STALE` | one source has given no data for two minutes while another still does | no |
+| `ALL_FEEDS_STALE` | no source has given data for two minutes | no |
+| `FEED_AGES_UNKNOWN` | an observation is open and the age of its data cannot be told | no |
+| `FACTS_STALE` | the health facts of one side are missing or older than 30 s | no |
+| `FACTS_BAD` | the health facts of one side, or a ledger behind them, cannot be read | no |
+| `SYSTEMD_SILENT` | systemd does not answer, so no heartbeat can be judged | no |
+| `DISK_LOW` | less than 2 GB free | no |
+| `DISK_FULL` | less than 200 MB free, or a write was refused | no |
+| `CLOCK_NOT_SYNCHRONISED` | the clock has not been synchronised for 20 minutes | no |
+| `STOP_NOT_CONFIRMED` | a STOP was asked for and is not seen set after 30 s: run `sudo kt-emergency-stop` | no |
+| `STOP_SET` | a STOP switch was set, by anyone | no |
+| `STOP_REMOVED` | a STOP switch was removed, by anyone | no |
+| `CLOCK_STEPPED` | the clock was changed by more than two seconds | no |
+| `WATCHER_STARTED` | the watcher started | no |
+| `MACHINE_RESTARTED` | the machine restarted | no |
+| `ALERTS_DROPPED` | too many alerts were waiting for a recipient, and the oldest were dropped | no |
+
+- A STOP it sets stays until you remove it. It asks once for each cause, and once more after a restart of the machine: remove a
+  switch while its cause still lasts, and it tells you so and leaves it. Setting a STOP also ends an open observation.
+- "Something could be sending" means: a sender or a `sudo kt-exec-run` command is running, an approval or a run is on record,
+  or that cannot be told. Turned on with its facts failing, it therefore sets both switches after about half a minute.
+- It is a second look, not the first: every stop the engine makes by itself is faster. From a cause to the switch takes about
+  ten seconds for an unknown order, and up to 50 for a sender that stopped answering.
+- It does not see when the account was last compared with Kalshi: this build has no such comparison outside a run.
+- Turn it off before `kt-exec-migrate` and before going back to an earlier build, which does not know it.
+
 ### An order whose outcome is not proven
 
 An order that was sent and whose end is not proven stays open (`SENT`, `ACKED` or `UNKNOWN`): its whole reservation stays

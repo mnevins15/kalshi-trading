@@ -1,0 +1,61 @@
+# What one engine user's side tells the watcher (the instance is the user: kt, or kt-exec for the isolated sender). Started
+# and stopped with kt-watch.service and by nothing else.
+#
+# The watcher can open no ledger. This loop can, because it runs as the ledgers' own user; it opens them read-only and writes
+# one small file of closed facts (src/kalshi_trading/watch_facts.py) that only the watcher's group may read. It is not one
+# of the processes it speaks of, so the facts go on when the sender or a command was killed in the middle of an order.
+#
+# For kt-exec this is a process that runs all the time as the sender's user. It is given no key and can reach none: the key
+# files are root's own, the credential folders and /etc/kt are hidden from it, it has no network, and its group is not
+# kt-sender, without which Linux does not let it open a running sender's /proc entries.
+[Unit]
+Description=Kalshi trading: health facts of user %i for the watcher (reads its ledgers; no key, no network)
+Documentation=file:/opt/kalshi-trading/docs/RUNBOOK.md
+PartOf=kt-watch.service
+ConditionPathExists=/var/lib/%i/state
+StartLimitIntervalSec=0
+
+[Service]
+User=%i
+UMask=0077
+WorkingDirectory=/
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+# Its file's folder: this user writes, the watcher's group reads (every file in it is given to that group), nobody else enters.
+ExecStartPre=+/usr/bin/install -d -m 2750 -o %i -g kt-watch /run/kt-watch-facts/%i
+ExecStart=/opt/kalshi-trading/.venv/bin/kt watch facts --side %i
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=kt-watch-facts
+
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+InaccessiblePaths=-/etc/kt -/run/credentials -/var/lib/kt/incoming -/var/lib/kt-deploy
+ProtectSystem=strict
+# Its own state folder, because SQLite keeps a small index file (-shm) beside a ledger it reads; and the folder above.
+ReadWritePaths=/var/lib/%i/state -/run/kt-watch-facts/%i
+ProtectHome=yes
+PrivateTmp=yes
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

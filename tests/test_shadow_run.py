@@ -14,7 +14,7 @@ import pytest
 from test_series import BTC, Approved, FakeWorld, jan
 from test_shadow_auth import World
 
-from kalshi_trading import cli, fivepm, guards
+from kalshi_trading import cli, fivepm, guards, watch, watch_facts
 from kalshi_trading import ledger as L
 from kalshi_trading.modes import series, shadow, shadow_run
 from kalshi_trading.modes import series_rehearsal as sr
@@ -185,7 +185,14 @@ def test_a_signal_stops_the_run_cleanly(tmp_path, monkeypatch):
             signal.signal(sig, handler)
     assert st["ended"] == "stopped by a signal" and st["stopped"] is True and all(ws.closed for ws in fw.sockets)
     with open(os.path.join(state, "shadow", "status.json")) as fh:
-        assert json.load(fh)["stopped"] is True                                   # the last status was written on the way out
+        last = json.load(fh)
+    assert last["stopped"] is True                                                # the last status was written on the way out
+    # What the watcher is told of this very run (watch_facts.py), at its last second: it is open, and when each source last gave data.
+    # None had yet, in a second: that counts from the start of the process, so a run that has just begun is no outage.
+    told = dict(observing=False, feeds_at_ms=None, feeds={})
+    watch_facts._observation(told, state, last["at_s"] * 1000)
+    assert told["observing"] is True and told["feeds_at_ms"] == last["at_s"] * 1000 and told["feeds"] == last["last_data_ms"]
+    assert set(told["feeds"]) == set(watch.SOURCES) and all(abs(last["at_s"] * 1000 - v) <= 2_000 for v in told["feeds"].values())
 
 
 def test_the_engines_own_commands_work_beside_a_running_shadow_run_and_its_spot_record(tmp_path, monkeypatch, capsys):

@@ -626,6 +626,19 @@ def cmd_service(a, cfg, *, sleep=None, beats: int | None = None):
     return 0
 
 
+def cmd_watch(a, cfg):
+    """The independent watcher (`watch.py`): its own loop as user kt-watch, the facts each engine user publishes for it, and
+    what it last saw. None of them reads a configuration or a key, uses a network, clears a STOP, arms or sends."""
+    from . import watch, watch_facts
+    if a.w_cmd == "facts":
+        return watch_facts.loop(a.side)
+    if a.w_cmd == "run":
+        return watch.run(fake_recipient=a.fake_recipient, notify=_sd_notify)
+    seen, code = watch.status(watch.STATUS)
+    _p(seen)
+    return code
+
+
 def cmd_resume(a, cfg):
     if a.confirm != "REMOVE-STOP":
         print("refused: pass --confirm REMOVE-STOP")
@@ -2514,6 +2527,14 @@ def parser() -> argparse.ArgumentParser:
     s = sub.add_parser("service", help="long-running service: recovery, single instance, heartbeat (no feed, no order)")
     s.add_argument("--interval", type=int, default=30, help="seconds between heartbeats")
     s.set_defaults(fn=cmd_service)
+    s = sub.add_parser("watch", help="the independent watcher: looks, alerts, and can ask for the STOP switches; it clears nothing and sends no order")
+    d = s.add_subparsers(dest="w_cmd", required=True)
+    d.add_parser("status", help="what the watcher last saw (0: nothing open, 1: something is open, 2: no sign of a running watcher)")
+    o = d.add_parser("run", help="the watcher itself (kt-watch.service runs it)")
+    o.add_argument("--fake-recipient", metavar="FOLDER", help="OFFLINE only (KT_OFFLINE=1): a folder on this machine plays the recipient; there is no other")
+    o = d.add_parser("facts", help="what one engine user's side tells the watcher (kt-watch-facts@.service runs it, as that user)")
+    o.add_argument("--side", required=True, choices=("kt", "kt-exec"))
+    s.set_defaults(fn=cmd_watch)
     sub.add_parser("exposure", help="list intervals recorded as exposed").set_defaults(fn=cmd_exposure)
     return ap
 
@@ -2599,7 +2620,7 @@ def main(argv=None):
         return 2
     try:
         execution_settings(a)
-        if a.cmd == "stage-b-record":                 # kt-exec-migrate's, as a ledger's owner: no configuration, no folder made
+        if a.cmd in ("stage-b-record", "watch"):      # kt-exec-migrate's, as a ledger's owner; the watcher's: no configuration, no folder made
             return a.fn(a, None)
         cfg = _cfg(a.config)
         stage_b_record.POINTER = str(cfg.get("record_pointer") or stage_b_record.DEFAULT_POINTER)

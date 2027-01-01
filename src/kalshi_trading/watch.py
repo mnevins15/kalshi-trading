@@ -1,0 +1,552 @@
+"""The independent watcher (`kt watch run`): it looks, it tells someone, and it can ask for the STOP switches. Nothing else.
+
+It runs as a user of its own (kt-watch, deploy/systemd/kt-watch.service), apart from every process it watches, and
+shares no process, lock or ledger with them. It needs no configuration, no network and no key, and it can open neither
+state folder. What it looks at, every few seconds:
+  * the FACTS each engine user publishes of its own ledgers (`watch_facts.py`): yes or no, and times, nothing more;
+  * systemd's record of each unit: whether it runs, and when it last answered its watchdog;
+  * the free disk space, and whether the clock is synchronised.
+Nothing of it is trusted to be fresh. Each fact carries its time on the machine's monotonic clock (which a change of the
+wall clock does not move) and the boot it was written in. Too old, from the future, malformed or missing is a condition
+of its own, and never reads as "all is well".
+
+THE STOP SWITCHES. It can ask for both and can clear neither. That is the operating system's doing, not this file's: it
+creates an empty file in /run/kt-watch-stop, a folder it cannot even list; systemd sees it and, as the owner of the state
+folder, runs the one command that creates STOP there (deploy/systemd/kt-watch-stop@.path, kt-watch-stop@.service). A
+STOP that is set stays as it is. Each cause asks until the switch is seen set, and not again while that cause lasts: an
+owner who removes a STOP knowingly is told so, not overruled. A switch that is not confirmed is an alert of its own, and
+is asked for again, within a bound.
+
+THE ALERTS are a closed list (`KINDS`): a code, a fixed sentence, and a subject from a closed list (`SUBJECTS`). They never
+hold a number of orders, fills or signals, a market, a side, a price, a value, a result or an account, so they can be
+read during a blind observation. `watch_out.py` keeps and sends them; without a recipient, and this build has none, they
+stay on the machine: in the journal and in `kt watch status`.
+"""
+from __future__ import annotations
+
+import json
+import os
+import pwd
+import signal
+import stat
+import subprocess
+import time
+from dataclasses import dataclass
+
+from .watch_out import Courier, FakeRecipient, Store, make_id, utc, write_whole
+
+LOOK_EVERY_S = 5
+SIDES = ("kt", "kt-exec")                    # the engine's user and the isolated sender's: each owns one state folder and one STOP
+SOURCES = ("kalshi", "kalshi_index", "coinbase", "kraken", "bitstamp")
+
+# ---- how old is too old, how little is too little (the owner's to change: docs/RUNBOOK.md, "The watcher")
+FACTS_MAX_AGE_MS = 30_000                    # written every 5 s
+SENDER_ANSWER_MS = 30_000                    # it answers its watchdog every 5 s; systemd ends it after 60 s
+ENGINE_ANSWER_MS = 75_000                    # every 30 s; systemd restarts it after 120 s
+FEED_OWNER_ANSWER_MS = 30_000                # every 5 s; systemd restarts it after 120 s
+FEED_STALE_MS = 120_000                      # the feed owner itself reconnects after 15 to 30 s
+FEED_STATUS_MS = 180_000                     # the feed owner writes its status once a minute
+PAST_END_MS = 120_000
+CLOCK_STEP_MS = 2_000
+CLOCK_ASK_EVERY_MS = 600_000                 # asking starts a service of systemd's, so not at every look
+DISK_LOW_MB, DISK_FULL_MB, FEW_FILES = 2_000, 200, 1_000                     # (kt-server-check's own limit is the first)
+
+ENDED_AFTER_MS = 60_000                      # a condition is over once it has been gone this long: no alert for every flicker
+OUTBOX_MOST, RECENT_MOST = 200, 20
+STARTED_AGAIN_MS = 600_000                   # a watcher that restarts over and over says so once in this long
+CONFIRM_WITHIN_MS = 30_000                   # a STOP asked for and not seen set by then is an alert
+ASK_FAST_MS, ASK_SLOW_MS = 60_000, 300_000   # for a minute systemd tries every 5 s; after that, a minute in every five
+
+
+@dataclass(frozen=True)
+class Kind:
+    """One alert: its fixed sentence, whether its cause also asks for both STOP switches, and how long it must last first."""
+    text: str
+    stop: bool = False
+    hold_ms: int = 0
+
+
+STOPPING = " Both STOP switches are asked for."
+KINDS = {
+    # ---- these ask for the STOP switches
+    "ORDER_UNKNOWN": Kind("How an order ended is not known ({subject}). Nothing is sent again and its money stays reserved." + STOPPING, stop=True),
+    "SENDER_SILENT": Kind("A run is armed and its sender is not running or does not answer." + STOPPING, stop=True, hold_ms=10_000),
+    "RUN_PAST_END": Kind("A run is still armed after its end time." + STOPPING, stop=True),
+    "OVER_LIMIT": Kind("A record charges more to a spending limit than the limit allows ({subject}). This must never happen." + STOPPING, stop=True),
+    "ORDERS_NOT_SEEN": Kind("The state of orders cannot be seen ({subject}) while something could be sending." + STOPPING, stop=True, hold_ms=30_000),
+    "CANNOT_RECORD": Kind("The disk is full or refuses to be written while something could be sending." + STOPPING, stop=True, hold_ms=10_000),
+    # ---- these only tell; each has a beginning and an end
+    "RECORD_HALTED": Kind("A record has halted itself ({subject}): nothing new is sent from it until you have looked."),
+    "CUTOFF_REACHED": Kind("A run reached its spending cutoff and has stopped for good."),
+    "ENGINE_SILENT": Kind("The engine service is not running or does not answer.", hold_ms=30_000),
+    "FEED_OWNER_SILENT": Kind("An observation is open and its feed process is not running or does not answer.", hold_ms=180_000),
+    "FEED_STALE": Kind("No new data from {subject}, while another source still delivers.", hold_ms=30_000),
+    "ALL_FEEDS_STALE": Kind("An observation is open and no source delivers new data.", hold_ms=30_000),
+    "FEED_AGES_UNKNOWN": Kind("An observation is open and how old its data is cannot be told.", hold_ms=180_000),
+    "FACTS_STALE": Kind("The health facts are missing or too old ({subject}).", hold_ms=30_000),
+    "FACTS_BAD": Kind("The health facts cannot be relied on ({subject}): unreadable, malformed or dated wrongly.", hold_ms=30_000),
+    "SYSTEMD_SILENT": Kind("The service manager does not answer: no process's heartbeat can be judged.", hold_ms=30_000),
+    "DISK_LOW": Kind("The disk is filling up.", hold_ms=30_000),
+    "DISK_FULL": Kind("The disk is full or refuses to be written."),
+    "CLOCK_NOT_SYNCHRONISED": Kind("The machine's clock is not synchronised, or that cannot be told.", hold_ms=1_200_000),
+    "STOP_NOT_CONFIRMED": Kind("The STOP switch of {subject} was asked for and is NOT confirmed set. Stop it by hand: sudo kt-emergency-stop"),
+    # ---- these happen, once
+    "STOP_SET": Kind("The STOP switch of {subject} is now set."),
+    "STOP_REMOVED": Kind("The STOP switch of {subject} was removed."),
+    "CLOCK_STEPPED": Kind("The machine's clock was changed."),
+    "WATCHER_STARTED": Kind("The watcher started."),
+    "MACHINE_RESTARTED": Kind("The machine restarted. No order process starts by itself after a restart."),
+    "ALERTS_DROPPED": Kind("Too many alerts were waiting and the oldest were dropped: read the journal on the machine."),
+}
+SUBJECTS = {"": "", "kt": "the engine", "kt-exec": "the sender", "kalshi": "Kalshi", "kalshi_index": "the index on Kalshi", "coinbase": "Coinbase",
+            "kraken": "Kraken", "bitstamp": "Bitstamp"}
+
+
+# ---- the facts: what may be said, and how it is read -------------------------------------------------------------------
+FORM = "kt-watch-facts-1"
+_TIME = (int, type(None))
+FIELDS = {                                   # every field there is, and the only types it may have
+    "form": (str,), "side": (str,), "boot_id": (str,), "written_ms": (int,), "mono_ms": (int,),
+    "stop": (bool, type(None)),              # this side's STOP switch; None: it could not be looked at
+    "orders": (bool,),                       # a ledger that can hold a real order is in use on this side
+    "readable": (bool,),                     # and every one of them was read
+    "unknown": (bool,), "halted": (bool,), "approval": (bool,), "run": (bool,), "run_until_ms": _TIME, "cutoff": (bool,), "over_limit": (bool,),
+    "observing": (bool,), "feeds_at_ms": _TIME, "feeds": (dict,),
+}
+
+
+def read_facts(path: str, *, side: str, uid: int, boot_id: str, clock) -> tuple[dict | None, str]:
+    """(the facts, "") or (None, the condition to report): a plain small file of that side's own user, holding exactly the
+    fields above, written in this boot and no longer ago than it may be (`clock`: the monotonic one, asked after the read)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None, "FACTS_STALE"
+    except OSError:
+        return None, "FACTS_BAD"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_size > 16_384:
+            return None, "FACTS_BAD"
+        f = json.loads(os.read(fd, 16_385))
+    except (OSError, ValueError):
+        return None, "FACTS_BAD"
+    finally:
+        os.close(fd)
+    if (not isinstance(f, dict) or set(f) != set(FIELDS) or any(type(f[k]) not in t for k, t in FIELDS.items()) or f["form"] != FORM
+            or f["side"] != side or not set(f["feeds"]) <= set(SOURCES) or any(type(v) is not int for v in f["feeds"].values())):
+        return None, "FACTS_BAD"
+    if f["boot_id"] != boot_id:
+        return None, "FACTS_STALE"           # from before the machine restarted
+    age = clock() - f["mono_ms"]
+    if age < 0:
+        return None, "FACTS_BAD"             # from the future, which a file of this boot cannot be
+    return (f, "") if age <= FACTS_MAX_AGE_MS else (None, "FACTS_STALE")
+
+
+# ---- one look ------------------------------------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Unit:
+    name: str
+    state: str                               # systemd's ActiveState
+    answered_ms: int                         # the later of its start and its last answer to the watchdog, on the monotonic clock
+
+    @property
+    def live(self) -> bool:
+        return self.state in ("active", "activating", "deactivating", "reloading")
+
+    @property
+    def sender(self) -> bool:
+        return self.name.startswith("kt-exec-sender@")
+
+
+def parse_units(text: str) -> list[Unit]:
+    """`systemctl show`: one block of KEY=value lines for each unit, times in microseconds."""
+    out = []
+    for block in text.split("\n\n"):
+        p = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        if "Id" in p:
+            times = [int(p[k]) for k in ("ActiveEnterTimestampMonotonic", "WatchdogTimestampMonotonic") if p.get(k, "").isdigit()]
+            out.append(Unit(p["Id"], p.get("ActiveState", ""), max(times, default=0) // 1000))
+    return out
+
+
+@dataclass
+class Look:
+    """What one pass saw. What could not be read says so; nothing is filled in."""
+    wall_ms: int
+    mono_ms: int                             # after everything below was read
+    facts: dict                              # side -> (facts or None, why not)
+    units: list | None                       # None: systemd did not answer
+    disk: str                                # "", DISK_LOW or DISK_FULL
+    clock_ok: bool
+
+
+class World:
+    """Everything outside this process, in one place."""
+    FACTS, REQUESTS, LIB = "/run/kt-watch-facts", "/run/kt-watch-stop", "/var/lib"
+    UNITS = ("systemctl", "show", "--no-pager", "-p", "Id,ActiveState,ActiveEnterTimestampMonotonic,WatchdogTimestampMonotonic",
+             "kt.service", "kt-shadow.service", "kt-exec-sender@*", "kt-exec-run-*")
+
+    def wall_ms(self) -> int:
+        return time.time_ns() // 1_000_000
+
+    def mono_ms(self) -> int:
+        return time.monotonic_ns() // 1_000_000
+
+    def boot_id(self) -> str:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as fh:
+            return fh.read().strip()
+
+    def sides(self) -> list[str]:
+        """The engine's side always; the sender's once its folder exists (kt-exec-migrate makes it)."""
+        return [s for s in SIDES if s == "kt" or os.path.isdir(os.path.join(self.LIB, s))]
+
+    def uid(self, side: str) -> int:
+        try:
+            return pwd.getpwnam(side).pw_uid
+        except KeyError:
+            return -1
+
+    def facts(self, side: str) -> tuple[dict | None, str]:
+        return read_facts(os.path.join(self.FACTS, side, "facts.json"), side=side, uid=self.uid(side), boot_id=self.boot_id(), clock=self.mono_ms)
+
+    def _output(self, *cmd: str) -> str | None:
+        try:                                                     # an environment of its own: with this unit's, the tool would speak to systemd in its name
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL, env=dict(PATH="/usr/bin:/bin", LC_ALL="C"))
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return r.stdout if r.returncode == 0 else None
+
+    def units(self) -> list[Unit] | None:
+        out = self._output(*self.UNITS)
+        return None if out is None else parse_units(out)
+
+    def clock_ok(self) -> bool:
+        return (self._output("timedatectl", "show", "-p", "NTPSynchronized", "--value") or "").strip() == "yes"
+
+    def disk(self) -> str:
+        """The worst of the folders that matter. One that cannot be asked about counts as full: nothing vouches for it."""
+        low = False
+        for name in ("kt-watch", *self.sides()):
+            try:
+                v = os.statvfs(os.path.join(self.LIB, name))
+            except OSError:
+                return "DISK_FULL"
+            mb = v.f_bavail * v.f_frsize / 1e6
+            if mb < DISK_FULL_MB or (v.f_files and v.f_favail < FEW_FILES):
+                return "DISK_FULL"
+            low |= mb < DISK_LOW_MB
+        return "DISK_LOW" if low else ""
+
+    # ---- the request for a STOP switch: a file that is there or not. No function here touches a switch.
+    def ask(self, side: str) -> None:
+        os.close(os.open(os.path.join(self.REQUESTS, side), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+
+    def asked(self, side: str) -> bool:
+        return os.path.lexists(os.path.join(self.REQUESTS, side))
+
+    def withdraw(self, side: str) -> None:
+        try:
+            os.unlink(os.path.join(self.REQUESTS, side))
+        except OSError:
+            pass
+
+
+# ---- what holds now ------------------------------------------------------------------------------------------------
+def could_send(look: Look, last: dict) -> bool:
+    """Whether anything on this machine could be sending an order, as far as can be told. What cannot be told counts as yes:
+    systemd that does not answer, and a side that has not once said how it stands."""
+    if look.units is None or any(u.live and (u.sender or u.name.startswith("kt-exec-run-")) for u in look.units):
+        return True
+    return any(f is None or f["approval"] or f["run"] or f["unknown"] for f in last.values())
+
+
+def conditions(look: Look, last: dict, no_sender_since_ms: int | None) -> set[tuple[str, str]]:
+    """Every condition that holds at this look, as (code, subject). `last`: each side's latest good facts since this process
+    started, None when there were none. Whether a condition has lasted long enough to be told is not decided here."""
+    out: set[tuple[str, str]] = set()
+    units = {u.name: u for u in look.units or ()}
+    senders = [u for u in units.values() if u.live and u.sender]
+    sending = could_send(look, last)
+
+    def silent(u: Unit | None, limit_ms: int) -> bool:
+        return u is None or u.state != "active" or look.mono_ms - u.answered_ms > limit_ms
+
+    for side, (f, why) in look.facts.items():
+        if f is None or not f["readable"]:
+            out.add((why or "FACTS_BAD", side))
+            if sending and (last.get(side) is None or last[side]["orders"]):
+                out.add(("ORDERS_NOT_SEEN", side))
+        if f is None:
+            continue
+        out |= {(code, side) for name, code in (("unknown", "ORDER_UNKNOWN"), ("halted", "RECORD_HALTED"), ("over_limit", "OVER_LIMIT")) if f[name]}
+        if f["cutoff"]:
+            out.add(("CUTOFF_REACHED", ""))
+        if f["run"]:
+            if f["run_until_ms"] is None or look.wall_ms > f["run_until_ms"] + PAST_END_MS:
+                out.add(("RUN_PAST_END", ""))
+            # Gone is judged on facts written after the sender was first seen gone: a run that ends as it should stops its
+            # ledger first and its process after. A sender that is still starting, or ending, is not judged by its answers.
+            gone = not senders and no_sender_since_ms is not None and f["mono_ms"] > no_sender_since_ms
+            if look.units is None or gone or any(u.state == "active" and silent(u, SENDER_ANSWER_MS) for u in senders):
+                out.add(("SENDER_SILENT", ""))
+        if f["observing"]:
+            out |= _feeds(f, look.wall_ms)
+            if look.units is not None and silent(units.get("kt-shadow.service"), FEED_OWNER_ANSWER_MS):
+                out.add(("FEED_OWNER_SILENT", ""))
+    if look.units is None:
+        out.add(("SYSTEMD_SILENT", ""))
+    elif silent(units.get("kt.service"), ENGINE_ANSWER_MS):
+        out.add(("ENGINE_SILENT", ""))
+    if look.disk:
+        out.add((look.disk, ""))
+    if look.disk == "DISK_FULL" and sending:
+        out.add(("CANNOT_RECORD", ""))
+    if not look.clock_ok:
+        out.add(("CLOCK_NOT_SYNCHRONISED", ""))
+    return out
+
+
+def _feeds(f: dict, wall_ms: int) -> set[tuple[str, str]]:
+    """Only how long ago each source last gave data, by the feed owner's own clock and at the time of its own status."""
+    at = f["feeds_at_ms"]
+    if at is None or not f["feeds"] or not -CLOCK_STEP_MS <= wall_ms - at <= FEED_STATUS_MS:
+        return {("FEED_AGES_UNKNOWN", "")}
+    stale = {s for s, last in f["feeds"].items() if at - last > FEED_STALE_MS}
+    return {("ALL_FEEDS_STALE", "")} if stale == set(f["feeds"]) else {("FEED_STALE", s) for s in stale}
+
+
+# ---- the watcher -----------------------------------------------------------------------------------------------------
+@dataclass
+class Request:
+    """One STOP switch asked for: since when, when last, when that was taken, whether it stands now, and whether it was seen set."""
+    first_ms: int
+    asked_ms: int | None = None
+    taken_ms: int | None = None
+    stands: bool = False
+    set: bool = False
+
+
+class Watcher:
+    """One `step()` every few seconds: look, decide, ask for STOP if it must, write down, tell.
+
+    An EPISODE is one condition from when it is told until it has been gone for a minute: one alert at its start and one at
+    its end, whatever happens in between, a restart of this process included (episodes are in the record)."""
+
+    def __init__(self, world: World, store: Store, recipient=None, *, out=print, status_path: str | None = None):
+        self.world, self.store, self.out, self.status_path = world, store, out, status_path
+        rec, self.boot, now, wall = store.load(), world.boot_id(), world.mono_ms(), world.wall_ms()
+        same_boot = rec.get("boot_id") == self.boot
+        self.episodes: dict[tuple[str, str], dict] = {}          # told, and not yet over
+        for e in rec.get("episodes", ()):                        # (a switch asked for before the machine restarted is asked for again)
+            if e.get("code") in KINDS and e.get("subject") in SUBJECTS:
+                self.episodes[(e["code"], e["subject"])] = dict(e, stopped=bool(e.get("stopped")) and same_boot, gone_ms=None)
+        self.first_seen: dict[tuple[str, str], int] = {}         # holding, and not told yet: since when
+        self.stops = {s: v for s, v in (rec.get("stops") or {}).items() if s in SIDES and type(v) is bool}
+        self.recent = [m for m in rec.get("recent", ()) if isinstance(m, dict)]
+        self.courier = None if recipient is None else Courier(recipient, world, alive=self.alive, messages=rec.get("outbox", ()))
+        self.last: dict[str, dict | None] = {}
+        self.no_sender_since_ms: int | None = None
+        self.requests: dict[str, Request] = {}                   # by side: how far asking for its STOP has come ...
+        self.asking: set[tuple[str, str]] = set()                # ... and the causes it is asked for
+        self.not_confirmed: set[tuple[str, str]] = set()
+        self.clock_ok, self.clock_asked_ms, self.offset_ms = True, None, wall - now
+        self.looked_ms, self.saved, self.saved_ms = now, None, now
+        self.started_ms = rec.get("started_ms", 0)
+        news = [self._message("MACHINE_RESTARTED", "", wall)] if rec and not same_boot else []
+        if news or not 0 <= wall - self.started_ms < STARTED_AGAIN_MS:
+            self.started_ms = wall
+            news.append(self._message("WATCHER_STARTED", "", wall))
+        self._tell(news, now)
+
+    def alive(self) -> bool:
+        return self.world.mono_ms() - self.looked_ms <= 2 * FACTS_MAX_AGE_MS
+
+    def step(self) -> None:
+        w, now = self.world, self.world.mono_ms()
+        if self.clock_asked_ms is None or now - self.clock_asked_ms >= CLOCK_ASK_EVERY_MS:
+            self.clock_ok, self.clock_asked_ms = w.clock_ok(), now
+        facts = {s: w.facts(s) for s in w.sides()}               # the facts first and the units after them: see `conditions`
+        units = w.units()
+        disk = "DISK_FULL" if self.store.disk_refused else w.disk()
+        look = Look(w.wall_ms(), w.mono_ms(), facts, units, disk, self.clock_ok)
+        for side, (f, _) in facts.items():
+            self.last[side] = f if f is not None and f["readable"] else self.last.get(side)
+        if units is not None and any(u.live and u.sender for u in units):
+            self.no_sender_since_ms = None
+        elif units is not None and self.no_sender_since_ms is None:
+            self.no_sender_since_ms = look.mono_ms
+        news = self._changes(look) + self._episodes(conditions(look, self.last, self.no_sender_since_ms) | self.not_confirmed, look)
+        self.not_confirmed = self._ask_for_stops(look)           # before anything is written down or told: neither may delay it
+        self._tell(news, look.mono_ms)
+        self.looked_ms = look.mono_ms
+        self._write_status(look)
+
+    def _changes(self, look: Look) -> list[dict]:
+        """What happened since the last look: a STOP switch set or removed (by whomever), the clock changed."""
+        news = []
+        for side, (f, _) in look.facts.items():
+            if f is not None and f["stop"] is not None:
+                if self.stops.get(side, f["stop"]) != f["stop"]:
+                    news.append(self._message("STOP_SET" if f["stop"] else "STOP_REMOVED", side, look.wall_ms))
+                self.stops[side] = f["stop"]
+        offset = look.wall_ms - look.mono_ms
+        if abs(offset - self.offset_ms) > CLOCK_STEP_MS:
+            news.append(self._message("CLOCK_STEPPED", "", look.wall_ms))
+        self.offset_ms = offset
+        return news
+
+    def _episodes(self, holding: set, look: Look) -> list[dict]:
+        news = []
+        order = sorted(holding, key=lambda k: (list(KINDS).index(k[0]), k[1]))         # what asks for a STOP is told first
+        self.first_seen = {k: self.first_seen.get(k, look.mono_ms) for k in order if k not in self.episodes}
+        for key in [k for k, since in self.first_seen.items() if look.mono_ms - since >= KINDS[k[0]].hold_ms]:
+            del self.first_seen[key]
+            self.episodes[key] = dict(code=key[0], subject=key[1], began_ms=look.wall_ms, stopped=False, gone_ms=None)
+            news.append(self._message(*key, look.wall_ms, "began"))
+        for key, e in list(self.episodes.items()):
+            e["gone_ms"] = None if key in holding else look.mono_ms if e["gone_ms"] is None else e["gone_ms"]
+            if e["gone_ms"] is not None and look.mono_ms - e["gone_ms"] >= ENDED_AFTER_MS:
+                del self.episodes[key]
+                news.append(self._message(*key, e["began_ms"], "ended", at_ms=look.wall_ms))
+        return news
+
+    def _message(self, code: str, subject: str, began_ms: int, state: str = "once", at_ms: int | None = None) -> dict:
+        text = KINDS[code].text.format(subject=SUBJECTS[subject])
+        if state == "ended":
+            text = "This has ended: " + text.replace(STOPPING, " The STOP switches stay as they are.")
+        return dict(kind="alert", id=make_id(code, subject, began_ms, state), code=code, subject=subject, state=state,
+                    at=utc(began_ms if at_ms is None else at_ms), text=text)
+
+    def _ask_for_stops(self, look: Look) -> set[tuple[str, str]]:
+        """Ask for each STOP switch until it is seen set, for every cause that wants it and has not had it. Returns the ones
+        not confirmed in time. Either of two signs confirms one: facts of that side written AFTER the request show it set;
+        or, where the facts do not say, the request was taken, which root's part does only after the switch was created.
+
+        A request stands for a minute at most, and systemd tries it every 5 seconds; then there is a pause, and the next one
+        comes five minutes after the last. So it keeps trying, and a machine in trouble is not worn out by it."""
+        causes = {k: e for k, e in self.episodes.items() if KINDS[k[0]].stop and not e["stopped"]}
+        if set(causes) - self.asking:                            # a new cause: what was seen set for an earlier one is asked for again
+            self.requests = {s: r for s, r in self.requests.items() if not r.set}
+        self.asking = set(causes)
+        if not causes:
+            self.requests = {}
+            for side in look.facts:
+                if self.world.asked(side):
+                    self.world.withdraw(side)                    # only the request: a switch that is set stays set
+            return set()
+        now, late = look.mono_ms, set()
+        for side, (f, _) in look.facts.items():
+            r = self.requests.setdefault(side, Request(first_ms=now))
+            says, there = None if f is None else f["stop"], self.world.asked(side)
+            if r.stands and not there and r.taken_ms is None:
+                r.taken_ms = now
+            if says is None:
+                r.set |= r.taken_ms is not None
+            elif r.asked_ms is not None and f["mono_ms"] > r.asked_ms:
+                r.set |= says
+            # taken, and facts written after that still say "not set" (someone removed it at once, or it went elsewhere)
+            in_vain = r.taken_ms is not None and says is False and f["mono_ms"] > r.taken_ms and now - r.first_ms <= ASK_FAST_MS
+            if r.set:
+                self.world.withdraw(side)
+            elif r.asked_ms is None or now - r.asked_ms >= ASK_SLOW_MS or in_vain:
+                try:
+                    self.world.ask(side)
+                    r.asked_ms, r.taken_ms, r.stands = now, None, True
+                except OSError:
+                    pass                                         # not even the request could be made: tried again at the next look
+            elif there and now - r.asked_ms > ASK_FAST_MS:
+                self.world.withdraw(side)                        # nothing took it in a minute: the pause
+                r.stands = False
+            if not r.set and now - r.first_ms > CONFIRM_WITHIN_MS:
+                late.add(("STOP_NOT_CONFIRMED", side))
+        if all(r.set for r in self.requests.values()):
+            for e in causes.values():
+                e["stopped"] = True
+        return late
+
+    def _tell(self, news: list[dict], now_ms: int) -> None:
+        """Written down first, then handed to the courier and the journal. The record is also written once a minute when
+        nothing changed: that is how a disk that no longer takes writes is noticed."""
+        if self.courier is not None and news and self.courier.keep_latest(OUTBOX_MOST - len(news) - 1):
+            news = news + [self._message("ALERTS_DROPPED", "", self.world.wall_ms())]
+        self.recent = (self.recent + news)[-RECENT_MOST:]
+        rec = dict(boot_id=self.boot, started_ms=self.started_ms, stops=dict(self.stops), recent=self.recent,
+                   outbox=[] if self.courier is None else self.courier.waiting() + news,
+                   episodes=[{k: v for k, v in e.items() if k != "gone_ms"} for e in self.episodes.values()])
+        if rec != self.saved or now_ms - self.saved_ms >= 60_000:
+            self.store.save(rec)
+            self.saved, self.saved_ms = rec, now_ms
+        if self.courier is not None:
+            self.courier.put(news)
+        for m in news:
+            self.out(json.dumps(m, sort_keys=True))
+
+    def _write_status(self, look: Look) -> None:
+        if self.status_path is None:
+            return
+        words = {True: "set", False: "not set", None: "not known"}
+        st = dict(boot_id=self.boot, mono_ms=look.mono_ms, as_of=utc(look.wall_ms),
+                  open=[dict(code=e["code"], subject=e["subject"], since=utc(e["began_ms"]), asks_for_stop=KINDS[e["code"]].stop) for e in self.episodes.values()],
+                  stop_switches={SUBJECTS[s]: words[None if f is None else f["stop"]] for s, (f, _) in look.facts.items()},
+                  recipient="none: alerts stay on this machine" if self.courier is None else "a simulated one on this machine (offline)",
+                  alerts_waiting=self.courier is not None and bool(self.courier.waiting()), recent=self.recent)
+        try:
+            write_whole(self.status_path, json.dumps(st, sort_keys=True), 0o644)
+        except OSError:
+            pass                                                 # `kt watch status` then says that there is no fresh status
+
+
+STATUS = "/run/kt-watch/status.json"
+
+
+def run(*, fake_recipient: str | None = None, notify=lambda m: None, world: World | None = None, store: Store | None = None,
+        status_path: str = STATUS, sleep=time.sleep, passes: int | None = None) -> int:
+    """`kt watch run`: until it is told to end. It reports itself started after its first look. A look that fails is said, and
+    the next one is made; but the watchdog is not answered for it, so a watcher that can no longer look is restarted, and
+    meanwhile its signs of life stop."""
+    ending = []
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, lambda *_: ending.append(True))
+        except ValueError:                                       # not the main thread (tests)
+            pass
+
+    def say(line: str) -> None:
+        print(line, flush=True)
+    w = Watcher(world or World(), store or Store(), None if fake_recipient is None else FakeRecipient(fake_recipient), out=say, status_path=status_path)
+    if w.courier is not None:
+        w.courier.start()
+    n, started = 0, False
+    while not ending and (passes is None or n < passes):
+        try:
+            w.step()
+            notify("WATCHDOG=1" if started else "READY=1")
+            started = True
+        except Exception as e:  # noqa: BLE001 - one look; what went wrong is named by its type only
+            say(json.dumps(dict(kind="fault", type=type(e).__name__)))
+        n += 1
+        for _ in range(LOOK_EVERY_S):
+            if not ending:
+                sleep(1)
+    notify("STOPPING=1")
+    return 0
+
+
+def status(path: str = STATUS, world: World | None = None) -> tuple[dict, int]:
+    """`kt watch status`: what the watcher last wrote, with 0 (watching, nothing open), 1 (watching, something open) or 2 (no
+    sign of a running watcher: nothing is known)."""
+    w = world or World()
+    try:
+        with open(path, encoding="utf-8") as fh:
+            st = json.load(fh)
+        fresh = st["boot_id"] == w.boot_id() and 0 <= w.mono_ms() - st["mono_ms"] <= 2 * FACTS_MAX_AGE_MS
+        shown = {k: st[k] for k in ("as_of", "open", "stop_switches", "recipient", "alerts_waiting", "recent")}
+    except FileNotFoundError:
+        return dict(watching=False, why="it is not turned on, or has not run since the machine started"), 2
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        return dict(watching=False, why=f"its status cannot be read ({type(e).__name__})"), 2
+    if not fresh:
+        return dict(shown, watching=False, why="its status is old: what follows is how it was then, not now"), 2
+    return dict(shown, watching=True), 1 if shown["open"] else 0

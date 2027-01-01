@@ -11,6 +11,9 @@ below, and a new one fails this test until it is listed too:
   (`kt status` as kt-exec) and `kt-exec-migrate` (its record steps as kt-exec). None of these commands loads the
   execution key's settings (`cli.needs_execution_settings`), and after the migration the key file itself is root's
   alone (0600).
+- SANDBOXED WITHOUT A NETWORK OR A KEY, by systemd itself and only after the owner turned the watcher on: its facts loop
+  (`kt-watch-facts@kt-exec`, which runs all the time) and the one-line unit that creates the sender's STOP switch
+  (`kt-watch-stop@kt-exec`). The watcher's user can make the second run, by asking for a STOP; what it runs is fixed.
 Nothing in deploy/ gives another user a way to act as kt-exec: no sudoers or polkit rule is installed. The privileged
 ADMINISTRATOR (root, the owner's sudo login) can do anything, including start an unsandboxed kt-exec process that reads
 a running unit's credential copy: tests/systemd/stage_b_operator.sh shows both that and that the users kt and
@@ -39,8 +42,10 @@ STARTS = [
     ("bin/kt-update", "count kt-exec", "root only"),
     ("admin/kt-exec-migrate", "kt_as kt-exec stage-b-record claim", "root only"),
     ("admin/kt-exec-migrate", "kt_as kt-exec stage-b-record release", "root only"),
+    ("systemd/kt-watch-facts@.service", "User=%i", "no network"),         # the instance names the user: kt or kt-exec
+    ("systemd/kt-watch-stop@.service", "User=%i", "no network"),
 ]
-AS_KT_EXEC = re.compile(r"(--uid[= ]kt-exec|User=kt-exec|\b(sudo|runuser)\s+(-\S+\s+)*-u\s+kt-exec|kt_as kt-exec|"
+AS_KT_EXEC = re.compile(r"(--uid[= ]kt-exec|User=kt-exec|User=%|\b(sudo|runuser)\s+(-\S+\s+)*-u\s+kt-exec|kt_as kt-exec|"
                         r"(count|ledgers) kt-exec|\bsetpriv\b|\bsu\s+-|\bsu\s+kt-exec)")
 SANDBOX = ("ProtectSystem=strict", "ProtectHome=yes", "PrivateTmp=yes", "NoNewPrivileges=yes", "UMask=0077",
            "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6")
@@ -82,6 +87,12 @@ def test_every_start_as_kt_exec_in_deploy_is_listed_and_each_is_sandboxed_or_roo
         if how == "root only":
             root = next(i for i, line in enumerate(lines) if re.search(r'\$\(id -u\)"? (!=|=) "?0', line))
             assert root < at[0], f"{f} refuses other users only after starting as kt-exec"
+        elif how == "no network":
+            for prop in (*SANDBOX[:-1], "RestrictAddressFamilies=AF_UNIX", "PrivateNetwork=yes", "IPAddressDeny=any", "CapabilityBoundingSet="):
+                assert prop in lines, f"{f} lacks {prop}"
+            hidden = next(line for line in lines if line.startswith("InaccessiblePaths=")).split("=", 1)[1].split()
+            assert {"-/etc/kt", "-/run/credentials"} <= set(hidden), f"{f} could reach the execution key's settings or a running sender's copy"
+            assert not any("kt-sender" in _code(line) for line in lines), f"{f} runs in the key holders' group"
         else:
             text = "\n".join(lines)
             for prop in SANDBOX:

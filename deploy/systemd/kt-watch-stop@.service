@@ -1,0 +1,48 @@
+# Sets one STOP switch, and can do nothing else: it creates the file, as the owner of the state folder, and never removes or
+# empties one. A switch that is set stays as it is. Only when that worked does root take the request away, so a request that is
+# gone means a switch that was created; one that is still there is tried again, every 5 seconds.
+#
+# Only the switch: the sender ends its run on it and goes on to its read-only reconciliation. `sudo kt-emergency-stop` does more.
+[Unit]
+Description=Kalshi trading: set the STOP switch of user %i for the watcher (creates the file; never removes one)
+Documentation=file:/opt/kalshi-trading/docs/RUNBOOK.md
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+User=%i
+UMask=0077
+ExecStart=/bin/sh -c ': >> "/var/lib/%i/state/STOP"'
+ExecStartPost=+/bin/rm -f /run/kt-watch-stop/%i
+ExecStopPost=/bin/sh -c '[ "$SERVICE_RESULT" = success ] || sleep 5'
+TimeoutStartSec=20
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=kt-watch-stop
+
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+InaccessiblePaths=-/etc/kt -/run/credentials
+ProtectSystem=strict
+ReadWritePaths=-/var/lib/%i/state
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

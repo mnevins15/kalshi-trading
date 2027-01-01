@@ -1,0 +1,10 @@
+# The watcher asks for a STOP switch by creating /run/kt-watch-stop/<user>. systemd sees it here and starts
+# kt-watch-stop@<user>.service, which creates that user's switch. Started and stopped with kt-watch.service.
+[Unit]
+Description=Kalshi trading: the watcher's request for the STOP switch of user %i
+Documentation=file:/opt/kalshi-trading/docs/RUNBOOK.md
+PartOf=kt-watch.service
+ConditionPathExists=/var/lib/%i/state
+
+[Path]
+PathExists=/run/kt-watch-stop/%i

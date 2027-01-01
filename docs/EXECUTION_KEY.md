@@ -630,6 +630,8 @@ the data key's own Stage A proves it read-only at the exchange.
 | --- | --- | --- | --- | --- |
 | `kt.service`, `kt-shadow.service`, `kt feed-check`, `kt …` (the engine; root starts the units, `kt` runs as user kt) | kt, kt | file `/etc/kt/kalshi.key` (0600 kt:kt) | no: `/etc/kt/exec` cannot be opened by kt (0750 root:kt-exec), the services also have it `InaccessiblePaths` | no |
 | the strategy sandbox (`kt-strategy@.service`) | kt-strategy | no | no | no |
+| the watcher (`kt-watch.service`; off until you turn it on: RUNBOOK, "The watcher") | kt-watch | no | no | no: it can open no folder of the engine's and has no network |
+| its facts steps (`kt-watch-facts@kt`, `kt-watch-facts@kt-exec`; they run only with it) | kt; kt-exec, **kt-exec** | no: `/etc/kt` and `/run/credentials` are hidden from them | no: the same | no: no network |
 | `sudo kt-exec-run <command>` that does not sign (status, recover, Stage A of the data key, …) | kt-exec, **kt-exec** | its own credential copy | no | no |
 | `sudo kt-exec-run prodcheck preview / execute / review`, `pilot preview`, Stage A `--key execution` | kt-exec, **kt-sender** | its own copy | its own copy, while it runs | `prodcheck execute` only, through its own gates (one Stage B attempt) |
 | the BTC pilot's sender `kt-exec-sender@<run>.service` (only `sudo kt-pilot-start <run>`) | kt-exec, **kt-sender**, non-dumpable | its own copy | its own copy, while it runs | yes, its one approved market, through its own gates |
@@ -654,7 +656,7 @@ How a process of one row is kept from another's copy, and what was checked:
 * **What remains.** (1) root, and an unsandboxed process of kt-exec, which only root can start (CI shows it reads
   the copy by its path). (2) Two key holders can reach each other's copies (same user and group; a signing
   `kt-exec-run` command is not made non-dumpable): both hold the same key. (3) Every kt-exec process owns the
-  sender's folder: a compromised `kt-exec-run` command could alter the sender's ledgers and the pilot's run record
+  sender's folder: a compromised `kt-exec-run` command (or facts step) could alter the sender's ledgers and the pilot's run record
   (`pilot-run.record`, `pilot_record.py`) in that folder; a command that does not sign still cannot sign with the
   execution key, and Kalshi's own order history and fills (read by the data key) stay the outside evidence a review
   compares. Separate users for the sender's folder would close this and are not built. (4) Signals: a kt-exec process
