@@ -1161,11 +1161,11 @@ def machine_restarts(b):
     b.start()
 
 
-@pytest.mark.parametrize("how", ["the machine restarted", "one switch was never confirmed"])
+@pytest.mark.parametrize("how", ["the machine restarted", "one switch was never confirmed", "its last facts are seconds old"])
 def test_a_cause_that_was_over_before_the_watcher_started_sets_nothing(bench, how):
-    """Turned off with a cause on record, turned on when it is long over. It may have been the owner who ended it, and removed
-    the switches for the next run."""
-    if how == "one switch was never confirmed":
+    """Turned off with a cause on record, turned on when it is over. It may have been the owner who ended it, and removed the
+    switches for the next run. Turned on within seconds, it finds the facts of before, and they still tell of the cause."""
+    if how != "the machine restarted":
         bench.can_be_set = {"kt"}
     real_order(bench, "lost_ack")
     bench.go(60)
@@ -1176,7 +1176,10 @@ def test_a_cause_that_was_over_before_the_watcher_started_sets_nothing(bench, ho
     if how == "the machine restarted":
         machine_restarts(bench)
     else:
+        bench.w.t += 3 * S
         bench.start()
+    if how == "its last facts are seconds old":
+        bench.watcher.step()
     bench.go(300)
     assert bench.w.asks == asks and not any(os.path.exists(bench.w.switch(s)) for s in bench.w.sides())
     assert {("ORDER_UNKNOWN", "kt-exec"), ("RECORD_HALTED", "kt-exec")} <= set(bench.told("ended")) and open_now(bench) == set()

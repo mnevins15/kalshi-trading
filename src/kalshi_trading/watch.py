@@ -408,6 +408,7 @@ class Watcher:
         self.asking: set[tuple[str, str]] = set()                # ... and the causes it is asked for
         self.not_confirmed: set[tuple[str, str]] = set()
         self.clock_ok, self.clock_asked_ms, self.offset_ms = True, None, wall - now
+        self.began_ms = now
         self.looked_ms, self.saved, self.saved_ms = now, None, now
         self.started_ms = rec.get("started_ms", 0)
         news = [self._message("MACHINE_RESTARTED", "", wall)] if rec and not same_boot else []
@@ -424,6 +425,9 @@ class Watcher:
         if self.clock_asked_ms is None or now - self.clock_asked_ms >= CLOCK_ASK_EVERY_MS:
             self.clock_ok, self.clock_asked_ms = w.clock_ok(), now
         facts = {s: w.facts(s) for s in w.sides()}               # the facts first and the units after them: see `conditions`
+        # Facts from before this process began are none of its own: what they say may have been put right while it was off. The
+        # next ones are seconds away.
+        facts = {s: (None, "FACTS_STALE") if f is not None and f["mono_ms"] < self.began_ms else (f, why) for s, (f, why) in facts.items()}
         units = w.units()
         disk = "DISK_FULL" if self.store.disk_refused else w.disk()
         look = Look(w.wall_ms(), w.mono_ms(), facts, units, disk, self.clock_ok)
