@@ -26,7 +26,8 @@ table at the end.
 **Paste** (if no Paste appears, look for a clipboard button at the edge of the terminal window; AWS's own help
 page could not be opened from the build session, so that detail is unchecked). Then wait until the prompt, a
 line ending in `$`, is back before pasting the next block. No step needs a Control key or a text editor.
-Pasting a block a second time is harmless everywhere in steps 2 to 5.
+Pasting a block a second time is harmless everywhere in steps 2 to 5. If the last lines of a block did not run (in some
+terminals `sudo` swallows the line after its own), paste those lines again.
 
 ## Which commit the server runs
 

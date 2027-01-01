@@ -7,6 +7,9 @@ On the server the same commands are typed as `kt ...`: the server's `kt` adds th
 the engine's user. Setting the server up, and its own commands (`sudo kt-emergency-stop`, `sudo kt-offline`,
 `sudo kt-set-key`, `sudo kt-update`, `sudo kt-server-check`), are in `docs/SERVER_SETUP.md`.
 
+A block that stands in round brackets, `( ... )`, is pasted whole. Every other block is a list of commands: take one line at
+a time. `sudo` reads the terminal, and in some terminals it swallows the line pasted after its own.
+
 ## 0. Always available: stop, disarm, look
 
 ```
