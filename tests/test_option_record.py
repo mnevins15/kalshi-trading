@@ -160,11 +160,12 @@ BAD = [("timestamp", dict(timestamp="1801000000000")), ("timestamp", dict(timest
        ("instrument_name", dict(instrument_name="ETH-26FEB27-3000-C")), ("instrument_name", dict(instrument_name="BTC-30FEB27-90000-C")),
        ("iv", dict(iv=None)), ("iv", dict(iv=float("nan"))), ("index_price", dict(index_price="97012.5")),
        ("amount", dict(amount=float("inf"))), ("direction", dict(direction="long")), ("trade_seq", dict(trade_seq=3.0)),
+       ("iv", dict(iv=10 ** 400)), ("index_price", dict(index_price=-(10 ** 400))), ("amount", dict(amount=10 ** 400)),   # no float holds them
        ("block_trade_id", dict(block_trade_id="")), ("block_trade_id", dict(block_trade_id=12)),
        ("block_rfq_id", dict(block_rfq_id="RFQ-12")), ("block_rfq_id", dict(block_rfq_id=True)), ("block_rfq_id", dict(block_rfq_id=12.5))]
 
 
-@pytest.mark.parametrize("field,change", BAD, ids=[f"{f}={c[f]!r}" for f, c in BAD])
+@pytest.mark.parametrize("field,change", BAD, ids=[f"{f}={c[f]!r}"[:40] for f, c in BAD])
 def test_an_invalid_essential_field_blocks_until_resolved_whichever_route_brought_it(field, change):
     bad = dict(trade(T0 - 10 * MIN, 1), **change)
     assert orec.invalid(bad) == field

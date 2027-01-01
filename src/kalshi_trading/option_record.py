@@ -62,7 +62,7 @@ THE RULES. They are this engine's, not research's: the registered rule never saw
     - timestamp: an integer of milliseconds;
     - trade_id: text or an integer, not empty;
     - instrument_name: a BTC option by research's own pattern (`strategy_a.sources.deribit_trade_row`);
-    - iv, index_price and amount: finite numbers; iv in PERCENT: a positive iv below 1 is refused as a fraction in the
+    - iv, index_price and amount: finite numbers that a float can hold; iv in PERCENT: a positive iv below 1 is refused as a fraction in the
       wrong units (`IV_MIN_PERCENT`, PROVISIONAL); an iv of 0 is valid, and the frozen screen leaves the trade out;
     - direction: "buy" or "sell";
     - trade_seq: an integer;
@@ -122,6 +122,14 @@ def _int(v) -> bool:
     return isinstance(v, int) and not isinstance(v, bool)
 
 
+def _finite(v) -> bool:
+    """A number that a float can hold. A whole number too large for one is not (`math.isfinite` raises for it)."""
+    try:
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    except OverflowError:
+        return False
+
+
 def _tid(row):
     tid = row.get("trade_id") if isinstance(row, dict) else None
     return str(tid) if (isinstance(tid, str) and tid) or _int(tid) else None
@@ -138,8 +146,7 @@ def invalid(row) -> str | None:
     if deribit_trade_row(row) is None:
         return "instrument_name"
     for k in ("iv", "index_price", "amount"):
-        v = row.get(k)
-        if not (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)):
+        if not _finite(row.get(k)):
             return k
     if 0 < row["iv"] < IV_MIN_PERCENT:
         return "iv (below 1: a fraction, not percent)"
