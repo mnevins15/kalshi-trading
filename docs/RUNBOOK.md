@@ -731,14 +731,17 @@ blocks by kind and shows what they cost against the frozen ledger (`frozen_minus
 
 An observe run whose answers nobody on this side can read. What the rule answers, every second, and how each market ended is
 sealed to a public key as it is recorded. This server can write those files and cannot open them. You see the health of the
-feeds and of the process, and nothing else. It sends no order.
+feeds and of the process, and the spot minutes it received (public prices). It sends no order.
 
-**First, in writing with Research:** who keeps the private key, and when the log may be opened. They make the key pair on a
-machine of theirs and give you the PUBLIC half (64 characters) and its SHA-256. The private half never comes to this server,
-to this repository or into a chat.
+**First, in writing with Research:** who keeps the private key, when the log may be opened, and how a copy of the first file
+reaches them as soon as it exists. That one holds what was started and no answer of the rule, and opening it is the only proof
+that the key is the right one. They make the key pair on a machine of theirs and give you the PUBLIC half (64 characters) and
+its SHA-256. The private half never comes to this server, to this repository or into a chat.
 
 1. Once, add the public key at the end of the configuration. (Any edit of that file switches Stage B off and voids its
-   approvals.)
+   approvals.) If `sudo grep -A1 '^\[blind\]' /etc/kt/local.toml` shows a `[blind]` already, do not paste this: change the key in
+   it. With two of them every `kt` command refuses, `kt stop` and `kt disarm` too, until one is gone. `sudo
+   kt-emergency-stop` still sets every STOP switch and stops everything then; only its "revoked" steps say FAILED.
 
    ```
    sudo tee -a /etc/kt/local.toml > /dev/null <<'EOF'
@@ -755,11 +758,12 @@ to this repository or into a chat.
    ```
    kt permit status
    kt shadow check --phase observe --blind
-   kt shadow preview --phase observe --blind --until <UTC END, e.g. 2027-01-31T00:00>
+   kt shadow preview --phase observe --blind --resume-after-restart --until <UTC END, e.g. 2027-01-31T00:00>
    ```
 
    In the preview, `sealed_to_key_sha256` must be the SHA-256 Research gave you. If it is not, stop: what is sealed to a
-   wrong key can never be read. The preview lists everything that will be visible and everything that is sealed.
+   wrong key can never be read. The preview lists everything that will be visible and everything that is sealed. Without
+   `--resume-after-restart` the first fault, and any restart, ends the observation for good.
 
 3. Arm within five minutes, then start. Like every shadow run it refuses while the engine's STOP switch is set.
 
@@ -768,7 +772,9 @@ to this repository or into a chat.
    sudo systemctl start kt-shadow
    ```
 
-4. Look at it whenever you like. Nothing these show depends on what the rule answered.
+4. Look at it whenever you like. Nothing these show depends on what the rule answered. Look first at
+   `spot_record.seven_day_window_whole` in the status: while it is `false` the rule has no value in any second, and a run that
+   records nothing of use looks as healthy as any other.
 
    ```
    kt shadow status                  # the feeds, the seconds handled, the records sealed
@@ -776,27 +782,35 @@ to this repository or into a chat.
    journalctl -u kt-shadow -n 20     # one line every ten minutes
    ```
 
-5. End it with `kt disarm`. A permission and a run last at most 31 days each. A longer observation takes a new permission,
-   preview and approval.
+5. End it with `kt disarm`. That also sets the engine's STOP switch, as always, and the next run is refused until you have
+   removed it. A permission and a run last at most 31 days each. A longer observation takes a new permission, preview and
+   approval.
 
 | You see | It means |
 |---|---|
-| A refusal that the run would show its results | `--blind` is missing. Type the command again with it. |
-| `a_record_could_not_be_sealed: true`, or "ended on SealError" | A record could not be written. The run ended: it never goes on unrecorded, and the market in progress is lost. Look at the disk (`df -h`) and at who owns `/var/lib/kt/state/shadow`. The service tries again only if the run may resume, five times in 15 minutes at most. |
-| "ended on" any other name | A fault. What it said is in the sealed record only. The service starts the run again if its preview said `--resume-after-restart`. |
-| The run does not begin | The reason is in `journalctl -u kt-shadow`. If the strategy process did not come up: `sudo kt-offline model-check`, then `sudo kt-offline parity`. Its own error output is kept nowhere. |
+| "visible paper: none is on record", or "the rule's results would be seen" | `--blind` is missing. Type the command again with it. |
+| "a file of its own could not be written", or `a_record_could_not_be_sealed: true` | The disk is full, or the folder is not the service's. The run ended: it never goes on unrecorded, and what it had not sealed yet is lost. Look at `df -h` and at who owns `/var/lib/kt/state/shadow`. Then type `kt disarm`, and preview again when there is room: a full disk may also have kept the run's own end from being recorded. |
+| "what it said is in the sealed record only" | A fault of another kind, named by its type. The service starts the run again if its preview said `--resume-after-restart`. |
+| "what it said is lost" | The same, and the end of the sealed log could not be written either. Look at the disk. |
+| `"source": "clock"` for longer than a minute | The machine's clock was stepped. Every second counts as unhealthy until the service is restarted: `sudo systemctl restart kt-shadow`. |
+| The run does not begin, or ends on `SeriesFault` | The reason is in `journalctl -u kt-shadow`. If it is the strategy process: `sudo kt-offline model-check` (files only), then tell the engineer. What the frozen code printed is kept nowhere, for any run. Do not run `parity` to find out: one that fails withdraws the verified parity, and then no BTC run starts. |
 | "does not name the key this blind observation was approved with" | `[blind]` was changed. Put the approved key back, or preview again. |
 
 **On the disk:** `/var/lib/kt/state/shadow/<run id>.sealed/`, one file for each start, each market and each end of the
 process. Every file is exactly 1 MiB whatever it holds, so neither a name nor a size says anything: about 100 MB a day, 3 GB
-in 31 days. Never delete, rename or edit one. Each names the one before it, and a gap shows when the log is opened. It is the
-only copy.
+in 31 days. Never delete, rename or edit one. It is the only copy. Each names the one before it. Whoever opens the log is told
+what is missing or altered, and where a process was stopped without its last record.
+
+**What a hard stop costs** (power, a kill, a full disk): every market not sealed yet, whole. A market is sealed when its result
+is known, a few minutes after its close, at most fifteen.
 
 **What it earns here:** nothing. None of its markets counts toward the eight observed ones, and no gate can read it. Whether
 the interval was blind, and what it may be used for, is Research's to say.
 
-**What it does not hide:** the memory of the process from someone who is root on this server; the times at which things
-happen; anything from someone who runs the same rule on the same data elsewhere.
+**What it does not hide:** the memory of the process, the strategy process's temporary files (the received messages of finished
+markets) and how long it works each second, from someone who is root on this server; how a market ended, from whoever reads the
+spot minutes in `spot-minutes.db`, which are public prices and stand there in clear; anything from someone who runs the same
+rule on the same data elsewhere.
 
 **Before an older build is put back:** `kt disarm` first. A build from before this one cannot read the record of a blind run
 that is still open: its `kt status` lists `shadow.db` as unreadable and its `kt disarm` says INCOMPLETE. Once the run is

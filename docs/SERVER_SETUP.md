@@ -444,10 +444,11 @@ your approval recorded here, and `parity` ending in `PASS`).
 
    ```sh
    kt resume --confirm REMOVE-STOP
-   kt shadow check --phase observe
+   kt shadow check --phase observe --blind
    ```
 
-   For a blind run add `--blind` here and in step 3, and do its key first (`RUNBOOK.md`, "Blind observation").
+   Do the key of a blind run first (`RUNBOOK.md`, "Blind observation"). For a run whose results you may see, leave out
+   `--blind`, here and in step 3: that run needs the `paper` permission.
 
 3. Preview. Put a UTC end time at most 31 days ahead in place of the placeholder, in the form
    `2027-01-15T00:00`. The preview contacts no host. It reads the key installed on this server, to bind the
@@ -455,7 +456,7 @@ your approval recorded here, and `parity` ending in `PASS`).
    opens (the options source), the window, where the spot history may begin, and an approval phrase.
 
    ```sh
-   kt shadow preview --phase observe --until PUT-THE-END-TIME-HERE
+   kt shadow preview --phase observe --blind --until PUT-THE-END-TIME-HERE
    ```
 
    Two optional additions, both shown in the preview before anything is armed: `--resume-after-restart` lets
