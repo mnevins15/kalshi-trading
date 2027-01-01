@@ -65,6 +65,13 @@ led = L.Ledger(sys.argv[1], readonly=True)
 print(eval(sys.argv[2]))' "$RECORD" "$1")
 }
 nothing_sent() { is "$(ledger 'len(led.intents())')" 0 && is "$(venue 's["posts"]')" 0; }
+ANSWERS=$NEW/order-answers.jsonl            # what the exchange answered to each order, as it came (order_answers.py)
+answers() {  # an expression on that file's lines; "no file" where there is none
+    [ -e "$ANSWERS" ] || { echo "no file"; return; }
+    "$PY" -I -c 'import json, sys
+rows = [json.loads(x) for x in open(sys.argv[1]).read().splitlines()]
+print(eval(sys.argv[2], {"rows": rows}))' "$ANSWERS" "$1"
+}
 . "$REPO/tests/systemd/owner_tty.sh"     # the owner's terminal: on_tty, phrase_of, typed_execute, the leak scans
 preview() {  # preview CAPTURE: Stage B's preview, through kt-exec-run on a terminal (its phrase is shown there only)
     on_tty "$1" -- sudo kt-exec-run prodcheck preview --ticker "$T" --side yes --count 1 --limit 0.15
@@ -328,6 +335,7 @@ check "execute after the emergency stop: blocked, nothing sent" nothing_sent
 for f in e1 e2 e3 e4; do echo "  $f: $(jf "$W/$f.out" '(d["engine_status"], d["reason"], d["submitted"])')"; done
 
 echo "== 6. the one order ($SCENARIO)"
+check "no order was sent so far, and no answer to one is on file" is "$(answers 'len(rows)')" "no file"
 kt resume --confirm REMOVE-STOP > /dev/null; sudo kt-exec-run resume --confirm REMOVE-STOP > /dev/null
 preview "$W/p5.out"
 if [ "$SCENARIO" = complete ]; then
@@ -338,6 +346,15 @@ if [ "$SCENARIO" = complete ]; then
         is "$(jf "$W/e5.out" '(d["status"], d["fill_confirmed"], d["position_reconciled"], d["stage_b_proof"]["proven"])')" "('FILLED', True, True, True)"
     check "one order reached the exchange" is "$(venue 's["posts"]')" 1
     check "Stage B passed on the record" is "$(ledger 'prodcheck.stage_b_passed(led)')" True
+    check "what the exchange answered is kept from inside the command's sandbox: one line, HTTP 201, nothing cut out, this order's own id" \
+        is "$(answers '(len(rows), rows[0]["mode"], rows[0]["http_status"], rows[0]["body_scrubbed"], "order_id" in rows[0]["body"], rows[0]["client_order_id"])')" \
+        "(1, 'prodcheck', 201, False, True, '$(ledger 'led.intents()[0]["client_order_id"]')')"
+    check "  the file is the sender's user's alone" is "$(stat -c '%U:%G %a' "$ANSWERS")" "kt-exec:kt-exec 600"
+    for user in kt kt-strategy kt-deploy; do
+        refused "user $user reads it" systemd-run --quiet --wait --pipe --collect -p User=$user /bin/cat "$ANSWERS"
+    done
+    check "  it holds no approval phrase, no key id and nothing of the request's headers" \
+        test "$(holding "$NEEDLES" "$ANSWERS")" = 0 -a "$(grep -c -i -e ci-exec-key -e ci-data-key -e kalshi-access "$ANSWERS")" = 0
 else
     : > "$V/hold"
     execute "$W/p5.out" "$W/e5.out" &
@@ -378,6 +395,7 @@ else
     st=$(ledger 'led.intents()[0]["status"]')
     check "the intent is $st: written before the order, its answer never recorded" test "$st" = SENT -o "$st" = UNKNOWN
     check "one order at the exchange, filled there" is "$(venue '(s["posts"], len(s["orders"]), s["orders"][0]["status"], len(s["fills"]))')" "(1, 1, 'executed', 1)"
+    check "the command was stopped before an answer came, so none is on file (docs/RUNBOOK.md says so)" is "$(answers 'len(rows)')" "no file"
 
     echo "== 7. the read-only recovery, shown first and then applied: STOP set, Stage B switched off, the data key only"
     sed -i '/^\[prodcheck\]/,/^\[/ s/^enabled = true /enabled = false/' /etc/kt/local.toml

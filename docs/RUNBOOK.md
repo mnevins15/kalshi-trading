@@ -74,9 +74,10 @@ A fill that shows no fee keeps its order open as well, until the fee shows: the 
 since it can be behind too. The one exception is a very small fill whose fee the rounding of the others' already covers
 (`KALSHI_API_NOTES.md`).
 
-**What the exchange answered to an order.** Every answer to an order this engine sends, and every order that got no
-answer, is kept as one line in `order-answers.jsonl` beside the ledger of the process that sent it (on a migrated server:
-`/var/lib/kt-exec/state/order-answers.jsonl`, owner-only, mode 0600; `order_answers.py`). A line holds the time, the
+**What the exchange answered to an order.** Every answer to an order this engine sends, and every order whose connection
+ended without one, is kept as one line in `order-answers.jsonl` beside the ledger of the process that sent it (on a migrated
+server: `/var/lib/kt-exec/state/order-answers.jsonl`, owner-only, mode 0600; `order_answers.py`). A command that is stopped
+while it waits for the answer (the emergency stop, Ctrl-C, a kill) leaves no line: nothing was answered to it. A line holds the time, the
 order's own client id and market (so that you can tell which order it is about), the HTTP status, the exchange's code,
 message and details, and the answer's body (at most 4,096 characters, with its whole length and hash). The request's
 headers, where the key's id and the signature are, never reach it; and should an answer repeat one, a key id, a field
