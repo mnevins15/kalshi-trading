@@ -17,7 +17,7 @@ Expiries are found from the trades, and the fit's windows are by time, so no sub
 | index price | the venue's index at the trade, USD | standardizes the strikes |
 | amount | in bitcoin | weight √amount |
 | direction, price | as the venue sends them | compared, to tell copies apart |
-| block marker | explicit on every trade: `block_trade_id` (text or none), `block_rfq_id` (integer or none), `block_delayed` (true or false) | a screen trade has neither id. A missing marker would put block trades into the fits |
+| block marker | explicit on every trade: `block_trade_id` (text or none), `block_rfq_id` (integer or none), `block_delayed` (none, or the time in ms at which a delayed Block RFQ trade was published) | a screen trade has neither id. A missing marker would put block trades into the fits |
 
 **2. Time and availability.**
 * Every trade stamped by g − 60 s must be in a complete history answer received before g. The adapter asks for it at

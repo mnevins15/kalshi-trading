@@ -470,6 +470,11 @@ def test_the_record_opens_nothing_neither_file_imports_the_other_and_only_the_di
     ({"block_delayed": False}, None), ({"block_delayed": None}, None),
     ({"block_trade_id": "BLOCK-1", "block_delayed": "true"}, "block_delayed"), ({"block_rfq_id": 3, "block_delayed": 1}, "block_delayed"),
     ({"block_delayed": True}, "block_delayed (a late block publication on a trade with no block id)"),
+    # the type the venue documents (read in search excerpts on 1 January 2027): the publication time, in milliseconds
+    ({"block_rfq_id": 3, "block_trade_id": "154", "block_delayed": T0 - 10 * MIN + 8 * 60 * MIN}, None),
+    ({"block_rfq_id": 3, "block_delayed": T0 - 10 * MIN}, None), ({"block_rfq_id": 3, "block_delayed": T0 - 10 * MIN - 1}, "block_delayed"),
+    ({"block_rfq_id": 3, "block_delayed": float(T0)}, "block_delayed"), ({"block_rfq_id": 3, "block_delayed": str(T0)}, "block_delayed"),
+    ({"block_delayed": T0}, "block_delayed (a late block publication on a trade with no block id)"),
 ])
 def test_the_block_fields_are_checked_by_their_documented_types(more, bad):
     assert orec.invalid(trade(T0 - 10 * MIN, 1, **more)) == bad

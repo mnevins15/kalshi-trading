@@ -81,7 +81,7 @@ enabled.
 The trade schemas' block fields, as the owner read the venue's documentation (23 December 2026; not read from this
 session): block_rfq_id an optional integer, block_trade_id an optional string, and block_delayed on a late
 publication, which keeps the trade's original timestamp and trade_seq. Their checks are the record's
-(`option_record.invalid`); block_delayed is publication metadata, checked and never compared. The units of iv and
+(`option_record.invalid`); block_delayed is publication metadata, a time in milliseconds, checked and never compared. The units of iv and
 whether the venue answers from the United States stay UNVERIFIED until observed; an empty page proves neither access
 nor its absence.
 

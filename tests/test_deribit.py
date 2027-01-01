@@ -306,6 +306,27 @@ def test_a_block_trade_published_hours_late_with_an_old_sequence_changes_nothing
     assert orec.invalid(rfq) is None and sources.deribit_trade_row(rfq)[9] == 77   # an integer Block RFQ id, as research stored it
 
 
+def test_a_start_up_load_that_holds_a_block_rfq_trade_with_its_documented_publication_time_completes():
+    """The venue documents `block_delayed` as the time, in milliseconds, at which a Block RFQ trade is published. While
+    the record took only true or false, one such trade in the day before made the load's answer not clean at every
+    attempt: the start-up could never complete."""
+    stamp = G - 9 * 60 * MIN + 3
+    rfq = trade(stamp, 800, seq=3, strike=100000, block_rfq_id=77, block_trade_id="154", block_delayed=stamp + 8 * 60 * MIN)
+    r = Rig(Venue(steady(START, G - 10 * MIN) + [rfq]))
+    r.start(G - 8 * MIN)
+    c = r.feed.record.counts
+    assert r.feed.bootstrapped and "history answers not clean" not in c and r.feed.record.open_faults() == []
+    r.cycle(G - 30_000)
+    assert r.feed.health(G).ok
+    row, = [x for e in r.hub.drain() if e["source"] == "option_trades" for x in e["rows"] if x[0] == stamp]
+    assert row[8:] == ["154", 77] and deribit.usable_screen(rfq) is None       # handed over with its ids: the frozen screen leaves it out
+    # one published while the stream is up: its original stamp and number, hours late; counted, and nothing else changes
+    later = trade(G - 8 * 60 * MIN + 40_000, 801, seq=4, strike=100000, block_rfq_id=78, block_delayed=G + 40_000)
+    r.stream(1, [later], G + 40_200)
+    assert r.feed.counts["block trades published late (stream)"] == 1 and r.feed.health(G + 41_000).ok
+    assert r.feed.counts["screen trades later than the stream-lag check"] == 0 and r.feed.recovery_lag_ms() == deribit.STREAM_LAG_MS
+
+
 # --------------------------------------------------------------------------------------------- reconnection
 def test_a_reconnection_alone_is_never_enough_what_the_stream_may_have_missed_is_read_again():
     v = Venue(steady(START, G - 10 * MIN))

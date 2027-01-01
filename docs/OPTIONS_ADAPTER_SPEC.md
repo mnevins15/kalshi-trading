@@ -394,9 +394,13 @@ history only (and, where the private handoff is present, `tests/test_deribit_pri
 * **Block fields (the owner's reading of the two public trade schemas, 23 December 2026; not read from this build
   session).** `block_rfq_id` an optional integer, `block_trade_id` an optional string, `block_delayed` on a late
   publication, which keeps the original timestamp and trade_seq. The record checks their types (text in
-  `block_rfq_id`, an empty or non-text `block_trade_id`, or a non-boolean `block_delayed` blocks; `block_delayed`
-  true with no block id is refused, PROVISIONAL), validates the sequence before the frozen screen leaves a block
-  trade out, and never compares `block_delayed` (publication metadata, like receipt).
+  `block_rfq_id`, or an empty or non-text `block_trade_id`, blocks; `block_delayed` set with no block id is
+  refused, PROVISIONAL), validates the sequence before the frozen screen leaves a block trade out, and never
+  compares `block_delayed` (publication metadata, like receipt). **Its type, corrected on 1 January 2027:** the
+  venue documents a time in milliseconds, when a Block RFQ trade with delayed publication is published (read in
+  search excerpts). The record took only true or false until then, so one such trade in the day before would have
+  made the start-up load's answer not clean at every attempt, and the input could never have been ready. Now a
+  time not before the trade's own stamp is accepted too; text, a fraction or an earlier time still blocks.
 * **What it never does.** It never decides a second again, never uses a quote, a mark or the venue's own volatility
   for a trade's `iv`, and never lets the realized-variance value stand in for a missing or doubtful record.
 * **Parity.** On identical eligible inputs (the handoff's scenario), the option trades go through the adapter and
