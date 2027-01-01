@@ -618,7 +618,8 @@ R8=$(records | grep -v '^control\.db '); n8=$(n_req)
 /usr/local/bin/kt pilot gates > "$W/gates.out" 2>&1; rc=$?
 cut -c1-150 "$W/gates.out" | sed 's/^/           | /'
 check "kt pilot gates: exit $rc, and its first line" is "$rc $(head -n 1 "$W/gates.out")" "1 PILOT: BLOCKED, disarmed"
-for line in "  - release: BTC modes are sealed: no owner acknowledgment" "  - model: Strategy A artifact not imported and approved" \
+for line in "  - release: BTC modes are sealed: no permission is in force for it (kt permit status): visible paper: none is on record; the pilot: none is on record" \
+            "  - model: Strategy A artifact not imported and approved" \
             "  - parity: replay equivalence with the reference is not verified" "  - input options: BLOCKED" "  - input warmup: BLOCKED" \
             "  - shadow: no record of healthy shadow operation" "  - spot history: no spot-minute record exists" \
             "  - safety: no record of a passing safety-test run for this build" "  - account: not reconciled" \

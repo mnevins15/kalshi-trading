@@ -69,7 +69,7 @@ def checker(tmp_path, layout_body: str, *, status_kt='{"x": 1}', status_exec='{"
 STATUS = ('{"stop_switch": true, "unreadable": {}, "ledgers": {"prodcheck.db": {"armed_authorizations": [], "pilot_armed": false, '
           '"pilot_stopped": false, "unresolved": 0, "halted": null}}}')
 ENGINE = STATUS[:-1] + (', "stage_b_order_enabled_in_config": false, "stage_a_read_enabled_in_config": true, '
-                        '"release_acknowledged": false, "model_approval_scope": []}')
+                        '"release_acknowledged": false, "model_approval_scope": [], "permissions": {"diagnostic": {"open": false}}}')
 
 
 def layout_says(lines: list[str], rc: int) -> str:

@@ -289,6 +289,26 @@ def test_the_shadow_unit_runs_the_read_only_command_is_never_started_for_the_own
         assert uses and all("systemctl stop kt-shadow.service" in x or "is-active kt-shadow.service" in x for x in uses), (name, uses)
 
 
+def test_this_boots_record_of_permissions_is_made_empty_in_memory_and_nothing_here_gives_one(tmp_path):
+    """docs/RUNBOOK.md, "Permissions". systemd makes the folder at every boot, and the set-up makes it once; /run is emptied by a
+    restart of the machine, which ends every permission. No script, unit or file of this folder gives one."""
+    from kalshi_trading import permissions
+    root = tmp_path / "root"
+    cmds = bootstrap(root)
+    create = "systemd-tmpfiles --create /etc/tmpfiles.d/kt.conf"
+    assert cmds.count(create) == 1 and cmds.index("chown root:root /etc/tmpfiles.d/kt.conf") < cmds.index(create) < cmds.index("systemctl restart kt.service")
+    assert bootstrap(root).count(create) == 1                                # at every update: a folder that is there keeps what it holds
+    assert not (root / "run").exists() and tree(root)["etc/tmpfiles.d/kt.conf"][0] == "0o644"
+    lines = [line.split() for line in (root / "etc/tmpfiles.d/kt.conf").read_text().splitlines() if line.strip() and not line.startswith("#")]
+    assert lines == [["d", permissions.RUN_DIR, "2750", "kt", "kt", "-"]] and permissions.RUN_DIR.startswith("/run/")
+    for d, _, files in os.walk(DEPLOY):
+        for name in files:
+            if not name.endswith(".pyc"):
+                text = open(os.path.join(d, name)).read()
+                assert not re.search(r"permit\s+give|PERMIT (diagnostic|history|blind|paper|pilot)|KT_TEST_PERMIT_DIR", text), name
+                assert "kt-permit" not in text or name in ("tmpfiles-kt.conf", "bootstrap.sh", "kt_layout.py"), name
+
+
 def test_the_watcher_is_installed_off_and_one_that_is_on_goes_on_with_the_new_code(tmp_path):
     """docs/RUNBOOK.md, "The watcher". Its files are put in place and its user is made; nothing enables or starts it. The one
     command that names it restarts it only if it runs already."""
@@ -462,7 +482,7 @@ def _status_programs(script: str) -> list[str]:
     return [p for p in re.findall(r"-I -c '\n(.*?)'", text, flags=re.S) if "json.load(sys.stdin)" in p]
 
 
-def test_the_server_scripts_read_the_status_the_engine_really_prints(tmp_path, capsys):
+def test_the_server_scripts_read_the_status_the_engine_really_prints(tmp_path, capsys, this_boot):
     """kt-emergency-stop, kt-update and kt-server-check each feed `kt status` into a few lines of Python. Those lines
     are run here on the engine's real output: a quiet state folder that also holds a shadow run's spot-minute record,
     then something armed, then a file that cannot be read."""
@@ -489,6 +509,15 @@ def test_the_server_scripts_read_the_status_the_engine_really_prints(tmp_path, c
     code, out = fed("kt-server-check")
     assert code == 0 and "PASS  files in the state folder that could not be read: None" in out and "PASS  armed authorizations or pilots: 0" in out
     assert "WARN  STOP switch is NOT set" in out and "PASS  release acknowledged: False" in out
+    in_force = "BTC permissions in force (each given by you; kt permit status): "
+    assert f"PASS  {in_force}none" in out
+    this_boot.give(str(state / "control.db"), "history", "diagnostic", clock=None)      # made up, in a folder of this test's own
+    code, out = fed("kt-server-check")
+    assert code == 0 and f"WARN  {in_force}diagnostic, history" in out
+    this_boot.revoke(str(state / "control.db"), "history")
+    assert f"WARN  {in_force}diagnostic\n" in fed("kt-server-check")[1]
+    this_boot.again()                                                        # the machine has restarted
+    assert f"PASS  {in_force}none" in fed("kt-server-check")[1]
     # something armed: a pilot authorization, and a shadow run
     led = L.Ledger(str(state / "pilot.db"))
     led.create_authorization(run_id="x", kind="pilot", preview_hash="h", account="a", env="prod", expires_ts=4 * 10**12, preview={})

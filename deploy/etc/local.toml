@@ -21,10 +21,10 @@ read_enabled = false                        # Stage A: authenticated READ-ONLY p
 enabled = false                             # Stage B: one real order on an unrelated market; also needs a passing Stage A
 
 [backfill]
-enabled = false                             # the spot-minute history (kt backfill): one public host, no key, no orders; after release only
+enabled = false                             # the spot-minute history (kt backfill): one public host, no key, no orders; also needs your permission (kt permit)
 
 [options_diagnostic]
-enabled = false                             # the feed check's options route: diagnosis only, after release, and only while your
+enabled = false                             # the feed check's options route: diagnosis only, and only while your permission for it and your
 server_region = ""                          # grant naming this server's region holds (kt data-grant deribit --use diagnostic
                                             # --region US-OH --expires ...). Observe, paper and the pilot never use it.
 

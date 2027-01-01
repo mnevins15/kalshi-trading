@@ -238,6 +238,10 @@ folders() {
     fi
     chmod 0600 "$ROOT/var/lib/kt/state/.kt-state"
     own kt:kt "$ROOT/var/lib/kt/state/.kt-state"
+    # This boot's own record of the owner's permissions: made at every boot by systemd, and now. It starts empty: no
+    # permission is ever given here.
+    put 0644 root:root "$SRC/deploy/systemd/tmpfiles-kt.conf" /etc/tmpfiles.d/kt.conf
+    sys systemd-tmpfiles --create /etc/tmpfiles.d/kt.conf || say "WARNING: /run/kt-permit was not made: no permission can be given until it is (sudo systemd-tmpfiles --create /etc/tmpfiles.d/kt.conf)"
 }
 
 clock() {

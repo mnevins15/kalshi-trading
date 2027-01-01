@@ -79,6 +79,10 @@ WATCHER_FOLDERS = [
     ("/run/kt-watch-facts/kt", "2750 kt:kt-watch", "the facts of the engine's user, which it can only read"),
     ("/run/kt-watch-facts/kt-exec", "2750 kt-exec:kt-watch", "the facts of the sender's user, which it can only read"),
 ]
+# This boot's own record of the permissions the owner has given (docs/RUNBOOK.md, "Permissions"), the same in every layout:
+# deploy/bootstrap.sh installs the file, and systemd makes the folder from it at every boot.
+PERMIT_DIR = "/run/kt-permit"
+PERMIT_FILE = ("/etc/tmpfiles.d/kt.conf", "deploy/systemd/tmpfiles-kt.conf")
 
 # (path, mode, owner, group, must exist, what it is for), by layout. Each row is what the script named last wrote:
 # a test compares these tables with deploy/bootstrap.sh, deploy/admin/kt-exec-migrate and kt_exec_key.owners().
@@ -114,6 +118,10 @@ ROLLED_BACK = ORIGINAL + [
     (SENDER_STATE, "700", "kt-exec", "kt-exec", False, "left in place by the rollback"),
 ]
 TABLES = {"original": ORIGINAL, "migrated": MIGRATED, "rolled-back": ROLLED_BACK}
+EVERY_LAYOUT = [
+    (PERMIT_FILE[0], "644", "root", "root", True, "what makes this boot's record of permissions at every boot"),
+    (PERMIT_DIR, "2750", "kt", "kt", True, "this boot's own record of the permissions you have given"),
+]
 
 
 class Unreadable(Exception):
@@ -424,8 +432,8 @@ def _rolled_back_records(ev: dict, rep: Report) -> None:
 
 # ---------------------------------------------------------------------------------------------------- the layout's own
 def compare(world: World, rep: Report, layout: str) -> None:
-    """Owners and modes, with this layout's table and no other."""
-    for path, mode, owner, group, required, what in TABLES[layout]:
+    """Owners and modes, with this layout's table and no other (and the two paths that are the same in every layout)."""
+    for path, mode, owner, group, required, what in TABLES[layout] + EVERY_LAYOUT:
         st = world.lstat(path)
         want = f"{mode} {owner}:{group}"
         if st is None:
@@ -442,9 +450,9 @@ def compare(world: World, rep: Report, layout: str) -> None:
         rep.skip("no execution key installed (sudo kt-exec-key, only before Stage B)")
 
 
-def same_as_checkout(world: World, rep: Report) -> None:
-    """The migration's three files against this checkout's: a stale copy (a wrapper left from older code) fails."""
-    for path, rel in SENDER_FILES:
+def same_as_checkout(world: World, rep: Report, files=SENDER_FILES) -> None:
+    """Installed files (the migration's three, by default) against this checkout's: a stale copy, left from older code, fails."""
+    for path, rel in files:
         src = f"{REPO}/{rel}"
         try:
             same = world.read(regular(world, path)) == world.read(regular(world, src))
@@ -453,8 +461,7 @@ def same_as_checkout(world: World, rep: Report) -> None:
             continue
         rep.check(same, f"{path} is the checkout's own {rel}",
                   f"{path} differs from the checkout's {rel}: a stale copy. The update's set-up puts the checkout's in "
-                  "place on a migrated server (sudo bash /opt/kalshi-trading/deploy/bootstrap.sh); never run the "
-                  "migration again for it")
+                  "place (sudo bash /opt/kalshi-trading/deploy/bootstrap.sh); never run the migration again for it")
 
 
 def sender_user(world: World, rep: Report) -> None:
@@ -516,6 +523,10 @@ def boundaries(world: World, rep: Report, layout: str) -> None:
 
     for u in ("kt-strategy", "kt-deploy"):
         cannot(u, "-r", KEY, f"the user {u} cannot read the execution key")
+        cannot(u, "-x", PERMIT_DIR, f"the user {u} cannot open this boot's record of permissions")
+    if world.user("kt-exec") is not None:
+        can("kt-exec", "-r", PERMIT_DIR, "the sender's user reads this boot's record of permissions")
+        cannot("kt-exec", "-w", PERMIT_DIR, "the sender's user cannot write this boot's record of permissions")
     if layout == "migrated":
         cannot("kt", "-x", EXEC, "the engine's user kt cannot open the execution key's folder")
         cannot("kt", "-r", KEY, "the engine's user kt cannot read the execution key")
@@ -568,6 +579,7 @@ def watcher(world: World, rep: Report) -> None:
             got = f"{_mode(st)} {':'.join(world.names(st))}"
             rep.check(got == want and stat.S_ISDIR(st.st_mode), f"{path} {got} (the watcher: {what})", f"{path} is {got}; it must be a folder, {want} ({what})")
     for flag, path, what in (("-x", STATE, "cannot open the engine's folder: its STOP switch and its ledgers"),
+                             ("-x", PERMIT_DIR, "cannot open this boot's record of permissions"),
                              ("-x", SENDER, "cannot open the sender's folder: its STOP switch and its ledgers"),
                              ("-x", "/etc/kt", "cannot open the settings' and the keys' folder"),
                              ("-w", f"{REPO}/src/kalshi_trading/watch.py", "cannot change the code")):
@@ -583,6 +595,7 @@ def run(world: World, rep: Report) -> str:
         return layout
     try:
         compare(world, rep, layout)
+        same_as_checkout(world, rep, (PERMIT_FILE,))
         if layout == "migrated":
             same_as_checkout(world, rep)
             config(world, rep)

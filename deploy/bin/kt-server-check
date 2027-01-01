@@ -80,6 +80,7 @@ armed = sum(len(v["armed_authorizations"]) + bool(v["pilot_armed"] and not v["pi
 unresolved = sum(v["unresolved"] for v in st["ledgers"].values())
 halted = sorted(k for k, v in st["ledgers"].items() if v["halted"])
 bad = sorted(st["unreadable"])
+opened = sorted(use for use, p in (st.get("permissions") or {}).items() if p["open"])
 rows = [("PASS" if not bad else "FAIL", f"{pre}files in the state folder that could not be read: {bad or None}"),
         ("PASS" if armed == 0 else "WARN", f"{pre}armed authorizations or pilots: {armed}"),
         ("PASS" if unresolved == 0 else "FAIL", f"{pre}unresolved orders: {unresolved}"),
@@ -89,6 +90,7 @@ if "stage_b_order_enabled_in_config" in st:          # the engine user status; t
     rows += [("PASS" if not st["stage_b_order_enabled_in_config"] else "WARN", "Stage B (real order) enabled in the configuration: " + str(st["stage_b_order_enabled_in_config"])),
              ("PASS", "Stage A (read-only) enabled in the configuration: " + str(st["stage_a_read_enabled_in_config"])),
              ("PASS", "release acknowledged: " + str(st["release_acknowledged"])),
+             ("PASS" if st.get("permissions") and not opened else "WARN", "BTC permissions in force (each given by you; kt permit status): " + (", ".join(opened) or ("none" if st.get("permissions") else "not stated by this engine"))),
              ("PASS", "model approval scope on this server: " + (", ".join(st["model_approval_scope"]) or "none (no model imported here)"))]
 for tag, text in rows:
     print(f"{tag}  {text}")

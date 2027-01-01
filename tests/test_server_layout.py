@@ -210,6 +210,10 @@ def server(tmp_path, layout: str = "original", *, key=True) -> FakeWorld:
         w.put(kl.INSTALLED, 0o640, "root", "kt", b"{}")
     for path, rel in kl.SENDER_FILES:
         w.put(f"{kl.REPO}/{rel}", 0o644 if rel.endswith(".service") else 0o755, "kt-deploy", "kt-deploy", (ROOT / rel).read_bytes())
+    path, rel = kl.PERMIT_FILE
+    w.put(f"{kl.REPO}/{rel}", 0o644, "kt-deploy", "kt-deploy", (ROOT / rel).read_bytes())
+    w.put(path, 0o644, "root", "root", (ROOT / rel).read_bytes())
+    w.mkdir(kl.PERMIT_DIR, 0o2750, "kt", "kt")                            # by systemd-tmpfiles, at every boot and at the set-up
     answers = ledgers(tmp_path, {"original": "original", "migrated": "migrated", "rolled-back": "rolled-back",
                                  "remigrated": "remigrated"}[layout])
     w.put(kl.OLD_DB, 0o600, "kt", "kt", b"a ledger")
@@ -517,8 +521,7 @@ def test_a_stale_installed_wrapper_or_sender_file_fails(tmp_path):
         rc, out, found = check(w)
         assert (rc, found) == (1, "migrated"), out
         assert fails(out) == [f"{path} differs from the checkout's {rel}: a stale copy. The update's set-up puts the checkout's in "
-                              "place on a migrated server (sudo bash /opt/kalshi-trading/deploy/bootstrap.sh); never run the "
-                              "migration again for it"], out
+                              "place (sudo bash /opt/kalshi-trading/deploy/bootstrap.sh); never run the migration again for it"], out
 
 
 def test_a_sender_file_that_is_a_pipe_or_link_in_the_checkout_is_never_read(tmp_path):
@@ -576,9 +579,54 @@ def test_the_access_boundaries_of_each_layout_are_tried_as_each_user(tmp_path):
     assert ("kt", "-x", kl.EXEC) in tried["migrated"] and ("kt-exec", "-r", kl.KEY) in tried["migrated"]
     assert ("kt", "-r", kl.ENV) in tried["migrated"] and ("kt-exec", "-r", kl.STATE) in tried["migrated"]
     assert ("kt", "-r", kl.KEY) in tried["original"] and not any(u == "kt-exec" for u, _, _ in tried["original"])
+    assert all(("kt-strategy", "-x", kl.PERMIT_DIR) in t for t in tried.values()) and ("kt-exec", "-w", kl.PERMIT_DIR) in tried["migrated"]
     assert ("kt-exec", "-x", kl.STATE) in tried["rolled-back"] and ("kt-exec", "-r", kl.KEY) in tried["rolled-back"]
     for layout in tried:
         assert {("kt-strategy", "-r", kl.KEY), ("kt-deploy", "-r", kl.KEY)} <= tried[layout]
+
+
+# ---------------------------------------------------------------------------------------------------- this boot's record of permissions
+@pytest.mark.parametrize("layout", ["original", "migrated", "rolled-back"])
+@pytest.mark.parametrize("case, says", [
+    ("no-folder", ["/run/kt-permit is missing (%s: this boot's own record of the permissions you have given, 2750 kt:kt)"]),
+    ("no-file", ["/etc/tmpfiles.d/kt.conf is missing", "/etc/tmpfiles.d/kt.conf could not be compared"]),
+    ("open-to-all", ["/run/kt-permit is 2755 kt:kt; the %s layout wants 2750 kt:kt", "the user kt-strategy cannot open this boot's record of permissions: NOT SO",
+                     "the user kt-deploy cannot open this boot's record of permissions: NOT SO", "the watcher's user cannot open this boot's record of permissions: NOT SO"]),
+    ("another-owner", ["/run/kt-permit is 2750 root:kt; the %s layout wants 2750 kt:kt"]),
+    ("a-link", ["/run/kt-permit is a link"]),
+    ("older-file", ["/etc/tmpfiles.d/kt.conf differs from the checkout's deploy/systemd/tmpfiles-kt.conf: a stale copy"]),
+])
+def test_this_boots_record_of_permissions_is_there_in_every_layout_and_closed_to_the_strategy(tmp_path, layout, case, says):
+    w = with_watcher(server(tmp_path, layout))
+    assert check(w)[0] == 0
+    path, _ = kl.PERMIT_FILE
+    if case == "no-folder":
+        w.remove(kl.PERMIT_DIR)
+    elif case == "no-file":
+        w.remove(path)
+    elif case == "open-to-all":
+        w.chmod(kl.PERMIT_DIR, 0o2755)
+    elif case == "another-owner":
+        w.chown(kl.PERMIT_DIR, "root", "kt")
+    elif case == "a-link":
+        w.put(kl.PERMIT_DIR, 0o777, "kt", "kt", kind="l")
+    else:
+        w.put(path, 0o644, "root", "root", b"d /var/lib/kt/permit 2750 kt kt -\n")       # a record on a disk would outlive a restart
+    rc, out, found = check(w)
+    assert (rc, found) == (1, layout) and len(fails(out)) >= len(says), out
+    for want in says:
+        assert any((want % layout if "%s" in want else want) in f for f in fails(out)), (want, out)
+
+
+def test_the_sender_reads_this_boots_record_of_permissions_and_writes_nothing_in_it(tmp_path):
+    w = server(tmp_path, "migrated")
+    _, out, _ = check(w)
+    assert "PASS  the sender's user reads this boot's record of permissions" in out and "PASS  the sender's user cannot write this boot's record of permissions" in out
+    w.chmod(kl.PERMIT_DIR, 0o2770)
+    rc, out, _ = check(w)
+    assert rc == 1 and any("the sender's user cannot write this boot's record of permissions: NOT SO (the test as kt-exec said yes)" in f for f in fails(out)), out
+    w.chmod(kl.PERMIT_DIR, 0o2700)
+    assert any("the sender's user reads this boot's record of permissions: NOT SO" in f for f in fails(check(w)[1]))
 
 
 # ---------------------------------------------------------------------------------------------------- the watcher
@@ -798,6 +846,11 @@ def test_the_original_table_is_what_the_bootstrap_and_the_key_tool_set(tmp_path)
     assert "mkd 0700 kt:kt /var/lib/kt/state" in text and rows[kl.STATE] == ("700", "kt:kt")
     assert "mkd 0750 root:kt /etc/kt/exec" in text and rows[kl.EXEC] == ("750", "root:kt")
     assert "mkd 0710 kt:kt /var/lib/kt/state" in text                         # and on a migrated server, the migrated mode
+    path, rel = kl.PERMIT_FILE                                                # and what is the same in every layout
+    same = {p: (mode, f"{owner}:{group}") for p, mode, owner, group, _, _ in kl.EVERY_LAYOUT}
+    assert f'put 0644 root:root "$SRC/{rel}" {path}' in text and same[path] == ("644", "root:root")
+    made = [line.split() for line in (ROOT / rel).read_text().splitlines() if line.strip() and not line.startswith("#")]
+    assert made == [["d", kl.PERMIT_DIR, "2750", "kt", "kt", "-"]] and same[kl.PERMIT_DIR] == ("2750", "kt:kt")
     kx = load(DEPLOY / "admin" / "kt_exec_key.py", "kt_exec_key_for_layout")
     for exists, table in ((False, kl.ORIGINAL), (True, kl.MIGRATED)):
         who = kx.owners(types.SimpleNamespace(user_exists=lambda name, e=exists: e))
