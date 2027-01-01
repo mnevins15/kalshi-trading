@@ -142,4 +142,4 @@ The last column is what the operational package was expected to show; what it do
   history gate and its bounds) are the engine's own. Nothing in the package changes the registered evaluation,
   and nothing learned here goes back to it.
 * No connection is opened for the comparison. What cannot be settled from text stays "unverified" and is
-  measured by the first observe run after release.
+  measured by the first observe run.

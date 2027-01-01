@@ -53,7 +53,7 @@ contacting a third party, so it is yours to send). Do not publish or share the v
 Technical caveats independent of rights: whether the channel delivers BRTI once per second without gaps is
 unmeasured and not stated in Kalshi's documentation (the model needs every second of the strike and settlement
 windows); the adapter treats a missing second as missing and the model's own rules then skip or void. This can
-only be measured after release.
+only be measured by an observe run.
 
 What Kalshi's documentation does say about the channel (read 2026-12-20, `KALSHI_API_NOTES.md`): it is
 subscribed by index name; "A successful `subscribe` response alone does not confirm that a requested index is
@@ -95,12 +95,12 @@ no fallback to the realized-variance value, the two-source variant or the plain-
 * The model's volatility inputs use 7 days of complete one-minute history, and the seasonal term uses up to
   56 days. A single missing minute makes the 7-day mean undefined for 7 days (measured on the wrapper).
 * December 8–28 data may never enter this repository (the engine refuses 7 to 29 December). So the history
-  holds only minutes dated outside the protected window, fetched after the release acknowledgment.
+  holds only minutes dated outside the protected window, fetched under the owner's permission for `history`.
   **Owner decision, 21 December 2026: the full 63-day history, through a separately authorized backfill.**
-  `kt backfill` (`MAPPING.md` 4a) asks Coinbase Exchange's public candle history afresh, after release, under
+  `kt backfill` (`MAPPING.md` 4a) asks Coinbase Exchange's public candle history afresh, under that permission and
   its own single-use authorization, and records the owner's statement of the data permission it relies on.
   The question that would settle that permission is drafted in `DATA_RIGHTS_INQUIRIES.md` (not sent). Nothing
-  is fetched before release, and nothing of research's collector or recordings is ever read. Coinbase's
+  is fetched without them, and nothing of research's collector or recordings is ever read. Coinbase's
   documentation is reported to allow 10 public requests a second per address; the mode sends one every two
   seconds and stops when the venue says it is too fast.
 * Research used exchange candles. The engine uses the same history for every finished minute and builds only
@@ -114,7 +114,7 @@ no fallback to the realized-variance value, the two-source variant or the plain-
 
 ## The observe phase: how the open points above get measured
 
-After the release acknowledgment, and not before, the read-only shadow run can be armed in its **observe**
+Once its permission is given, and not before, the read-only shadow run can be armed in its **observe**
 phase (`RUNBOOK.md` section 4, `SERVER_SETUP.md` step 10). It reads items 1 to 5 and never opens item 6. It
 keeps counts only: no decision, no paper order, no profit and loss. What it settles is what this file could
 not:
@@ -133,8 +133,8 @@ Three things about it are yours to decide, and the preview states each before an
 * The run reads Kalshi's API for a period in which no order is placed. Kalshi's Developer Agreement limits API
   use to "facilitating a members own trading on the Exchange" (section 3). Checking your own program's inputs
   before it trades reads as that; question 8 of the drafted message asks Kalshi to confirm it.
-* The candle history begins at the release acknowledgment unless you give `--history-from` an earlier time; it
-  can never begin, or be filled in, inside the protected window.
+* A run asks for the candle history from the moment its permission began, never for earlier minutes; `kt backfill`
+  asks for those, under the permission for `history`. Neither can begin, or be filled in, inside the protected window.
 
 ## Data grants per source and use (Prompt 23): what each missing grant blocks
 
@@ -201,7 +201,7 @@ and opens nothing until all of these hold:
 1. `[options_diagnostic] enabled = true` in `/etc/kt/local.toml`. The default is false, and a value that is not
    exactly `true` is refused.
 2. The server's region, declared there as an ISO 3166 code: `server_region = "US-OH"`.
-3. The release acknowledgment.
+3. The owner's permission for `diagnostic` (`kt permit give diagnostic ...`).
 4. The owner's grant: `kt data-grant deribit --use diagnostic --region US-OH --expires <at most 7 days on>
    --basis "..." --by "..."`. Its region must cover the server's, so `US` or `US-OH` covers `US-OH` and `US-NY`
    does not.
@@ -273,7 +273,7 @@ step 5 is built and tested offline.
 ## Ohio: what each source must show, and which check shows it (Prompt 23)
 
 Three separate kinds of evidence. None stands in for another:
-* **Connectivity, diagnostic only** (`kt feed-check`): one bounded, read-only look, after release and a diagnostic
+* **Connectivity, diagnostic only** (`kt feed-check`): one bounded, read-only look, under your permission for it and a diagnostic
   grant. It reports per-source counts, receipt lag, gaps, disconnections, recoveries, stale time, missing fields and
   the first blocking reason. It qualifies nothing, stores no approval and never holds the execution key. Raw data
   never leaves the run.
@@ -351,7 +351,7 @@ published candles), `coinbase`, `coinbase_candles`, `kraken`, `bitstamp`, `derib
 futures is not an input**: the rule's flow is the three spot venues' (frozen `e014/features.py`: `SPOT = ("cb", "kr",
 "bs")` makes `c_F_30`, the flow the gate reads), so nothing here attaches it.
 
-**Ohio checklist for the feed check** (after release, per source, with a grant for diagnostic use):
+**Ohio checklist for the feed check** (under the permission for `diagnostic`, per source, with a grant for diagnostic use):
 
 | input | fields the reference reads (a message without one is counted: `feed_check.REQUIRED`) | stamp compared with receipt | gaps and silence | threshold |
 |---|---|---|---|---|

@@ -127,7 +127,7 @@ hourly ladder adds (`MAPPING.md` section 4b): the engine keeps within the limits
 
 * **"Yes" to 1 and 2, in writing:** keep the message. Tell the engineering session the date and the gist (do
   not paste account details); it is recorded in `DATA_SOURCES.md` as the basis for using the channel. No
-  setting changes by itself: the BTC modes still need the release acknowledgment and every other gate.
+  setting changes by itself: the BTC modes still need your permission for each activity and every other gate.
 * **"Ask CF Benchmarks" or "no":** the channel is not a permitted source. The choices are then a quote from CF
   Benchmarks (`DATA_SOURCES.md` says how to ask; nothing was requested) or leaving the BTC modes unarmed.
   The engine has no substitute for the index and will not invent one.

@@ -408,12 +408,12 @@ The strategy is not needed for stages A and B. When you want it on the server:
 The approval covers infrastructure development, offline replay and paper trading. It does not release the
 protected window and does not permit real-money trading of the strategy; those are separate, later records.
 
-## 10. The read-only shadow run on the server (later; after the official read; sends no order)
+## 10. The read-only shadow run on the server (later; under your permission; sends no order)
 
 This is the long-running process that reads the BTC inputs. It cannot send an order: its authorization is not
 one the order engine accepts, and it holds the exchange client through a wrapper that only reads. **Nothing in
-this step is possible before the official read of 30 December 2026 has happened and you have recorded that on
-this machine**; a date alone enables nothing. `RUNBOOK.md` section 4 explains the two phases. Only the
+this step is possible until you give a permission for it on this machine**; a date alone enables nothing.
+`RUNBOOK.md` section 4 explains the permissions and the two phases. Only the
 **observe** phase can be armed today: it keeps counts about the inputs and fills the spot-minute record, and
 keeps no decision, no paper order and no profit and loss.
 
@@ -421,17 +421,17 @@ What must already be true on the server: step 7 (the read-only key is installed 
 `read_enabled = true`, because the authorization is bound to that key), and step 9 (the handoff imported,
 your approval recorded here, and `parity` ending in `PASS`).
 
-1. Record the release. This is your statement, made once, after research confirms the official read is
-   complete, was an eligible read and is archived. It is refused before 30 December 2026 00:40 UTC, with any
-   other wording, without the time the read completed (UTC, with a `Z`), and without your note of what you
-   checked. If the read failed, was not eligible or was postponed, do not run it: the window stays sealed.
-   An acknowledgment made by an earlier build is not accepted by this one; make it again.
+1. Give the run its permission: `blind` if nobody may see its results, `paper` if you may (`RUNBOOK.md` section 4). Both
+   want research's written statement named, by its file name and its SHA-256 as research sent them. The end time is UTC and
+   ends in a `Z`, for example `2027-01-31T00:00:00Z`. The command shows the exact terms and one line, and you type or
+   paste that line back. It starts nothing.
 
    ```sh
-   kt ack-release --by "YOUR NAME" --read-completed-at 2026-12-30T00:52:00Z --evidence "WHAT YOU CHECKED, WHERE AND WHEN" --statement "I confirm the official December 30 2026 read of the frozen test is complete, was an eligible read and its result is archived, and the protected window is closed"
+   kt permit give blind --until PUT-THE-END-TIME-HERE --basis "WHY, IN YOUR OWN WORDS" --by "YOUR NAME" --research-file "THE STATEMENT'S FILE NAME" --research-sha256 PUT-THE-64-CHARACTERS-HERE
+   kt permit status
    ```
 
-   Put the read's actual completion time in place of the example time.
+   It ends at that time, when you revoke it, or when the server restarts.
 
 2. Remove the STOP switch (nothing starts while it exists; removing it arms nothing), and see what the observe
    phase still needs. The last line must begin `SHADOW (observe phase): ready`; if it says `BLOCKED`, the
@@ -453,8 +453,9 @@ your approval recorded here, and `parity` ending in `PASS`).
 
    Two optional additions, both shown in the preview before anything is armed: `--resume-after-restart` lets
    this one run go on after its process or the server restarts (without it, any restart ends the run and you
-   make a new preview); `--history-from` followed by a UTC time lets the spot-minute history begin earlier
-   than the release, never inside 7 to 29 December 2026.
+   make a new preview; after a restart of the server you first give the permission again); `--history-from`
+   followed by a UTC time makes the run ask for the spot minutes from that time on. By default it asks from the
+   moment its permission began, and never for earlier ones.
 
 4. Arm it within five minutes with the run id and the phrase the preview printed, then start the process.
 
@@ -485,8 +486,9 @@ does both and stops everything else. The run also ends by itself when its window
 `sudo kt-update` refuses while a run is on record unless you add `--even-if-armed`; it and `sudo kt-set-key`
 stop the unit and do not start it again (a run does not go on across a change of code without a restart,
 and never under another key: a changed key needs a new preview). After a reboot
-it starts by itself only if you ran `sudo systemctl enable kt-shadow.service`, and then only a run that may
-resume goes on. A start that is refused (nothing armed, a gate no longer met, a changed key) is not retried;
+nothing goes on by itself: a restart of the server ends the permission, so a start at boot is refused (it is tried
+at all only if you ran `sudo systemctl enable kt-shadow.service`). Give the permission again and start the unit, and a
+run that may resume goes on. A start that is refused (nothing armed, a gate no longer met, a changed key) is not retried;
 a fault is retried up to five times in fifteen minutes.
 
 **If a start is refused.** `systemctl` then prints `Job for kt-shadow.service failed`, and `sudo

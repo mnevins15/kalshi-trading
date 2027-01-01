@@ -1,7 +1,7 @@
 # kalshi-trading
 
 A small, inspectable execution engine for Kalshi event contracts, built to run
-**Strategy A** (the frozen three-source KXBTC15M rule) once it is released,
+**Strategy A** (the frozen three-source KXBTC15M rule) once it is permitted,
 imported and verified. Standard-library Python, one process, one SQLite ledger.
 
 **Current state: everything real is off.** The Strategy A handoff is imported,
@@ -9,9 +9,9 @@ verified and reproduced offline (`kt parity`: every per-second value, decision a
 simulated fill of the handoff's synthetic scenario, and its behaviour across holes
 in the record). The owner approved that digest on 2026-12-20 for **infrastructure
 development, offline replay and paper trading only**: not for real money, and not
-as a release of the protected window. BTC modes are sealed until the release
-acknowledgment, the options input is blocked on data rights, and no order can reach
-a real host. Nothing has contacted Kalshi or any BTC feed.
+as a release of the protected window. BTC modes are sealed until the owner gives a
+permission for each (`kt permit`, five of them, each closed by default), the options
+input is blocked on data rights, and no order can reach a real host. Nothing has contacted Kalshi or any BTC feed.
 
 ## Quick start (offline)
 
@@ -51,7 +51,7 @@ Without make: `pip install --require-hashes -r requirements/dev.lock && pip inst
 | `demo` | Kalshi demo host | demo host (mock funds) | simulated scenarios only; the real demo host is not used (owner decision 2026-12-20) |
 | `prod read-check` (Stage A) | Kalshi production, read-only, per key (`--key data` or `--key execution`) | nothing (no write permit exists) | implemented, tested on a fake transport only, **disabled** |
 | `prodcheck` (Stage B) | Kalshi production, one unrelated market | one IOC, $5 hard ceiling, owner-approved, only on the execution key (exactly read + write::trade, docs/EXECUTION_KEY.md) with its passing Stage A | implemented, tested on the mock only, **disabled** |
-| `shadow` | BTC feeds, read-only | nothing: its own authorization (`kt shadow preview` / `arm`) cannot send an order | the run from market to market (`kt shadow run`) and its two phases are built and tested on made-up input and fake connections only; sealed until release. Observe phase (inputs only, model unarmed): can be armed after release. Paper phase: blocked, the options input has no permitted source |
+| `shadow` | BTC feeds, read-only | nothing: its own authorization (`kt shadow preview` / `arm`) cannot send an order | the run from market to market (`kt shadow run`) and its two phases are built and tested on made-up input and fake connections only; sealed until its permission is given. Observe phase (inputs only, model unarmed): can be armed under it. Paper phase: blocked, the options input has no permitted source |
 | `pilot` | production KXBTC15M | one market, $5 total | whole path rehearsed on the mock (`kt pilot rehearse`), with restarts, feed faults, partial fills, stale signals and exchange errors injected. The live run (`kt pilot preview` / `run`: one listed, not-yet-open market through the shadow run's sources, armed for that market only) is built and tested on fake transports and the mock exchange only, **disabled** in configuration, and blocked by its gates |
 
 Mode permissions are enforced in code (`engine.MODE_ENVS`, `WritePermit`), not by flags.
@@ -69,7 +69,8 @@ src/kalshi_trading/
   kalshi_client.py  signed REST client, host allowlist, one write path, no retries
   reconcile.py      read-only reconciliation report
   measure.py        three-ledger comparison (frozen sim / simulated pilot / actual)
-  guards.py         protected window, release acknowledgment, unrelated-market checks
+  guards.py         protected window, data grants, the old release acknowledgment (closed), unrelated-market checks
+  permissions.py    the owner's five separate permissions for BTC activity, each closed until given
   importer.py       digest-first, safe extraction, manifest check, static review; and the reading-only
                     import of an operational handoff (documents: never run, never a model)
   strategy.py       strategy interface + SYNTHETIC test adapter (not Strategy A)

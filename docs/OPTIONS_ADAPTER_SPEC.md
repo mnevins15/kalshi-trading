@@ -146,7 +146,7 @@ deployed like any other, never a switch:
 1. a route that meets C1 to C10, with the written permission in the owner's hands;
 2. the owner's recorded statement naming that permission (the same mechanism `kt backfill` uses for the candle
    history: typed at the preview, kept in the ledger, part of what is approved);
-3. the acceptance run of section 6 passed on that route's data, after release;
+3. the acceptance run of section 6 passed on that route's data, under the owner's permission for it;
 4. an adapter for that route in `strategy_a/`, with its source entry replacing the blocked one.
 
 Until then the realized-variance value is never used in place of a missing record. The one case in which the
@@ -498,7 +498,7 @@ needed for the window.
 
 ## 6. Acceptance of a route, before the model may be armed on it
 
-Run after release, read-only, on the route's real data, and reported with every count:
+Run read-only, under the owner's permission and grant, on the route's real data, and reported with every count:
 
 1. **Fields**: every row of at least three days validates; `iv`, `index_price` and both block columns are
    present on every row; the vendor's written statement that the two figures are the venue's.
@@ -547,7 +547,7 @@ second is a different rule that research never replayed after its correction (`R
 | O1 | **Closed.** Research's reader (`e018/deribit.py`, `parse_instrument`) matches `^BTC-(\d{1,2})([A-Z]{3})(\d{2})-(\d+)-([CP])$` and takes **08:00 UTC** of the named day (`EXPIRY_HOUR_UTC = 8`). This engine reads names with the same pattern and hour (`sources.deribit_trade_row`; tested) | operational handoff, digest verified 21 December 2026 |
 | O2 | **Closed (S2, 22 December 2026) for how research read a day; section 5a.** Every trade the method returned was kept: windows read inclusively, halved while `has_more`, de-duplicated by `trade_id`, ordered by stamp, `trade_seq`, id; every field of section 1 kept, block, Block RFQ and combo trades included (the frozen screen leaves out the first two; combo legs count as screen trades, as in research). The block-trade endpoints were not read: the method's own rows carry the block ids. Still open: whether the venue's history holds every trade it executed, and how recent its newest trade is. An empty page was accepted silently, hence the rule of section 2 | research's sanitized rule; completeness of the venue's history only by the acceptance run of section 6 |
 | O3 | C1 to C4 for any route | the owner, with the vendor's written answer |
-| O4 | The measured delay of the chosen route, and the count of late trades | acceptance run, after release |
+| O4 | The measured delay of the chosen route, and the count of late trades | the acceptance run |
 | O5 | Cost | the owner; no quote was requested |
 
 ## Sources

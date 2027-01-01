@@ -6,7 +6,7 @@ separate from the registered research method. They confer no permission to trade
 These rules are this engine's own. They decide one thing: whether a market the engine watched may **count** toward the
 eight consecutive observed markets and the eight consecutive paper markets. They change no decision of the frozen
 rule, no order, no ledger and nothing in the registered evaluation. A market that does not count is still watched,
-decided and recorded as before. Counting opens no gate by itself: the release, the model's approval, the data rights,
+decided and recorded as before. Counting opens no gate by itself: the owner's permissions, the model's approval, the data rights,
 Stage B, the account checks and the owner's own preview and arm stay what they were.
 
 Code: `src/kalshi_trading/qualify.py` (rules tag `launch-criteria-1`). Tests: `tests/test_qualification.py`; for the
@@ -324,6 +324,9 @@ Stage B follows the same rule through its own command and its own record; the on
 ## The calendar under these criteria
 
 Computed from the gates' own functions on an invented spot record (`tests/test_launch_calendar.py`, 16 tests, CI).
+**"Released" in this section means the moment from which a run may ask for data.** The tests use the old acknowledgment,
+which only offline processes accept. On the server it is the beginning of your permission for the run. Give that
+permission more than an hour earlier, so that the backfill made after it reaches it (`RUNBOOK.md`, "Permissions").
 Every date after the release is invented. A calendar bound is not readiness: each line assumes every source permitted
 and healthy, which is not so today (the options input is blocked, so in the stock build the paper phase's gate is
 never met, whatever the date).
@@ -368,7 +371,7 @@ costs the same as one: for any day D from 31 December on, the first pilot opens 
 | Reset by a restart of the feed owner | Not reset |
 |-|-|
 | every look-back (the index's hour: 3,606 s; the ladder's minute: 60 s; each venue's flow: 30 s) | the spot-minute record on disk |
-| the run of eight: the market the restart cut does not count, and eight new ones are needed | the release, the grants, the model's pin, Stage B's proof and the pilot's budget record |
+| the run of eight: the market the restart cut does not count, and eight new ones are needed | the permission (a restart of a service; one of the machine ends it), the grants, the model's pin, Stage B's proof and the pilot's budget record |
 
 A restart of the observe run at 00:40:00 on 4 March moves its first covered market to 01:45 and the paper phase's gate
 from 02:02:10 to 03:47:10. By the same steps the pilot would open at 07:15 UTC (02:15 New York); that last figure is

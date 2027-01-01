@@ -893,6 +893,43 @@ def test_a_shadow_run_whose_permission_closes_is_over_for_good_and_ends_cleanly(
     assert len(fw.sockets) == n
 
 
+def test_after_a_restart_of_the_machine_a_run_that_may_resume_waits_for_its_permission_to_be_given_again(tmp_path, monkeypatch, this_boot):
+    """The run's own authorization outlives the restart (its preview said so); its permission does not. The unit that starts
+    at boot is refused before anything is asked, and is not started again (a refusal). Given again by hand, the same run goes
+    on, once it is started by hand."""
+    import test_shadow_run as tsr
+    monkeypatch.setattr(shadow, "parity_blocker", lambda artifacts_dir, pin: None)
+    base = tsr.World(tmp_path / "w", released=False)
+    this_boot.every_ledger_reads(base.clock)
+    grant_all(base.control)
+    this_boot.give(base.control, "paper", hours=3)
+    p = base.preview(phase="observe", resume_after_restart=True)
+    base.arm(p)
+    fw = this_boot.from_before(lambda: FakeWorld(tmp_path / "fw"))
+    fw.account = "acct"
+    monkeypatch.delenv("KT_OFFLINE")
+    state = os.path.dirname(base.art)
+    path = os.path.join(state, "control.db")
+    this_boot.every_ledger_reads(fw.clock)
+
+    def two_seconds(a):
+        return a.run.counts["seconds"] >= 2
+    tsr.go(base, fw, state, two_seconds)                                          # it runs, and its process is stopped with the machine
+    n, kinds = len(fw.sockets), [k for k, _b in tsr.journal(state)]
+    assert n and kinds.count("shadow_process_started") == 1 and "shadow_ended" not in kinds
+    this_boot.again()
+    with pytest.raises(guards.IsolationError, match="a restart ends a permission"):   # exit 2, which the unit never retries
+        tsr.go(base, fw, state)
+    assert (len(fw.sockets), [k for k, _b in tsr.journal(state)].count("shadow_process_started")) == (n, 1)
+    led = L.Ledger(os.path.join(state, "shadow.db"), readonly=True, clock=fw.clock)
+    assert shadow.active(led) is not None                                         # still the owner's authorization, and nothing runs under it
+    led.close()
+    this_boot.give(path, "paper", clock=fw.clock)
+    tsr.go(base, fw, state, two_seconds)
+    started = [b for k, b in tsr.journal(state) if k == "shadow_process_started"]
+    assert len(fw.sockets) > n and [b["restart"] for b in started] == [False, True]
+
+
 @pytest.mark.parametrize("how", sorted(SAID))
 def test_the_feed_check_runs_under_its_own_permission_and_stops_when_it_closes(tmp_path, online, this_boot, monkeypatch, how):
     import test_feed_check as tfc

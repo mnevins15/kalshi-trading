@@ -57,7 +57,7 @@ AHEAD_MS = 7 * DAY_MS                         # and how far ahead its beginning 
 CONFIRM_WITHIN_MS = 300_000                  # shown, then confirmed within five minutes, as every other approval here
 STATED_LEAST = guards.GRANT_BASIS_MIN
 
-RUN_DIR = "/run/kt-permit"                   # THIS BOOT'S RECORD (deploy/tmpfiles/kt.conf: 2750 kt:kt). The sender reads it, and cannot write it
+RUN_DIR = "/run/kt-permit"                   # THIS BOOT'S RECORD (deploy/systemd/tmpfiles-kt.conf: 2750 kt:kt). The sender reads it, and cannot write it
 
 FACTS = ("Research closed the December read (E-021) with the label \"E-021 completed under a documented protocol deviation. Not "
          "strictly compliant with the registration of December 13, 2026.\" Its registered reading was inconclusive. The owner "

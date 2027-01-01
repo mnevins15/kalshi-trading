@@ -288,7 +288,7 @@ locally: 67 passed, none skipped. CI prints the versions it actually ran.
 ## 9. The pilot (Stage C) on the two keys
 
 Built and tested on stand-ins on 22 December 2026 (`modes/pilot_keys.py`). Nothing of it has met a host, and the
-pilot stays blocked by the release, the options input, the model's real-money approval and its other gates.
+pilot stays blocked by the owner's permissions for it, the options input, the model's real-money approval and its other gates.
 
 **Which key does what.** The design is Stage B's (§2, §3), with one change to the plan written here earlier: the
 **reconciliation and every follow-up are the data key's**, as in Stage B, not the execution key's (the owner's
@@ -688,8 +688,8 @@ stand-in feeds, and a sender preview cannot arm it.
   the key, and the deadline. Past it: not sent, recorded, the budget untouched.
 * **Its ledger.** `/var/lib/kt-exec/state`: its own pilot ledger, its own check ledger (both keys' Stage A and Stage
   B), its STOP, its balance stamp, its reports. The feed owner publishes its evidence and a copy of its control ledger
-  (the release, the approvals) in `/var/lib/kt/state/published`; the sender uses the copy only if its digest is the
-  one the evidence names, and records the pilot's exposure in its own ledger (`sudo kt-exec-run exposure`).
+  (the permissions, the approvals) in `/var/lib/kt/state/published`; the sender uses the copy only if its digest is the
+  one the evidence names, reads this boot's own record of the permissions (`/run/kt-permit`) itself, and records the pilot's exposure in its own ledger (`sudo kt-exec-run exposure`).
 * **Its lifetime.** `sudo kt-pilot-start <run id>` asks for the preview's phrase on the owner's terminal with echo off
   (Prompt 22: it takes the run id alone, refuses anything else given and any input or output that is not a terminal,
   and puts the terminal back however the prompt ends; `pilot preview` shows the phrase on the terminal only and

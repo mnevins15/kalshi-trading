@@ -54,7 +54,7 @@ iPad ── Lightsail browser terminal (user ubuntu, sudo) ──▶  Lightsail 
 
   user kt          runs the engine                                          no login, no sudo
      kt.service                           `kt service`: recovery first, then a heartbeat; restarts itself
-     kt-shadow.service                    `kt shadow run`: the READ-ONLY run, after release; installed, never
+     kt-shadow.service                    `kt shadow run`: the READ-ONLY run, once permitted; installed, never
                                           enabled or started for you; a refusal is never retried
      /var/lib/kt/state        (0700)      ledgers (SQLite, single writer), STOP switch, and the shadow run's
                                           records (its status, per-market reports, the spot-minute record)
@@ -73,7 +73,7 @@ iPad ── Lightsail browser terminal (user ubuntu, sudo) ──▶  Lightsail 
 
 outbound, by stage:  external-api-read.kalshi.com  (every read)              Stage A, Stage B
                      external-api.kalshi.com       (an order alone)          Stage B's one order; later the pilot's
-after release only:  + external-api-ws.kalshi.com, ws-feed.exchange.coinbase.com, ws.kraken.com,
+once permitted:      + external-api-ws.kalshi.com, ws-feed.exchange.coinbase.com, ws.kraken.com,
                        ws.bitstamp.net, api.exchange.coinbase.com
 never:               anything of kalshi-research; www.deribit.com unless the rights question is settled
 set-up and updates:  github.com (deploy key), Ubuntu's package mirrors, PyPI, the Python build download

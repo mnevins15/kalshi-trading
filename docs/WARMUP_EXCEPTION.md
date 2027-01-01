@@ -47,14 +47,15 @@ Two instructions bear on **adopting** it, and only the owner can weigh them:
 
 1. **A reviewed code change** of one line: `ADOPTED = True` in `modes/warmup.py`. Until then everything below is
    refused, whatever is on record.
-2. **The release acknowledgment** on record (`kt ack-release`): the official read has occurred.
+2. **The owner's permission for `history`** in force (`kt permit`, `RUNBOOK.md` section 4). It stands where the release
+   acknowledgment stood, which is closed in this build. Below, "released" means that it is in force.
 3. **The owner's two statements.** The engine records them but cannot verify them.
    * `--evaluation-archived`: that the official evaluation is complete and archived, and where.
    * `--permission-scope`: the scope of the venue's data permission, and that it covers these dates and this use.
 4. **The owner's approval for one forward start F**:
    * `kt warmup preview` shows the exact interval and its count;
    * `kt warmup approve` takes that preview's exact phrase, within five minutes, once.
-   * F must lie ahead, at most seven days ahead, and after the release acknowledgment. A preview is refused while
+   * F must lie ahead, at most seven days ahead, and after that permission began. A preview is refused while
      another approval is in force.
 5. **The existing, separate candle-backfill authorization**, with `--warmup-exception`. It has its own:
    * preview and phrase;
@@ -132,7 +133,7 @@ the window keeping the history incomplete.
 
 **It does not decide** any of the following, each of which keeps its own gate:
 
-* the release;
+* the permission for the run;
 * the options input;
 * the hourly ladder;
 * parity;
@@ -267,7 +268,7 @@ force: the failure is closed. The whole plan is in the next section.
 
 **The owner's decisions come first, and none is made.** A date decides none of them.
 
-1. Adopt the exception, in writing, after the completed and archived read and the release acknowledgment.
+1. Adopt the exception, in writing, after the completed and archived read and your permission for `history`.
 2. The scope of Coinbase's permission: these dates, this use.
 3. Whether the 5 pm study's 1,680 Coinbase spot minutes are inside it. Research reports that Coinbase spot minutes
    alone do not violate that study (owner, 27 December). Every other exclusion stays as it is.

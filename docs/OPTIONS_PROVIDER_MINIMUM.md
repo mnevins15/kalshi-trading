@@ -62,7 +62,7 @@ Expiries are found from the trades, and the fit's windows are by time, so no sub
   * a recomputed iv or a receipt stamp passes every field check. **Only a comparison with the venue's own copies
     can catch it.**
 
-**6. Evidence of parity before the model is armed on it.** After release; none of this has been run.
+**6. Evidence of parity before the model is armed on it.** None of this has been run.
 1. The distributor's written statement that the iv, index price, stamps, ids and block markers are the venue's own,
    unaltered.
 2. An overlapping capture, outside every protected window, compared field by field (`option_record.compared`) with

@@ -277,8 +277,8 @@ still passes for the release under test and lists the new one as "imported, NOT 
 development, offline replay and paper trading. It does not release the protected window and it
 does not permit real-money trading of the strategy. Real money needs a second, separate record
 (`approve-model --real-money` with one exact statement, refused in any other wording), and that
-record arms nothing either: the release acknowledgment, parity, healthy shadow operation, a
-reconciled Stage B and the single-use pilot authorization are all still required. The record on
+record arms nothing either: your permissions for the pilot and for visible paper (section 4), parity,
+healthy shadow operation, a reconciled Stage B and the single-use pilot authorization are all still required. The record on
 file was made on 2026-12-20 from the owner's written instruction, for the limited scope only.
 
 ### An operational handoff from research (documents; read, never run)
@@ -316,12 +316,62 @@ The Kalshi demo host is not part of the readiness path (owner decision 2026-12-2
 is refused by the client's write gate. Exchange integration is tested on production in stages; see
 `docs/PRODUCTION_SETUP.md`.
 
-## 4. BTC shadow (read-only, after release)
+## 4. BTC: your permissions, then the shadow run (read-only)
+
+### Permissions
+
+Nothing about Bitcoin starts on this server until you give a permission for it. There are five. Each is closed until you
+give it, and none opens another.
+
+| Permission | What it opens | Longest |
+|---|---|---|
+| `diagnostic` | `kt feed-check` and `kt feed-check --options-health`: counts of messages, never a value of the rule | 7 days |
+| `history` | `kt backfill`: Coinbase's one-minute candles of earlier days | 7 days |
+| `blind` | an observe run whose results are sealed | 31 days |
+| `paper` | an observe run whose results you can read, and the paper run | 31 days |
+| `pilot` | the pilot's evaluator, preview, arming and sender, beside `paper` | 7 days |
 
 ```
-kt --config $CFG ack-release --by "<owner>" --read-completed-at <UTC time the read completed, e.g. 2026-12-30T00:52:00Z> \
-    --evidence "<what you checked to confirm the read is complete, eligible and archived, where and when>" \
-    --statement "I confirm the official December 30 2026 read of the frozen test is complete, was an eligible read and its result is archived, and the protected window is closed"
+kt permit status                                      # which are in force, and why the others are not
+kt permit give history --until <UTC, e.g. 2027-01-20T00:00:00Z> --basis "<why: what you read or were told, by whom, when>" --by "<owner>"
+kt permit revoke history --by "<owner>" --why "<reason>"
+```
+
+`give` shows the exact terms and one line. You type or paste that line back within five minutes; it is not shown as you
+type. Giving one starts nothing, arms nothing and asks no venue anything.
+
+* **What it is.** Your decision for that one use, on the facts as research reported them: the December read (E-021) was
+  inconclusive, with documented departures from its registration. The permission declares no research result and no
+  eligibility. It is no right to anyone's data either: your data grants are asked beside it, with every other check.
+* **What ends it:** its end, `revoke`, or a restart of the machine. After a restart you give it again. A service that
+  restarts keeps it. A ledger from a backup, or a whole machine from a snapshot, opens nothing.
+* **A run under it** ends within a second of its end or its revocation, for good. Nothing starts again by itself. After a
+  restart of the machine a shadow run that may resume (`--resume-after-restart`) is refused until you give the permission
+  again and start it.
+* **Closed intervals:** `--closed <from> <to>`, as often as you need. Nothing runs in one, and no candle of one is asked
+  for. A run that reaches one ends there.
+* **`blind`, `paper` and `pilot`** also want research's written statement named: `--research-file <its file's name>
+  --research-sha256 <the 64 characters research sent>`. The engine records both and does not read the file.
+* **`blind` never stands beside `paper` or `pilot`.** Seeing the rule's results is what a blind observation excludes.
+* **It begins now, or up to 7 days ahead** (`--from <UTC>`). A run asks for no minute from before its permission began;
+  only `kt backfill` asks for earlier ones.
+* **For an observation, give its permission first.** Wait an hour, then preview and run the backfill, then preview the
+  run. The backfill's newest minute is an hour old, so the other order leaves minutes between the two that nobody asks
+  for, and one missing minute leaves the rule without a value for a week.
+
+Whatever you give, these stay closed: 7 to 29 December 2026, the 5 pm events with the four markets that depend on each,
+the options input of the rule, and the Coinbase warm-up exception.
+
+The old acknowledgment (`kt ack-release`) is closed in this build. Its one sentence says the December read was an eligible
+read, and it was not. One that is on record opens nothing (`guards.release_problem`, tests/test_release_gate.py).
+
+Each was tested on made-up cases, in real processes and under a real systemd (`tests/test_permissions.py`,
+`tests/systemd/permits.sh`). A calendar date still opens nothing. December 8-28 data never enters this repo: no listing
+dated inside the protected window is used, no candle of it is asked for or stored, and no clock inside it is decided on.
+
+### The shadow run
+
+```
 kt --config $CFG shadow check                    # the paper phase: every blocker, each input as the shadow runs' records show it
 kt --config $CFG shadow check --phase observe    # the observe phase: every blocker
 kt --config $CFG data-grant coinbase --use diagnostic --use observe --basis "<agreement or written answer, its date, what it covers>" --by "<owner>"
@@ -391,17 +441,6 @@ restart is not tried again, and observation starts again from the beginning.
   started late in it and stops after it is refused too.
 * From 22:00 to 00:02 UTC on a day with the 5 pm exclusion every restart is refused, eight clean markets or not.
 
-`ack-release` is refused before the read's scheduled start (2026-12-30 00:40 UTC, 19:40 on 29 December in New
-York), with any other wording, without the read's completion time (an explicit offset; between that start and now:
-a postponed read is acknowledged after it completes) and without the owner's evidence. There is no wording for a
-read that failed or was not eligible: the window then stays sealed. Every gate reads the stored acknowledgment again
-at every use (start-up, each connection and request, restarts, the feed check, the backfill): one of an earlier
-build's form, or stamped before the scheduled start, opens nothing, and `kt status` shows `release_problem`; a new
-acknowledgment replaces it (`guards.release_problem`, tests/test_release_gate.py). A calendar date enables
-nothing. December 8-28 data never enters this repo, before or after release: no listing dated
-inside the protected window is used, no candle of it is asked for or stored, and no clock inside
-it is decided on.
-
 **The 5 pm exclusion (S1, option 4A), always in force** (`docs/FIVE_PM_EXCLUSION.md`):
 
 * **What is protected:** on each New York close date from 2026-12-16 to 2027-03-09, the KXBTCD event closing at
@@ -425,12 +464,12 @@ phases. Each phase has its own authorization, and neither can send an order.
 | | observe | paper |
 |---|---|---|
 | What it is for | proving the inputs against their hosts and filling the spot-minute record | the three-ledger measurement on paper |
-| Needs | release acknowledgment; model approved for infrastructure development; verified parity | the same with approval for paper trading, and every input reported ready |
+| Needs | your permission (`blind` or `paper`); model approved for infrastructure development; verified parity | the same with approval for paper trading, and every input reported ready |
 | Connects to | Kalshi (the 15-minute books and trades, the index channel, the hourly ladder, the two listings); Coinbase, Kraken and Bitstamp trades; Coinbase one-minute candle history | the same, and an options source once one is permitted |
 | Never opens | the options source (rights unresolved) | |
 | Keeps for each market | counts about its inputs: seconds with a book, an index, a value, a ladder value, flow; seconds the feed was unhealthy; the listed strike and settlement value against the ones computed from the index | those counts, the rule's decisions, the frozen one-second simulation of them, and a capped paper pilot on an in-process exchange |
 | Never keeps | a side, a limit, an order count, a fill or a profit and loss: the model is unarmed | |
-| Today | can be armed after the release acknowledgment | cannot be armed: the options input has no permitted source, and there is no fallback |
+| Today | can be armed once its permission is given | cannot be armed: the options input has no permitted source, and there is no fallback |
 
 ```
 kt --config $CFG shadow preview --until 2027-01-15T00:00 --phase observe [--history-from 2026-12-30T00:00] [--resume-after-restart]
@@ -478,9 +517,9 @@ paper ledger per market under `shadow/paper/`.
 **The spot record and warm-up.** A new start is never assumed to be warm. The record is filled from
 the Coinbase trade stream (only minutes this process received whole) and from the venue's public
 candle history (299 minutes a request, the newest gap first; every stream-built minute is later
-checked against it). By default the history begins at the release acknowledgment;
-`--history-from` lets it begin earlier, never inside the protected window, and the preview shows
-the second it would begin at. The frozen clock needs 10,081 consecutive minutes (seven days)
+checked against it). The history a run asks for begins when its permission began, never earlier, and the
+preview shows that second; `--history-from` can only make it later. Earlier minutes come from
+`kt backfill`. The frozen clock needs 10,081 consecutive minutes (seven days)
 before the rule has its first value, and its seasonal profile reads 63 whole days and the minute
 before them: with a history that begins on 30 December 2026 the rule's inputs are as research had
 them from 4 March 2027. `shadow status` shows how much of that is on hand, and `kt backfill status`
@@ -504,7 +543,7 @@ that was running when a process stopped is not reported by the next process. Wit
 record the strategy process takes about a quarter of a second at the first second of each minute,
 close to the 300 ms decision-lag safeguard; the observe run measures it on the server.
 
-### A bounded look at the feeds: `kt feed-check` (read-only, after release)
+### A bounded look at the feeds: `kt feed-check` (read-only)
 
 ```
 kt feed-check --seconds 120 --permission "<your own statement of the basis for this use of the sources' data>"
@@ -521,7 +560,7 @@ adapter is enabled; in this build it is not, and the report says so (`modes/feed
 * **It refuses before anything is opened** in these cases:
   * offline;
   * production reads off;
-  * no release acknowledged on the control ledger (a date alone opens nothing);
+  * no permission for `diagnostic` in force (a date alone opens nothing);
   * no approved model, no `infrastructure-development` scope, or no verified parity;
   * no statement of permission;
   * a STOP switch that is not set (see below);
@@ -570,7 +609,7 @@ adapter is enabled; in this build it is not, and the report says so (`modes/feed
   An input that sent whole data but too little is `untested`, not failed. The remedy is a longer run, never a
   lower bar: `--seconds 300` or more is a sensible first run in Ohio. A stream that came up and sent nothing is
   never healthy. A candle input nothing was due of is `untested` too: it was never asked (`7b656aa` and earlier
-  call it usable). Coinbase's minutes are asked for only from the release acknowledgment on, so start the check at
+  call it usable). Coinbase's minutes are asked for only from the moment the permission began, so start the check at
   least five minutes after it.
 * **Exit codes:**
   * 0: the diagnostic succeeded (`diagnostic_result.success`). Every stream that was attached sent enough whole
@@ -598,8 +637,7 @@ with what the adapter needs? It shows counts and one outcome for each of the two
 (what each outcome rests on: `docs/DATA_SOURCES.md`).
 
 Without all of these it refuses, and opens nothing:
-1. The release acknowledgment. Its present statement cannot truthfully be given on an inconclusive read, so today the
-   check cannot run. A permission for diagnostics alone would be a separate change.
+1. Your permission for `diagnostic` ("Permissions" above).
 2. `[options_diagnostic] enabled = true` and `server_region = "US-OH"` in `/etc/kt/local.toml`.
 3. Your `deribit` grant for `diagnostic` and that region, for at most 7 days, on a basis you can show. Deribit lists the
    United States among its restricted jurisdictions, and an answer from its server is not a permission.
@@ -663,12 +701,12 @@ An order decided on a read that was not whole, or on a read whose window held a 
 blocked in the paper pilot (and would be in the real one) and recorded with its kind. `shadow report` sums these
 blocks by kind and shows what they cost against the frozen ledger (`frozen_minus_pilot_by_cause`).
 
-### The spot history: `kt backfill` (its own authorization; after release only)
+### The spot history: `kt backfill` (its own authorization)
 
 The 63 days of one-minute history the frozen clock reads can be fetched once, ahead of a shadow run, instead
 of being waited for. This is a mode of its own. It asks ONE public host (Coinbase Exchange's candle history)
 for the minutes it names and writes them to `spot-minutes.db`. It holds no key, reads nothing of Kalshi, runs
-no strategy code and cannot send an order. It needs the release acknowledgment, `[backfill] enabled = true`
+no strategy code and cannot send an order. It needs your permission for `history`, `[backfill] enabled = true`
 in the configuration, the host `api.exchange.coinbase.com` reachable, and your own statement of why this use
 of the venue's data is permitted (`DATA_RIGHTS_INQUIRIES.md` has the question to ask the venue first).
 
@@ -687,7 +725,7 @@ kt --config $CFG backfill run                     # THE ONLY COMMAND HERE THAT A
   around whatever you name), the number of requests expected and the most the authorization allows, the pace
   (one request every two seconds by default; about ten minutes for 64 days), and your statement as it will
   be recorded. Arming asks nothing either. Only `run` makes requests, and before each one it checks again:
-  release on record, enabled, not offline, the authorization it was started under still open, STOP switch not
+  your permission in force, enabled, not offline, the authorization it was started under still open, STOP switch not
   set, requests not used up. While it waits it makes the same checks every five seconds, so `kt stop`,
   `kt disarm` or `enabled = false` ends a run within seconds, not at its next request.
 - `enabled` must be the word `true` without quotes. `"true"`, `1` or `yes` is an error and no command runs
@@ -702,7 +740,7 @@ kt --config $CFG backfill run                     # THE ONLY COMMAND HERE THAT A
   | `complete` | nothing is left to ask and nothing was given up. The authorization is ended | nothing |
   | `incomplete` | it asked all it could and had to give minutes up; the report lists them and why. The authorization is ended | read the reason; a later run needs a new preview |
   | `stopped` | the authorization closes before a minute can be asked for once more, OR three answers in a row held no candle at all | the second case means the request may not be what the venue expects: tell the engineer before another run |
-  | `refused` | a gate closed: release, `enabled`, STOP, the authorization, the protected window | `kt backfill status` says which |
+  | `refused` | a gate closed: your permission, `enabled`, STOP, the authorization, the protected window | `kt backfill status` says which |
   | `rate limited` | the venue said so | wait, then run again by hand. Never in a loop |
   | `failed` | five requests in a row failed, or the record or the ledger failed under the run | read `why` in the report |
 
@@ -848,8 +886,8 @@ Record the date in `SCHEMA_CHECKED_ON`.
 
 ## 9. BTC micro-pilot (built and rehearsed; DISABLED, and its gates cannot be met today)
 
-`kt pilot gates` lists what is missing, from files only. Requirements: release acknowledgment, imported model
-approved for real money, parity verified for the pinned digest, every input ready, a record
+`kt pilot gates` lists what is missing, from files only. Requirements: your permissions for `paper` and `pilot`, both
+covering the market to its close, imported model approved for real money, parity verified for the pinned digest, every input ready, a record
 of healthy shadow operation, a passing safety-test run, a reconciled account, a reconciled Stage B fill on record,
 `pilot.enabled = true` in the configuration, and a
 separate owner arm bound to one future KXBTC15M market. Fixed limits: one contract per
@@ -857,18 +895,18 @@ qualifying second, $5 cumulative gross purchases including fees across both side
 market and $5 for the whole pilot, stop at the first cap, expiry, fault or close, no
 auto-roll, no budget reset on restart. Multi-market runs are refused.
 
-Today the pilot is blocked by, at least: the sealed window; no permitted options source (so no paper-phase
+Today the pilot is blocked by, at least: no permission of yours for it; no permitted options source (so no paper-phase
 shadow run, and so no record of healthy shadow operation); the spot history (63 unbroken days and the minute
 before them, which cannot exist before 4 March 2027); no real-money approval of the model; no verified
 KXBTC15M fee rule; no Stage B. Nothing in this build can meet those for you.
 
 ### KXBTC15M fees: the read-only verification plan (Prompt 23; fixtures in `tests/test_fees_kxbtc15m.py`)
 
-Nothing here moves money or asks the exchange anything before the release. The KXFED rule is never evidence for
+Nothing here moves money, and steps 1 to 5 ask the exchange nothing. The KXFED rule is never evidence for
 KXBTC15M: rules are chosen by series, and one series' rule never applies to another. This build sets `verified`
 for no series.
 
-**Before the release (no market request).**
+**Ahead of time (no market request).**
 1. Read the official schedule (kalshi.com/fee-schedule, and the document it links) for series KXBTC15M. Note:
    * the fee type, in the exchange's own words (`quadratic`, `quadratic_with_maker_fees`,
      `quadratic_with_combo_maker_fees` or `flat`), the taker rate and the multiplier;
@@ -900,7 +938,7 @@ for no series.
      expected fee falls below the frozen 2 cents is blocked and recorded (`margin_erased_by_costs`), and never
      resized or repriced.
 
-**After the release (read-only).** The exchange's own figures are first read by the pilot's preview
+**At the pilot's preview (read-only).** The exchange's own figures are first read by the pilot's preview
 (`GET /markets`, `/events`, `/series`, then `/series/fee_changes` and `/events/fee_changes`, all with the data key;
 `docs/KALSHI_API_NOTES.md`, "Fee fields and scheduled fee changes"). Get Market carries no fee type or multiplier:
 the terms are the event's override when Get Event shows one, else the series'. The preview shows them

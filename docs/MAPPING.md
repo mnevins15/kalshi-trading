@@ -59,8 +59,8 @@ How to read each cell:
   (`series.live_run`); `deploy/bootstrap.sh` installs that unit and never enables or starts it.
 - *enabled*: it could run on the server today.
 
-No BTC input is enabled in any of the four commits. Every BTC source refuses until the owner's release
-acknowledgment is on record (`live.open_source`, `live.listing_fetch`, `live.candle_fetch`).
+No BTC input is enabled in any of the four commits. Every BTC source refuses until the owner's permission for the
+activity is in force (`permissions.require`, asked by `live.open_source`, `live.listing_fetch`, `live.candle_fetch`).
 
 No BTC input has been seen on the Ohio host. Stage A and the review there read KXFED-27JUN-T6.00, an unrelated
 market, and that is not evidence for any row below.
@@ -96,10 +96,10 @@ Owner evidence still needed (none of it can come from this repository):
   - `fees.FeeBook.rule_for_market` refuses a production order without both. It also refuses when the
     exchange's reported `fee_type` or `fee_multiplier` for the market differs from the rule.
   - The KXFED rule cannot stand in: rules are chosen by series. Stage A refuses crypto tickers, so the
-    exchange's figures for KXBTC15M are first read by the pilot's preview, after release.
+    exchange's figures for KXBTC15M are first read by the pilot's preview.
 - **Live-only questions.** The index channel's entitlement and rounding; whether a book read at a minute's last
   instant equals the published candle; venue message shapes and keep-alives against real hosts; Deribit's IV
-  units and US reachability. Each is measured by the observe phase or `kt feed-check` after release
+  units and US reachability. Each is measured by the observe phase or `kt feed-check`, under their permissions
   (`DATA_SOURCES.md`, `OPS_HANDOFF_COMPARISON.md`).
 
 ## 3. Transformations and timing
@@ -153,7 +153,7 @@ changes. (Earlier versions of this file called them R9 and R10.)
 | ID | Stands in for | What the engine does | Checked by |
 |---|---|---|---|
 | L1 | spot minutes from the venue's candle history, fetched afterwards | section 4a | `tests/test_minutes.py`; **the newest minutes cannot match research exactly** (handoff §12) |
-| L2 | ladder quotes from candles fetched later | section 4b: read from the hourly books at the minute's end, from what had been received by then; first copy of a (strike, minute) wins, later copies are counted and ignored | `tests/test_ladder.py`, `test_ladder_hour.py`, `test_ladder_private.py`, late-hourly tests; **equivalence to candles unverified**, measured after release (`kt ladder report`, `kt ladder revalue`) |
+| L2 | ladder quotes from candles fetched later | section 4b: read from the hourly books at the minute's end, from what had been received by then; first copy of a (strike, minute) wins, later copies are counted and ignored | `tests/test_ladder.py`, `test_ladder_hour.py`, `test_ladder_private.py`, late-hourly tests; **equivalence to candles unverified**, measured by the observe phase (`kt ladder report`, `kt ladder revalue`) |
 
 ### 4a. Spot minutes (L1) and how much history the rule needs
 
@@ -208,7 +208,7 @@ only the minutes asked, and the first instant of the protected window is never n
 ends there (`live.candle_fetch`; `tests/test_backfill.py` runs the mode against all three readings of `end`).
 The request has never been sent to the host. The supplemental handoff from research should confirm it.
 
-#### The history mode (`kt backfill`, `modes/backfill.py`): separately authorized, after release only
+#### The history mode (`kt backfill`, `modes/backfill.py`): separately permitted and authorized
 
 A shadow or pilot process fills its record as it runs. The history itself (the 63 days before a start) has a
 mode and an authorization of its own, because it is a different act: asking one public host for weeks of
@@ -218,7 +218,7 @@ frozen loaders are not touched, and nothing of research's collector, recordings 
 
 | Gate | Where |
 |---|---|
-| the owner's release acknowledgment on record (a date enables nothing) | `backfill._require`; again before every request (`live.candle_fetch`) |
+| the owner's permission for `history` in force (a date enables nothing) | `backfill._require`; again before every request (`live.candle_fetch`) |
 | `[backfill] enabled = true` in configuration: the TOML boolean and nothing else (`"true"`, `1` or `yes` is an error and no command runs), read from the file again at every look, so that switching it off ends a run; and `KT_OFFLINE` not set | the same two places; `cli._read_cfg`, `cli._switch` |
 | a single-use authorization: the exact phrase of a preview made within five minutes; open 24 hours (72 at most); ended by a run that asked all it could, by `kt disarm` or by a restart; closed while the STOP switch is set | `preview`, `arm`, `active`, `end` |
 | arming is one step: every refusing check first; then the record of what may be held; then ONE ledger transaction that uses the authorization, records the run and sets its request count to zero. A `kt disarm` at any moment finds either an unused authorization (and revokes it) or an armed run (and ends it) | `arm`, `ledger.consume_authorization(then=...)` |
@@ -279,7 +279,7 @@ for BTC and no decision may rest on their size:
 | one minute missing twenty days back | 0.02% off | up to 0.02% off | up to 0.001 points off |
 | four candles as they were before the venue revised them | 0.01% off | up to 0.02% off | up to 0.002 points off |
 
-Two things follow for the weeks after release. First, the hole: the live chain and the frozen loader would
+Two things follow for the weeks after the protected window. First, the hole: the live chain and the frozen loader would
 read the same holed record differently, neither reading is what research had, and the wrapper is not changed
 for it. The pilot waits until the window has left the history (4 March 2027); a shadow run before that says
 how many days its profile rests on. Second, one missing minute inside the last seven days costs the value for
@@ -305,7 +305,7 @@ decision are always computed by the frozen code from the rows it is handed.
 | A connection that ends | leaves no book behind: what it had sent up to its end is applied, then every book is unknown until the next connection's snapshot, and nothing that turns up from the ended connection afterwards is believed. So an outage across a minute's end gives the rule no row (as a missing candle gave research none), never a stale one | `pump.LadderFeed` |
 | The 5 pm exclusion | on each New York close date from 2026-12-16 to 2027-03-09 the event closing at 17:00 New York (22:00 UTC) is protected: listings are asked around it and filtered before anything reads them, no strike of it is subscribed, held, stored, compared or asked for later, and the four 15-minute markets that read it (closing 21:15 to 22:00 UTC) are excluded whole. Nothing stands in their place (`FIVE_PM_EXCLUSION.md`) | `fivepm.Policy`, `roll.Ladder`, `live.listing_fetch`, `pump.Pump.screen`, `ladder.QuoteStore` |
 | The record | `<state>/shadow/ladder.db` (a measurement record, not a ledger): every quote read at each minute's end, the changes of each read strike's best bid and ask 30 s either side of it with this engine's receipt stamp and the exchange's own, the rule's window per market and minute with the listing as it stood, each second's inputs, and later the published candles. Nothing stamped inside the protected window is stored or asked for. About 30 MB a day; 21 days kept | `ladder.QuoteStore` |
-| Published candles | after release only, behind the same guard as every Kalshi read: 120 s after a market's close, and once more an hour later (is a candle ever revised?), the batch candle endpoint is asked for the strikes the rule read and the strikes the listing as last seen says it should have read. **For comparison only: a published candle is never handed to the rule** | `ladder.Backcheck`, `live.ladder_candle_fetch` |
+| Published candles | under the run's permission only, behind the same guard as every Kalshi read: 120 s after a market's close, and once more an hour later (is a candle ever revised?), the batch candle endpoint is asked for the strikes the rule read and the strikes the listing as last seen says it should have read. **For comparison only: a published candle is never handed to the rule** | `ladder.Backcheck`, `live.ladder_candle_fetch` |
 | The comparison | `kt ladder report` (files only): how often the live quote equals the published candle, by state of the live book and by the strike's position from K; by how much they differ; when, by this engine's stamps, the live book showed what the candle shows (late by 400 ms? stale by 3 s? never?); whether a read made "as of the minute's end by the exchange's own stamps" would have agreed and how long that change took to arrive; candles that changed between the two fetches | `ladder.reconcile` |
 | What the difference does to the rule | `kt ladder revalue` (strategy environment, no network): the frozen `features` and the frozen policy run twice on the seconds on record, once on the rows the rule was handed and once on the published candles with the listing as last seen. The first run must reproduce the numbers on record (else the report says FAIL and is not to be relied on). Reported: seconds whose ladder value differs and by how much, gates that changed, decisions lost, gained and changed, their modelled edge, and their settlement P&L IF filled in full at the limit (a bound: the 15-minute book is not in this record, so it is not a fill simulation) | `ladder.export`, `ladder_study.py revalue` |
 
@@ -327,7 +327,7 @@ Known limits, measured and not removed. A change the exchange made just before a
 received just after it is not in the read (research's candle has it); the report counts these and says how long
 each took to arrive. A read made a few seconds later "as of the minute's end by the exchange's stamps" would
 remove most of them and would cost the rule those seconds of every minute; it is measured, deliberately not
-built, and is an owner decision for after release. A connection that dies without a word is noticed only when the
+built, and is a later owner decision. A connection that dies without a word is noticed only when the
 transport gives it up (30 s without a byte); until then its books are still believed. The report counts how long
 before each minute's end the ladder's connection was last heard, so that this can be seen.
 
@@ -567,6 +567,6 @@ trade and index messages are the documented ones.
 |---|---|
 | Replay / parity | none (offline) |
 | Pilot rehearsal (mock exchange) | none (offline) |
-| BTC shadow, observe phase | release acknowledgment; a persistent host; the 5 pm exclusion is in force and shown in its preview (`FIVE_PM_EXCLUSION.md`: on each affected day the protected event and the four 15-minute markets that read it are never observed); the Kalshi read key with `production.read_enabled`; then the single-use observe authorization. It runs with these still open, and shows each in its status instead of assuming it: the socket adapters, the subscription commands, the listing and candle requests against their hosts; permission to use the index channel (`KALSHI_SUPPORT_QUESTION.md`; the preview names the channel). (Done, on scripted or fake connections: limited owner approval, verified parity, the connection runner, the market roll, the hourly ladder's subscriptions, the spot-minute record, the run from market to market and `kt shadow run`) |
+| BTC shadow, observe phase | the owner's permission (`blind` or `paper`); a persistent host; the 5 pm exclusion is in force and shown in its preview (`FIVE_PM_EXCLUSION.md`: on each affected day the protected event and the four 15-minute markets that read it are never observed); the Kalshi read key with `production.read_enabled`; then the single-use observe authorization. It runs with these still open, and shows each in its status instead of assuming it: the socket adapters, the subscription commands, the listing and candle requests against their hosts; permission to use the index channel (`KALSHI_SUPPORT_QUESTION.md`; the preview names the channel). (Done, on scripted or fake connections: limited owner approval, verified parity, the connection runner, the market roll, the hourly ladder's subscriptions, the spot-minute record, the run from market to market and `kt shadow run`) |
 | BTC shadow, paper phase | the observe phase's findings; the options input (rights; no poller is built, and there is no fallback); spot history (section 4a: 7 unbroken days before S3 exists); a verified KXBTC15M fee row (a market without one gets no paper pilot); then the single-use paper authorization |
 | BTC pilot | all of the above, the pilot's live assembly (the series run with one owner-approved market and the real order engine: not built yet; its path is rehearsed on the mock exchange), a separate real-money approval of the model, healthy shadow, Stage A and a reconciled Stage B, verified KXBTC15M fee terms, separate owner arm |

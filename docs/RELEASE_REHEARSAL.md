@@ -1,5 +1,10 @@
 # The release, rehearsed (Prompt 23)
 
+**On the server the release acknowledgment opens nothing any more** (1 January 2027: the December read was not an eligible
+one). Five separate permissions stand in its place (`RUNBOOK.md` section 4; `tests/test_permissions.py`). The rehearsals
+in this file use the acknowledgment, which only processes started offline accept. Everything after that one step is the
+same code and the same gates.
+
 Everything here runs offline on invented times and made-up data. Nothing is fetched or sent, and no key is used.
 New York is UTC−5 on these dates. "Owner decision" marks a step only the owner can take; no instruction for lifting
 a STOP is given here.
@@ -42,6 +47,7 @@ its own:
 
 | Step | Shown by | What kind of test |
 |---|---|---|
+| The five permissions: each gate, expiry, revocation, closed intervals, restarts, restores | `tests/test_permissions.py`; CI `watcher-and-permissions` | in-process, real processes; real systemd in CI |
 | Release gate, every early or bad record, every path that could start a request | `tests/test_release_gate.py` | in-process |
 | Per-source grants before any request, withdrawal mid-run | `tests/test_data_rights.py` | in-process |
 | Feed check: gates, counts, nothing a gate reads | `tests/test_feed_check.py` | in-process, scripted connections |
@@ -56,7 +62,7 @@ its own:
 | Phase | Started by | OS user | Model scope it needs | STOPs it obeys | Keys | Requests | Writes | After a restart |
 |---|---|---|---|---|---|---|---|---|
 | Import, parity, model check | `sudo kt-offline …` | `kt`, by `systemd-run` with no network and every key file inaccessible | none to import; approval to pin | none | none | none | the artifacts folder only | nothing runs on its own |
-| Release acknowledgment | `kt ack-release` (the `kt` wrapper) | `kt` | none | none | none | none | the control ledger | the record stands; it is read afresh at every use |
+| Permission given or revoked | `kt permit give` / `kt permit revoke`, on the owner's terminal | `kt` | none | none | none | none | the control ledger, and this boot's record in `/run/kt-permit` | a service's restart keeps it, a restart of the machine ends it; read afresh at every use and every second of a run |
 | Data grant or withdrawal | `kt data-grant` / `kt data-withdraw` | `kt` | none | none | none | none | the control ledger | read afresh at every connection and request |
 | Feed check | `kt feed-check` | `kt` | observe (infrastructure development) and parity | runs ONLY while both are set (the sender's is counted as set where user `kt` cannot see it); changes neither; works with Stage B off | data key | granted sources' market data only, bounded to 10–900 s | a report, and a copy of the spot record | one-shot; nothing resumes |
 | Observe phase | `kt-shadow.service` | `kt`; `/etc/kt/exec` inaccessible | infrastructure development | engine STOP | data key | market data of granted sources; candle history only under the separate backfill authorization | `shadow.db`, the per-market record, the spot record | goes on only if its authorization said it may resume (`shadow.resume`) |

@@ -493,7 +493,7 @@ means the bytes equal a file of the approved model package.
      * the first and last reserved UTC day, or "none after 30 December";
      * the owner's rule for those days. For example: (a) no BTC shadow or pilot on them; (b) run, but record nothing
        of the 5 pm event's books; (c) run normally.
-   * **Until then,** a release acknowledgment should not be taken as enough for a BTC run on those days. Nothing BTC
+   * **Until then,** a release should not be taken as enough for a BTC run on those days. Nothing BTC
      can run before 30 December in any case.
    * **Answered on 22 December 2026 (option 4A).** Research supplied a sanitized rule, and the guard is now in code:
      see `docs/FIVE_PM_EXCLUSION.md`. The block is [2026-12-16, 2027-03-10) UTC. The protected event is the KXBTCD
