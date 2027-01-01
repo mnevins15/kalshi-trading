@@ -8,7 +8,7 @@ state folder. What it looks at, every few seconds:
   * the free disk space, and whether the clock is synchronised.
 Nothing of it is trusted to be fresh. Each fact carries its time on the machine's monotonic clock (which a change of the
 wall clock does not move) and the boot it was written in. Too old, from the future, malformed or missing is a condition
-of its own, and never reads as "all is well".
+of its own. It never reads as "all is well", and never as "that is over": what a look could not judge stays as it was.
 
 THE STOP SWITCHES. It can ask for both and can clear neither. That is the operating system's doing, not this file's: it
 creates an empty file in /run/kt-watch-stop, a folder it cannot even list; systemd sees it and, as the owner of the state
@@ -159,6 +159,11 @@ class Unit:
     def sender(self) -> bool:
         return self.name.startswith("kt-exec-sender@")
 
+    @property
+    def may_send(self) -> bool:
+        """A process of the sender's side that could be sending an order: the pilot's sender, or one of the owner's commands."""
+        return self.sender or self.name.startswith("kt-exec-run-")
+
 
 def parse_units(text: str) -> list[Unit]:
     """`systemctl show`: one block of KEY=value lines for each unit, times in microseconds."""
@@ -209,7 +214,10 @@ class World:
             return -1
 
     def facts(self, side: str) -> tuple[dict | None, str]:
-        return read_facts(os.path.join(self.FACTS, side, "facts.json"), side=side, uid=self.uid(side), boot_id=self.boot_id(), clock=self.mono_ms)
+        try:
+            return read_facts(os.path.join(self.FACTS, side, "facts.json"), side=side, uid=self.uid(side), boot_id=self.boot_id(), clock=self.mono_ms)
+        except Exception:  # noqa: BLE001 - whatever that side put there: it is that side's, and ends no look at the other
+            return None, "FACTS_BAD"
 
     def _output(self, *cmd: str) -> str | None:
         try:                                                     # an environment of its own: with this unit's, the tool would speak to systemd in its name
@@ -257,15 +265,25 @@ class World:
 def could_send(look: Look, last: dict) -> bool:
     """Whether anything on this machine could be sending an order, as far as can be told. What cannot be told counts as yes:
     systemd that does not answer, and a side that has not once said how it stands."""
-    if look.units is None or any(u.live and (u.sender or u.name.startswith("kt-exec-run-")) for u in look.units):
+    if look.units is None or any(u.live and u.may_send for u in look.units):
         return True
     return any(f is None or f["approval"] or f["run"] or f["unknown"] for f in last.values())
 
 
-def conditions(look: Look, last: dict, no_sender_since_ms: int | None) -> set[tuple[str, str]]:
-    """Every condition that holds at this look, as (code, subject). `last`: each side's latest good facts since this process
-    started, None when there were none. Whether a condition has lasted long enough to be told is not decided here."""
+# What is read from the facts of one side, and so cannot be judged while that side's facts are missing, too old or unreadable.
+OF_THE_LEDGERS = ("ORDER_UNKNOWN", "RECORD_HALTED", "OVER_LIMIT")            # (the side is the subject)
+OF_A_RUN = ("SENDER_SILENT", "RUN_PAST_END")
+OF_THE_AGES = tuple(("FEED_STALE", s) for s in SOURCES) + (("ALL_FEEDS_STALE", ""),)
+OF_AN_OBSERVATION = (*OF_THE_AGES, ("FEED_AGES_UNKNOWN", ""), ("FEED_OWNER_SILENT", ""))
+OF_SYSTEMD = (("SENDER_SILENT", ""), ("FEED_OWNER_SILENT", ""), ("ENGINE_SILENT", ""))
+
+
+def conditions(look: Look, last: dict, no_sender_since_ms: int | None) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
+    """(Every condition that holds at this look, every one that this look could not judge), as (code, subject). What could not
+    be judged neither holds nor is over. `last`: each side's latest good facts since this process started, None when there are
+    none that still say something. Whether a condition has lasted long enough to be told is not decided here."""
     out: set[tuple[str, str]] = set()
+    unseen: set[tuple[str, str]] = set()
     units = {u.name: u for u in look.units or ()}
     senders = [u for u in units.values() if u.live and u.sender]
     sending = could_send(look, last)
@@ -273,12 +291,20 @@ def conditions(look: Look, last: dict, no_sender_since_ms: int | None) -> set[tu
     def silent(u: Unit | None, limit_ms: int) -> bool:
         return u is None or u.state != "active" or look.mono_ms - u.answered_ms > limit_ms
 
-    for side, (f, why) in look.facts.items():
+    for side in SIDES:
+        f, why = look.facts.get(side, (None, ""))                # (a side that is not there at all is not looked at)
+        was = last.get(side)
         if f is None or not f["readable"]:
-            out.add((why or "FACTS_BAD", side))
-            if sending and (last.get(side) is None or last[side]["orders"]):
-                out.add(("ORDERS_NOT_SEEN", side))
+            unseen |= {(code, side) for code in OF_THE_LEDGERS}
+            if side in look.facts:
+                out.add((why or "FACTS_BAD", side))
+                if f is not None or was is None or was["orders"]:        # (a ledger that cannot be read is one that can hold an order)
+                    unseen |= {(code, "") for code in OF_A_RUN}
+                    if sending:
+                        out.add(("ORDERS_NOT_SEEN", side))
         if f is None:
+            if side == "kt":                                     # the observations are the engine's
+                unseen |= set(OF_AN_OBSERVATION)
             continue
         out |= {(code, side) for name, code in (("unknown", "ORDER_UNKNOWN"), ("halted", "RECORD_HALTED"), ("over_limit", "OVER_LIMIT")) if f[name]}
         if f["cutoff"]:
@@ -292,11 +318,17 @@ def conditions(look: Look, last: dict, no_sender_since_ms: int | None) -> set[tu
             if look.units is None or gone or any(u.state == "active" and silent(u, SENDER_ANSWER_MS) for u in senders):
                 out.add(("SENDER_SILENT", ""))
         if f["observing"]:
-            out |= _feeds(f, look.wall_ms)
+            stale = _stale_feeds(f, look.wall_ms)
+            if stale is None:
+                out.add(("FEED_AGES_UNKNOWN", ""))
+                unseen |= set(OF_THE_AGES)
+            else:
+                out |= {("ALL_FEEDS_STALE", "")} if stale == set(f["feeds"]) else {("FEED_STALE", s) for s in stale}
             if look.units is not None and silent(units.get("kt-shadow.service"), FEED_OWNER_ANSWER_MS):
                 out.add(("FEED_OWNER_SILENT", ""))
     if look.units is None:
         out.add(("SYSTEMD_SILENT", ""))
+        unseen |= set(OF_SYSTEMD)
     elif silent(units.get("kt.service"), ENGINE_ANSWER_MS):
         out.add(("ENGINE_SILENT", ""))
     if look.disk:
@@ -305,16 +337,16 @@ def conditions(look: Look, last: dict, no_sender_since_ms: int | None) -> set[tu
         out.add(("CANNOT_RECORD", ""))
     if not look.clock_ok:
         out.add(("CLOCK_NOT_SYNCHRONISED", ""))
-    return out
+    return out, unseen - out
 
 
-def _feeds(f: dict, wall_ms: int) -> set[tuple[str, str]]:
-    """Only how long ago each source last gave data, by the feed owner's own clock and at the time of its own status."""
+def _stale_feeds(f: dict, wall_ms: int) -> set[str] | None:
+    """The sources that gave no data for too long, by the feed owner's own clock and at the time of its own status. None: how
+    old the data is cannot be told."""
     at = f["feeds_at_ms"]
     if at is None or not f["feeds"] or not -CLOCK_STEP_MS <= wall_ms - at <= FEED_STATUS_MS:
-        return {("FEED_AGES_UNKNOWN", "")}
-    stale = {s for s, last in f["feeds"].items() if at - last > FEED_STALE_MS}
-    return {("ALL_FEEDS_STALE", "")} if stale == set(f["feeds"]) else {("FEED_STALE", s) for s in stale}
+        return None
+    return {s for s, last in f["feeds"].items() if at - last > FEED_STALE_MS}
 
 
 # ---- the watcher -----------------------------------------------------------------------------------------------------
@@ -347,6 +379,7 @@ class Watcher:
         self.recent = [m for m in rec.get("recent", ()) if isinstance(m, dict)]
         self.courier = None if recipient is None else Courier(recipient, world, alive=self.alive, messages=rec.get("outbox", ()))
         self.last: dict[str, dict | None] = {}
+        self.may_send_ms: int | None = None                      # when a process that may send was last seen alive
         self.no_sender_since_ms: int | None = None
         self.requests: dict[str, Request] = {}                   # by side: how far asking for its STOP has come ...
         self.asking: set[tuple[str, str]] = set()                # ... and the causes it is asked for
@@ -373,15 +406,24 @@ class Watcher:
         look = Look(w.wall_ms(), w.mono_ms(), facts, units, disk, self.clock_ok)
         for side, (f, _) in facts.items():
             self.last[side] = f if f is not None and f["readable"] else self.last.get(side)
+        if units is not None and any(u.live and u.may_send for u in units):
+            self.may_send_ms = look.mono_ms
         if units is not None and any(u.live and u.sender for u in units):
             self.no_sender_since_ms = None
         elif units is not None and self.no_sender_since_ms is None:
             self.no_sender_since_ms = look.mono_ms
-        news = self._changes(look) + self._episodes(conditions(look, self.last, self.no_sender_since_ms) | self.not_confirmed, look)
+        holding, unseen = conditions(look, self._still_said(), self.no_sender_since_ms)
+        news = self._changes(look) + self._episodes(holding | self.not_confirmed, unseen, look)
         self.not_confirmed = self._ask_for_stops(look)           # before anything is written down or told: neither may delay it
         self._tell(news, look.mono_ms)
         self.looked_ms = look.mono_ms
         self._write_status(look)
+
+    def _still_said(self) -> dict[str, dict | None]:
+        """Each side's latest good facts, but for those of the sender's side from before a process that may send was last seen
+        alive: what it did since is not in them, so until newer ones come that side counts as never heard of."""
+        return {s: None if s == "kt-exec" and f is not None and self.may_send_ms is not None and f["mono_ms"] <= self.may_send_ms else f
+                for s, f in self.last.items()}
 
     def _changes(self, look: Look) -> list[dict]:
         """What happened since the last look: a STOP switch set or removed (by whomever), the clock changed."""
@@ -397,15 +439,20 @@ class Watcher:
         self.offset_ms = offset
         return news
 
-    def _episodes(self, holding: set, look: Look) -> list[dict]:
+    def _episodes(self, holding: set, unseen: set, look: Look) -> list[dict]:
+        """What begins and what ends at this look. What it could not judge (`unseen`) does neither: an open alert stays open, and
+        a wait that has begun, for the start of one or for its end, goes on and is not begun again."""
         news = []
         order = sorted(holding, key=lambda k: (list(KINDS).index(k[0]), k[1]))         # what asks for a STOP is told first
-        self.first_seen = {k: self.first_seen.get(k, look.mono_ms) for k in order if k not in self.episodes}
-        for key in [k for k, since in self.first_seen.items() if look.mono_ms - since >= KINDS[k[0]].hold_ms]:
+        waiting = {k: since for k, since in self.first_seen.items() if k in unseen}
+        self.first_seen = waiting | {k: self.first_seen.get(k, look.mono_ms) for k in order if k not in self.episodes}
+        for key in [k for k in order if k in self.first_seen and look.mono_ms - self.first_seen[k] >= KINDS[k[0]].hold_ms]:
             del self.first_seen[key]
             self.episodes[key] = dict(code=key[0], subject=key[1], began_ms=look.wall_ms, stopped=False, gone_ms=None)
             news.append(self._message(*key, look.wall_ms, "began"))
         for key, e in list(self.episodes.items()):
+            if key in unseen:
+                continue
             e["gone_ms"] = None if key in holding else look.mono_ms if e["gone_ms"] is None else e["gone_ms"]
             if e["gone_ms"] is not None and look.mono_ms - e["gone_ms"] >= ENDED_AFTER_MS:
                 del self.episodes[key]

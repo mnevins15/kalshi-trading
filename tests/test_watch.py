@@ -660,6 +660,173 @@ def test_stale_facts_of_a_side_without_orders_stop_nothing(bench):
     assert bench.told("began") == [("FACTS_STALE", "kt")] and bench.w.asks == 0
 
 
+def open_now(b):
+    return {(o["code"], o["subject"]) for o in watch.status(str(b.tmp / "status.json"), b.w)[0]["open"]}
+
+
+def lose(b, how, side="kt-exec"):
+    """One side's facts stop saying how it stands, in one of three ways. Returns what puts that right again."""
+    path, facts = os.path.join(b.w.state(side), "prodcheck.db"), os.path.join(b.w.FACTS, side, "facts.json")
+    if how == "its ledger cannot be read":
+        os.rename(path, path + ".aside")
+        open(path, "wb").write(b"garbage" * 1000)
+        return lambda: os.replace(path + ".aside", path)
+    b.facts_on.discard(side)
+    if how == "its file is broken":
+        watch_out.write_whole(facts, "[" * 16_384, 0o640)         # nested so deep that the reader of JSON itself gives up
+    return lambda: b.facts_on.add(side)
+
+
+@pytest.mark.parametrize("how", ["its facts stop", "its ledger cannot be read", "its file is broken"])
+def test_an_alert_stays_open_while_nobody_can_see_whether_it_is_over(bench, how):
+    """An order's outcome is as unknown as before when only its facts are gone: nothing "has ended", and nothing begins again
+    when they are back. What it was told for is over only when facts say so."""
+    real_order(bench, "lost_ack")
+    put_run(bench, end_in_s=-600)
+    bench.go(60)
+    was = {("ORDER_UNKNOWN", "kt-exec"), ("RECORD_HALTED", "kt-exec"), ("SENDER_SILENT", ""), ("RUN_PAST_END", "")}
+    assert was <= set(bench.told("began")) and bench.both_set()
+    put_right = lose(bench, how)
+    bench.go(600)
+    assert bench.told("ended") == [] and was <= open_now(bench)
+    assert ("ORDERS_NOT_SEEN", "kt-exec") in open_now(bench), "a cause of its own, which has asked for both switches itself"
+    for side in bench.w.sides():
+        os.unlink(bench.w.switch(side))                           # the owner, knowingly
+    bench.go(30)
+    asks = bench.w.asks
+    put_right()
+    bench.go(300)
+    assert bench.w.asks == asks and not bench.both_set(), "the facts are back, and the same causes ask for nothing again"
+    assert all(bench.told("began").count(k) == 1 for k in was) and was <= open_now(bench)
+    say_run(bench, pilot_stopped="fault")
+    bench.go(70)
+    assert {("SENDER_SILENT", ""), ("RUN_PAST_END", "")} <= set(bench.told("ended")) and ("ORDER_UNKNOWN", "kt-exec") in open_now(bench)
+
+
+def test_one_sides_broken_file_ends_no_look_at_the_other(bench):
+    real_order(bench, "lost_ack")
+    lose(bench, "its file is broken", side="kt")
+    assert bench.w.facts("kt") == (None, "FACTS_BAD")
+    bench.go(40)
+    assert {("ORDER_UNKNOWN", "kt-exec"), ("FACTS_BAD", "kt")} <= set(bench.told("began")) and bench.both_set()
+
+
+def test_whatever_goes_wrong_while_one_sides_file_is_read_is_that_sides_alone(bench, monkeypatch):
+    real = watch.read_facts
+
+    def read(path, *, side, **k):
+        if side == "kt":
+            raise RuntimeError("something nobody thought of")
+        return real(path, side=side, **k)
+    monkeypatch.setattr(watch, "read_facts", read)
+    bench.publish()
+    assert bench.w.facts("kt") == (None, "FACTS_BAD") and bench.w.facts("kt-exec")[1] == ""
+
+
+def test_facts_that_come_late_over_and_over_hide_no_lost_sender(bench):
+    """Each pass of the facts step takes 20 s on a machine in trouble, and its facts are dated when it began: good for two looks,
+    too old for the next three. No look in between says that the sender is there, so its wait is not begun again."""
+    put_run(bench)
+    bench.w.states[SENDER] = "active"
+    bench.go(30)
+    del bench.w.states[SENDER]
+    bench.facts_on = set()
+    for _ in range(4):
+        began = bench.w.t
+        bench.go(20)
+        now, bench.w.t, bench.facts_on = bench.w.t, began, {"kt", "kt-exec"}
+        bench.publish()
+        bench.w.t, bench.facts_on = now, set()
+        bench.go(5)
+    assert ("SENDER_SILENT", "") in bench.told("began") and bench.both_set()
+
+
+@pytest.mark.parametrize("unit", [SENDER, "kt-exec-run-20270101T000000-77.service"])
+def test_old_facts_vouch_for_nothing_once_a_process_that_may_send_has_lived(bench, unit):
+    """The sender's facts have been missing for an hour; the last ones said: nothing approved, nothing armed. A process that may
+    send lives for 20 seconds and is gone. Whether it lost an order, nobody can see."""
+    ledger(os.path.join(bench.w.state(), "prodcheck.db"), WALL).close()
+    bench.go(60)
+    bench.facts_on = {"kt"}
+    bench.go(3600)
+    assert bench.told("began") == [("FACTS_STALE", "kt-exec")] and bench.w.asks == 0
+    bench.w.states[unit] = "active"
+    bench.go(20)
+    del bench.w.states[unit]
+    bench.go(60)
+    assert ("ORDERS_NOT_SEEN", "kt-exec") in bench.told("began") and bench.both_set()
+    bench.go(600)
+    assert ("ORDERS_NOT_SEEN", "kt-exec") in open_now(bench), "and it does not end while they are still not seen"
+    bench.facts_on = {"kt", "kt-exec"}
+    bench.go(70)
+    assert open_now(bench) == set()
+    bench.facts_on = {"kt"}                                       # missing once more, and nothing has lived since the last good ones
+    asks = bench.w.asks
+    bench.go(300)
+    assert open_now(bench) == {("FACTS_STALE", "kt-exec")} and bench.w.asks == asks
+
+
+def test_a_ledger_that_appears_and_cannot_be_read_is_not_judged_by_older_facts(bench):
+    """Until then no ledger of that side could hold an order, by its last good facts."""
+    bench.go(30)
+    bench.w.states[SENDER] = "active"
+    bench.go(5)
+    open(os.path.join(bench.w.state(), "pilot.db"), "w").write("this is not a ledger" * 100)
+    bench.go(60)
+    assert ("ORDERS_NOT_SEEN", "kt-exec") in bench.told("began") and bench.both_set()
+
+
+def test_a_service_manager_that_does_not_answer_ends_no_alert(bench):
+    """The same for what is read from systemd: an engine that was gone is not back because nobody can be asked."""
+    Feeds(bench).go(60)
+    bench.w.states["kt.service"] = bench.w.states["kt-shadow.service"] = "failed"
+    bench.go(240)
+    was = {("ENGINE_SILENT", ""), ("FEED_OWNER_SILENT", "")}
+    assert was <= open_now(bench)
+    bench.w.systemd = False
+    bench.go(300)
+    assert was <= open_now(bench) and bench.told("ended") == []
+    bench.w.systemd = True
+    bench.go(300)
+    assert was <= open_now(bench) and all(bench.told("began").count(k) == 1 for k in was)
+    bench.w.states["kt.service"] = "active"
+    bench.go(70)
+    assert ("ENGINE_SILENT", "") in bench.told("ended")
+
+
+@pytest.mark.parametrize("how", ["the feed owner's status is old", "the engine's facts stop"])
+def test_a_silent_source_has_not_come_back_because_its_age_cannot_be_told(bench, how):
+    f = Feeds(bench)
+    f.go(60)
+    f.silent["coinbase"] = bench.w.wall_ms()
+    f.go(300)
+    assert bench.told("began") == [("FEED_STALE", "coinbase")]
+    if how == "the engine's facts stop":
+        bench.facts_on = {"kt-exec"}
+    bench.go(600)                                                 # (the bench's own time: the status is not written again)
+    assert ("FEED_STALE", "coinbase") in open_now(bench) and ("FEED_STALE", "coinbase") not in bench.told("ended")
+    f.silent, bench.facts_on = {}, {"kt", "kt-exec"}
+    f.n = 12                                                      # written again at once
+    f.go(70)
+    assert ("FEED_STALE", "coinbase") in bench.told("ended")
+
+
+def test_without_the_senders_folder_alerts_end_as_they_should(tmp_path):
+    """A side that is not there is not one that could not be looked at."""
+    b = Bench(tmp_path, sides=("kt",))
+    led = ledger(os.path.join(b.w.state("kt"), "pilot.db"), b.w.wall_ms())
+    led.set_meta("pilot_armed", json.dumps(dict(run_id="r", ticker="X", armed_ts=1, end_ts=b.w.wall_ms() - 600 * S, rehearsal=False)))
+    f = Feeds(b)
+    f.silent["kraken"] = f.began
+    f.go(300)
+    assert {("RUN_PAST_END", ""), ("SENDER_SILENT", ""), ("FEED_STALE", "kraken")} <= open_now(b)
+    led.set_meta("pilot_stopped", "fault")
+    led.close()
+    f.silent = {}
+    f.go(180)
+    assert open_now(b) == set()
+
+
 def good(w, side="kt-exec", **change):
     f = watch_facts.facts(side, w.state(side), w)
     f.update(change)
