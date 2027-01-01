@@ -152,6 +152,24 @@ def test_a_rapid_arm_then_the_first_order_never_breaks_the_balance_limit_and_nev
     assert w.by_exec()[-2:] == [("GET", "/portfolio/balance"), ("POST", "/portfolio/events/orders")]
 
 
+def test_inside_the_senders_own_spacing_the_first_order_waits_for_a_later_signal_and_the_arm_is_not_void(tmp_path):
+    """The sender keeps 1.25 s between its balance requests, a quarter of a second more than Kalshi asks, and its own file
+    refuses a request that comes sooner (`kalshi_client.owner_balance_spacing`). Refused inside the proof, that would end the
+    pilot for good. So the guard keeps the file's spacing, not Kalshi's second alone: a signal 1.1 s after the arm's proof is
+    blocked and recorded, and the next one makes the proof."""
+    w = _fake_basic_world(tmp_path)
+    w.clock.t += 5_000
+    w.api.share_balance_limit(kc.BalanceSpacing(str(tmp_path / "stamp"), spacing_ms=kc.OWNER_BALANCE_SPACING_MS, wait_s=0.0, from_answer=True,
+                                                mono=lambda: int(w.clock.t * 1_000_000), boot_id="b"))
+    w.arm()
+    armed_at = w.clock.t
+    early = _decide(w, armed_at + 1_100)
+    assert early.status == "BLOCKED" and early.reason.startswith("not_yet: "), early
+    assert w.led.halted() is None and w.led.intents() == [] and w.guard.void is None and (w.guard.not_yet, w.guard.proofs) == (1, 0)
+    then = _decide(w, armed_at + 2_100)
+    assert then.status == L.FILLED and w.guard.proofs == 1 and all(x["ok"] for x in w.basic.log)
+
+
 def test_without_the_spacing_the_account_would_answer_429_and_the_pilot_halts_on_it(tmp_path, monkeypatch):
     monkeypatch.setattr(pilot_keys, "BALANCE_SPACING_MS", 0)                      # what the guard prevents, shown
     w = _fake_basic_world(tmp_path)
