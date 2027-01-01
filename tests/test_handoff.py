@@ -314,6 +314,29 @@ def test_a_refused_check_or_a_failed_connection_is_proven_unsent(fake_https):
     assert fake_https.made[1].calls == ["connect", "close"] and e.value.halt is True
 
 
+@pytest.mark.parametrize("method, path, status, gives", [
+    ("GET", "/trade-api/v2/portfolio/settlements", 429, (429, b"")), ("GET", "/trade-api/v2/portfolio/settlements", 200, None),
+    ("GET", "/trade-api/v2/portfolio/settlements", 503, None), ("POST", kc.ORDERS_PATH, 429, None)])
+def test_an_answer_whose_body_is_cut_off_is_a_failed_read_unless_it_says_429(fake_https, monkeypatch, method, path, status, gives):
+    """A 429 to a read says all there is to act on: ask nothing more. To an order no cut-off answer is taken for anything."""
+    class Cut:
+        def __init__(self):
+            self.status = status
+
+        def read(self):
+            raise http.client.IncompleteRead(b'{"err', 40)
+    monkeypatch.setattr(fake_https, "getresponse", lambda self: Cut())
+    order = method == "POST"
+    send = lambda: kc.https_transport(method, (kc.HOSTS if order else kc.READ_HOSTS)["prod"], path, {}, b"{}" if order else None,  # noqa: E731
+                                      **(dict(handoff=lambda: None) if order else {}))
+    if gives is None:
+        with pytest.raises(http.client.IncompleteRead):
+            send()
+    else:
+        assert send() == gives
+    assert fake_https.made[0].calls[-1] == "close" and len(fake_https.made) == 1
+
+
 def test_a_failure_once_writing_began_is_never_called_unsent(fake_https):
     fake_https.fail_response = True
     with pytest.raises(TimeoutError):

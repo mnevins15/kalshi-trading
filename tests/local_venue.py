@@ -140,7 +140,8 @@ def host_of(headers: dict) -> str | None:
 class LocalServer:
     """`handle(method, path, headers, body, conn_no) -> (status, body_bytes, extra_headers)` or None (close the
     connection without answering). Counts connections and requests. Knobs: `close_after_answer` (close every
-    connection right after this many answers on it, WITHOUT a `Connection: close` header), `delay_s`.
+    connection right after this many answers on it, WITHOUT a `Connection: close` header), `delay_s`, `cut_short` (every
+    body ends one byte before the length its answer named, and the connection closes).
 
     WHICH HOST A REQUEST WAS FOR: `asked` holds, per request, (connection number, method, path without its query,
     the request's `Host` header, the name the connection's TLS handshake asked for). Under TLS the two must agree;
@@ -152,7 +153,7 @@ class LocalServer:
         self.requests: list[tuple] = []          # (connection number, method, path, headers)
         self.asked: list[tuple] = []             # (connection number, method, path, Host header, TLS server name or None)
         self.close_after_answer: int | None = None
-        self.delay_s = 0.0
+        self.delay_s, self.cut_short = 0.0, False
         self._lock = threading.Lock()
         outer = self
 
@@ -194,7 +195,8 @@ class LocalServer:
                 status, data, extra = out
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Content-Length", str(len(data) + outer.cut_short))
+                self.close_connection |= outer.cut_short
                 for k, v in (extra or {}).items():
                     self.send_header(k, v)
                 self.end_headers()

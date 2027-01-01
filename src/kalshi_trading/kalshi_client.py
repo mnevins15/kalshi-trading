@@ -309,7 +309,13 @@ def https_transport(method: str, host: str, path: str, headers: dict, body: byte
                               halt=True)
         conn.request(method, path, body=body, headers=headers)
         resp = conn.getresponse()
-        return resp.status, resp.read()
+        try:
+            data = resp.read()
+        except (OSError, http.client.HTTPException):
+            if method != "GET" or resp.status != 429:
+                raise
+            data = b""                                   # a read refused for the rate limit: its status says all there is to act on
+        return resp.status, data
     finally:
         conn.close()
 

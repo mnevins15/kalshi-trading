@@ -2,6 +2,7 @@
 purpose. The plain-HTTP tests run everywhere; the TLS ones need `cryptography` to make a throw-away certificate
 authority (tests/required/signing.txt). Nothing leaves this machine: the pool itself refuses any other address while
 the process is offline, and conftest forbids every other connection."""
+import http.client
 import json
 import threading
 import time
@@ -151,6 +152,20 @@ def test_any_status_comes_back_as_it_came_a_429_and_a_redirect_included(server):
     p = pool(server)
     assert get(p, "/trade-api/v2/rate")[0] == 429
     assert get(p, "/trade-api/v2/moved")[0] == 302 and len(server.requests) == 2   # never followed
+
+
+def test_a_read_refused_for_the_rate_limit_is_known_by_its_status_even_when_its_body_is_cut_off(server):
+    """A command stops asking at a 429. Any other answer that is cut off stays a failed read, and its connection is not used again."""
+    server.cut_short = True
+    p = pool(server)
+    for status in (200, 503):
+        server.handle = lambda m, path, h, b, n, status=status: (status, b'{"a": 1}', {})
+        with pytest.raises(http.client.IncompleteRead):
+            get(p)
+    server.handle = lambda m, path, h, b, n: (429, b'{"error":{"code":"too_many_requests"}}', {})
+    assert get(p) == (429, b"") and p.stats[-1]["status"] == 429
+    server.cut_short, server.handle = False, ok
+    assert get(p)[0] == 200 and server.connections == 4 and p.counts["reused"] == 0
 
 
 # ------------------------------------------------------------------------------------------- orders

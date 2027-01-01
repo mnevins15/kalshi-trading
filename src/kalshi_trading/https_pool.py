@@ -299,12 +299,17 @@ class PooledTransport:
                     c, connect_s = self._open(timeout)
                 hdrs = self._sign(headers)                        # signed now: after the wait and the opening
                 t1 = self.mono()
-                answered = False
+                answered = cut = False
                 try:
                     c.http.request(method, path, body=body, headers=hdrs)
                     resp = c.http.getresponse()
                     answered = True
-                    data = resp.read()
+                    try:
+                        data = resp.read()
+                    except (OSError, http.client.HTTPException):
+                        if resp.status != 429:
+                            raise
+                        data, cut = b"", True                     # refused for the rate limit: its status says all there is to act on
                 except _NOT_ANSWERED:
                     if reused and not answered and attempt == 1:
                         self.counts["read_retried"] += 1
@@ -312,7 +317,7 @@ class PooledTransport:
                         continue                                  # the finally retires it; a new connection, signed anew
                     raise
                 c.requests += 1
-                keep = not resp.will_close
+                keep = not (cut or resp.will_close)
                 self.counts["requests"] += 1
                 self.counts["reused"] += reused
                 self.stats.append(dict(rec, reused=reused, waited_ms=round(waited * 1000, 3), connect_ms=round(connect_s * 1000, 3),
