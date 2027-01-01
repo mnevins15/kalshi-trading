@@ -115,24 +115,28 @@ FIELDS = {                                   # every field there is, and the onl
 }
 
 
+def read_small(path: str, most: int, *, uid: int | None = None) -> bytes:
+    """All of a plain file of at most `most` bytes, and of that owner where one is given. Another user's process may have put
+    anything there: a link is not followed, a pipe is not waited for, and whatever is not such a file is an error."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > most or (uid is not None and st.st_uid != uid):
+            raise ValueError("not a small plain file of its owner")
+        return os.read(fd, most)
+    finally:
+        os.close(fd)
+
+
 def read_facts(path: str, *, side: str, uid: int, boot_id: str, clock) -> tuple[dict | None, str]:
     """(the facts, "") or (None, the condition to report): a plain small file of that side's own user, holding exactly the
     fields above, written in this boot and no longer ago than it may be (`clock`: the monotonic one, asked after the read)."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        f = json.loads(read_small(path, 16_384, uid=uid))
     except FileNotFoundError:
         return None, "FACTS_STALE"
-    except OSError:
-        return None, "FACTS_BAD"
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_size > 16_384:
-            return None, "FACTS_BAD"
-        f = json.loads(os.read(fd, 16_385))
     except (OSError, ValueError):
         return None, "FACTS_BAD"
-    finally:
-        os.close(fd)
     if (not isinstance(f, dict) or set(f) != set(FIELDS) or any(type(f[k]) not in t for k, t in FIELDS.items()) or f["form"] != FORM
             or f["side"] != side or not set(f["feeds"]) <= set(SOURCES) or any(type(v) is not int for v in f["feeds"].values())):
         return None, "FACTS_BAD"
@@ -598,13 +602,12 @@ def status(path: str = STATUS, world: World | None = None) -> tuple[dict, int]:
     sign of a running watcher: nothing is known)."""
     w = world or World()
     try:
-        with open(path, encoding="utf-8") as fh:
-            st = json.load(fh)
+        st = json.loads(read_small(path, 65_536))
         fresh = st["boot_id"] == w.boot_id() and 0 <= w.mono_ms() - st["mono_ms"] <= 2 * FACTS_MAX_AGE_MS
         shown = {k: st[k] for k in ("as_of", "open", "stop_switches", "recipient", "alerts_waiting", "recent")}
     except FileNotFoundError:
         return dict(watching=False, why="it is not turned on, or has not run since the machine started"), 2
-    except (OSError, ValueError, KeyError, TypeError) as e:
+    except Exception as e:  # noqa: BLE001 - whatever is there in its place: nobody can say what the watcher sees
         return dict(watching=False, why=f"its status cannot be read ({type(e).__name__})"), 2
     if not fresh:
         return dict(shown, watching=False, why="its status is old: what follows is how it was then, not now"), 2

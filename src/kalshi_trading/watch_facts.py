@@ -11,7 +11,8 @@ a signal, a result, an account, or the words of a halt. Nothing at all of paper,
 never opens one. An order that is under way is not reported either, for that would show when the rule acts; only one
 whose outcome is not known. Of an observation it says that one is open, and when each source's last data came.
 
-A ledger it cannot read, or whose contents it does not understand, is reported as not readable: never as quiet.
+A ledger it cannot read, or whose contents it does not understand, is never reported as quiet: one that can hold an order is
+"not readable", and an observation's counts as open, with data of an unknown age.
 """
 from __future__ import annotations
 
@@ -111,8 +112,8 @@ def facts(side: str, folder: str, world: watch.World) -> dict:
             f["orders"], f["readable"] = True, False
     try:
         _observation(f, folder, now)
-    except Exception:  # noqa: BLE001 - the ages stay unknown, and the watcher says so
-        pass
+    except Exception:  # noqa: BLE001 - its ledger, or what its feed owner says: open for all anybody knows, and how old its data is is not known
+        f["observing"], f["feeds"], f["feeds_at_ms"] = True, {}, None
     return f
 
 

@@ -160,7 +160,7 @@ watcher_check() {   # the independent watcher (docs/RUNBOOK.md): off until the o
         fi
         return 0
     fi
-    (cd / && sudo -u kt -H "$KT" watch status) >/dev/null 2>&1; rc=$?
+    (cd / && sudo -u kt -H timeout -k 5 20 "$KT" watch status) </dev/null >/dev/null 2>&1; rc=$?      # (nothing of the watcher's may hold up this check)
     case "$rc" in
         0) pass "the watcher is running and has nothing open" ;;
         1) warn "the watcher is running and something is open: kt watch status" ;;

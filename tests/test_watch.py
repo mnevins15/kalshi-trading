@@ -439,6 +439,26 @@ def test_ages_that_cannot_be_told_are_a_condition_of_their_own(bench, how):
     assert bench.told("began") == [("FEED_AGES_UNKNOWN", "")] and bench.w.asks == 0
 
 
+@pytest.mark.parametrize("how", ["garbage", "a permit of another build", "a directory"])
+def test_an_observation_whose_ledger_cannot_be_read_is_not_quiet(bench, how):
+    """Nobody can say that no observation is open. Its feed process is gone too."""
+    f = Feeds(bench)
+    f.go(120)
+    path = os.path.join(bench.w.state("kt"), "shadow.db")
+    if how == "a permit of another build":
+        led = ledger(path, bench.w.wall_ms())
+        led.set_meta("shadow_run", json.dumps(dict(json.loads(led.get_meta("shadow_run")), a_field_of_another_build=1)))
+        led.close()
+    else:
+        os.rename(path, path + ".aside")
+        os.mkdir(path) if how == "a directory" else open(path, "wb").write(b"garbage" * 1000)
+    bench.w.states["kt-shadow.service"] = "failed"
+    f.go(300)
+    facts = bench.w.facts("kt")[0]
+    assert facts["readable"] and facts["observing"] and (facts["feeds"], facts["feeds_at_ms"]) == ({}, None)
+    assert open_now(bench) == {("FEED_AGES_UNKNOWN", ""), ("FEED_OWNER_SILENT", "")} and bench.w.asks == 0
+
+
 def test_a_lost_feed_owner_is_told_and_asks_for_nothing(bench):
     f = Feeds(bench)
     f.go(60)
@@ -911,6 +931,27 @@ def test_simulated_ledgers_are_never_opened(bench):
         open(path, "w").write("opening this would fail")
     f = watch_facts.facts("kt", bench.w.state("kt"), bench.w)
     assert f["readable"] and not f["orders"]
+
+
+@pytest.mark.parametrize("what", ["a pipe", "a link", "too large", "nested too deep", "not ours to read", "a list"])
+def test_nothing_in_place_of_the_status_holds_its_reader(bench, what):
+    """`kt-server-check` reads it, and every update ends with that check. The folder is the watcher's own user's."""
+    path = str(bench.tmp / "status.json")
+    bench.go(5)
+    assert watch.status(path, bench.w)[1] == 0
+    good_one = open(path).read()
+    os.unlink(path)
+    if what == "a pipe":
+        os.mkfifo(path)
+    elif what == "a link":
+        (bench.tmp / "elsewhere").write_text(good_one)
+        os.symlink(str(bench.tmp / "elsewhere"), path)
+    elif what == "not ours to read":
+        os.mkdir(path)
+    else:
+        open(path, "w").write({"too large": good_one + " " * 65_536, "nested too deep": "[" * 60_000, "a list": "[1]"}[what])
+    said, code = watch.status(path, bench.w)
+    assert code == 2 and said["watching"] is False and said["why"].startswith("its status cannot be read (")
 
 
 # ---- the clock -----------------------------------------------------------------------------------------------------------

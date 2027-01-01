@@ -376,7 +376,7 @@ def test_the_server_check_reads_the_watcher_as_off_running_or_broken(tmp_path):
     bins = tmp_path / "bin"
     bins.mkdir()
     for name, body in (("systemctl", 'case "$1" in is-active) echo "$IS"; [ "$IS" = active ];; is-enabled) [ "$ENABLED" = yes ];; *) exit 9;; esac'),
-                       ("sudo", '[ "$*" = "-u kt -H /x/kt watch status" ] || exit 9\necho "a line the check does not repeat"; exit "$WATCH"')):
+                       ("sudo", '[ "$*" = "-u kt -H timeout -k 5 20 /x/kt watch status" ] || exit 9\necho "a line the check does not repeat"; exit "$WATCH"')):
         (bins / name).write_text(f"#!/bin/sh\n{body}\n")
         (bins / name).chmod(0o755)
 
@@ -393,6 +393,7 @@ def test_the_server_check_reads_the_watcher_as_off_running_or_broken(tmp_path):
     assert says(IS="active", ENABLED="yes", WATCH="0") == "PASS the watcher is running and has nothing open\n"
     assert says(IS="active", WATCH="1") == "WARN the watcher is running and something is open: kt watch status\n"
     assert says(IS="active", WATCH="2").startswith("FAIL the watcher is running but its status is missing or old (exit 2)")
+    assert says(IS="active", WATCH="124").startswith("FAIL the watcher is running but its status is missing or old (exit 124)")      # no answer in 20 s
 
 
 def test_the_strategy_unit_has_no_network_no_credentials_and_runs_the_approved_folder_only():
