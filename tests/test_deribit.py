@@ -396,7 +396,7 @@ def test_a_restriction_is_a_fault_at_once_and_is_asked_again_only_after_a_growin
     r.start(G - 8 * MIN)
     v.script = [(403, json.dumps({"error": {"code": 13021, "message": "forbidden"}}))]
     got = r.cycle(G - 30_000)
-    assert got["failed"] and "HTTP 403 (error 13021: forbidden)" in got["failed"][0][2]
+    assert got["failed"] and got["failed"][0][2] == "HTTP 403 (error 13021)"                 # the code alone, never the venue's text
     assert "failed (HTTP 403" in r.feed.health(G - 28_000).reason
     n = len(v.asked)
     assert r.cycle(G - 28_000 + deribit.REREAD_AFTER_MS - 2_000) is None and len(v.asked) == n
@@ -495,7 +495,7 @@ def test_an_error_under_http_200_is_named_by_its_code_and_asked_again_later():
     r.start(G - 8 * MIN)
     v.script = [(200, json.dumps({"jsonrpc": "2.0", "error": {"code": 10040, "message": "retry"}}))]
     got = r.cycle(G - 30_000)
-    assert got["failed"][0][2] == "HTTP 200 (error 10040: retry)" and not r.feed.health(G).ok
+    assert got["failed"][0][2] == "HTTP 200 (error 10040)" and not r.feed.health(G).ok
     assert r.feed.report()["failed_reads"] == {"HTTP 200 (error 10040)": 1}
     v.script = [(403, json.dumps({"error": {"code": 13021, "message": "forbidden"}}))]
     r.cycle(r.feed.retry_ms)
@@ -536,6 +536,65 @@ def test_no_window_that_touches_the_protected_window_is_ever_asked():
     with pytest.raises(guards.IsolationError):
         r.fetch()
     assert v.asked == []
+EMPTY = {"trades": [], "has_more": False}
+
+
+@pytest.mark.parametrize("error", [{"code": "10028", "message": "x"}, {"code": " 10066 "}, {"code": 10028.0}, {"message": "too_many_requests"},
+                                   {"code": 1, "message": "Too many concurrent requests"}, "too_many_requests", "10028", 10066])
+@pytest.mark.parametrize("status", [200, 400])
+def test_a_rate_limit_told_in_another_form_is_one_all_the_same(error, status):
+    with pytest.raises(RateLimited):
+        deribit._page(status, json.dumps({"error": error, "result": EMPTY}))
+    with pytest.raises(RateLimited):
+        deribit.listed_expiries(status, json.dumps({"error": error, "result": []}))
+
+
+@pytest.mark.parametrize("error, why", [("busy", "an error without a number"), ({}, "an error without a number"), (False, "an error without a number"),
+                                        (0, "error 0"), ({"code": 13009, "message": "x"}, "error 13009"), ({"code": "13009"}, "error 13009"),
+                                        ({"code": 10 ** 30}, "an error without a number"), ({"code": "13009; x"}, "an error without a number"),
+                                        ({"code": float("inf")}, "an error without a number"), ({"code": True}, "an error without a number")])
+def test_an_error_of_any_form_is_an_error_whatever_stands_beside_it(error, why):
+    """Beside an empty page it was read past when it was not an object, and the page counted as a clean answer."""
+    with pytest.raises(deribit.Unusable) as e:
+        deribit._page(200, json.dumps({"error": error, "result": EMPTY}))
+    assert str(e.value) == f"HTTP 200 ({why})"
+    assert deribit._page(200, json.dumps({"error": None, "result": EMPTY})) == ([], False)                # null is no error
+
+
+def test_no_word_of_the_venue_reaches_a_fault_a_reason_or_a_report():
+    """Its error texts did, up to 80 characters of each, and with them whatever the venue writes there."""
+    words = "WORDS OF THE VENUE, BTC-26FEB27-90000-C at 52.5 "
+    error = {"error": {"code": 13009, "message": words * 3}}
+
+    def told(r, at):
+        return " ".join([r.feed.health(at).reason, json.dumps(r.feed.report(), default=str), *(f.why for f in r.feed.record.faults)])
+    v = Venue(steady(START, G - 10 * MIN))
+    r = Rig(v)                                                                 # the history
+    r.start(G - 8 * MIN)
+    v.script = [(200, json.dumps(error)), (500, json.dumps(error)), ConnectionError(words)]
+    for _ in range(3):
+        r.cycle(max(G - 30_000, r.feed.retry_ms))
+    assert r.feed.report()["failed_reads"] == {"HTTP 200 (error 13009)": 1, "HTTP 500": 1, "the request failed": 1}
+    assert "WORDS" not in told(r, G) and "BTC-" not in told(r, G)
+    r = Rig()                                                                  # the subscription
+    r.connect(1, G)
+    r.feed.on_stream(json.dumps({"id": r.sent[-1][1]["id"], **error}), G * NS, 1)
+    assert "(error 13009)" in r.feed.refused and "WORDS" not in told(r, G)
+    unreadable = {"result": [{"instrument_name": words, "creation_timestamp": 1}]}
+    for answer, why in (((200, json.dumps(error)), "HTTP 200 (error 13009)"), ((200, json.dumps(unreadable)), "an instrument whose name or creation time"),
+                        (ConnectionError(words), "the request failed: ConnectionError")):       # the instrument list
+        r = Rig()
+
+        def listed(params, answer=answer):
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        r.fetch = r.feed.fetch_with(r.venue, listed, lambda: None, sleep=lambda s: None, now=lambda: 0.0)
+        r.subscribed(1, G - 60_000)
+        got = r.cycle(G - 58_000)
+        assert why in got["failed"][0][2] and "WORDS" not in json.dumps(got) + told(r, G)
+
+
 
 
 def test_a_planned_read_is_asked_once_however_often_the_poller_wakes_and_windows_are_bounded():

@@ -254,34 +254,62 @@ def history_params(a: int, b: int) -> dict:
 RATE_LIMIT_CODES = (10028, 10066)     # too_many_requests, too_many_concurrent_requests (the venue's error list, in search excerpts)
 
 
+RATE_LIMIT_NAMES = ("too_many_requests", "too_many_concurrent_requests")      # the same two, by name
+
+
+class Unusable(ValueError):
+    """An answer that cannot be used. Its text is this file's own, never the venue's: what was wrong, and at most a status and
+    an error's number."""
+
+
+def error_code(error) -> int | None:
+    """The number of an answer's `error`, also when it is given as text or as a whole float; None when it names none."""
+    code = error.get("code") if isinstance(error, dict) else error
+    if isinstance(code, str) and re.fullmatch(r"\s*-?\d{1,6}\s*", code):
+        code = int(code)
+    if isinstance(code, float) and code.is_integer():
+        code = int(code)
+    return code if isinstance(code, int) and not isinstance(code, bool) and abs(code) < 1_000_000 else None
+
+
+def rate_limited(error) -> bool:
+    """Is an answer's `error` one of the venue's two documented rate limits, by its number or by its name?"""
+    told = [error.get("code"), error.get("message")] if isinstance(error, dict) else [error]
+    return error_code(error) in RATE_LIMIT_CODES or any(isinstance(t, str) and "_".join(re.split(r"[\s_-]+", t.strip().lower())) in RATE_LIMIT_NAMES
+                                                        for t in told)
+
+
+def _numbered(error) -> str:
+    """An error, by its number alone: its text is the venue's, and stays out."""
+    code = error_code(error)
+    return f"error {code}" if code is not None else "no error named" if error is None else "an error without a number"
 def _json(status: int, body, what: str):
     """The JSON of an answer that is neither a rate limit nor an error. Raises RateLimited for a rate limit: HTTP 429, or
-    one of the venue's own error codes for it under any HTTP status (the pages read do not say which status carries a
-    JSON-RPC error). Raises ValueError, with the status and the error's code, for anything else that cannot be used."""
+    one of the venue's own errors for it under any HTTP status (the pages read do not say which status carries a
+    JSON-RPC error). Raises `Unusable`, with the status and the error's number, for anything else that cannot be used."""
     try:
         d, readable = json.loads(body), True
     except (ValueError, TypeError, RecursionError):
         d, readable = None, False
     e = d.get("error") if isinstance(d, dict) else None
-    code = e.get("code") if isinstance(e, dict) else None
-    if status == 429 or code in RATE_LIMIT_CODES:
-        raise RateLimited(f"{what}: HTTP {status}{f' (error {code})' if code is not None else ''}; the poller stops, as on every "
-                          "rate limit in this engine")
-    if status != 200 or isinstance(e, dict):
-        raise ValueError(f"HTTP {status}" + (f" (error {code}: {str(e.get('message'))[:80]})" if isinstance(e, dict) else ""))
+    said = "" if e is None else f" ({_numbered(e)})"
+    if status == 429 or rate_limited(e):
+        raise RateLimited(f"{what}: HTTP {status}{said}; the poller stops, as on every rate limit in this engine")
+    if status != 200 or e is not None:
+        raise Unusable(f"HTTP {status}{said}")
     if not readable:
-        raise ValueError("a 200 answer that is not JSON")
+        raise Unusable("a 200 answer that is not JSON")
     return d
 
 
 def _page(status: int, body) -> tuple:
-    """(trades, has_more) of a readable 200 page, or raises (`_json`; ValueError with what was wrong)."""
+    """(trades, has_more) of a readable 200 page, or raises (`_json`; `Unusable` with what was wrong)."""
     d = _json(status, body, "options history")
     result = d.get("result") if isinstance(d, dict) else None
     trades = result.get("trades") if isinstance(result, dict) else None
     more = result.get("has_more") if isinstance(result, dict) else None
     if not isinstance(trades, list) or not isinstance(more, bool):
-        raise ValueError("a 200 answer without a list of trades and a true or false has_more")
+        raise Unusable("a 200 answer without a list of trades and a true or false has_more")
     return trades, more
 
 
@@ -289,7 +317,7 @@ def touches_protected(a: int, b: int) -> bool:
     return int(a) < guards.PROTECTED_END_MS and int(b) >= guards.PROTECTED_START_MS
 
 
-_FAILED_STATUS = re.compile(r"\bHTTP (?:200 \(error -?\d+|\d{3})\b")
+_FAILED_STATUS = re.compile(r"\bHTTP (?:200 \((?:error -?\d+|an error without a number)|\d{3})\b")
 
 
 class History:
@@ -362,18 +390,18 @@ def instruments_params() -> dict:
 
 def listed_expiries(status: int, body) -> dict:
     """expiry (ms, as research derives it from the name) -> earliest creation (ms) of its instruments. Raises RateLimited
-    for a rate limit, ValueError for an answer it cannot read. UNVERIFIED field names: instrument_name,
+    for a rate limit, `Unusable` for an answer it cannot read. UNVERIFIED field names: instrument_name,
     creation_timestamp."""
     d = _json(status, body, "options instruments")
     rows = d.get("result") if isinstance(d, dict) else None
     if not isinstance(rows, list):
-        raise ValueError("an instrument list that is not a list")
+        raise Unusable("an instrument list that is not a list")
     out: dict = {}
     for r in rows:
         name, made = (r.get("instrument_name"), r.get("creation_timestamp")) if isinstance(r, dict) else (None, None)
         row = sources.deribit_trade_row({"instrument_name": name, "timestamp": 0}) if isinstance(name, str) else None
         if row is None or not isinstance(made, int) or isinstance(made, bool):
-            raise ValueError(f"an instrument that cannot be read: {str(name)[:40]}")
+            raise Unusable("an instrument whose name or creation time cannot be read")
         e = int(row[7])
         out[e] = min(out.get(e, made), made)
     return out
@@ -505,8 +533,7 @@ class OptionFeed:
                     if g[1] is None:
                         g[1], g[2] = now, self.record.n
             else:
-                e = d.get("error") if isinstance(d.get("error"), dict) else {}
-                self.refused = f"the venue did not subscribe {CHANNEL} (error {e.get('code')}: {str(e.get('message'))[:80]})"
+                self.refused = f"the venue did not subscribe {CHANNEL} ({_numbered(d.get('error'))})"
                 self.counts["subscriptions refused"] += 1
 
     # ------------------------------------------------------------------------------------------ the history
@@ -603,8 +630,9 @@ class OptionFeed:
                     out["listed"] = {str(k): v for k, v in listed_expiries(status, body).items()}
                 except (guards.IsolationError, RateLimited):
                     raise
-                except Exception as e:
-                    out["failed"].append([None, None, f"the instrument list ({type(e).__name__}: {str(e)[:80]})"])
+                except Exception as e:                      # a transport's text can hold the venue's words: its type alone
+                    why = str(e) if isinstance(e, Unusable) else f"the request failed: {type(e).__name__}"
+                    out["failed"].append([None, None, f"the instrument list ({why})"])
                 return json.dumps(out)
             h = History(ask, gate, sleep=sleep, now=now, max_requests=opts["max_requests"])
             try:
