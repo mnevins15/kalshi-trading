@@ -52,8 +52,10 @@ def _recorded(folder: str, name: str, now_ms: int) -> set[str]:
 
 
 def _old(ts_ms: int, now_ms: int) -> bool:
-    """Longer ago than an order under way can be: the engine reads its records for a few seconds and then gives up."""
-    return not 0 <= now_ms - ts_ms <= OPEN_TOO_LONG_MS
+    """Longer ago than an order under way can be: the engine reads its records for a few seconds and then gives up. `now_ms` is
+    when this pass began, so an order made while it was reading is dated after it, and so is one whose process keeps to a clock
+    that was since set back a little. That is an order under way. Dated further ahead, its age cannot be told: it counts as old."""
+    return not -watch.CLOCK_STEP_MS <= now_ms - ts_ms <= OPEN_TOO_LONG_MS
 
 
 def _one_ledger(f: dict, folder: str, name: str, now_ms: int) -> None:

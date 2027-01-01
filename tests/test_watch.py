@@ -309,6 +309,22 @@ def test_an_order_under_way_is_not_reported_and_one_left_open_is(bench):
     assert ("ORDER_UNKNOWN", "kt-exec") in bench.told("began")
 
 
+@pytest.mark.parametrize("seen_in", ["the ledger", "its record only"])
+@pytest.mark.parametrize("later_ms, unknown", [(3, False), (watch.CLOCK_STEP_MS, False), (watch.CLOCK_STEP_MS + 1, True), (3_600_000, True)])
+def test_an_order_made_while_the_ledgers_are_read_is_under_way(bench, seen_in, later_ms, unknown):
+    """A facts pass takes the time before it reads, so a healthy order that begins meanwhile is dated after it. One dated further
+    ahead is by a clock that was changed: how old it is, nobody can say."""
+    at = bench.w.wall_ms() + later_ms
+    led = ledger(os.path.join(bench.w.state(), "prodcheck.db"), at)
+    if seen_in == "the ledger":
+        led.ensure_budget("total", Decimal("5"))
+        led.reserve(ORDER, ["total"])
+    else:
+        stage_b_record.witness(bench.w.state(), run_id="r", intent_id="i1", client_order_id="c1", ts=at)
+    led.close()
+    assert watch_facts.facts("kt-exec", bench.w.state(), bench.w)["unknown"] is unknown
+
+
 @pytest.mark.parametrize("ledger_left", [True, False])
 def test_an_order_its_record_saw_and_the_ledger_lacks_is_unknown(bench, ledger_left):
     if ledger_left:
