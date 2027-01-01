@@ -72,6 +72,8 @@ SyslogIdentifier=kt-exec-sender
 
 # Storage: its own folder, the link's folder (its socket) and the approval file's folder (removed once read).
 ProtectSystem=strict
+# /run by name: with the protections below, systemd 255 leaves it writable under `ProtectSystem=strict`.
+ReadOnlyPaths=/run
 ReadWritePaths=/var/lib/kt-exec/state /run/kt-pilot /run/kt-exec/arm
 ProtectHome=yes
 PrivateTmp=yes

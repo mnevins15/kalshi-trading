@@ -56,6 +56,8 @@ SyslogIdentifier=kt-shadow
 
 # Storage: the run may write under the state folder (its record, the spot minutes, paper ledgers) and nothing else.
 ProtectSystem=strict
+# /run by name: with the protections below, systemd 255 leaves it writable under `ProtectSystem=strict`.
+ReadOnlyPaths=/run
 ReadWritePaths=/var/lib/kt/state
 ProtectHome=yes
 PrivateTmp=yes

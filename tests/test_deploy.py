@@ -289,6 +289,29 @@ def test_the_shadow_unit_runs_the_read_only_command_is_never_started_for_the_own
         assert uses and all("systemctl stop kt-shadow.service" in x or "is-active kt-shadow.service" in x for x in uses), (name, uses)
 
 
+def test_a_read_only_system_holds_run_too():
+    """`ProtectSystem=strict` alone makes /run read-only. Beside any option that brings the API file systems with it, systemd 255
+    leaves /run out, and the engine's own service could write into this boot's record of permissions: CI's machine showed it
+    (tests/systemd/permits.sh). Every unit and every one-time command is held to it, whichever of them is added next."""
+    brings = ("MountAPIVFS=", "ProtectKernelTunables=", "ProtectControlGroups=", "ProtectProc=", "ProcSubset=")
+    texts = {os.path.relpath(p, DEPLOY): open(p, encoding="utf-8").read() for folder in ("systemd", "bin", "admin")
+             for p in (os.path.join(DEPLOY, folder, n) for n in sorted(os.listdir(os.path.join(DEPLOY, folder)))) if os.path.isfile(p)}
+    strict = {n for n, t in texts.items() if "ProtectSystem=strict" in t}
+    both = {n for n in strict if any(b in texts[n] for b in brings)}
+    assert both == {"bin/kt-offline", *(f"systemd/{n}" for n in (*UNITS, *WATCHER_UNITS, "kt-exec-sender@.service") if n.endswith(".service"))}
+    assert strict - both == {"bin/kt-exec-run", "bin/kt-server-check"}
+    for name in both:
+        assert texts[name].count("ReadOnlyPaths=/run") == 1, name
+        if name.startswith("systemd/"):
+            svc = unit(name.split("/")[1])["Service"]
+            assert svc["ReadOnlyPaths"] == ["/run"] and "MountAPIVFS" not in svc, name
+    # what may be written there all the same, each by its own path
+    written = {n: [p for p in unit(n.split("/")[1])["Service"].get("ReadWritePaths", [""])[0].split() if "/run/" in p] for n in both if n.startswith("systemd/")}
+    assert {n: p for n, p in written.items() if p} == {
+        "systemd/kt-exec-sender@.service": ["/run/kt-pilot", "/run/kt-exec/arm"], "systemd/kt-watch.service": ["-/run/kt-watch-stop"],
+        "systemd/kt-watch-facts@.service": ["-/run/kt-watch-facts/%i"]}
+
+
 def test_this_boots_record_of_permissions_is_made_empty_in_memory_and_nothing_here_gives_one(tmp_path):
     """docs/RUNBOOK.md, "Permissions". systemd makes the folder at every boot, and the set-up makes it once; /run is emptied by a
     restart of the machine, which ends every permission. No script, unit or file of this folder gives one."""

@@ -45,6 +45,8 @@ IPAddressDeny=any
 RestrictAddressFamilies=AF_UNIX
 InaccessiblePaths=-/etc/kt -/run/credentials -/run/kt-exec -/var/lib/kt/incoming -/var/lib/kt/artifacts -/var/lib/kt-deploy
 ProtectSystem=strict
+# /run by name: with the protections below, systemd 255 leaves it writable under `ProtectSystem=strict`.
+ReadOnlyPaths=/run
 # Its own state folder, because SQLite keeps a small index file (-shm) beside a ledger it reads; and the folder above.
 ReadWritePaths=/var/lib/%i/state -/run/kt-watch-facts/%i
 ProtectHome=yes

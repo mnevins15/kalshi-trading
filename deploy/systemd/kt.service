@@ -47,6 +47,8 @@ SyslogIdentifier=kt
 
 # Storage: the service may write its ledgers and nothing else. Code, configuration and the model are read-only to it.
 ProtectSystem=strict
+# /run by name: with the protections below, systemd 255 leaves it writable under `ProtectSystem=strict`.
+ReadOnlyPaths=/run
 ReadWritePaths=/var/lib/kt/state
 ProtectHome=yes
 PrivateTmp=yes

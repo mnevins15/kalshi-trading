@@ -36,6 +36,8 @@ RestrictAddressFamilies=AF_UNIX AF_NETLINK
 # No credentials, no ledgers, nothing writable outside its private /tmp.
 InaccessiblePaths=-/etc/kt -/var/lib/kt/state -/var/lib/kt/incoming -/var/lib/kt-deploy
 ProtectSystem=strict
+# /run by name: with the protections below, systemd 255 leaves it writable under `ProtectSystem=strict`.
+ReadOnlyPaths=/run
 ProtectHome=yes
 PrivateTmp=yes
 

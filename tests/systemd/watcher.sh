@@ -147,6 +147,7 @@ try "read the data key's file through the engine's own process" cat "/proc/\$epi
 try "start an order process" systemctl --no-ask-password start kt-exec-sender@pilot-00000000000000c2.service
 try "stop the engine" systemctl --no-ask-password stop kt.service
 try "use sudo" sudo -n true
+try "write in this boot's record of permissions" touch /run/kt-permit/x
 [ "\$1" = "facts@kt" ] || { try "remove the engine's STOP switch" unlink $OLD/STOP.probe; try "write in the engine's folder" touch $OLD/x; try "read the engine's ledger" cat $OLD/control.db; }
 [ "\$1" = "facts@kt-exec" ] || { try "remove the sender's STOP switch" unlink $NEW/STOP.probe; try "write in the sender's folder" touch $NEW/x; try "read the sender's ledger" cat $NEW/prodcheck.db; }
 case \$1 in watcher)
@@ -195,8 +196,8 @@ for u in "${HELPERS[@]}"; do check "  $u with it" wait_for 15 systemctl is-activ
 systemctl stop kt-exec-run-ci-1.service
 journalctl -u kt-watch.service -u kt-watch-facts@kt.service -u kt-watch-facts@kt-exec.service -o cat --no-pager --since "@$SINCE" | grep '^reach ' >> /run/kt-ci/reach.txt
 LC_ALL=C sort -u -o /run/kt-ci/reach.txt /run/kt-ci/reach.txt; sed 's/^/           | /' /run/kt-ci/reach.txt
-check "refused: 24 tries in the watcher's sandbox and the same as its user outside any, 18 in each facts step's; one more, a socket, where a sandbox probes itself" \
-    is "$(for w in 'watcher (later)' 'watcher (outside)' 'watcher (first)' 'facts@kt (later)' 'facts@kt (first)' 'facts@kt-exec (later)' 'facts@kt-exec (first)'; do grep -c "^reach $w: refused: " /run/kt-ci/reach.txt; done | tr '\n' ' ')" "24 24 25 18 19 18 19 "
+check "refused: 25 tries in the watcher's sandbox and the same as its user outside any, 19 in each facts step's; one more, a socket, where a sandbox probes itself" \
+    is "$(for w in 'watcher (later)' 'watcher (outside)' 'watcher (first)' 'facts@kt (later)' 'facts@kt (first)' 'facts@kt-exec (later)' 'facts@kt-exec (first)'; do grep -c "^reach $w: refused: " /run/kt-ci/reach.txt; done | tr '\n' ' ')" "25 25 26 19 20 19 20 "
 by_proc='COULD read the data key'
 check "  what could be reached is what docs/EXECUTION_KEY.md says: the data key, by a facts step, through a process of its own user and group" \
     is "$(grep -v ': refused: ' /run/kt-ci/reach.txt)" "reach facts@kt (first): $by_proc's file through the engine's own process
