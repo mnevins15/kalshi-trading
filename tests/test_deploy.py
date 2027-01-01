@@ -348,7 +348,9 @@ def test_the_watchers_units_can_set_a_stop_and_do_nothing_else(capsys):
     assert stop["Service"]["ExecStartPost"] == ["+/bin/rm -f /run/kt-watch-stop/%i"] and path["Path"] == {"PathExists": ["/run/kt-watch-stop/%i"]}
     root = [v for u in (main, facts, stop) for k, vs in u["Service"].items() if k.startswith("Exec") for v in vs if v.startswith("+")]
     assert sorted(root) == sorted(["+/usr/bin/install -d -m 1730 -o root -g kt-watch /run/kt-watch-stop",
-                                   "+/usr/bin/install -d -m 2750 -o %i -g kt-watch /run/kt-watch-facts/%i", "+/bin/rm -f /run/kt-watch-stop/%i"])
+                                   "+/usr/bin/install -d -m 2750 -o %i -g kt-watch /run/kt-watch-facts/%i", "+/bin/rm -f /run/kt-watch-stop/%i",
+                                   "+/bin/rm -f /run/kt-watch-stop/kt /run/kt-watch-stop/kt-exec"])
+    assert main["Service"]["ExecStopPost"] == ["+/bin/rm -f /run/kt-watch-stop/kt /run/kt-watch-stop/kt-exec"]      # no request outlives the watcher
     # the watcher: its own user, no network, no key, no ledger; it may write its own two folders and the requests
     svc = main["Service"]
     assert svc["User"] == svc["Group"] == ["kt-watch"] and "SupplementaryGroups" not in svc

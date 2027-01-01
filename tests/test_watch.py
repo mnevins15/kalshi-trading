@@ -996,6 +996,130 @@ def test_after_a_restart_of_the_machine_a_cause_that_lasts_asks_once_more(bench)
     assert bench.told("began").count(("ORDER_UNKNOWN", "kt-exec")) == 1, "and not told again"
 
 
+def settle(b, side="kt-exec", name="prodcheck.db"):
+    """The owner, by hand: the order is resolved, its record's halt ended, and both switches are removed."""
+    if os.path.exists(path := os.path.join(b.w.state(side), name)):
+        led = ledger(path, b.w.wall_ms())
+        for r in led.intents():
+            led.update_intent(r["intent_id"], status=L.FILLED, terminal_ts=b.w.wall_ms())
+        if led.halted():
+            led.clear_halt("the owner")
+        led.close()
+    for s in b.w.sides():
+        if os.path.exists(b.w.switch(s)):
+            os.unlink(b.w.switch(s))
+
+
+def turned_off(b):
+    """What the end of `kt watch run`, and its unit, leave: no request."""
+    for s in b.w.sides():
+        b.w.withdraw(s)
+
+
+def machine_restarts(b):
+    b.w.boot, b.w.t, b.w.drift = "boot-2", 50 * S, b.w.drift + b.w.t + 600 * S
+    for side in ("kt", "kt-exec"):                                # /run is new
+        for path in (os.path.join(b.w.FACTS, side, "facts.json"), os.path.join(b.w.REQUESTS, side)):
+            if os.path.exists(path):
+                os.unlink(path)
+    b.start()
+
+
+@pytest.mark.parametrize("how", ["the machine restarted", "one switch was never confirmed"])
+def test_a_cause_that_was_over_before_the_watcher_started_sets_nothing(bench, how):
+    """Turned off with a cause on record, turned on when it is long over. It may have been the owner who ended it, and removed
+    the switches for the next run."""
+    if how == "one switch was never confirmed":
+        bench.can_be_set = {"kt"}
+    real_order(bench, "lost_ack")
+    bench.go(60)
+    turned_off(bench)
+    bench.can_be_set = {"kt", "kt-exec"}
+    settle(bench)
+    asks = bench.w.asks
+    if how == "the machine restarted":
+        machine_restarts(bench)
+    else:
+        bench.start()
+    bench.go(300)
+    assert bench.w.asks == asks and not any(os.path.exists(bench.w.switch(s)) for s in bench.w.sides())
+    assert {("ORDER_UNKNOWN", "kt-exec"), ("RECORD_HALTED", "kt-exec")} <= set(bench.told("ended")) and open_now(bench) == set()
+
+
+def test_the_first_seconds_after_a_boot_are_no_cause(bench):
+    """Before the machine restarted, orders could not be seen and both switches were set. After it the facts need some seconds
+    to come: that is not the old cause holding again, and the owner has removed the switches."""
+    bench.facts_on = {"kt"}
+    bench.go(60)
+    assert ("ORDERS_NOT_SEEN", "kt-exec") in bench.told("began") and bench.both_set()
+    settle(bench)
+    asks = bench.w.asks
+    machine_restarts(bench)
+    bench.facts_on = set()
+    bench.go(20)
+    bench.facts_on = {"kt", "kt-exec"}
+    bench.go(300)
+    assert bench.w.asks == asks and not any(os.path.exists(bench.w.switch(s)) for s in bench.w.sides()) and open_now(bench) == set()
+    machine_restarts(bench)                                       # and where they do not come, it asks as it does for a new cause
+    bench.facts_on = {"kt"}
+    bench.go(60)
+    assert bench.both_set()
+
+
+def test_a_restart_does_not_say_that_a_switch_is_confirmed(bench):
+    """The switch of one side was never confirmed, and after a restart it takes a minute to know whether its cause still holds
+    and whether the switch is set."""
+    bench.facts_on, bench.root_on = {"kt"}, False
+    bench.go(90)
+    assert {("ORDERS_NOT_SEEN", "kt-exec"), ("STOP_NOT_CONFIRMED", "kt"), ("STOP_NOT_CONFIRMED", "kt-exec")} <= set(bench.told("began"))
+    bench.start()
+    bench.go(200)
+    assert bench.told("ended") == [] and bench.told("began").count(("STOP_NOT_CONFIRMED", "kt-exec")) == 1
+    bench.facts_on, bench.root_on = {"kt", "kt-exec"}, True
+    bench.go(400)
+    assert {("ORDERS_NOT_SEEN", "kt-exec"), ("STOP_NOT_CONFIRMED", "kt"), ("STOP_NOT_CONFIRMED", "kt-exec")} <= set(bench.told("ended"))
+    assert open_now(bench) == set()
+
+
+def one_process(b, passes):
+    """`kt watch run` itself, for some looks."""
+    watch.run(world=b.w, store=b.watcher.store, status_path=str(b.tmp / "status.json"), sleep=lambda s: None, passes=passes)
+
+
+def test_no_request_is_left_behind_and_none_that_is_wanted_is_lost(bench, capsys):
+    """The process that asked is turned off, or restarted, before root's part took the request. Left behind, it would set the
+    switch when the watcher is next turned on. A cause that still holds is asked for again by the next process at its first look."""
+    bench.root_on = False
+    real_order(bench, "lost_ack")
+    bench.publish()
+    one_process(bench, 2)
+    assert bench.w.asks == 2 and not any(bench.w.asked(s) for s in bench.w.sides()), "asked, and taken back at the end"
+    bench.w.t += 5 * S
+    bench.publish()
+    asked, real = [], bench.w.ask
+    bench.w.ask = lambda side: (asked.append((side, len(bench.said))), real(side))
+    watch.Watcher(bench.w, bench.watcher.store, None, out=bench.said.append).step()
+    assert {s for s, _ in asked} == {"kt", "kt-exec"} and all(bench.w.asked(s) for s in bench.w.sides()), "the next process, first look"
+    settle(bench)
+    turned_off(bench)
+    bench.w.ask, bench.root_on = real, True
+    bench.go(60)
+    assert not any(os.path.exists(bench.w.switch(s)) for s in bench.w.sides()), "and over while it was off: nothing is set"
+
+
+def test_a_new_cause_does_not_wait_out_the_pause_of_an_old_request(bench):
+    """The sender's switch cannot be created (a full disk, say); its request has stood for a minute and is in its pause. The disk
+    is repaired, and a new cause comes."""
+    bench.can_be_set = {"kt"}
+    real_order(bench, "lost_ack")
+    bench.go(90)
+    assert not bench.w.asked("kt-exec") and not bench.watcher.requests["kt-exec"].set, "the pause"
+    bench.can_be_set = {"kt", "kt-exec"}
+    put_run(bench, end_in_s=-600)
+    bench.go(10)
+    assert ("RUN_PAST_END", "") in bench.told("began") and bench.both_set()
+
+
 def test_a_request_nobody_takes_is_an_alert_and_keeps_being_asked(bench):
     bench.root_on = False
     real_order(bench, "lost_ack")

@@ -33,6 +33,9 @@ RuntimeDirectoryPreserve=restart
 # Where it may ask for a STOP: root's folder, in which its group may create and not list, and nobody else may enter.
 ExecStartPre=+/usr/bin/install -d -m 1730 -o root -g kt-watch /run/kt-watch-stop
 ExecStart=/opt/kalshi-trading/.venv/bin/kt watch run
+# A request that is still there when the watcher ends, however it ended, is taken away: left behind, it would set a switch when
+# the watcher is next turned on, for a cause that may be long over. A watcher that is only restarted asks again when it sees one.
+ExecStopPost=+/bin/rm -f /run/kt-watch-stop/kt /run/kt-watch-stop/kt-exec
 WatchdogSec=60
 Restart=always
 RestartSec=5

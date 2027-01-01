@@ -374,7 +374,8 @@ class Watcher:
         for e in rec.get("episodes", ()):                        # (a switch asked for before the machine restarted is asked for again)
             if e.get("code") in KINDS and e.get("subject") in SUBJECTS:
                 self.episodes[(e["code"], e["subject"])] = dict(e, stopped=bool(e.get("stopped")) and same_boot, gone_ms=None)
-        self.first_seen: dict[tuple[str, str], int] = {}         # holding, and not told yet: since when
+        self.first_seen: dict[tuple[str, str], int] = {}         # holding, and not yet for as long as its kind asks: since when
+        self.held: set[tuple[str, str]] = set()                  # ... and those this process has itself seen hold for that long
         self.stops = {s: v for s, v in (rec.get("stops") or {}).items() if s in SIDES and type(v) is bool}
         self.recent = [m for m in rec.get("recent", ()) if isinstance(m, dict)]
         self.courier = None if recipient is None else Courier(recipient, world, alive=self.alive, messages=rec.get("outbox", ()))
@@ -413,7 +414,9 @@ class Watcher:
         elif units is not None and self.no_sender_since_ms is None:
             self.no_sender_since_ms = look.mono_ms
         holding, unseen = conditions(look, self._still_said(), self.no_sender_since_ms)
-        news = self._changes(look) + self._episodes(holding | self.not_confirmed, unseen, look)
+        if any(KINDS[k[0]].stop and not e["stopped"] and k not in self.held and e["gone_ms"] is None for k, e in self.episodes.items()):
+            unseen |= {("STOP_NOT_CONFIRMED", s) for s in SIDES}         # back from the record, and its cause is not judged yet
+        news = self._changes(look) + self._episodes(holding | self.not_confirmed, unseen - self.not_confirmed, look)
         self.not_confirmed = self._ask_for_stops(look)           # before anything is written down or told: neither may delay it
         self._tell(news, look.mono_ms)
         self.looked_ms = look.mono_ms
@@ -441,21 +444,25 @@ class Watcher:
 
     def _episodes(self, holding: set, unseen: set, look: Look) -> list[dict]:
         """What begins and what ends at this look. What it could not judge (`unseen`) does neither: an open alert stays open, and
-        a wait that has begun, for the start of one or for its end, goes on and is not begun again."""
+        a wait that has begun, for the start of one or for its end, goes on and is not begun again. An alert that came back from
+        the record is not told again, but this process must see its condition hold as if it were new before it counts as `held`."""
         news = []
         order = sorted(holding, key=lambda k: (list(KINDS).index(k[0]), k[1]))         # what asks for a STOP is told first
         waiting = {k: since for k, since in self.first_seen.items() if k in unseen}
-        self.first_seen = waiting | {k: self.first_seen.get(k, look.mono_ms) for k in order if k not in self.episodes}
+        self.first_seen = waiting | {k: self.first_seen.get(k, look.mono_ms) for k in order if k not in self.held}
         for key in [k for k in order if k in self.first_seen and look.mono_ms - self.first_seen[k] >= KINDS[k[0]].hold_ms]:
             del self.first_seen[key]
-            self.episodes[key] = dict(code=key[0], subject=key[1], began_ms=look.wall_ms, stopped=False, gone_ms=None)
-            news.append(self._message(*key, look.wall_ms, "began"))
+            self.held.add(key)
+            if key not in self.episodes:
+                self.episodes[key] = dict(code=key[0], subject=key[1], began_ms=look.wall_ms, stopped=False, gone_ms=None)
+                news.append(self._message(*key, look.wall_ms, "began"))
         for key, e in list(self.episodes.items()):
             if key in unseen:
                 continue
             e["gone_ms"] = None if key in holding else look.mono_ms if e["gone_ms"] is None else e["gone_ms"]
             if e["gone_ms"] is not None and look.mono_ms - e["gone_ms"] >= ENDED_AFTER_MS:
                 del self.episodes[key]
+                self.held.discard(key)
                 news.append(self._message(*key, e["began_ms"], "ended", at_ms=look.wall_ms))
         return news
 
@@ -471,11 +478,14 @@ class Watcher:
         not confirmed in time. Either of two signs confirms one: facts of that side written AFTER the request show it set;
         or, where the facts do not say, the request was taken, which root's part does only after the switch was created.
 
+        A cause that came back from the record, after a restart, asks for nothing until this process has itself seen it hold:
+        it may have been over for days, and in the first seconds after a boot nothing has said how it stands.
+
         A request stands for a minute at most, and systemd tries it every 5 seconds; then there is a pause, and the next one
         comes five minutes after the last. So it keeps trying, and a machine in trouble is not worn out by it."""
-        causes = {k: e for k, e in self.episodes.items() if KINDS[k[0]].stop and not e["stopped"]}
-        if set(causes) - self.asking:                            # a new cause: what was seen set for an earlier one is asked for again
-            self.requests = {s: r for s, r in self.requests.items() if not r.set}
+        causes = {k: e for k, e in self.episodes.items() if KINDS[k[0]].stop and not e["stopped"] and k in self.held}
+        if set(causes) - self.asking:                            # a new cause begins anew, whatever came of the requests for an earlier one
+            self.requests = {}
         self.asking = set(causes)
         if not causes:
             self.requests = {}
@@ -578,6 +588,8 @@ def run(*, fake_recipient: str | None = None, notify=lambda m: None, world: Worl
             if not ending:
                 sleep(1)
     notify("STOPPING=1")
+    for side in SIDES:                                           # a request is this process's own: the next one asks again if it sees a cause
+        w.world.withdraw(side)
     return 0
 
 
