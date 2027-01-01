@@ -10,6 +10,7 @@ file (mode 0600). It prints none of it. Exits with the command's own status (128
 
 ACTION, done once the terminal shows the prompt (default "Approval phrase: "), as a person would:
   --type-from FILE   types the first line of FILE (written by the caller, mode 0600), then Enter
+  --type-shown REGEX types back the text the terminal has just shown that matches REGEX (the last one), then Enter
   --ctrl-c / --ctrl-d / --hang-up
 With no action it only watches: the command runs on its terminal to the end. A preview's phrase is shown there,
 and the capture is the only place this script keeps it.
@@ -24,6 +25,7 @@ import argparse
 import json
 import os
 import pty
+import re
 import select
 import signal
 import sys
@@ -44,6 +46,7 @@ def main() -> int:
     ap.add_argument("--prompt", default="Approval phrase: ")
     act = ap.add_mutually_exclusive_group()
     act.add_argument("--type-from")
+    act.add_argument("--type-shown")
     act.add_argument("--ctrl-c", action="store_true")
     act.add_argument("--ctrl-d", action="store_true")
     act.add_argument("--hang-up", action="store_true")
@@ -59,6 +62,8 @@ def main() -> int:
             steps = json.load(fh)
     elif a.type_from:
         steps = [{"wait": a.prompt, "type_from": a.type_from}]
+    elif a.type_shown:
+        steps = [{"wait": a.prompt, "type_shown": a.type_shown}]
     elif a.ctrl_c or a.ctrl_d or a.hang_up:
         steps = [{"wait": a.prompt, "key": "ctrl-c" if a.ctrl_c else "ctrl-d" if a.ctrl_d else "hang-up"}]
     else:
@@ -96,6 +101,9 @@ def main() -> int:
                 os.write(master, step["type"].encode())
             elif "type_from" in step:
                 os.write(master, first_line(step["type_from"]) + b"\r")
+            elif "type_shown" in step:
+                found = re.findall(step["type_shown"].encode(), bytes(shown))
+                os.write(master, (found[-1] if found else b"") + b"\r")
             elif step.get("key") == "hang-up":
                 os.close(master)
                 master = None

@@ -120,6 +120,28 @@ jobs:
       - name: The isolated sender alone reads the execution key, and only the shadow run reaches it
         run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" KT_CI_PYTHON="$(command -v python3)" bash tests/systemd/sender_isolation.sh
 
+  watcher-and-permissions:
+    # The independent watcher under a real systemd (who it can look at, both STOP switches set by it, none cleared, a
+    # killed process, its own sandbox), then the owner's permissions through the owner's commands on a terminal: who can
+    # touch this boot's record, a restart of the service, what a restart of the machine leaves, a revocation. Every alert
+    # goes to a folder on this machine; every permission is made up. tests/systemd/watcher.sh and tests/systemd/permits.sh
+    # say what is real and what is a stand-in. Nothing leaves this machine.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: The machine as key_isolation.sh leaves it (users, folders, unit files)
+        run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" bash tests/systemd/key_isolation.sh
+      - name: The watcher looks, tells and sets the STOP switches, and can do nothing else
+        run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" KT_CI_PYTHON="$(command -v python3)" bash tests/systemd/watcher.sh
+      - name: A permission is given by the owner's typed line alone, and ended by a revocation or a restart of the machine
+        run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" KT_CI_PYTHON="$(command -v python3)" bash tests/systemd/permits.sh
+
   stage-b-operator:
     # Stage B's operator path under a real systemd, through the commands the owner types (kt, sudo kt-exec-run,
     # sudo kt-emergency-stop, sudo bash deploy/admin/kt-exec-migrate), with the distinct users kt, kt-strategy and
@@ -255,7 +277,7 @@ jobs:
           python-version: "3.13"
       - name: Install the locked signing dependency (cryptography), for the fake exchange
         run: python -m pip install --require-hashes -r requirements/live.lock
-      - name: The server-check, set-up result and base-reproduction tests as root, with 8665c1d in this clone (the minimal job skips them)
+      - name: The server-check, set-up result, base-reproduction and watcher tests as root, with 8665c1d in this clone (the minimal job skips some)
         # In a venv of their own, before the machine is changed; git as root reads this checkout through an
         # environment-only safe.directory (no system setting). Fails on any skip, failure or missing test.
         run: |
@@ -264,7 +286,7 @@ jobs:
           "$RUNNER_TEMP/root-tests/bin/python" -m pip install -q --no-build-isolation --no-deps -e .
           sudo env KT_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory \
             GIT_CONFIG_VALUE_0="$GITHUB_WORKSPACE" "$RUNNER_TEMP/root-tests/bin/python" -m pytest -p no:cacheprovider -rs \
-            --junitxml="$RUNNER_TEMP/layout.xml" tests/test_server_layout.py tests/test_setup_result.py tests/test_switch_base.py
-          python3 -c "import sys, xml.etree.ElementTree as E; r = E.parse(sys.argv[1]).getroot(); s = r if r.tag == 'testsuite' else r[0]; c = {k: int(s.get(k)) for k in ('tests', 'failures', 'errors', 'skipped')}; print('layout.xml:', c); sys.exit(0 if c['tests'] >= 109 and not (c['failures'] or c['errors'] or c['skipped']) else 1)" "$RUNNER_TEMP/layout.xml"
+            --junitxml="$RUNNER_TEMP/layout.xml" tests/test_server_layout.py tests/test_setup_result.py tests/test_switch_base.py tests/test_watch.py
+          python3 -c "import sys, xml.etree.ElementTree as E; r = E.parse(sys.argv[1]).getroot(); s = r if r.tag == 'testsuite' else r[0]; c = {k: int(s.get(k)) for k in ('tests', 'failures', 'errors', 'skipped')}; print('layout.xml:', c); sys.exit(0 if c['tests'] >= 262 and not (c['failures'] or c['errors'] or c['skipped']) else 1)" "$RUNNER_TEMP/layout.xml"
       - name: Migrated b3e31b9, then 8665c1d (then ${{ matrix.via || 'nothing' }}), then this commit with the installed kt-update; broken fixtures; recovery; rollback
         run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" GITHUB_WORKSPACE="$GITHUB_WORKSPACE" GITHUB_SHA="$GITHUB_SHA" KT_UPDATE_VIA="${{ matrix.via }}" KT_CI_PYTHON="$(command -v python3)" bash tests/systemd/check_update.sh
