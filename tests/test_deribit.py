@@ -144,7 +144,7 @@ def test_the_run_assembly_refuses_the_options_input_before_attaching_anything(mo
     monkeypatch.setattr(pump.Pump, "_add", lambda *a, **kw: pytest.fail("a source was attached"))
 
     class Run:
-        hub = live.RawHub()
+        hub, after = live.RawHub(), []
         clock = staticmethod(lambda: START)
     with pytest.raises(deribit.AdapterDisabled):
         series.assemble(Run(), None, openers={}, fetchers={}, options=dict(opener=None, ask=None, ask_instruments=None, gate=lambda: None,

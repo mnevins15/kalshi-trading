@@ -618,7 +618,7 @@ def test_a_closed_interval_of_the_permission_inside_the_day_ends_the_check_with_
         assert outcomes(rep) == (od.USABLE, od.USABLE)
         return
     assert len(v.history()) == 8 and rep["seconds_run"] <= 8 and outcomes(rep) == (od.UNDETERMINED, od.UNDETERMINED)
-    assert rep["ended"].startswith("a gate of this engine's own refused (") and "a closed interval of the permission in force" in rep["ended"]
+    assert rep["ended"].startswith("a gate of this engine's own refused (") and "a closed interval on record" in rep["ended"]
     assert rep["ended"] in rep["history"]["why"]
 
 
