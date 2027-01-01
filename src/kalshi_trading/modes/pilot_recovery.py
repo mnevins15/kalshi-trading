@@ -62,7 +62,7 @@ from ..money import ZERO, dec
 from .pilot import KIND as PILOT
 from .pilot_keys import fingerprint
 from .stage_b_recovery import (FIELDS, FILL_FIELDS, ORDER_FIELDS, Incomplete, Inconsistent, Refused, VenueOrder, _d, _fill, _ms, changed,
-                               digest, joined, never_sent, outcome, parse_fill, parse_order)
+                               digest, joined, never_sent, one_fee, outcome, parse_fill, parse_order)
 
 JOURNAL = "pilot_recover"
 SETTLEMENT = ("revenue_dollars", "yes_count_fp", "no_count_fp", "fee_cost")      # documented as required in every settlement record
@@ -221,6 +221,7 @@ def read(api, ticker: str) -> Records:
     orders, raw = _tiers(lambda *, ticker, historical: api.order_records(ticker, historical=historical), ticker, parse_order, "order_id",
                          ORDER_FIELDS)
     fills, _ = _tiers(api.fill_records, ticker, parse_fill, "fill_id", FILL_FIELDS)
+    fills = {f.fill_id: f for f in one_fee(list(fills.values()))}
     if any(x.ticker != ticker for x in (*orders.values(), *fills.values())):
         raise Inconsistent("a list read for this market holds a record of another one")
     st = _of(api.settlement_records(ticker), ticker, "settlements")
@@ -392,7 +393,7 @@ def _plan(led: L.Ledger, base: tuple, rec: Records | None, why: list, now: int, 
                                 ledger=[[r["intent_id"], [r[k] for k in FIELDS]] for r in rows], held=None if st is None else [st["result"], st["payout"]],
                                 changes=[[i.row["intent_id"], i.verdict, {k: i.row[k] for k in FIELDS}, i.after,
                                           [_fill(f) for f in i.add]] for i in plan.changes],
-                                position=rec.position, orders=sorted([o.order_id, o.client_order_id, o.status, o.filled, o.fees, o.fill_cost]
+                                position=rec.position, orders=sorted([o.order_id, o.client_order_id, o.status, o.filled, sorted(o.stated("fees")), sorted(o.stated("fill_cost"))]
                                                                      for o in rec.orders.values()),
                                 fills=sorted(_fill(f) for f in rec.fills.values())))[:12]
     return plan

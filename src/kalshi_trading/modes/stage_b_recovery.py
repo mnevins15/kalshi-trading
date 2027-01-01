@@ -75,6 +75,7 @@ import hmac
 import json
 import time
 import uuid
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -119,6 +120,11 @@ class VenueOrder:
     subaccount: int | None
     user_id: str | None
     tier: str
+    also: tuple = ()              # its other copies, where a list showed it again (`joined`)
+
+    def stated(self, name: str) -> list:
+        """What its copies state for `name`, each value once. Two lists may round one fee differently."""
+        return list(dict.fromkeys(v for v in (getattr(o, name) for o in (self, *self.also)) if v is not None))
 
 
 @dataclass(frozen=True)
@@ -133,6 +139,7 @@ class VenueFill:
     ts: int | None
     tier: str
     raw: dict
+    also: tuple = ()              # its other copies (`joined`)
 
     @property
     def price(self) -> Decimal:   # the engine's name for it (`exchange.Fill`), which `finality` reads
@@ -200,23 +207,58 @@ def parse_fill(d: dict, tier: str) -> VenueFill:
 
 # An order's record as it is compared between the two tiers, and what one may leave out of it: `subaccount_number` is documented as
 # optional, and nothing says that an archived copy states all that the live one does. The order's own fills carry the rest.
-ORDER_FIELDS = ("client_order_id", "ticker", "side", "book_side", "type", "yes_price", "count", "filled", "fees", "fill_cost", "status",
-                "subaccount", "user_id")
-MAY_OMIT = ("side", "book_side", "type", "fees", "fill_cost", "subaccount", "user_id")
-FILL_FIELDS = ("order_id", "ticker", "side", "count", "paid", "fee")
+# Its type, its fee total and its fill cost are not compared with each other but each copy's with the order that was sent and with
+# the fills (`check_order`, `apart`), and so is a fill's fee (`one_fee`): Kalshi does not say which of its records show a fee before
+# its rounding and which after, so the two copies of one order may show the same fee as two figures.
+ORDER_FIELDS = ("client_order_id", "ticker", "side", "book_side", "yes_price", "count", "filled", "status", "subaccount", "user_id")
+MAY_OMIT = ("side", "book_side", "subaccount", "user_id")
+FILL_FIELDS = ("order_id", "ticker", "side", "count", "paid")
 
 
 def joined(have, also, fields, what: str):
-    """A record that was listed twice, as one. What both state must be the same: between the tiers a difference is a
-    contradiction, within one the list moved while it was read (incomplete). What only one of them states is taken from it,
-    and so checked like the rest."""
+    """A record that was listed twice, as one that keeps the other copy beside it. What both state of `fields` must be the
+    same: between the tiers a difference is a contradiction, within one the list moved while it was read (incomplete). What
+    only one of them states is taken from it, and so checked like the rest."""
     for f in fields:
         a, b = getattr(have, f), getattr(also, f)
         if a != b and not (f in MAY_OMIT and None in (a, b)):
             if have.tier == also.tier:
-                raise Incomplete(f"{what} was listed twice and reads differently: the list changed while it was read")
-            raise Inconsistent(f"{what} differs between the live list and the archive")
-    return replace(have, **{f: getattr(also, f) for f in fields if getattr(have, f) is None})
+                raise Incomplete(f"{what} was listed twice and reads differently (its {f}): the list changed while it was read")
+            raise Inconsistent(f"{what} differs between the live list and the archive: its {f} is not the same")
+    return replace(have, also=(*have.also, also), **{f: getattr(also, f) for f in fields if getattr(have, f) is None})
+
+
+def one_fee(fills: list[VenueFill]) -> list[VenueFill]:
+    """These fills, each with the one fee its copies make: where the two lists differ by less than rounding explains (a unit for
+    each fill of its order, `finality.fees_apart`) the larger, which is what the budget is charged. Two fees in one list: it
+    moved while it was read. A list without a fee beside one with it is behind. Any other difference is a contradiction."""
+    many, out = Counter(f.order_id for f in fills), []
+    for f in fills:
+        says = {(x.tier, x.fee) for x in (f, *f.also)}
+        fees = {fee for _, fee in says}
+        if len(says) > len({tier for tier, _ in says}):
+            raise Incomplete(f"fill {f.fill_id} was listed twice and reads differently (its fee): the list changed while it was read")
+        if len(fees) > 1 and ZERO in fees:
+            raise Incomplete(f"fill {f.fill_id} shows its fee in one list and none in the other: one of them is behind")
+        if max(fees) - min(fees) >= finality.FEE_UNIT * many[f.order_id]:
+            raise Inconsistent(f"fill {f.fill_id} differs between the live list and the archive: its fee reads {min(fees)} and {max(fees)}")
+        out.append(f if len(fees) == 1 else replace(f, fee=max(fees)))
+    return out
+
+
+def apart(o: VenueOrder, fees: list, cost: Decimal) -> list[tuple[str, bool, Decimal]]:
+    """Where the order's own fee total or fill cost is not what its fills make (`fees`: each one's; `cost`): what it says; whether no
+    copy of the order agrees with them, which is the order's own record against them, or one does and another does not,
+    which is the exchange's two lists against each other, and proves nothing; and the figure."""
+    out = []
+    for name, differs in (("fees", lambda v: finality.fees_apart(v, fees)),
+                          ("fill_cost", lambda v: "" if v == cost else f"reports a fill cost of {v}, its fills {cost}")):
+        stated = o.stated(name)
+        wrong = [(v, say) for v in stated if (say := differs(v))]
+        if wrong:
+            (v, say), alone = wrong[0], len(wrong) < len(stated)
+            out.append((say + (" (its other copy agrees with them: one of the exchange's two lists is behind, or rounds otherwise)" if alone else ""), not alone, v))
+    return out
 
 
 def binding_of(ledger: L.Ledger, row) -> dict | None:
@@ -282,7 +324,7 @@ def fills_of(api, ticker: str, order_id: str, *, pages: int | None = None) -> li
                     raise Inconsistent(f"the live fills read for order {order_id} include fill {f.fill_id} of order {f.order_id}")
                 continue                          # the archive cannot filter by order: another order's fill
             seen[f.fill_id] = f if f.fill_id not in seen else joined(seen[f.fill_id], f, FILL_FIELDS, f"fill {f.fill_id}")
-    return sorted(seen.values(), key=lambda f: (f.ts or 0, f.fill_id))
+    return sorted(one_fee(list(seen.values())), key=lambda f: (f.ts or 0, f.fill_id))
 
 
 def check_order(o: VenueOrder, row, pinned: str | None) -> None:
@@ -295,8 +337,7 @@ def check_order(o: VenueOrder, row, pinned: str | None) -> None:
         bad.append(f"outcome_side {o.side} (the intent bought {row['side']})")
     if o.book_side is not None and o.book_side != row["book_side"]:
         bad.append(f"book_side {o.book_side} (the intent was a {row['book_side']})")
-    if o.type is not None and o.type != "limit":
-        bad.append(f"type {o.type}")
+    bad += [f"type {t}" for t in o.stated("type") if t != "limit"]
     if o.yes_price != dec(row["wire_price"]):
         bad.append(f"YES price {o.yes_price} (the wire price was {row['wire_price']})")
     if o.count != dec(row["count"]):
@@ -348,13 +389,12 @@ def check_fills(fills: list[VenueFill], o: VenueOrder, row, held) -> tuple[Decim
         raise Inconsistent(f"the fills of order {o.order_id} add up to {filled}, more than its filled count {o.filled}")
     if filled < o.filled:
         raise Incomplete(f"the fills of order {o.order_id} published so far add up to {filled} of {o.filled}: not yet complete")
-    apart = finality.fees_apart(o.fees, [f.fee for f in fills])
-    if apart and fee < o.fees:
-        raise Incomplete(f"order {o.order_id} {apart}: a fee is not on record yet")
-    if apart:
-        raise Inconsistent(f"order {o.order_id} {apart}")
-    if o.fill_cost is not None and cost != o.fill_cost:
-        raise Inconsistent(f"order {o.order_id} reports a fill cost of {o.fill_cost}, its fills {cost}")
+    for say, no_copy_agrees, _figure in apart(o, [f.fee for f in fills], cost):
+        if not no_copy_agrees:
+            raise Incomplete(f"order {o.order_id} {say}")
+        if say.startswith("reports fees") and fee < max(o.stated("fees")):
+            raise Incomplete(f"order {o.order_id} {say}: a fee is not on record yet")
+        raise Inconsistent(f"order {o.order_id} {say}")
     return filled, cost, fee
 
 
@@ -388,7 +428,7 @@ def outcome(ledger: L.Ledger, row, o: VenueOrder | None, fills: list[VenueFill],
         held = ledger.fills("intent_id=?", (row["intent_id"],))
         fills = _as_held(fills, held)
         filled, cost, fee = check_fills(fills, o, row, held)
-        charged = cost + max(fee, o.fees or ZERO)
+        charged = cost + max([fee, *o.stated("fees")])
         if (row["status"] in L.TERMINAL and (filled, cost, fee) == tuple(dec(row[k]) for k in ("filled_count", "actual_cost", "actual_fee"))
                 and abs(charged - dec(row["charged"])) < finality.FEE_UNIT * len(fills)):
             charged = dec(row["charged"])                # only its fee total reads another rounding of the same fee now: what was charged stands
@@ -1017,10 +1057,12 @@ def _compare(api, ledger: L.Ledger, row, pinned, *, pages: int, extra: bool = Tr
             r["material"].append(f"fill {f.fill_id} of order {oid} ({f.count} {f.side} at {f.paid}, fee {f.fee}) is not in the record")
     if o.filled != dec(row["filled_count"]):
         r["material"].append(f"order {oid} now reports {o.filled} filled; the record holds {row['filled_count']}")
-    if finality.fees_apart(o.fees, [dec(h["fee"]) for h in held.values()]):
-        r["material"].append(f"order {oid} now reports fees of {o.fees}; the record holds {row['actual_fee']}")
-    if o.fill_cost is not None and o.fill_cost != dec(row["actual_cost"]):
-        r["material"].append(f"order {oid} now reports a fill cost of {o.fill_cost}; the record holds {row['actual_cost']}")
+    for say, no_copy_agrees, figure in apart(o, [dec(h["fee"]) for h in held.values()], dec(row["actual_cost"])):
+        if no_copy_agrees:
+            what, kept_as = ("fees", "actual_fee") if say.startswith("reports fees") else ("a fill cost", "actual_cost")
+            r["material"].append(f"order {oid} now reports {what} of {figure}; the record holds {row[kept_as]}")
+        else:
+            r["incomplete"].append(f"order {oid} {say}: check again later")
     # The market: its settlement once there is one; until then its position.
     try:
         st = api.get_settlement(ticker)
@@ -1069,9 +1111,8 @@ def _result_now(api, ticker: str, extra: bool) -> str:
 def _evidence(c: dict) -> dict:
     """What the exchange showed, without tiers (a record moving to the archive changes nothing) or local times."""
     o = c["order"]
-    return dict(order=None if o is None else dict(order_id=o.order_id, status=o.status, filled=str(o.filled),
-                                                    fees=None if o.fees is None else str(o.fees),
-                                                    fill_cost=None if o.fill_cost is None else str(o.fill_cost)),
+    said = lambda name: "/".join(str(v) for v in sorted(o.stated(name))) or None  # noqa: E731 - one figure nearly always
+    return dict(order=None if o is None else dict(order_id=o.order_id, status=o.status, filled=str(o.filled), fees=said("fees"), fill_cost=said("fill_cost")),
                 fills=None if c["fills"] is None else sorted([f.fill_id, f.side, str(f.count), str(f.paid), str(f.fee)] for f in c["fills"]),
                 settlement=None if not c["settlement"] else [c["settlement"].get("result"), str(c["payout"])],
                 position=None if c["position"] is None else str(c["position"]))
@@ -1168,13 +1209,10 @@ def _plan(ledger: L.Ledger, row, c: dict) -> tuple[dict | None, list[str]]:
         why.append(f"{filled} filled is more than the order's {row['count']}")
     if filled <= ZERO:
         why.append("the order shows no fill now")
-    if (apart := finality.fees_apart(o.fees, [f.fee for f in fills])):
-        why.append(f"the order {apart}")
+    why += [f"the order {say}" for say, _, _ in apart(o, [f.fee for f in fills], cost)]
     if finality.fee_missing(fills, ledger.fee_rate(row)):
         why.append(finality.NO_FEE)
-    if o.fill_cost is not None and o.fill_cost != cost:
-        why.append(f"the order reports a fill cost of {o.fill_cost}; its fills {cost}")
-    charged = cost + max(fee, o.fees or ZERO)
+    charged = cost + max([fee, *o.stated("fees")])
     if charged > dec(row["reserved"]):
         why.append(f"its cost with fees, {charged}, is beyond its reservation of {row['reserved']}: never reinstated")
     others = [(f["side"], dec(f["count"])) for f in ledger.fills("ticker=? AND order_id<>?", (row["ticker"], row["order_id"]))]
