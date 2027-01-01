@@ -743,6 +743,35 @@ def test_restart_expiry_and_revocation_never_bring_back_a_stale_approval(tmp_pat
     assert "warm-up exception" not in restart()                           # nothing left to revoke
 
 
+@pytest.mark.parametrize("machine_days", (-400, 400), ids=("the-machines-clock-400-days-behind", "the-machines-clock-400-days-ahead"))
+def test_a_run_judges_the_exceptions_lapse_by_its_own_clock_whatever_the_machines_clock_says(tmp_path, adopted, online, monkeypatch, machine_days):
+    """`backfill.run` is handed a clock, and the exception's lapse is judged by that one: at the run's start and before
+    every request. On a server the run's clock IS the machine's, so nothing differs there. Here the machine's clock is
+    moved 400 days either way under a run on the made-up clock, and the run ends the same way both times: complete
+    before the lapse, refused once the made-up clock is past it.
+
+    Why this test exists: until 1 January 2027 the run asked the control ledger's own clock, the machine's. Every test
+    of a run under the exception therefore passed only while the real date was before the made-up approval's lapse, and
+    eight tests of December's hypothetical began to fail on 30 December 2026."""
+    import time
+    real = time.time
+    monkeypatch.setattr(time, "time", lambda: real() + machine_days * DAY)
+    w = World(tmp_path / "in-time", now=F - 600)                             # made-up clock: ten minutes before the forward start
+    w.approve()
+    w.policy_parts(F + 3600)
+    w.backfill()
+    assert w.run()["ended"] == "complete"
+
+    w = World(tmp_path / "lapsed", now=F - 600)
+    w.approve()
+    w.policy_parts(F + 3600)
+    w.backfill()
+    w.clock.sleep(F + 900 - w.clock.now_s())                                 # made-up clock: 15 minutes past the start, unused
+    with pytest.raises(backfill.BackfillBlocked, match="lapsed unused at 2027-01-04T15:15:20Z"):
+        w.run()                                                              # its own authorization is still open: the lapse refuses it
+    assert w.venue.requests == 0                                             # refused before anything was asked
+
+
 def test_an_unused_approval_lapses_15_minutes_after_its_forward_start_and_a_used_one_does_not(tmp_path, adopted, online, capsys):
     """The owner, 22 December 2026: an unused approval expires 15 minutes after its approved forward start, the earlier
     limits kept (the preview's five minutes, the seven-day horizon, the forward start ahead). Used means a strategy

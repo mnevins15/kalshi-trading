@@ -210,11 +210,13 @@ def _plan_lifted(store_path: str, now_s: int, lift: "warmup.Lift", *, check_days
                 the_history_now="see kt warmup status: the exception's minutes count only from its forward start")
 
 
-def _lift_in_force(control_ledger, permit: "BackfillPermit") -> "warmup.Lift":
-    """The warm-up exception a run was armed under, still in force; refused otherwise."""
-    lift = warmup.current(control_ledger)
+def _lift_in_force(control_ledger, permit: "BackfillPermit", *, now_ms: int | None = None) -> "warmup.Lift":
+    """The warm-up exception a run was armed under, still in force; refused otherwise. `now_ms` is the caller's clock
+    (the control ledger's by default). A run hands its own ledger's, so that one clock judges the whole run: the two
+    are the same clock on a server, and only a test's made-up clock tells them apart."""
+    lift = warmup.current(control_ledger, now_ms=now_ms)
     if lift is None:
-        raise BackfillBlocked(f"the warm-up exception is not in force ({warmup.why_not(control_ledger)})")
+        raise BackfillBlocked(f"the warm-up exception is not in force ({warmup.why_not(control_ledger, now_ms=now_ms)})")
     if (lift.run_id, lift.record_hash) != (permit.lift_run_id, permit.lift_hash):
         raise BackfillBlocked("the warm-up exception in force is not the one this authorization was made under")
     return lift
@@ -657,7 +659,7 @@ def run(*, state_dir: str, enabled, stop_file: str | None = None, get=live.https
         control = L.Ledger(control_path, readonly=True)
         try:
             _require(control, switch(), led.now())
-            lift = _lift_in_force(control, permit) if permit.lift_run_id else None
+            lift = _lift_in_force(control, permit, now_ms=led.now()) if permit.lift_run_id else None
         finally:
             control.close()
         if lift is None:
@@ -686,7 +688,7 @@ def run(*, state_dir: str, enabled, stop_file: str | None = None, get=live.https
             if lift is not None:                                         # revoked, or no longer adopted: the next request is not sent
                 c = L.Ledger(control_path, readonly=True)
                 try:
-                    _lift_in_force(c, permit)
+                    _lift_in_force(c, permit, now_ms=led.now())
                 finally:
                     c.close()
 
