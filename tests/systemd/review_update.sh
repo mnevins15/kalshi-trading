@@ -88,6 +88,7 @@ MAP="$MAP /etc/systemd/journald.conf.d/kt.conf=deploy/systemd/journald-kt.conf"
 GENERATED="/etc/chrony/sources.d/kt-aws.sources /etc/ssh/sshd_config.d/01-kt-hardening.conf /etc/apt/apt.conf.d/52kt-unattended-upgrades"   # as update_path.sh
 SENDER_FILES="/usr/local/sbin/kt-exec-run=deploy/bin/kt-exec-run /usr/local/sbin/kt-pilot-start=deploy/bin/kt-pilot-start /etc/systemd/system/kt-exec-sender@.service=deploy/systemd/kt-exec-sender@.service"
 LAYOUT_PY=/usr/local/lib/kt-admin/kt_layout.py      # root's copy of the layout check (Prompt 21): the candidate's alone
+. "$(dirname "$SELF")/added.sh"                     # what later commits add beside these
 expected_changes() {  # expected_changes FROM TO: the installed files whose sources differ, and the new file if TO has it
     local pair out=""
     for pair in $MAP $SENDER_FILES; do
@@ -96,7 +97,7 @@ expected_changes() {  # expected_changes FROM TO: the installed files whose sour
     if at "$2" deploy/admin/kt_layout.py >/dev/null 2>&1; then     # root's copy of the layout check: new, or changed since FROM
         sudo -u kt-deploy -H git -C "$REPO" diff --quiet "$1" "$2" -- deploy/admin/kt_layout.py || out="$out $LAYOUT_PY"
     fi
-    echo "$out" | tr ' ' '\n' | grep . | sort -u | tr '\n' ' ' | sed 's/ $//'
+    one_line $out $(added_by "$1" "$2")
 }
 # ended_as_checked RC FILE LAYOUT: the set-up's exit status and last line agree with the FAIL lines of its own final
 # check (this runner cannot pass every line of the full check: GitHub does not know the stand-in deploy key, and so on)
@@ -134,7 +135,8 @@ snap() {
         getent passwd kt kt-deploy kt-strategy kt-exec | cut -d: -f1,6,7
         ls -A "$OLD" | grep -v -e '-wal$' -e '-shm$' -e '\.lock$' | sed 's/^/kt state: /'
         ls -A "$NEW" | grep -v -e '-wal$' -e '-shm$' -e '\.lock$' -e '^balance\.stamp$' | sed 's/^/sender state: /'
-        ls /etc/systemd/system | grep -e '^kt' | sed 's/^/unit: /'
+        ls /etc/systemd/system | grep -e '^kt' | sed 's|^|unit: /etc/systemd/system/|'
+        added_snap
         for g in $GENERATED "$LAYOUT_PY"; do # what the bootstrap writes from its own text (absent stays absent)
             if [ -e "$g" ]; then stat -c '%a %U:%G %n' "$g"; sha256sum "$g"; else echo "absent $g"; fi
         done
@@ -312,15 +314,15 @@ check "  it named the target" grep -q "^next: $CANDIDATE" "$W/update.out"
 grep '^written:' "$W/update.out" | sed 's/^/           | /'
 grep -i -e 'ssh server' -e 'hardening' "$W/update.out" | sed 's/^/           | /'
 written=$(sed -n 's/^written:  *//p' "$W/update.out" | tr ' ' '\n' | grep . | sort | tr '\n' ' ' | sed 's/ $//')
-WANT=$(expected_changes "$BASE" "$CANDIDATE")
-echo "  the installed files whose sources differ between the two commits, and the new file: $WANT"
+WANT=$(expected_changes "$BASE" "$CANDIDATE"); WANT_FILES=$(one_line $(printf '%s\n' $WANT | grep '^/'))      # WANT may name a user too
+echo "  the installed files whose sources differ between the two commits, and what is new: $WANT"
 if grep -q 'the SSH server rejected the hardening file; it was removed' "$W/update.out"; then
     echo "  (this machine's SSH server refuses the hardening file, so every run of the bootstrap writes it and removes it"
     echo "   again, the install's too: it is absent before and after, and the snapshot below compares it)"
     check "  the bootstrap's own list of what it wrote: those files, and that file it removed again" \
-        is "$written" "$(printf '%s\n' $WANT /etc/ssh/sshd_config.d/01-kt-hardening.conf | sort | tr '\n' ' ' | sed 's/ $//')"
+        is "$written" "$(one_line $WANT_FILES /etc/ssh/sshd_config.d/01-kt-hardening.conf)"
 else
-    check "  the bootstrap's own list of what it wrote: those files alone" is "$written" "$WANT"
+    check "  the bootstrap's own list of what it wrote: those files alone" is "$written" "$WANT_FILES"
 fi
 check "  the sender's wrapper is among them" sh -c "printf '%s\n' \$1 | grep -Fxq /usr/local/sbin/kt-exec-run" _ "$WANT"
 check "HEAD is the requested target" is "$(head_)" "$CANDIDATE"
@@ -334,7 +336,8 @@ check "  root's copy of the layout check is the candidate's own, 0644 root:root"
 check "kt-server-check --layout: passes, migrated (the layout the owner's server has)" layout_ok migrated
 check "  the installed wrapper is the candidate's own, 0755 root:root" \
     test "$(stat -c '%a %U:%G' /usr/local/sbin/kt-exec-run)" = "755 root:root" -a -z "$(cmp /usr/local/sbin/kt-exec-run <(at "$CANDIDATE" deploy/bin/kt-exec-run) 2>&1)"
-check "  every other installed file is the candidate's own" all_from "$CANDIDATE" $MAP
+check "  every other installed file is the candidate's own" all_from "$CANDIDATE" $MAP $(added_of "$CANDIDATE")
+check "  the watcher is off and no permission is in force: nobody has turned it on or given one" added_off
 check "  kt-pilot-start and the sender's unit: as the migration installed them (the same in both commits)" \
     all_from "$CANDIDATE" /usr/local/sbin/kt-pilot-start=deploy/bin/kt-pilot-start /etc/systemd/system/kt-exec-sender@.service=deploy/systemd/kt-exec-sender@.service
 check "  the migration was not run again: the pointer's bytes and time, the folders and the markers as they were" \
@@ -381,9 +384,9 @@ LEFT_PAIRS=""
 for pair in $SENDER_FILES; do
     sudo -u kt-deploy -H git -C "$REPO" diff --quiet "$BASE" "$CANDIDATE" -- "${pair#*=}" || LEFT_PAIRS="$LEFT_PAIRS $pair"
 done
-LEFT=$(for pair in $LEFT_PAIRS; do echo "${pair%%=*}"; done; echo "$LAYOUT_PY")
-LEFT=$(echo "$LEFT" | grep . | sort -u | tr '\n' ' ' | sed 's/ $//')
-check "  everything else exactly as migrated, but root's copy of the layout check (b3e31b9 never runs it) and the candidate's sender files: LEFT BEHIND ($LEFT)" \
+NEW_LEFT=$(one_line "$LAYOUT_PY" $(added_left "$BASE" "$CANDIDATE"))       # new files and a user that nothing of b3e31b9 runs
+LEFT=$(one_line $(for pair in $LEFT_PAIRS; do echo "${pair%%=*}"; done) $NEW_LEFT)
+check "  everything else exactly as migrated, but what is new (b3e31b9 never runs it) and the candidate's sender files: LEFT BEHIND ($LEFT)" \
     is "$(changed_paths "$W/migrated.snap" <(snap))" "$LEFT"
 check "  every ledger's records unchanged; the journals gained only \"disarm\" lines" as_migrated_but_wrapper
 check "  both STOP switches set; Stage B off" stops_and_off
@@ -405,9 +408,9 @@ done
 if [ "$reload" = yes ]; then echo "           sudo systemctl daemon-reload"; systemctl daemon-reload; fi
 check "the wrapper is b3e31b9's again" sameas "$BASE" /usr/local/sbin/kt-exec-run deploy/bin/kt-exec-run
 check "  and every other sender file" all_from "$BASE" $SENDER_FILES
-check "the machine exactly as migrated (owners, modes, contents, users, units, the pointer, both folders), but for root's copy of the layout check" \
-    is "$(changed_paths "$W/migrated.snap" <(snap))" "$LAYOUT_PY"
-check "  which nothing of b3e31b9 runs or names" not grep -r -q -F kt_layout "$REPO/deploy"
+check "the machine exactly as migrated (owners, modes, contents, users, units, the pointer, both folders), but for what is new" \
+    is "$(changed_paths "$W/migrated.snap" <(snap))" "$NEW_LEFT"
+check "  which nothing of b3e31b9 runs or names" not grep -r -q -F -e kt_layout -e kt-watch -e kt-permit "$REPO/deploy"
 check "b3e31b9's kt-exec-migrate check" bash "$REPO/deploy/admin/kt-exec-migrate" check
 check "sudo kt-exec-run status" status_exec
 check "both STOP switches set; Stage B off; no approval" at_rest

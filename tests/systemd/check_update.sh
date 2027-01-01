@@ -28,9 +28,10 @@
 #      off, the Coinbase exception not adopted and the options adapter disabled in the installed build; no request
 #      leaves the machine, no record changes
 #
-# With KT_UPDATE_VIA (a full hash: CI runs it with 3588cc0, and with 7b656aa, which the owner's server runs since
-# December 27), 8665c1d is updated to that commit first by its own kt-update (step 3b), and steps 4 to 8 start from THERE: the candidate is installed by VIA's
-# updater, rolled back to VIA, and interrupted from VIA. Without it they start from 8665c1d, as before.
+# With KT_UPDATE_VIA (a full hash: CI runs it with 3588cc0, with 7b656aa, which the owner's server runs since December 27,
+# and with 6db626c, the Stage B candidate frozen on January 1, 2027), 8665c1d is updated to that commit first by its own
+# kt-update (step 3b), and steps 4 to 8 start from THERE: the candidate is installed by VIA's updater, rolled back to
+# VIA, and interrupted from VIA. Without it they start from 8665c1d, as before.
 #
 # REAL: systemd (PID 1), apt, the users, the commits' own bootstrap.sh, kt-update and kt-server-check, b3e31b9's
 # kt-exec-migrate, the pinned uv and Python, the hash-locked environments, the units and their restarts, sudo.
@@ -115,6 +116,7 @@ MAP="$MAP /var/lib/kt-deploy/.ssh/known_hosts=deploy/etc/github_known_hosts /var
 MAP="$MAP /etc/systemd/journald.conf.d/kt.conf=deploy/systemd/journald-kt.conf"
 SENDER_FILES="/usr/local/sbin/kt-exec-run=deploy/bin/kt-exec-run /usr/local/sbin/kt-pilot-start=deploy/bin/kt-pilot-start /etc/systemd/system/kt-exec-sender@.service=deploy/systemd/kt-exec-sender@.service"
 NEWFILE="$LAYOUT_PY=deploy/admin/kt_layout.py"      # the candidate's alone: root's copy of the layout check
+. "$(dirname "$SELF")/added.sh"                     # what later commits add beside these
 GENERATED="/etc/chrony/sources.d/kt-aws.sources /etc/ssh/sshd_config.d/01-kt-hardening.conf /etc/apt/apt.conf.d/52kt-unattended-upgrades"
 all_from() {        # all_from COMMIT PAIRS...: each installed file is that commit's own source
     local c=$1 pair rc=0; shift
@@ -129,7 +131,7 @@ expected_changes() {  # expected_changes FROM TO: the installed files whose sour
     if at "$2" deploy/admin/kt_layout.py >/dev/null 2>&1; then     # root's copy of the layout check: new, or changed since FROM
         sudo -u kt-deploy -H git -C "$REPO" diff --quiet "$1" "$2" -- deploy/admin/kt_layout.py || out="$out $LAYOUT_PY"
     fi
-    echo "$out" | tr ' ' '\n' | grep . | sort -u | tr '\n' ' ' | sed 's/ $//'
+    one_line $out $(added_by "$1" "$2")
 }
 snap() {            # owners, modes and contents of what the owner's server holds; users, units, folders' files
     {
@@ -146,7 +148,8 @@ snap() {            # owners, modes and contents of what the owner's server hold
         getent passwd kt kt-deploy kt-strategy kt-exec | cut -d: -f1,6,7
         ls -A "$OLD" | grep -v -e '-wal$' -e '-shm$' -e '\.lock$' | sed 's/^/kt state: /'
         ls -A "$NEW" | grep -v -e '-wal$' -e '-shm$' -e '\.lock$' -e '^balance\.stamp$' | sed 's/^/sender state: /'
-        ls /etc/systemd/system | grep -e '^kt' | sed 's/^/unit: /'
+        ls /etc/systemd/system | grep -e '^kt' | sed 's|^|unit: /etc/systemd/system/|'
+        added_snap
         for u in kt.service kt-strategy.socket kt-shadow.service; do echo "enabled $u $(systemctl is-enabled "$u" 2>/dev/null)"; done
         echo "enabled kt-exec-sender@ $(systemctl is-enabled kt-exec-sender@x.service 2>/dev/null)"
         for g in $GENERATED; do
@@ -418,7 +421,8 @@ check "only those changed (owners, modes and contents of everything else, users,
 if makes_key_holders "$CANDIDATE"; then
     check "  the group kt-sender: there after the update, with no member (kt-exec's own groups as they were)" key_holders_alone
 fi
-check "  every installed file is the candidate's own" all_from "$CANDIDATE" $MAP $SENDER_FILES "$NEWFILE"
+check "  every installed file is the candidate's own" all_from "$CANDIDATE" $MAP $SENDER_FILES "$NEWFILE" $(added_of "$CANDIDATE")
+check "  the watcher is off and no permission is in force: nobody has turned it on or given one" added_off
 check "  root's copy of the layout check: 0644 root:root" is "$(stat -c '%a %U:%G' "$LAYOUT_PY")" "644 root:root"
 check "  the migration was not run again: the pointer's bytes and time, the folders and the markers as they were" \
     test "$(grep -e stage-b-record -e '/var/lib/kt-exec' "$W/base.snap")" = "$(grep -e stage-b-record -e '/var/lib/kt-exec' "$W/cand.snap")"
@@ -558,19 +562,19 @@ if [ "$FROM" = "$BASE" ]; then
         sudo -u kt-deploy -H git -C "$REPO" diff --quiet "$FROM" "$CANDIDATE" -- "${pair#*=}" || LEFT="$LEFT ${pair%%=*}"
     done
 fi
-LEFT=$(echo "$LEFT" | tr ' ' '\n' | grep . | sort -u | tr '\n' ' ' | sed 's/ $//')
+LEFT=$(one_line $LEFT $(added_left "$FROM" "$CANDIDATE"))
 echo "  what differs from the machine before the update: $(changed_paths "$W/from.snap" <(snap))"
 check "LEFT BEHIND by a checkout alone: ${LEFT:-nothing} (what ${FROM:0:7}'s set-up does not install)" \
     is "$(changed_paths "$W/from.snap" <(snap))" "$LEFT"
-if [ "$FROM" = "$BASE" ] && [ -n "$(echo "$LEFT" | tr ' ' '\n' | grep -v -x -F "$LAYOUT_PY")" ]; then
+if [ "$FROM" = "$BASE" ]; then
     # The owner's rollback steps put them back from the rolled-back checkout, as root, then reload systemd.
     for pair in /usr/local/sbin/kt-pilot-start=deploy/bin/kt-pilot-start; do
         install -m 0755 -o root -g root "$REPO/${pair#*=}" "${pair%%=*}"
     done
     install -m 0644 -o root -g root "$REPO/deploy/systemd/kt-exec-sender@.service" /etc/systemd/system/kt-exec-sender@.service
     systemctl daemon-reload
-    check "  put back by hand from the rolled-back checkout: then only root's copy of the layout check differs" \
-        is "$(changed_paths "$W/from.snap" <(snap))" "$LAYOUT_PY"
+    check "  put back by hand from the rolled-back checkout: then only root's copy of the layout check and the candidate's additions differ" \
+        is "$(changed_paths "$W/from.snap" <(snap))" "$(one_line "$LAYOUT_PY" $(added_left "$FROM" "$CANDIDATE"))"
 fi
 check "  every installed file is ${FROM:0:7}'s" all_from "$FROM" $MAP $SENDER_FILES
 if makes_key_holders "$CANDIDATE"; then

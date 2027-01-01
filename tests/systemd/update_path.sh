@@ -74,6 +74,8 @@ GENERATED="/etc/chrony/sources.d/kt-aws.sources /etc/ssh/sshd_config.d/01-kt-har
 # Root's copy of the layout check (Prompt 21): the target installs it, 4b567bd neither installs nor removes it.
 LAYOUT_PY=/usr/local/lib/kt-admin/kt_layout.py
 LAYOUT_PUT='put 0644 root:root "$SRC/deploy/admin/kt_layout.py" /usr/local/lib/kt-admin/kt_layout.py'
+PERMIT_PUT='put 0644 root:root "$SRC/deploy/systemd/tmpfiles-kt.conf" /etc/tmpfiles.d/kt.conf'
+. "$(dirname "$SELF")/added.sh"       # what later commits add beside these
 cd /          # as kt-update does: the deploy user may not enter the folder this was started from
 mkdir -p "$W"
 fail=0
@@ -111,10 +113,15 @@ all_from() {        # all_from COMMIT: every installed file is that commit's own
     done
     return "$rc"
 }
-installs() {        # the lines of a commit's bootstrap.sh that install files or name the users and units they loop over
+loops() {           # the lines of a commit's bootstrap.sh that install files or name what they loop over, each on one line
+    at "$1" deploy/bootstrap.sh | sed -E -e ':a' -e '/\\$/{N;s/ *\\\n */ /;ba' -e '}' | grep -E '^[[:space:]]*(put |for name in )' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+#.*$//'
+}
+adds_names() { one_line $(loops "$1" | grep '^for name in ' | grep -o -E ' kt-watch[^ ;]*'); }
+installs() {        # those lines, without what this job's server never gets
     # Left out: the sender's files, which a bootstrap puts in place on a MIGRATED server only (Prompts 20 and 21); this
     # job's server is never migrated, and no_migration checks that nothing of the sender is installed.
-    at "$1" deploy/bootstrap.sh | grep -E '^[[:space:]]*(put |for name in )' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+#.*$//' \
+    # The names of the watcher (its user, its units) are taken out of the loops here; adds_names compares them.
+    loops "$1" | sed -E 's/ kt-watch[^ ;]*//g' \
         | grep -Fvx -e 'put 0755 root:root "$SRC/deploy/bin/kt-exec-run" /usr/local/sbin/kt-exec-run' \
                     -e 'put 0755 root:root "$SRC/deploy/bin/kt-pilot-start" /usr/local/sbin/kt-pilot-start' \
                     -e 'put 0644 root:root "$SRC/deploy/systemd/kt-exec-sender@.service" /etc/systemd/system/kt-exec-sender@.service'
@@ -210,7 +217,8 @@ snap() {
         ls "$STATE" | grep -v -e '-wal$' -e '-shm$' -e '\.lock$' | sed 's/^/state: /'
         [ -e /etc/kt/stage-b-record ] && echo "record pointer: present" || echo "record pointer: none"
         [ -e /var/lib/kt-exec ] && echo "sender folder: present" || echo "sender folder: none"
-        ls /etc/systemd/system | grep -e '^kt' | sed 's/^/unit: /'
+        ls /etc/systemd/system | grep -e '^kt' | sed 's|^|unit: /etc/systemd/system/|'
+        added_snap
         if [ -e "$LAYOUT_PY" ]; then stat -c '%a %U:%G %n' "$LAYOUT_PY"; sha256sum "$LAYOUT_PY"; else echo "absent $LAYOUT_PY"; fi
     } 2>&1
 }
@@ -256,9 +264,12 @@ rc=$?
 check "the installed commit's bootstrap.sh (exit $rc)" is "$rc" 0
 [ "$rc" = 0 ] || { show "$W/install.out" 60; echo "FAILED: the installation itself"; exit 1; }
 check "HEAD is $INSTALLED" is "$(head_)" "$INSTALLED"
-check "the target's bootstrap.sh installs the same set of files (this script's map) and root's copy of the layout check" \
-    is "$(installs "$CANDIDATE" | grep -Fvx -e "$LAYOUT_PUT")" "$(installs "$INSTALLED")"
-check "  the target installs that copy" sh -c "printf '%s\n' \"\$1\" | grep -Fxq -e \"\$2\"" _ "$(installs "$CANDIDATE")" "$LAYOUT_PUT"
+check "the target's bootstrap.sh installs the same set of files (this script's map), and what is new" \
+    is "$(installs "$CANDIDATE" | grep -Fvx -e "$LAYOUT_PUT" -e "$PERMIT_PUT")" "$(installs "$INSTALLED")"
+check "  new: root's copy of the layout check" sh -c "printf '%s\n' \"\$1\" | grep -Fxq -e \"\$2\"" _ "$(installs "$CANDIDATE")" "$LAYOUT_PUT"
+check "  new: what makes the folder of this boot's permissions" sh -c "printf '%s\n' \"\$1\" | grep -Fxq -e \"\$2\"" _ "$(installs "$CANDIDATE")" "$PERMIT_PUT"
+check "  new: the watcher's user and its four units, and nothing else of that name" \
+    is "$(adds_names "$CANDIDATE")" "kt-watch-facts@.service kt-watch-stop@.path kt-watch-stop@.service kt-watch.service kt-watch:/nonexistent"
 check "every installed file is $INSTALLED's own" all_from "$INSTALLED"
 check "kt.service active after the install" is "$(active kt.service)" active
 check "the STOP switch is set by the first install" test -e "$STATE/STOP"
@@ -333,12 +344,15 @@ check "HEAD is the requested target, $CANDIDATE" is "$(head_)" "$CANDIDATE"
 check "  and the checkout has no change of its own" sudo -u kt-deploy -H git -C "$REPO" diff --quiet HEAD
 snap > "$W/candidate.snap"; records > "$W/candidate.records"
 CHANGING=$(expected_changes)
-echo "  the installed files whose sources differ between the two commits: ${CHANGING:-none}; and the new $LAYOUT_PY"
-check "only those files changed, and the new one (no unit, configuration, owner, mode or user)" \
-    is "$(changed_paths "$W/installed.snap" "$W/candidate.snap")" "$(printf '%s\n' $CHANGING "$LAYOUT_PY" | sort -u | tr '\n' ' ' | sed 's/ $//')"
+NEW_ONES=$(one_line "$LAYOUT_PY" $(added_by "$INSTALLED" "$CANDIDATE"))
+echo "  the installed files whose sources differ between the two commits: ${CHANGING:-none}; and the new ones: $NEW_ONES"
+check "only those files changed, and the new ones (no other unit, configuration, owner, mode or user)" \
+    is "$(changed_paths "$W/installed.snap" "$W/candidate.snap")" "$(one_line $CHANGING $NEW_ONES)"
+check "  the watcher is off and no permission is in force: nobody has turned it on or given one" added_off
 check "  root's copy of the layout check is the target's own, 0644 root:root" \
     test "$(stat -c '%a %U:%G' "$LAYOUT_PY")" = "644 root:root" -a -z "$(cmp "$LAYOUT_PY" <(at "$CANDIDATE" deploy/admin/kt_layout.py) 2>&1)"
 check "every installed file is the target's own (the changed ones and the rest)" all_from "$CANDIDATE"
+for pair in $(added_of "$CANDIDATE"); do check "  and the new ${pair%%=*}" sameas "$CANDIDATE" "${pair%%=*}" "${pair#*=}"; done
 check "every ledger's records unchanged" is "$(cat "$W/candidate.records")" "$(cat "$W/installed.records")"
 check "  the order history, read by the target's code" history_ok
 check "  /etc/kt/local.toml kept: its owner, mode and contents" kept /etc/kt/local.toml
@@ -407,8 +421,9 @@ inv2=$(inv)
 check "sudo kt-update $INSTALLED (exit $rc)" is "$rc" 0
 [ "$rc" = 0 ] || show "$W/rollback.out" 60
 check "HEAD is the installed commit again" is "$(head_)" "$INSTALLED"
-check "owners, modes, files, users and units exactly as installed, but root's copy of the layout check: LEFT BEHIND (4b567bd never runs it)" \
-    is "$(changed_paths "$W/installed.snap" <(snap))" "$LAYOUT_PY"
+LEFT=$(one_line "$LAYOUT_PY" $(added_left "$INSTALLED" "$CANDIDATE"))
+check "owners, modes, files, users and units exactly as installed, but the new ones: LEFT BEHIND (4b567bd never runs them): $LEFT" \
+    is "$(changed_paths "$W/installed.snap" <(snap))" "$LEFT"
 check "every installed file is $INSTALLED's own again" all_from "$INSTALLED"
 check "every ledger's records unchanged; the journals gained only \"disarm\" lines" records_and_disarms
 check "  the order history, read by the installed code again" history_ok
@@ -451,7 +466,7 @@ fi
 echo "== 9. the rollback again: the machine as it was installed"
 /usr/local/sbin/kt-update "$INSTALLED" > "$W/rollback2.out" 2>&1; rc=$?
 check "sudo kt-update $INSTALLED (exit $rc)" is "$rc" 0
-check "exactly as installed, but root's copy of the layout check (left behind)" is "$(changed_paths "$W/installed.snap" <(snap))" "$LAYOUT_PY"
+check "exactly as installed, but the new ones (left behind)" is "$(changed_paths "$W/installed.snap" <(snap))" "$LEFT"
 check "every installed file is $INSTALLED's own" all_from "$INSTALLED"
 check "every ledger's records unchanged; the journals gained only \"disarm\" lines" records_and_disarms
 check "the order history" history_ok
