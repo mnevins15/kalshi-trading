@@ -417,6 +417,11 @@ def polled(r, v, lo, hi, every=1_000):
     return out
 
 
+def waits_over(feed) -> int:
+    """The first whole second (ms) at which no window that was read and left open waits any more."""
+    return (max(until for _n, until in feed.holds.values()) // 1000 + 1) * 1000
+
+
 def test_a_start_up_answer_that_is_not_clean_is_asked_again_only_after_the_growing_wait():
     """One unreadable row in the first hour: the same 24 hours (25 requests) asked again at once, round after round,
     would spend the warm-up's 600 requests in two and a half minutes and change nothing."""
@@ -426,9 +431,9 @@ def test_a_start_up_answer_that_is_not_clean_is_asked_again_only_after_the_growi
     r.subscribed(1, G - 30_000)
     assert polled(r, v, G - 28_000, G - 28_000 + 10 * MIN) == [1, 17, 48, 109, 230, 471]                # 15, 30, 60, 120, 240 s apart
     assert r.feed.bootstrapped is False and not r.feed.health(G).ok and len(v.asked) == 6 * 25 and r.feed.spent is None
+    assert r.feed.warmup["reads asked again after a failure"] == 5
     v.trades[1]["iv"] = 52.5                                                         # answered cleanly at last: the wait is over at once
-    at = r.feed.retry_ms
-    assert r.cycle((at // 1000 + 1) * 1000)["purpose"] == "start-up" and r.feed.bootstrapped is True and r.feed.failures == 0
+    assert r.cycle(waits_over(r.feed))["purpose"] == "start-up" and r.feed.bootstrapped is True and r.feed.failures == 0 and r.feed.holds == {}
 
 
 def test_a_screen_trade_the_history_never_shows_is_asked_for_again_only_after_the_growing_wait():
@@ -440,11 +445,37 @@ def test_a_screen_trade_the_history_never_shows_is_asked_for_again_only_after_th
     r.stream(1, [lost], G + 3_100)                                                   # on the stream, and never in the history
     first = G + 270_000                                                              # the grid read of G + 5 min covers its stamp
     assert polled(r, v, G + 5_000, first) == []
-    assert polled(r, v, first, first + 8 * MIN) == [0, 16, 47, 108, 229, 470]
+    assert polled(r, v, first, first + 8 * MIN) == [0, 16, 47, 108, 229, 300, 470]  # and at 300 the next grid time's own read, in time
     assert not r.feed.health(first + 8 * MIN).ok and "does not hold" in r.feed.health(first + 8 * MIN).reason
     v.add(lost)                                                                      # published at last
-    at = (r.feed.retry_ms // 1000 + 1) * 1000
-    assert r.cycle(at) is not None and r.feed.failures == 0 and r.feed.record.open_faults() == []
+    assert r.cycle(waits_over(r.feed)) is not None and r.feed.failures == 0 and r.feed.record.open_faults() == []
+
+
+def test_one_open_trade_holds_up_neither_the_next_grid_times_nor_a_recovery_after_a_reconnection():
+    """Only what was read and is still open waits. A wait for everything let one trade that the history does not show keep the
+    regular five-minute read, and with it every later trade, out of the record for up to five minutes."""
+    v = Venue(steady(START, G + 40 * MIN))
+    r = Rig(v)
+    r.start(G - 28_000)
+    r.cycle(G - 27_000)
+    lost = trade(G + 3_000, 9_000)
+    r.stream(1, [lost], G + 3_100)
+    late = []                                                                        # grid times whose trades were not all in hand at g
+    at = G + 5_000
+    for k in range(1, 6):
+        g = G + k * deribit.GRID_MS
+        while at < g:
+            r.cycle(at, answer_after_ms=500)
+            at += 1_000
+        late += [k] * (r.feed.record.edge() < g - deribit.MARGIN_MS)
+    assert late == [] and [f.trade for f in r.feed.record.open_faults()] == [("BTC", lost["trade_id"])]
+    ends = at                                                                        # the connection is lost while the trade still waits
+    assert all(until > ends + 40_000 for _n, until in r.feed.holds.values())
+    r.feed.on_connection("closed", 1, None, ends * NS)
+    r.subscribed(2, ends + 1_000)
+    (lo, hi, _n), = r.feed._open_gaps()
+    asked = [i for i in range(60) if (r.cycle(ends + 2_000 + i * 1_000, answer_after_ms=500) or {}).get("asked") == [[lo, hi]]]
+    assert asked == [30] and r.feed._open_gaps() == [] and len(r.feed.record.open_faults()) == 1      # asked once, when it was due
 
 
 def test_a_429_ends_the_history_poller_and_any_other_transport_failure_fails_the_window():
@@ -505,37 +536,6 @@ def test_an_error_under_http_200_is_named_by_its_code_and_asked_again_later():
             deribit._page(200, body)
 
 
-def test_the_gate_runs_before_every_request_and_a_refusal_stops_the_read_at_once():
-    def gate(n):
-        if n == 4:
-            raise guards.NotReleased("the release was withdrawn")
-    v = Venue(steady(START, G - 10 * MIN))
-    r = Rig(v, gate=gate)
-    r.subscribed(1, G - 60_000)
-    r.cycle(G - 58_000)                                            # gate 1: the instrument list
-    r.feed.plan((G - 56_000) // 1000)
-    with pytest.raises(guards.NotReleased):
-        r.fetch()
-    assert r.gates == 4 and len(v.asked) == 2                      # two requests made, the third refused before it went
-
-
-def test_no_window_that_touches_the_protected_window_is_ever_asked():
-    v = Venue()
-    h = deribit.History(v, lambda: None, sleep=lambda s: None, now=lambda: 0.0)
-    for a, b in ((guards.PROTECTED_START_MS - 10, guards.PROTECTED_START_MS), (guards.PROTECTED_END_MS - 1, guards.PROTECTED_END_MS + 5),
-                 (guards.PROTECTED_START_MS - 10 * MIN, guards.PROTECTED_END_MS + 10 * MIN)):
-        with pytest.raises(guards.IsolationError):
-            h.read(a, b, {"answers": [], "failed": []})
-    assert v.asked == []
-    # a record started before the window: its start-up load would touch it, so nothing is asked and the poller ends
-    early = int(datetime(2026, 11, 20, tzinfo=timezone.utc).timestamp()) * 1000
-    r = Rig(v, start=early)
-    r.subscribed(1, G)
-    r.cycle(G + 2_000)
-    r.feed.plan((G + 4_000) // 1000)
-    with pytest.raises(guards.IsolationError):
-        r.fetch()
-    assert v.asked == []
 EMPTY = {"trades": [], "has_more": False}
 
 
@@ -595,6 +595,37 @@ def test_no_word_of_the_venue_reaches_a_fault_a_reason_or_a_report():
         assert why in got["failed"][0][2] and "WORDS" not in json.dumps(got) + told(r, G)
 
 
+def test_the_gate_runs_before_every_request_and_a_refusal_stops_the_read_at_once():
+    def gate(n):
+        if n == 4:
+            raise guards.NotReleased("the release was withdrawn")
+    v = Venue(steady(START, G - 10 * MIN))
+    r = Rig(v, gate=gate)
+    r.subscribed(1, G - 60_000)
+    r.cycle(G - 58_000)                                            # gate 1: the instrument list
+    r.feed.plan((G - 56_000) // 1000)
+    with pytest.raises(guards.NotReleased):
+        r.fetch()
+    assert r.gates == 4 and len(v.asked) == 2                      # two requests made, the third refused before it went
+
+
+def test_no_window_that_touches_the_protected_window_is_ever_asked():
+    v = Venue()
+    h = deribit.History(v, lambda: None, sleep=lambda s: None, now=lambda: 0.0)
+    for a, b in ((guards.PROTECTED_START_MS - 10, guards.PROTECTED_START_MS), (guards.PROTECTED_END_MS - 1, guards.PROTECTED_END_MS + 5),
+                 (guards.PROTECTED_START_MS - 10 * MIN, guards.PROTECTED_END_MS + 10 * MIN)):
+        with pytest.raises(guards.IsolationError):
+            h.read(a, b, {"answers": [], "failed": []})
+    assert v.asked == []
+    # a record started before the window: its start-up load would touch it, so nothing is asked and the poller ends
+    early = int(datetime(2026, 11, 20, tzinfo=timezone.utc).timestamp()) * 1000
+    r = Rig(v, start=early)
+    r.subscribed(1, G)
+    r.cycle(G + 2_000)
+    r.feed.plan((G + 4_000) // 1000)
+    with pytest.raises(guards.IsolationError):
+        r.fetch()
+    assert v.asked == []
 
 
 def test_a_planned_read_is_asked_once_however_often_the_poller_wakes_and_windows_are_bounded():

@@ -20,11 +20,13 @@ WHAT IT DOES, part by part.
   request starts at least 0.25 s apart, one attempt each, and the caller's `gate` (the release, read afresh) before
   every one. No window that touches the protected December 2026 window is ever asked. A failure is a fault of the
   record at once; the window is asked again later, no sooner than `REREAD_AFTER_MS`, waiting longer after each
-  failure in a row. So is a read that was answered and left open what it was asked to settle (an answer that is not
-  clean, a trade of the stream that it does not hold): asking again at once would only repeat it. A rate limit (HTTP
-  429, or the venue's own error code for one, `RATE_LIMIT_CODES`, under any status) ends the history poller, as it does
-  everywhere in this engine: the run is then unhealthy until a person restarts it. A planned read is asked once, however
-  often the poller wakes.
+  failure in a row, and nothing else is asked before that. What was read and is still open afterwards (an answer that is
+  not clean, a trade of the stream that it does not hold) waits the same way, and only that: the next grid time's read
+  and every other window are asked when they are due (`holds`). A rate limit (HTTP 429, or the venue's own error code
+  or name for one, `rate_limited`, under any status) ends the history poller, as it does everywhere in this engine: the
+  run is then unhealthy until a person restarts it. A planned read is asked once, however often the poller wakes.
+* What an answer says: any `error` that is not null is an error, whatever stands beside it. No text of the venue goes
+  into a fault, a reason or a report: the HTTP status and the error's number alone.
 * Start-up: the stream is subscribed FIRST, so that what arrives during the load is held (pending in the record),
   then the history is read from the record's start (`lookback`: 24 hours before the first grid time served) to now,
   resuming from the record's edge after a failure; the record reconciles the overlap, and each execution is handed
@@ -252,8 +254,6 @@ def history_params(a: int, b: int) -> dict:
 
 
 RATE_LIMIT_CODES = (10028, 10066)     # too_many_requests, too_many_concurrent_requests (the venue's error list, in search excerpts)
-
-
 RATE_LIMIT_NAMES = ("too_many_requests", "too_many_concurrent_requests")      # the same two, by name
 
 
@@ -283,6 +283,8 @@ def _numbered(error) -> str:
     """An error, by its number alone: its text is the venue's, and stays out."""
     code = error_code(error)
     return f"error {code}" if code is not None else "no error named" if error is None else "an error without a number"
+
+
 def _json(status: int, body, what: str):
     """The JSON of an answer that is neither a rate limit nor an error. Raises RateLimited for a rate limit: HTTP 429, or
     one of the venue's own errors for it under any HTTP status (the pages read do not say which status carries a
@@ -426,8 +428,9 @@ class OptionFeed:
         self.refused: str | None = None                 # the venue refused the subscription
         self.gaps: list[list] = []                      # [lo, hi or None, the record's event at hi]: what the stream may have missed
         self.listed: dict | None = None                 # the instrument list's expiries -> earliest creation, read once
-        self.failures = 0                               # reads in a row that failed, or left open what they were asked to settle
-        self.retry_ms = 0                               # nothing is asked before this
+        self.failures = 0                               # reads in a row that failed
+        self.retry_ms = 0                               # after a failed read, nothing is asked before this
+        self.holds: dict = {}                           # (lo, hi), read and still open -> (times in a row, not asked again before this)
         self.send = None                                # (connection, text) -> bool: the pump's send to this source
         self._id = 0
         self._sub_ids: dict[int, int] = {}              # connection -> the id of its subscribe command
@@ -545,15 +548,15 @@ class OptionFeed:
                 out.append((lo, hi, n))
         return out
 
-    def _ask(self, purpose: str, windows, **opts) -> bool:
-        """Plans one read for the poller. During the warm-up its requests are bounded by what remains of the ceiling;
-        nothing is planned once the warm-up's requests have run out."""
+    def _ask(self, purpose: str, windows, *, again: bool = False, **opts) -> bool:
+        """Plans one read for the poller (`again`: of something read before and still open). During the warm-up its requests
+        are bounded by what remains of the ceiling; nothing is planned once the warm-up's requests have run out."""
         limit = MAX_REQUESTS if self.ready_ms is not None else MAX_REQUESTS - self.warmup["requests"]
         if limit <= 0:
             self.spent = (f"the warm-up made its {MAX_REQUESTS} requests (the ceiling: every split, every read asked again and every "
                           "recovery or read-back counted) before the input was ready")
             return False
-        if self.failures and self.ready_ms is None:
+        if (self.failures or again) and self.ready_ms is None:
             self.warmup["reads asked again after a failure"] += 1
         self._number += 1
         self.want = (self._number, purpose, tuple(windows), dict(opts, max_requests=limit))
@@ -587,18 +590,22 @@ class OptionFeed:
         if self.listed is None:
             self._ask("instruments", ())
             return
-        edge = self.record.edge()
+        first = self._unconfirmed()
         if not self.bootstrapped:
-            self._ask("start-up", ((self.start_ms if edge is None else edge + 1, now - SETTLE_MS),))
+            if not self._held((first, first), now):
+                self._ask("start-up", ((first, now - SETTLE_MS),), again=(first, first) in self.holds)
             return
         if self._read_back_next(now):
             return
-        windows = [(lo, hi) for lo, hi, _ in self._open_gaps() if hi is not None and now >= hi + SETTLE_MS]
-        windows += [(lo, hi) for lo, hi in self.record.to_reread() if hi <= now - SETTLE_MS]
+        due = [(lo, hi) for lo, hi, _ in self._open_gaps() if hi is not None and now >= hi + SETTLE_MS]
+        due += [(lo, hi) for lo, hi in self.record.to_reread() if hi <= now - SETTLE_MS]
+        windows = [w for w in due if not self._held(w, now)]
+        again = any(w in self.holds for w in windows)
         g = (now // GRID_MS + 1) * GRID_MS
         need = (g if now >= g - POLL_LEAD_MS else g - GRID_MS) - MARGIN_MS
-        if edge is not None and edge < need:
-            windows.append((edge + 1, need))
+        if first <= need and not self._held((first, first), now):
+            windows.append((first, need))
+            again = again or (first, first) in self.holds
         merged: list = []
         for lo, hi in sorted(windows):
             if merged and lo <= merged[-1][1] + 1:
@@ -606,7 +613,31 @@ class OptionFeed:
             else:
                 merged.append((lo, hi))
         if merged:
-            self._ask("read", merged)
+            self._ask("read", merged, again=again)
+
+    def _unconfirmed(self) -> int:
+        """The first stamp from the record's start that no clean answer covers yet."""
+        edge = self.record.edge()
+        return self.start_ms if edge is None else edge + 1
+
+    def _held(self, window: tuple, now: int) -> bool:
+        """Was this window read and left open, and is its wait not over?"""
+        return window in self.holds and now < self.holds[window][1]
+
+    def _hold(self, asked, before: int, now: int) -> None:
+        """What a read left open waits before it is asked again, longer each time in a row: the faults it was asked to clear or
+        found itself (the record's events after `before`), the gaps it was asked to fill, and the first stamp still not
+        confirmed. Each wait is that window's own. Everything else is asked when it is due, so one trade that the history
+        does not show never holds up the next grid time's read."""
+        first = self._unconfirmed()
+        still_open = {(first, first): 0, **{(lo, hi): 0 for lo, hi, _ in self._open_gaps() if hi is not None}}
+        still_open.update({(f.lo, f.hi): f.seen for f in self.record.open_faults() if not f.fresh_start and f.lo is not None})
+        holds = {w: h for w, h in self.holds.items() if w in still_open}
+        for (lo, hi), seen in still_open.items():
+            if seen > before or any(a <= lo and hi <= b for a, b in asked):
+                times = 1 + max((n for (a, b), (n, _) in self.holds.items() if a <= hi and lo <= b), default=0)
+                holds[lo, hi] = (times, now + min(REREAD_CAP_MS, REREAD_AFTER_MS * 2 ** (times - 1)))
+        self.holds = holds
 
     def fetch_with(self, ask, ask_instruments, gate, *, sleep=time.sleep, now=time.monotonic):
         """The poller's `fetch`: reads what `want` names and returns it as text for `on_answer`; "{}" when nothing new
@@ -686,22 +717,20 @@ class OptionFeed:
                 self.listed, self.failures = {int(k): v for k, v in d["listed"].items()}, 0
             return
         self.counts["history reads"] += 1
-        clean = True
+        before = self.record.n
         for a, b, rows in d["answers"]:
             try:
-                clean = self.record.answer(a, b, rows, recv) and clean
+                self.record.answer(a, b, rows, recv)
             except guards.IsolationError:               # a row stamped in the protected window: nothing of it is kept
                 self.record.failed(a, b, "an answer naming the protected window")
-                clean = False
         for a, b, why in d["failed"]:
             self.record.failed(a, b, why)
         if d["failed"]:
             self._note_failures(d["failed"])
             self._failed(recv)
-        elif clean and not any(a <= lo and hi <= b for lo, hi in self.record.to_reread() for a, b in d["asked"]):
+        else:
             self.failures = 0
-        else:                                           # answered, and what it was asked to settle is still open
-            self._wait(recv)
+        self._hold(d["asked"], before, recv)            # answered or not: what it left open waits on its own
         if d["purpose"] == "start-up" and not d["failed"]:
             edge = self.record.edge()
             if edge is not None and edge >= d["asked"][0][1]:
@@ -759,11 +788,8 @@ class OptionFeed:
             self.failed_reads[kind] = self.failed_reads.get(kind, 0) + 1
 
     def _failed(self, now: int) -> None:
+        """A read that failed: nothing is asked for a while, longer each time in a row."""
         self.counts["history reads failed"] += 1
-        self._wait(now)
-
-    def _wait(self, now: int) -> None:
-        """Nothing is asked for a while, longer each time in a row."""
         self.failures += 1
         self.retry_ms = now + min(REREAD_CAP_MS, REREAD_AFTER_MS * 2 ** (self.failures - 1))
 
