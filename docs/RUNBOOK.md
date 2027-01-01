@@ -85,10 +85,10 @@ sign of life every minute, and the recipient raises its own alarm after five min
 | `FEED_OWNER_SILENT` | an observation is open and its feed process is gone or silent | no |
 | `FEED_STALE` | one source has given no data for two minutes while another still does | no |
 | `ALL_FEEDS_STALE` | no source has given data for two minutes | no |
-| `FEED_AGES_UNKNOWN` | an observation is open and the age of its data cannot be told | no |
+| `FEED_AGES_UNKNOWN` | an observation is open and the age of its data cannot be told, or its record cannot be read | no |
 | `FACTS_STALE` | the health facts of one side are missing or older than 30 s | no |
 | `FACTS_BAD` | the health facts of one side, or a ledger behind them, cannot be read | no |
-| `PART_NOT_RUNNING` | one of the watcher's own parts is down (`systemctl status 'kt-watch*'`): its facts, or a STOP, may not get through | no |
+| `PART_NOT_RUNNING` | one of the watcher's own parts is down: its health facts, or a STOP, may not get through | no |
 | `SYSTEMD_SILENT` | systemd does not answer, so no heartbeat can be judged (under an armed run: `SENDER_NOT_SEEN` as well) | no |
 | `DISK_LOW` | less than 2 GB free | no |
 | `DISK_FULL` | less than 200 MB free, or a write was refused | no |
@@ -101,14 +101,24 @@ sign of life every minute, and the recipient raises its own alarm after five min
 | `MACHINE_RESTARTED` | the machine restarted | no |
 | `ALERTS_DROPPED` | too many alerts were waiting for a recipient, and the oldest were dropped | no |
 
-- A STOP it sets stays until you remove it. It asks once for each cause, and once more after a restart of the machine: remove a
-  switch while its cause still lasts, and it tells you so and leaves it. Setting a STOP also ends an open observation.
+- A STOP it sets stays until you remove it. It asks once for each cause: remove a switch while its cause still lasts, and it
+  tells you so and leaves it. Setting a STOP also ends an open observation.
+- It asks again for the same cause after the machine restarts, and after the watcher alone restarts if it had not yet seen both
+  switches set. It must then first see the cause hold for itself: what its record says from before is not enough.
+- "Leaves it" has two exceptions. A switch removed within seconds, before it was seen set, is set again, and the removal is not
+  told. If one side's switch was never seen set, a restart of the watcher sets the other side's again too while the cause lasts.
 - What to do: for an order whose outcome is not known, the next section. For a run whose sender is gone, or that is past its
-  end, `sudo kt-exec-run disarm` ends it for good; the alert ends a minute later, and the switches stay set.
+  end, `sudo kt-exec-run disarm` ends it for good; the alert ends a minute later, and the switches stay set. For facts that
+  are missing or a part that is down, `systemctl status 'kt-watch*'` shows which, and `sudo systemctl restart kt-watch`
+  starts all of it again.
 - "Something could be sending" means: a sender or a `sudo kt-exec-run` command is running, an approval or a run is on record,
-  or that cannot be told. Turned on with its facts failing, it therefore sets both switches after about half a minute.
+  or that cannot be told. So it sets both switches when it is turned on and its facts fail, and at a boot so slow that they come
+  more than about half a minute after its first look.
 - It is a second look, not the first: every stop the engine makes by itself is faster. From a cause to the switch takes about
-  ten seconds for an unknown order, and up to 50 for a sender that stopped answering.
+  ten seconds for an unknown order, up to 50 for a sender that stopped answering, and about 70 for facts that stop coming (30
+  until they count as too old, and 30 more).
+- An ordinary `kt-update` stops the engine for a while. If that takes more than about half a minute, the watcher raises
+  `ENGINE_SILENT`, and the check at the update's end may say that something is open. It ends a minute after the engine is back.
 - It does not see when the account was last compared with Kalshi: this build has no such comparison outside a run.
 - Turn it off before `kt-exec-migrate`, and before `kt-update` to a build from before the watcher, which does not know it. Both
   refuse while it is on, and name the command.
@@ -1170,7 +1180,8 @@ sudo kt-exec-run pilot recover --apply --plan <the code step 1 showed> --by "<yo
 * **Step 1 writes nothing.** For each order it shows the ledger's entry, the exchange's, and each value that would
   change, then the market's totals. Exit 0: every order is final and agrees. Exit 3: something can be applied, or an
   order is still open. Exit 1: records contradict each other; nothing is applied, and the output is worth keeping. Exit 2:
-  refused, with the reason. (SQLite may leave `pilot.db-wal` and `pilot.db-shm` beside the ledger; they hold no change.)
+  refused, with the reason. (SQLite may leave `pilot.db-wal` and `pilot.db-shm` beside the ledger. This step changed nothing
+  in them, but never delete them: they can hold the ledger's last writes.)
 * **Step 2 reads everything again** and applies the plan only if it is still the one shown. It changes the sender's own
   ledger in one transaction and writes one journal line with your name and every value it replaced. A second apply of
   the same plan is refused. If it is interrupted, either all of it was written or none: run step 1 again.

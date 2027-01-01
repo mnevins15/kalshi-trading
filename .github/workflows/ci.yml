@@ -288,6 +288,6 @@ jobs:
           sudo env KT_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory \
             GIT_CONFIG_VALUE_0="$GITHUB_WORKSPACE" "$RUNNER_TEMP/root-tests/bin/python" -m pytest -p no:cacheprovider -rs \
             --junitxml="$RUNNER_TEMP/layout.xml" tests/test_server_layout.py tests/test_setup_result.py tests/test_switch_base.py tests/test_watch.py
-          python3 -c "import sys, xml.etree.ElementTree as E; r = E.parse(sys.argv[1]).getroot(); s = r if r.tag == 'testsuite' else r[0]; c = {k: int(s.get(k)) for k in ('tests', 'failures', 'errors', 'skipped')}; print('layout.xml:', c); sys.exit(0 if c['tests'] >= 262 and not (c['failures'] or c['errors'] or c['skipped']) else 1)" "$RUNNER_TEMP/layout.xml"
+          python3 -c "import sys, xml.etree.ElementTree as E; r = E.parse(sys.argv[1]).getroot(); s = r if r.tag == 'testsuite' else r[0]; c = {k: int(s.get(k)) for k in ('tests', 'failures', 'errors', 'skipped')}; print('layout.xml:', c); sys.exit(0 if c['tests'] >= 326 and not (c['failures'] or c['errors'] or c['skipped']) else 1)" "$RUNNER_TEMP/layout.xml"
       - name: Migrated b3e31b9, then 8665c1d (then ${{ matrix.via || 'nothing' }}), then this commit with the installed kt-update; broken fixtures; recovery; rollback
         run: sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" GITHUB_WORKSPACE="$GITHUB_WORKSPACE" GITHUB_SHA="$GITHUB_SHA" KT_UPDATE_VIA="${{ matrix.via }}" KT_CI_PYTHON="$(command -v python3)" bash tests/systemd/check_update.sh
