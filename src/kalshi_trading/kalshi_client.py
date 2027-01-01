@@ -638,8 +638,8 @@ class KalshiClient:
             raise ExchangeError(f"read {path} returned HTTP {status}")
         try:
             d = json.loads(data, parse_float=Decimal)
-        except ValueError as e:
-            raise ExchangeError(f"read {path}: the answer is not JSON") from e
+        except (ValueError, RecursionError) as e:
+            raise ExchangeError(f"read {path}: the answer is not JSON that can be read") from e
         if not isinstance(d, dict):
             raise ExchangeError(f"read {path}: the answer is not an object")
         return d
@@ -738,9 +738,11 @@ class KalshiClient:
         except (OSError, socket.timeout, http.client.HTTPException) as e:
             self._answered(req, None, b"", type(e).__name__)
             raise AmbiguousSubmit(f"transport failure during submit: {type(e).__name__}") from e
-        # The answer as it came goes to the owner's record first (`keep_order_answers`); then it is judged, exactly as
-        # before. What the exchange said (its code and message, made plain and bounded: `order_answers.words`) is shown
-        # beside the status; which answers count as a refusal, a rate limit or unknown does not depend on it.
+        # The answer as it came goes to the owner's record first (`keep_order_answers`, a few milliseconds); then it is
+        # judged, by its status alone. What the exchange said (its code and message, made plain and bounded:
+        # `order_answers.words`, which never raises) is shown beside the status; which answers count as a refusal, a rate
+        # limit or unknown does not depend on it. A command stopped between the two leaves the order SENT, unresolved
+        # and never sent again, and what the exchange answered in the file.
         self._answered(req, status, data)
         ids = getattr(self, "_answers_remove", (self._key_id,))      # never shown, should an answer repeat one
         if status == 429:

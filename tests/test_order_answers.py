@@ -13,6 +13,7 @@ and no request leaves the process."""
 import json
 import os
 import stat
+import time
 
 import pytest
 
@@ -48,7 +49,7 @@ def test_the_exchanges_own_words_are_read_from_each_documented_shape(body, code,
 
 
 def test_what_is_shown_is_plain_and_bounded_whatever_the_exchange_sent():
-    nasty = {"error": {"code": "x\x1b[31m{}\"\\\n" + "c" * 500, "message": "m\r\n\t\x00<script>" + "é" * 500, "details": "d" * 5000}}
+    nasty = {"error": {"code": "x\x1b[31m{}\"\\\n" + "c " * 250, "message": "m\r\n\t\x00<script>" + "é" * 500, "details": "d " * 2500}}
     s = oa.said(j(nasty))
     assert len(s["code"]) == oa.CODE_MOST and len(s["message"]) == oa.MESSAGE_MOST and len(s["details"]) == oa.DETAILS_MOST
     for text in (*s.values(), oa.words(400, j(nasty))):
@@ -72,10 +73,77 @@ def test_nothing_that_could_be_a_credential_is_kept_or_shown():
 
 
 def test_a_long_answer_is_kept_cut_with_its_whole_length_and_hash():
-    body = j({"error": {"code": "invalid_order"}, "pad": "p" * 20_000})
+    body = j({"error": {"code": "invalid_order"}, "pad": "words " * 4_000})
     rec = oa.line(at_ms=1, mode="pilot", client_order_id="kt-1", ticker="T", status=400, body=body)
     assert len(rec["body"]) == oa.BODY_MOST and rec["body_cut"] is True and rec["body_bytes"] == len(body) and rec["code"] == "invalid_order"
-    assert len(json.dumps(rec)) < 6000
+    assert rec["body_scrubbed"] is False and body.decode().startswith(rec["body"]) and len(json.dumps(rec)) < 6000
+
+
+def test_an_answer_with_nothing_to_cut_out_is_kept_letter_by_letter():
+    for body in (b'{ "order_id" : "b7c1b2f0-1111-4222-8333-123456789abc",\n  "fill_count":"1.00", "average_fill_price": "0.1500", "ts_ms": 1767225600000 }',
+                 j(NESTED), b"<html>a page where the order's answer should be</html>", b"", j({"error": {"code": "INCORRECT_API_KEY_SIGNATURE"}})):
+        rec = oa.line(at_ms=1, mode="prodcheck", client_order_id="kt-1", ticker="T", status=201, body=body, remove=(MARK_KEY,))
+        assert (rec["body"], rec["body_cut"], rec["body_scrubbed"]) == (body.decode(), False, False)
+
+
+LONG_SIG = "kZ9+/aB3" * 11                                                 # 88 characters, as an ed25519 signature is in base64
+SHAPES = {
+    "a key id in another letter case": {"message": f"unknown key {MARK_KEY.lower()} and {MARK_KEY.title()}"},
+    "a value of two words": {"message": f"Authorization: Bearer {MARK_SIG}"},
+    "two words, the field in a header list": {"headers": [f"KALSHI-ACCESS-SIGNATURE: v1 {MARK_SIG}", "Accept: application/json"]},
+    "a field of a text that is itself JSON": {"message": 'got {"signature": "%s", "ok": true}' % MARK_SIG},
+    "the same, its quotes escaped once more": {"message": 'got {\\"signature\\": \\"%s\\"} here' % MARK_SIG},
+    "a list for a value": {"KALSHI-ACCESS-SIGNATURE": [MARK_SIG, MARK_SIG], "x": "kept"},
+    "an object for a value": {"credentials": {"id": MARK_SIG, "more": [MARK_SIG]}, "x": "kept"},
+    "a list inside a text": {"message": f"headers were {{'KALSHI-ACCESS-SIGNATURE': ['{MARK_SIG}', 'b']}}"},
+    "url-encoded": {"message": f"retry with ?signature%3D{MARK_SIG}&x=1 or access_key={MARK_SIG}&y=2"},
+    "url-encoded json": {"message": f"%7B%22api_key%22%3A%22{MARK_SIG}%22%7D"},
+    "two words for a name": {"message": f"API key: {MARK_SIG}; Private key = {MARK_SIG}"},
+    "no field at all: a signature's length": {"message": f"got {LONG_SIG} instead"},
+    "bearer without a field": {"message": "sent Bearer MARKERSIG0001abc"},
+    "a name of the answer itself": {MARK_KEY: 1},
+    "a key that is cut in two by nothing": {"message": f"x{MARK_KEY}y"},
+}
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("wrap", ["json", "json in the error", "text", "broken json"])
+def test_no_shape_of_a_credential_gets_through(shape, wrap):
+    doc = SHAPES[shape]
+    body = {"json": j(doc), "json in the error": j({"error": {"code": "c", **doc}}), "text": ("upstream said: " + json.dumps(doc)).encode(),
+            "broken json": j({"note": "cut", **doc})[:-1]}[wrap]
+    rec = oa.line(at_ms=1, mode="prodcheck", client_order_id="kt-1", ticker="T", status=401, body=body, remove=(MARK_KEY,))
+    everything = json.dumps(rec) + oa.words(401, body, (MARK_KEY,)) + json.dumps(oa.said(body, (MARK_KEY,)))
+    low = everything.lower()
+    assert MARK_KEY.lower() not in low and "markersig0001" not in low and LONG_SIG not in everything and LONG_SIG[:40] not in everything
+    assert rec["body_scrubbed"] is True and oa.REMOVED in rec["body"] and rec["body_bytes"] == len(body)
+
+
+def test_escaped_letters_do_not_hide_a_field_or_a_key():
+    body = ('{"\\u0073ignature": "%s", "message": "key \\u004dARKER-KEY-ID-0001 is unknown", "message2": "ok"}' % MARK_SIG).encode()
+    assert b"signature" not in body and MARK_KEY.encode() not in body          # as sent, neither can be seen in the text
+    rec = oa.line(at_ms=1, mode="prodcheck", client_order_id="kt-1", ticker="T", status=401, body=body, remove=(MARK_KEY,))
+    assert MARK_SIG not in json.dumps(rec) and MARK_KEY not in json.dumps(rec) and '"message2":"ok"' in rec["body"]
+
+
+N64 = 65_536
+ODD = {
+    "one letter": b"a" * N64, "a name without end": b"token" * (N64 // 5), "names and no values": b"token:," * (N64 // 7), "quotes": b'"' * N64,
+    "backslashes": b'token:"' + b"\\" * N64, "open lists": b"token=[" * (N64 // 7), "pem heads": b"-----BEGIN AAAAAAAAAAAAAAAAAAAA" * (N64 // 31),
+    "runs just too short": (b"a" * 79 + b" ") * (N64 // 80), "percent": b"%22" * (N64 // 3), "fields": j([{"token": "x"}] * 4000),
+    "nested lists": b"[" * 32_000 + b"]" * 32_000, "nested objects": b'{"error":' * 20_000 + b"1" + b"}" * 20_000,
+    "16 MB": b'{"error": {"code": "x"}, "pad": "' + b"ab " * 5_500_000 + b'"}', "not text": bytes(range(256)) * 256}
+
+
+@pytest.mark.parametrize("odd", ODD)
+def test_an_odd_answer_neither_holds_the_order_up_nor_raises(odd):
+    """The pattern this replaced read such a text again from every letter of it: 2.8 s for 8,000 letters, some nine
+    minutes for 64 KB, in the order's own path; and an answer nested without end raised out of it."""
+    began = time.perf_counter()
+    rec = oa.line(at_ms=1, mode="prodcheck", client_order_id="kt-1", ticker="T", status=400, body=ODD[odd], remove=(MARK_KEY, "OTHER-KEY-0002"))
+    shown = oa.words(400, ODD[odd], (MARK_KEY,))
+    assert time.perf_counter() - began < 2.0
+    assert shown.startswith("HTTP 400") and len(rec["body"]) <= oa.BODY_MOST and rec["body_bytes"] == len(ODD[odd]) and len(json.dumps(rec)) < 30_000
 
 
 def test_the_file_is_the_owners_alone_appended_and_never_a_followed_link(tmp_path):
@@ -124,6 +192,9 @@ def test_reading_the_file_never_fails_and_the_owners_lines_hold_no_id_and_no_bod
     assert mine == ["2027-01-01 10:40:00 UTC: HTTP 404; code: insufficient_shard_balance; message: never funded here; "
                     "details: API orders are not funded automatically. Fund the exchange index.",
                     "2027-01-01 10:40:02 UTC: no answer came back (TimeoutError)"]
+    for odd_status in ("four hundred", 4.5, [404], True):                    # a line someone edited: shown as what it is, never an error
+        oa.append(folder, dict(oa.line(at_ms=1, mode="prodcheck", client_order_id="kt-3", ticker="T", status=400, body=b""), http_status=odd_status))
+    assert [x.split(": ", 1)[1] for x in oa.lines_for(folder, ["kt-3"])] == ["this line's status cannot be read"] * 4
     both = " ".join(oa.lines_for(folder, ["kt-1", "kt-2"]))
     assert "kt-1" not in both and "ORDER-ID-1" not in both and "{" not in both and "HTTP 201; no code or message in the answer" in both
 
@@ -174,6 +245,21 @@ def test_every_answer_is_handed_over_once_and_judged_exactly_as_without_a_keeper
         assert (kept[0]["status"], kept[0]["body"], kept[0]["no_answer"]) == (None, b"", type(response).__name__)
     else:
         assert (kept[0]["status"], kept[0]["body"], kept[0]["no_answer"]) == (response[0], response[1], "")
+
+
+@pytest.mark.parametrize("status,name,text", [
+    (400, "Rejected", "HTTP 400"), (403, "Rejected", "HTTP 403"), (404, "Rejected", "HTTP 404"), (429, "RateLimited", "429 rate limited"),
+    (409, "AmbiguousSubmit", "HTTP 409 on submit"), (503, "AmbiguousSubmit", "HTTP 503 on submit"), (201, "AmbiguousSubmit", "unparseable submit response")])
+@pytest.mark.parametrize("odd", ["nested objects", "nested lists", "one letter", "16 MB"])
+def test_an_odd_answer_is_judged_by_its_status_alone(tmp_path, status, name, text, odd):
+    """Found by review: a refusal nested without end raised a RecursionError out of `create_order`, so that the engine took
+    an order the exchange had refused for one it knows nothing of (UNKNOWN, halted), where the build before this record
+    called it refused."""
+    keeper = oa.Keeper(str(tmp_path), mode="prodcheck", now=lambda: 5)
+    if (status, odd) == (409, "16 MB"):                                     # a 409's code is read strictly and apart (`_error_code`), however long the rest
+        text += " (x)"
+    assert outcome_of([(status, ODD[odd])], keeper) == ((name, text, ""), 1)
+    assert (keeper.kept, keeper.failed) == (1, []) and oa.entries(str(tmp_path))[0]["http_status"] == status
 
 
 def test_a_keeper_that_fails_changes_nothing_of_the_order():
@@ -329,6 +415,15 @@ def test_an_answer_that_leaves_the_outcome_unknown_is_kept_and_the_order_stays_u
     [rec] = answers(host)
     assert (rec["http_status"], rec["code"]) == (status, code) and (payload is not None or "upstream error" in rec["body"])
     assert (f"HTTP {status} on submit ({code})" if code else f"HTTP {status} on submit") in out
+
+
+def test_a_refusal_that_cannot_be_read_is_a_refusal_all_the_same(host):
+    phrase = previewed(host)
+    host.k.raw[("POST", ORDER)] = lambda query: (400, ODD["nested objects"])
+    rc, out, err = host.execute("kt-exec", phrase)
+    row = tar.record(host)
+    assert rc == 0 and "THE EXCHANGE REFUSED THIS ORDER: HTTP 400\n" in out, out + err
+    assert row["intents"] == [L.REJECTED] and row["halted"] is None and row["charged"] == 0 and len(answers(host)) == 1
 
 
 def test_a_rate_limited_order_is_kept_and_halts_as_before(host):
