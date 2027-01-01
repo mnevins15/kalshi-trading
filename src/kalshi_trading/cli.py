@@ -1197,8 +1197,8 @@ BALANCE_STAMP = "balance.stamp"   # the machine's balance limit, in the sender's
 def _space_balance_reads(api, ledger):
     """Every balance request of this command, by either key, keeps the machine's balance limit as a person's command
     does (`kalshi_client.owner_balance_spacing`): Stage A, and Stage B's review, preview and execute, which each ask
-    the balance twice. Its file lies beside the record the command uses. Its one write there is a boot id and a clock
-    reading, no account data."""
+    the balance twice. Its file lies beside the record the command uses. What it writes there, at each request and at
+    each answer, is a boot id and a clock reading, no account data."""
     from . import kalshi_client
     spacing = kalshi_client.owner_balance_spacing(os.path.join(os.path.dirname(os.path.abspath(ledger.path)), BALANCE_STAMP))
     if hasattr(api, "share_balance_limit"):
@@ -1715,7 +1715,8 @@ def _prodcheck(a, cfg, attempt: dict | None = None):
         api = _connect(cfg, "prod", role="data" if a.pc_cmd == "status" else "execution")
         if led is not None:
             # A preview and an execute each ask the balance twice (the execution key's own read, then the data key's
-            # read of the market's shard). Unspaced, the exchange's one-a-second balance limit refused the second.
+            # read of the market's shard). Unspaced, the second comes inside the exchange's documented limit of one
+            # balance request a second, which would refuse it if that limit counts the account and not each key.
             _space_balance_reads(api, led)
         fees = _fees(cfg)
     except BaseException:

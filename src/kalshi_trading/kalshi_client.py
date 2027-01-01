@@ -467,8 +467,9 @@ class BalanceSpacing:
 # execution key's own read, then the data key's read of the money on the market's exchange shard). Kalshi allows one
 # balance request a second at the Basic tier, and does not say whether per key or per account: it is taken as the
 # account's. Each balance request of such a command is asked no sooner than this long after the ANSWER to the one
-# before it, by any process of this machine: a quarter second more than the limit, because the exchange's clock is not
-# this machine's. It waits at most that long, before anything is stored or used, and is never refused for its own wait.
+# before it, by any process that keeps the same file: a quarter second more than the limit, because the exchange's clock
+# is not this machine's. It waits at most that long, before anything is stored or used, and is never refused for its own
+# wait. Not in that file: the opt-in `timing-diagnostic --balance-once`, which refuses to run beside a kt-exec command.
 OWNER_BALANCE_SPACING_MS = 1_250
 OWNER_BALANCE_WAIT_S = 1.5
 
