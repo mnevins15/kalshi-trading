@@ -22,6 +22,9 @@ A market begins when the listing first shows it and ends when the listing gives 
 its close without one: then it is reported unsettled, never guessed). A market first listed after its open is
 reported as not seen from its open and the rule's own safeguard blocks its signals.
 
+A BLIND observation is the observe phase with its answers sealed (`modes/blind.py`): the same run, whose reports go into a
+record this machine cannot open, and whose `report` and `status` are a short closed list of the feeds' health.
+
 A paper process that was let in before its newest spot minutes were on record WAITS first (`SeriesRun.hold_back`,
 `pilot_live.entry_inputs`): it receives everything and begins no market until every gate is met (`SeriesRun.begin`).
 
@@ -34,16 +37,17 @@ import json
 import os
 import queue
 import re
+import sys
 import threading
 from collections import deque
 from decimal import Decimal
 
-from .. import fivepm, guards, measure, permissions, qualify
+from .. import blind_log, fivepm, guards, measure, permissions, qualify
 from ..engine import Health
 from ..fees import FeeScheduleMissing
 from ..money import TickTable
 from ..strategy_a import deribit, ladder, live, lookback, pump, roll, sources, store
-from . import pilot_run, shadow
+from . import blind, pilot_run, shadow
 
 NS, MS = 1_000_000_000, 1_000_000
 PHASES = ("observe", "paper")
@@ -251,9 +255,13 @@ class SeriesRun:
 
     def __init__(self, *, core, view, hub, clock, series: roll.Series, phase: str, permit=None, state_dir: str | None = None,
                  fees=None, ticks_of=None, control_ledger=None, parity_verified: bool = False, sim=None, sink=None,
-                 result_wait_s: int = RESULT_WAIT_S, run_id: str | None = None, label: str | None = None, detail=None, permits=()):
+                 result_wait_s: int = RESULT_WAIT_S, run_id: str | None = None, label: str | None = None, detail=None, permits=(), sealer=None):
         if phase not in PHASES:
             raise ValueError(f"phase must be one of {PHASES}")
+        if ("blind" in permits or getattr(permit, "blind", False)) != (sealer is not None):
+            raise shadow.ShadowBlocked("a blind observation seals what it records, and no other run does")
+        if sealer is not None and (phase != "observe" or sink is not None or detail is not None or label):
+            raise shadow.ShadowBlocked("a blind observation hands its reports to nothing but the sealed log")
         if guards.is_crypto_ticker(series.series):
             if permit is None:
                 raise guards.IsolationError("a BTC series needs a shadow authorization")
@@ -284,6 +292,7 @@ class SeriesRun:
         self.run_id = run_id or (permit.run_id if permit is not None else "series")
         self.label = label
         self.detail = detail                                     # `(ticker, the market run's full result, the run)`: rehearsals compare with it
+        self.sealer = sealer                                     # a blind observation's (`blind.Sealer`): every answer goes there, and nowhere else
         self.mirror = live.BookMirror()                          # every market's book, for the paper exchange only
         self.record: list = []                                   # Kalshi's stream as received: the frozen simulation's input (paper phase)
         self.base = 0                                            # index in the whole stream of record[0]
@@ -386,6 +395,8 @@ class SeriesRun:
                 continue
             in_life += 1
             e["watch"].on_second(rows.get(m["ticker"]), health, self.ladder_reads.get(m["ticker"]), short, s, options, late_ms)
+            if self.sealer is not None:
+                self.sealer.second(m["ticker"], s, rows.get(m["ticker"]), health, options, self.ladder_reads.get(m["ticker"]), short, late_ms)
             if e["run"] is not None:
                 e["run"].tick(now_ms)                            # the rule's last second is 897 and its paper order arrives at 898
         self.counts["seconds_without_a_market"] += not in_life
@@ -579,8 +590,12 @@ class SeriesRun:
                        paper_ledger=run.paper.ledger.path, disclaimer=measure.DISCLAIMER)
             self._add(rep, r, note is None)
         got = self.core.ask({"op": "contract", "last": 0}) if hasattr(self.core, "ask") else None
-        if got is not None and "contract" in got:
-            self.contract = got["contract"]
+        contract = got["contract"] if got is not None and "contract" in got else None
+        if self.sealer is not None:                              # first of all: a record that cannot be written ends the run
+            self.sealer.second_process_failures += isinstance(frozen, Exception)
+            self.sealer.market(rep, contract)
+        elif contract is not None:
+            self.contract = contract
         self.counts["markets_reported"] += 1
         self.counts["markets_settled" if result is not None else "markets_without_a_result"] += 1
         del self.live[ticker]
@@ -589,6 +604,8 @@ class SeriesRun:
             self.reported = set(sorted(self.reported)[-2500:])
         self.mirror.books.pop(ticker, None)
         self._trim()
+        if self.sealer is not None:
+            return
         self.finished.append(rep)
         if self.sink is not None:
             self.sink(rep)
@@ -625,15 +642,22 @@ class SeriesRun:
     # ---- reporting -----------------------------------------------------------------------------------
     def close(self) -> list[str]:
         """The end of the process: markets still running are not reported (their paper ledgers stay on disk, stopped
-        by the restart rule if the run is resumed). Returns their tickers."""
+        by the restart rule if the run is resumed). Returns their tickers. A blind observation seals what it has of them."""
         left = sorted(self.live)
         for e in self.live.values():
             if e["run"] is not None:
                 e["run"].paper.ledger.close()
+        if self.sealer is not None:
+            self.sealer.cut_short([(t, dict(e["market"], first_listed_s=e["first_listed_s"], first_listed_after_its_open=e["listed_after_open"],
+                                            result=e.get("result"), listed=e.get("listed"), inputs=e["watch"].report())) for t, e in sorted(self.live.items())])
         self.live.clear()
         return left
 
     def report(self) -> dict:
+        """What may be read of this run. Of a blind observation: that it is one."""
+        return self._whole_report() if self.sealer is None else blind.identity(self)
+
+    def _whole_report(self) -> dict:
         out = dict(run_id=self.run_id, phase=self.phase, series=self.series.series, counts=dict(self.counts),
                    markets_running=sorted(self.live), feed=None if self.last_health is None else dict(ok=self.last_health.ok, reason=self.last_health.reason),
                    strategy_process=dict(fault=self.core.fault, requests_declined=list(getattr(self.core, "refusals", []))[-5:]),
@@ -698,10 +722,17 @@ class Assembly:
         self.status_path: str | None = None
         self._status_s, self._began_ms = 0, run.clock()
 
+    def last_data_ms(self) -> dict:
+        """For the watcher: when each source last gave data (while it has given none: when this process began), and nothing of it."""
+        return {s: self.run.hub.last.get(s, self._began_ms) for s in self.run.hub.max_silence_ms}
+
     def status(self) -> dict:
-        out = dict(self.run.report(), pump=self.pump.report(), subscriptions={k: v.report() for k, v in self.subs.items()})
-        # For the watcher: when each source last gave data (while it has given none: when this process began), and nothing of it.
-        out["last_data_ms"] = {s: self.run.hub.last.get(s, self._began_ms) for s in self.run.hub.max_silence_ms}
+        """What is written and shown of this run. Of a blind observation: the closed list (`blind.facts`)."""
+        return self._whole_status() if self.run.sealer is None else blind.facts(self)
+
+    def _whole_status(self) -> dict:
+        out = dict(self.run._whole_report(), pump=self.pump.report(), subscriptions={k: v.report() for k, v in self.subs.items()})
+        out["last_data_ms"] = self.last_data_ms()
         if self.five_pm is not None:                             # counts only: no study value, no event or strike named
             out["five_pm_exclusion"] = dict(self.five_pm.report(), fifteen_minute_markets_seen_excluded_by_the_series=self.run.series.excluded,
                                             ladder_records_not_held=None if self.ladder is None else self.ladder.protected_records)
@@ -1242,6 +1273,10 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
     (`options_route_check`); when it does not, nothing of the venue is attached and the reason is in the status
     (`options_route`). It does not touch the adapter's lock, and no run moves on from it to observing or trading.
 
+    A BLIND OBSERVATION (`permit.blind`, under the permission of that name) is this run and no other of its variants: what it
+    records is sealed before anything else is done with it, no market log and no ladder record are kept, no published
+    candle is asked for, and the status is `blind.facts` (`modes/blind.py`).
+
     THE FROZEN READER (`sim`): a second strategy process that is handed each finished market's Kalshi stream as it was
     received. In the paper phase it gives the frozen ledger; in both phases it says, second by second, whether the
     frozen fill code could read the market's book (`worker.book_states`), which a market needs to count
@@ -1265,6 +1300,9 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
     try:
         opened = permissions.require(control, permits)           # raises NotReleased while the gate is closed
         permit.require_live(clock())
+        blinded = blind.key_of(permit) is not None
+        if blinded and (run_class is not None or run_kw or folder != "shadow" or use != shadow.PHASES[phase] or earliest_minute_s is not None):
+            raise shadow.ShadowBlocked("a blind observation is the observe run as it is, sealed: no other run class, folder or approval")
     except BaseException:
         control.close()
         raise
@@ -1323,17 +1361,19 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
         os.makedirs(folder, exist_ok=True)
         series = roll.Series(permit.series)
         hub = live.RawHub(max_silence_ms=live.PILOT_SILENCE_MS, options_required=phase == "paper")
+        sealer = blind.Sealer(folder, permit, clock) if blinded else None
         run = (run_class or SeriesRun)(core=core, view=view or (lambda market: client.StrategyA(market, core=core)), hub=hub, clock=clock, series=series,
                                        phase=phase, permit=permit, state_dir=folder if phase == "paper" else None, fees=fees, ticks_of=ticks_from_listing,
                                        control_ledger=control, parity_verified=verified, sim=sim,
-                                       sink=MarketLog(os.path.join(folder, f"{permit.run_id}.markets.jsonl")), permits=permits, **(run_kw or {}))
+                                       sink=None if blinded else MarketLog(os.path.join(folder, f"{permit.run_id}.markets.jsonl")), permits=permits,
+                                       **({"sealer": sealer} if blinded else {}), **(run_kw or {}))
         run.watch_permits = True
         run.data_rights = (sorted({s for n in attach for s in guards.SOURCE_SUBJECTS[n]}), uses)
         if route_said is not None and route_said.get("attached"):           # the route's region, with its grant, every second too
             run.route_rights = ("deribit", "diagnostic", str(options_route.get("server_region") or ""))
         minutes = store.MinuteStore(os.path.join(state_dir, "spot-minutes.db"))
         five_pm = fivepm.Policy(shadow.LADDER_SERIES)            # the 5 pm policy: requests built around it, answers filtered by it first
-        quotes = ladder.QuoteStore(os.path.join(folder, "ladder.db"), policy=five_pm)
+        quotes = None if blinded else ladder.QuoteStore(os.path.join(folder, "ladder.db"), policy=five_pm)   # the rule's ladder value, and results
         earliest = earliest_minute_s if earliest_minute_s is not None or shadow_ledger is None else shadow_ledger.get_meta("candle_history_from_s")
         begins = opened.first_s(clock())                         # earlier minutes are `kt backfill`'s alone, under the history permission
         earliest = begins if earliest is None else int(earliest) if opened.released else max(int(earliest), begins)
@@ -1380,17 +1420,27 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
         if evaluator is not None:
             a.evaluator = _attach_evaluator(run, a, evaluator, core=evaluator_core, view=evaluator_view, clock=clock, permit=permit, control=control,
                                             verified=verified, state_dir=state_dir, folder=folder, fees=fees)
+        if blinded:                                              # nothing is open yet: a log that cannot be written is no beginning
+            sealer.start(model_pin=core.MODEL_PIN, wrapper_sha256=client.wrapper_sha256(), spot_minutes_handed_over=handed, parity_verified=verified)
         if on_ready is not None:
             on_ready(a)
         try:
             a.pump.run_forever(halt)
         finally:
-            left = run.close()
-            status = dict(a.status(), markets_left_unreported=left, stopped=True)
+            left, ending = run.close(), sys.exc_info()[1] is not None
+            if blinded:
+                sealer.end(a._whole_status, sys.exc_info()[1])
+            status = dict(a.status(), **({} if blinded else {"markets_left_unreported": left}), stopped=True)
             tmp = a.status_path + ".tmp"
-            with open(tmp, "w") as fh:
-                json.dump(dict(status, at_s=clock() // 1000), fh, default=str)
-            os.replace(tmp, a.status_path)
+            try:
+                with open(tmp, "w") as fh:
+                    json.dump(dict(status, at_s=clock() // 1000), fh, default=str)
+                os.replace(tmp, a.status_path)
+            except OSError:                                      # a full disk never takes the place of what ended the run: a permission
+                if not ending:                                   # that closed must still end it for good (`shadow_run.start`)
+                    raise
+        if blinded and sealer.failed:
+            raise blind_log.SealError("the last of the sealed log could not be written")
         return status
     finally:
         if own_sim and sim is not None:

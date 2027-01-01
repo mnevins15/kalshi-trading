@@ -18,6 +18,9 @@ infrastructure development and verified parity,
 but not ready inputs: finding out whether they are is what it is for. A run armed for it receives the permitted
 sources, fills the spot record and counts what each market's inputs looked like. It records no decision, no paper
 order and no profit or loss (`modes/series.py`), and the model stays unarmed. It never opens the options source.
+
+A BLIND observation (`modes/blind.py`) is an observe run under the permission of that name: what the rule answers and how
+each market ended are sealed to a public key the owner was shown in the preview, and only the health of the feeds can be read.
 """
 from __future__ import annotations
 
@@ -77,6 +80,8 @@ class ShadowPermit:
     phase: str = "paper"
     five_pm_policy: str | None = None    # the 5 pm policy the owner was shown (`fivepm.POLICY`); a run refuses any other, or none
     evaluator: bool = False              # the preview showed the pilot's read-only evaluator on this run (`modes/evaluator.py`)
+    blind: bool = False                  # a blind observation (`modes/blind.py`): what it records is sealed
+    seal_key: str | None = None          # and the public key it is sealed to, as the preview showed it
 
     CAN_SEND_ORDERS = False
 
@@ -115,11 +120,14 @@ def parity_blocker(artifacts_dir: str, pin: dict | None) -> str | None:
     return None
 
 
-def permits_for(phase: str, *, evaluator: bool = False) -> tuple:
-    """The permissions a shadow run of this phase needs (`permissions.for_data`), and its pilot's evaluator with it."""
+def permits_for(phase: str, *, evaluator: bool = False, blind: bool = False) -> tuple:
+    """The permissions a shadow run of this phase needs (`permissions.for_data`), and its pilot's evaluator with it; those
+    of a blind observation are its own."""
     if phase not in PHASES:
         raise ShadowBlocked(f"unknown phase {phase!r}")
-    return permissions.for_data((phase,) + (("pilot",) if evaluator else ()))
+    if blind and (phase != "observe" or evaluator):
+        raise ShadowBlocked("only an observe run can be blind: paper trading and the pilot's evaluator show what the rule decides")
+    return permissions.for_data((phase,) + (("pilot",) if evaluator else ()), blind=blind)
 
 
 def readiness(control_ledger, artifacts_dir: str, feed_status: dict | None = None, *, phase: str = "paper", permits: tuple | None = None) -> dict:
@@ -198,11 +206,15 @@ WAITING_NOTE = ("the process may start before the newest spot minutes are on rec
 
 def preview(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, env: str, account: str, end_ts: int,
             feed_status: dict | None = None, resume_after_restart: bool = False, phase: str = "paper", history_from_s: int | None = None,
-            evaluator: bool = False) -> dict:
+            evaluator: bool = False, blind: bool = False, seal_key: str | None = None) -> dict:
     """What the owner is asked to authorize. Read-only; creates an unused authorization that expires in five minutes.
     `history_from_s` is where the spot record's candle history may begin (observe phase): never inside the protected
-    window, and by default not before the moment the owner's permission began."""
-    permits = permits_for(phase, evaluator=evaluator and phase == "paper")
+    window, and by default not before the moment the owner's permission began. `blind` asks for a blind observation, sealed
+    to `seal_key`, the public key of the configuration."""
+    permits = permits_for(phase, evaluator=evaluator and phase == "paper", blind=blind)
+    if blind:
+        from . import blind as blinded                           # (imported here: it imports this module)
+        blinded.usable(seal_key)
     r = require_ready(control_ledger, artifacts_dir, feed_status, phase=phase, permits=permits)
     now = shadow_ledger.now()
     if not now < end_ts <= now + MAX_WINDOW_MS:
@@ -254,6 +266,13 @@ def preview(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, env:
                  candle_history_from_s=first,
                  candle_history_note="minutes before this second are never asked of the venue; minutes of the protected window are never "
                                      "asked or stored whatever this says")
+    if blind:
+        p.update(what_it_does="BLIND OBSERVATION ONLY: connects to the sources listed, fills the spot-minute record and runs the pinned rule "
+                              "every second on what it receives. What the rule answers and how each market ended is sealed as it is recorded: "
+                              "this machine cannot read it back. No decision is acted on, and no paper order is made",
+                 sources_it_connects_to=[s for s in p["sources_it_connects_to"] if s != "kalshi_hourly_candles"],
+                 exposure="the interval is recorded here as exposed, as every observed interval is; what it may be used for is Research's to say",
+                 blind=blinded.statement(seal_key))
     h = _hash(p)
     shadow_ledger.create_authorization(run_id=run_id, kind=KIND, preview_hash=h, account=account, env=env,
                                        expires_ts=p["expires_ts"], preview=p)
@@ -261,8 +280,9 @@ def preview(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, env:
 
 
 def arm(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, run_id: str, approval: str, env: str, account: str,
-        feed_status: dict | None = None) -> ShadowPermit:
-    """Consume the single-use shadow authorization. Every gate is checked again; nothing here can lead to an order."""
+        feed_status: dict | None = None, seal_key: str | None = None) -> ShadowPermit:
+    """Consume the single-use shadow authorization. Every gate is checked again; nothing here can lead to an order. `seal_key`
+    is the configuration's: a blind observation is armed with the key its preview showed, or not at all."""
     row = shadow_ledger.db.execute("SELECT * FROM authorizations WHERE run_id=?", (run_id,)).fetchone()
     if row is None or row["kind"] != KIND:
         raise ShadowBlocked("unknown shadow run id")
@@ -272,7 +292,12 @@ def arm(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, run_id: 
     if (stored.get("five_pm_exclusion") or {}).get("policy") != fivepm.POLICY:
         raise ShadowBlocked(f"this preview did not show the 5 pm policy now in force ({fivepm.POLICY}): preview again")
     phase, evaluator = stored.get("phase", "paper"), bool((stored.get("pilot_evaluator") or {}).get("configured"))
-    permits = permits_for(phase, evaluator=evaluator)
+    sealed_to = (stored.get("blind") or {}).get("sealed_to")
+    permits = permits_for(phase, evaluator=evaluator, blind=sealed_to is not None)
+    if sealed_to is not None:
+        from . import blind as blinded
+        if blinded.usable(seal_key) != sealed_to:
+            raise ShadowBlocked("the configuration names another sealing key than this preview showed: preview again")
     require_ready(control_ledger, artifacts_dir, feed_status, phase=phase, permits=permits)
     _reaches(control_ledger, permits, shadow_ledger.now(), stored["window_end_ts"])
     try:
@@ -281,7 +306,7 @@ def arm(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, run_id: 
         raise ShadowBlocked(str(e)) from e
     now = shadow_ledger.now()
     permit = ShadowPermit(run_id, env, account, stored["series"], now, stored["window_end_ts"], stored["model_pin"],
-                          stored["resume_after_restart"], phase, stored["five_pm_exclusion"]["policy"], evaluator)
+                          stored["resume_after_restart"], phase, stored["five_pm_exclusion"]["policy"], evaluator, sealed_to is not None, sealed_to)
     previous, ended = shadow_ledger.get_meta("shadow_run"), shadow_ledger.get_meta("shadow_ended")
     # The markers of the run this ledger held before belong to that run (RUN_MARKERS): the new one starts without
     # them, or a ledger whose run was ended (`kt disarm`, a restart it could not survive) could never hold another,
@@ -289,13 +314,16 @@ def arm(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, run_id: 
     # is the one consumed just now from a fresh preview (an ending revokes every outstanding authorization), it
     # replaces the old record in the same transaction, and a process of the old run ends at its next look at the
     # record (it shows another run id).
-    shadow_ledger.set_meta_dropping("shadow_run", json.dumps(asdict(permit), sort_keys=True), RUN_MARKERS)
+    # The two fields of a blind observation are written for one only: any other run stays readable by the build before this.
+    record = {k: v for k, v in asdict(permit).items() if permit.blind or k not in ("blind", "seal_key")}
+    shadow_ledger.set_meta_dropping("shadow_run", json.dumps(record, sort_keys=True), RUN_MARKERS)
     if stored.get("candle_history_from_s") is not None:
         shadow_ledger.set_meta("candle_history_from_s", int(stored["candle_history_from_s"]))
     shadow_ledger.journal("shadow_armed", {"run_id": run_id, "end_ts": permit.end_ts, "phase": permit.phase,
                                            "previous_run": json.loads(previous)["run_id"] if previous else None, "previous_ended": ended})
     control_ledger.record_exposure(now, permit.end_ts, SERIES,
-                                   f"shadow interval ({permit.phase} phase): observed read-only; exposed; exclude from any future untouched test window")
+                                   f"shadow interval ({permit.phase} phase{', blind' if permit.blind else ''}): observed read-only; exposed; "
+                                   "exclude from any future untouched test window")
     return permit
 
 
@@ -332,5 +360,6 @@ def resume(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, feed_sta
     if permit.five_pm_policy != fivepm.POLICY:
         end(shadow_ledger, "restart (the authorization predates the 5 pm policy now in force)")
         raise ShadowBlocked(f"the shadow authorization was not previewed with the 5 pm policy now in force ({fivepm.POLICY}); it is ended")
-    require_ready(control_ledger, artifacts_dir, feed_status, phase=permit.phase, permits=permits_for(permit.phase, evaluator=permit.evaluator))
+    require_ready(control_ledger, artifacts_dir, feed_status, phase=permit.phase,
+                  permits=permits_for(permit.phase, evaluator=permit.evaluator, blind=permit.blind))
     return permit

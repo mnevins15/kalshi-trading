@@ -28,6 +28,10 @@ enabled = false                             # the feed check's options route: di
 server_region = ""                          # grant naming this server's region holds (kt data-grant deribit --use diagnostic
                                             # --region US-OH --expires ...). Observe, paper and the pilot never use it.
 
+# [blind]
+# seal_public_key = "..."                   # a BLIND observation is sealed to this PUBLIC key. Its private half never comes to this
+#                                           # server: docs/RUNBOOK.md, "Blind observation"
+
 # ---- Exchange fee schedule. Nothing is assumed for any series: add a row only after reading the official schedule. ----
 [fee_schedule]
 version = "unset"

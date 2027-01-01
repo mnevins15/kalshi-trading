@@ -13,6 +13,9 @@ A paper run let in before its newest spot minutes are on record (`pilot_live.ent
 begun. Every `WATCH_EVERY_S` seconds the gate it was let in by is asked again, whole: every input ready and nothing left
 to wait for ends the wait; only minutes missing goes on with it; anything else ends the run for good.
 
+A BLIND observation (`modes/blind.py`) starts and resumes only with the sealing key its owner approved. Once it has begun,
+whatever it prints, records or raises is of the closed list: the reasons it ended for are fixed words, and an error is its type.
+
 NEVER RUN AGAINST A HOST by this engine. Tests call `start` with fake transports (`**fakes` goes on to
 `series.live_run`); with KT_OFFLINE=1 every source refuses.
 """
@@ -27,7 +30,7 @@ import time
 
 from .. import fivepm, guards
 from .. import ledger as L
-from . import series, shadow
+from . import blind, series, shadow
 
 WATCH_EVERY_S = 5                           # the STOP switch and the run's record are looked at this often; so is the watchdog fed
 LOG_EVERY_S = 600                           # one line for the journal this often; the detail is in shadow/status.json
@@ -36,6 +39,8 @@ NOT_ARMED = "no shadow run is authorized on this ledger (none armed, or ended, o
 
 def _line(a, second: int) -> str:
     """One line for the journal: that the run is alive, what it has counted and whether its feed is healthy."""
+    if a.run.sealer is not None:
+        return blind.line(a, second)
     r, p = a.run.report(), a.pump.report()
     return json.dumps(dict(shadow_run=r["run_id"], phase=r["phase"], at_s=second, counts=r["counts"], markets_running=r["markets_running"], feed=r["feed"],
                            sources_ended=sorted(p["ended"]), reconnections=p["reconnections"], can_send_orders=False,
@@ -58,19 +63,22 @@ def still_waits(state_dir: str, artifacts_dir: str, now_s: int, permits: tuple |
 
 
 def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: str, repo_root: str | None = None, notify=None,
-          halt: threading.Event | None = None, signals: bool = True, say=None, evaluator: dict | None = None, **fakes) -> dict:
+          halt: threading.Event | None = None, signals: bool = True, say=None, evaluator: dict | None = None, seal_key: str | None = None,
+          **fakes) -> dict:
     """Run the armed shadow run until it ends; returns its last status with `ended` saying why. Every refusal is
     raised (`shadow.ShadowBlocked`, `guards.NotReleased`) before anything connects. `connect_api()` gives the exchange
     client (it is called only after every gate has passed); `notify` is given systemd's READY, WATCHDOG and STOPPING;
     `say` is given a line when the run begins and one every `LOG_EVERY_S` seconds (printed, for the journal).
     `evaluator` is the `[pilot]` settings of the pilot's evaluator (`{"socket_path", "publish_dir"}`, or None): it runs
-    when the owner's authorization showed it, and a run whose authorization and configuration disagree is refused."""
+    when the owner's authorization showed it, and a run whose authorization and configuration disagree is refused. `seal_key` is
+    the configuration's sealing key, which a blind observation's authorization must name."""
     notify = notify or (lambda msg: None)
     say = say or (lambda line: print(line, flush=True))
     halt = halt or threading.Event()
     extra = fakes.pop("on_ready", None)
     lock = open(os.path.join(state_dir, "shadow.lock"), "a+")
     control = led = None
+    hides, closed = {"now": False}, None                         # from a blind run's beginning on, no error leaves here in its own words
     try:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -92,6 +100,7 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
         if evaluator is not None and not permit.evaluator:
             raise shadow.ShadowBlocked("the configuration asks for the pilot's evaluator, and this run's authorization did not show one: "
                                        "preview again")
+        blind.agreed(permit, seal_key)
         restart = led.get_meta("shadow_started") is not None
         observed = None
         if permit.phase == "paper":                              # what the observe phase's own record shows, files only
@@ -102,7 +111,7 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
             permit = shadow.resume(control, led, artifacts_dir, observed)   # ends the run for good unless its authorization allows resuming
         else:
             shadow.require_ready(control, artifacts_dir, observed, phase=permit.phase,
-                                 permits=shadow.permits_for(permit.phase, evaluator=permit.evaluator))
+                                 permits=shadow.permits_for(permit.phase, evaluator=permit.evaluator, blind=permit.blind))
         api = connect_api()
         if (api.env, getattr(api, "account", None)) != (permit.env, permit.account):
             raise shadow.ShadowBlocked("the authorization is bound to another key, subaccount or environment: after a credential change "
@@ -116,6 +125,7 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
             # The run begins HERE, once: everything local is in place (the strategy process, the spot record, the
             # assembly) and the sources are about to be attached. A start that failed before this point connected
             # to nothing and read nothing, so it is not the run's one beginning and may be tried again.
+            hides["now"] = permit.blind
             if not restart:
                 led.set_meta("shadow_started", led.now())
             waiting = {} if waits_for is None else {"waiting_for": waits_for}
@@ -123,7 +133,7 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
                 a.run.hold_back(waits_for)
             led.journal("shadow_process_started", {"run_id": permit.run_id, "phase": permit.phase, "restart": restart, **waiting})
             say(json.dumps(dict(shadow_run=permit.run_id, phase=permit.phase, series=permit.series, began="after a restart" if restart else "now",
-                                until_ts=permit.end_ts, can_send_orders=False, **waiting), sort_keys=True))
+                                until_ts=permit.end_ts, can_send_orders=False, **waiting, **({"blind": True} if permit.blind else {})), sort_keys=True))
 
             def watch(second: int) -> None:                      # in the pump's thread, which is this one
                 if second % LOG_EVERY_S == 0:
@@ -178,16 +188,16 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
         except shadow.ShadowBlocked:
             if led.now() < permit.end_ts:                        # refused for another reason: a fault, not the natural end
                 raise
-            why["ended"] = "the authorization's window is over"
-            status = _last_status(state_dir) or {"run_id": permit.run_id, "phase": permit.phase, "can_send_orders": False}
+            why["ended"] = blind.WINDOW_OVER
+            status = _last_of(state_dir, permit)
         except guards.NotReleased as e:
             if led.get_meta("shadow_started") is None:           # refused before the run began: the whole answer
                 raise
             # Its permission ended, was revoked or came to a closed interval: the run is over for good. Another permission, or
             # the end of the interval, never brings it back: that takes a new preview and a new arm.
-            why["ended"] = f"its permission closed: {e}"[:300]
+            why["ended"] = blind.PERMISSION_OVER if permit.blind else f"its permission closed: {e}"[:300]
             shadow.end(led, why["ended"])
-            status = _last_status(state_dir) or {"run_id": permit.run_id, "phase": permit.phase, "can_send_orders": False}
+            status = _last_of(state_dir, permit)
         finally:
             notify("STOPPING=1")
         ended = why["ended"] or "stopped"
@@ -199,12 +209,24 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
                 led.journal("shadow_process_failed_before_it_began", {"error": f"{type(e).__name__}: {e}"[:300]})
             except Exception:  # noqa: BLE001 - the record is a courtesy; the fault itself is what is raised
                 pass
-        raise
+        if not hides["now"]:
+            raise
+        closed = blind.closed(e)
     finally:
         for x in (control, led):
             if x is not None:
                 x.close()
         lock.close()
+    raise closed                                                 # out here it carries neither the error it stands for nor its traceback
+
+
+def _last_of(state_dir: str, permit) -> dict:
+    """The last status written, for the end of a run; a blind run's own alone, and only the closed list of it."""
+    last = _last_status(state_dir)
+    if permit.blind:
+        mine = (last or {}).get("run_id") == permit.run_id
+        return blind.shown(last) if mine else {"run_id": permit.run_id, "phase": permit.phase, "blind": True, "can_send_orders": False}
+    return last or {"run_id": permit.run_id, "phase": permit.phase, "can_send_orders": False}
 
 
 def _last_status(state_dir: str) -> dict | None:
@@ -227,14 +249,17 @@ def status(state_dir: str, now_s: int) -> dict:
         led = L.Ledger(path, readonly=True, clock=lambda: int(now_s) * 1000)
         try:
             run, raw = shadow.active(led), led.get_meta("shadow_run")
-            out["shadow_run"] = run and dict(run_id=run.run_id, phase=run.phase, env=run.env, end_ts=run.end_ts, resume_after_restart=run.resume_after_restart)
+            out["shadow_run"] = run and dict(run_id=run.run_id, phase=run.phase, env=run.env, end_ts=run.end_ts, resume_after_restart=run.resume_after_restart,
+                                             **({"blind": True} if run.blind else {}))
             out["last_run_on_record"] = json.loads(raw)["run_id"] if raw else None
             out["ended"] = led.get_meta("shadow_ended")
             out["a_process_has_begun_it"] = led.get_meta("shadow_started") is not None
         finally:
             led.close()
     last = _last_status(state_dir)
-    if last is not None:
+    if last is not None and last.get("blind"):
+        out["last_status_written"] = dict(blind.shown(last), age_s=now_s - int(last["at_s"]) if last.get("at_s") is not None else None)
+    elif last is not None:
         out["last_status_written"] = {k: last.get(k) for k in ("run_id", "phase", "at_s", "stopped", "waiting", "counts", "feed", "markets_running", "markets_left_unreported",
                                                                 "strategy_process", "contract_check", "paper", "what_this_is", "five_pm_exclusion") if k in last}
         p = last.get("pump") or {}
@@ -252,8 +277,9 @@ def status(state_dir: str, now_s: int) -> dict:
 
 
 def report(state_dir: str, run_id: str | None = None, *, markets: bool = False) -> dict:
-    """The markets a shadow run reported (`<state>/shadow/<run id>.markets.jsonl`), summed. Files only."""
-    folder = os.path.join(state_dir, "shadow")
+    """The markets a shadow run reported (`<state>/shadow/<run id>.markets.jsonl`), summed. Files only. A blind observation has
+    no such file: its answer is that it is blind and how many records are sealed (`blind.report`), whatever is asked of it."""
+    folder, blinded = os.path.join(state_dir, "shadow"), False
     if run_id is None:
         path = os.path.join(state_dir, "shadow.db")
         if os.path.exists(path):
@@ -262,12 +288,16 @@ def report(state_dir: str, run_id: str | None = None, *, markets: bool = False) 
                 raw = led.get_meta("shadow_run")
             finally:
                 led.close()
-            run_id = json.loads(raw)["run_id"] if raw else None
+            on_record = json.loads(raw) if raw else {}
+            run_id, blinded = on_record.get("run_id"), bool(on_record.get("blind"))
     on_disk = sorted(f[:-len(".markets.jsonl")] for f in (os.listdir(folder) if os.path.isdir(folder) else []) if f.endswith(".markets.jsonl"))
     if run_id is None:
         return {"markets": 0, "note": "no shadow run is on record", "runs_with_reports_on_disk": on_disk, "can_send_orders": False}
     if not all(c.isalnum() or c in "-_" for c in run_id):
         raise ValueError("a run id is letters, digits, '-' and '_'")
+    sealed = os.path.join(folder, f"{run_id}.sealed")
+    if os.path.isdir(sealed) or blinded:
+        return blind.report(run_id, sealed)
     rows = series.read_markets(os.path.join(folder, f"{run_id}.markets.jsonl"))
     out = dict(series.summarize(rows), run_id=run_id, runs_with_reports_on_disk=on_disk, can_send_orders=False)
     last = _last_status(state_dir)                               # the 5 pm policy and, from the process's last status, its counts only

@@ -52,7 +52,7 @@ def _read_cfg(path) -> dict:
     because code that asked only whether the value was "truthy" would have read each of them as on."""
     cfg = {"state_dir": "state", "artifacts_dir": "artifacts", "fees": [], "fee_schedule": {}, "account": {},
            "prodcheck": {"enabled": False}, "production": {"read_enabled": False}, "pilot": {"enabled": False}, "backfill": {"enabled": False},
-           "timing_diagnostic": {"enabled": False}, "options_diagnostic": {"enabled": False, "server_region": ""}}
+           "timing_diagnostic": {"enabled": False}, "options_diagnostic": {"enabled": False, "server_region": ""}, "blind": {}}
     loaded = None
     if path:
         # One open: the settings parsed and the file instance Stage B's switch is bound to (`stage_b_switch`) are the same.
@@ -74,6 +74,9 @@ def _read_cfg(path) -> dict:
         if key in cfg[table] and not isinstance(cfg[table][key], bool):
             raise ValueError(f"configuration: [{table}] {key} must be true or false, written without quotes; it is {cfg[table][key]!r}. "
                              "Nothing is switched on by a value that is not exactly true")
+    if not isinstance(cfg["blind"], dict) or not all(k == "seal_public_key" and isinstance(v, str) for k, v in cfg["blind"].items()):
+        raise ValueError("configuration: [blind] holds one setting, seal_public_key, a text in quotes: the PUBLIC key a blind observation is "
+                         "sealed to. A private key has no place on this machine")
     if "record_pointer" in cfg and not (isinstance(cfg["record_pointer"], str) and os.path.isabs(cfg["record_pointer"])):
         raise ValueError(f"configuration: record_pointer must be an absolute path in quotes; it is {cfg['record_pointer']!r}")
     if not isinstance(cfg.get("state_must_exist", False), bool):
@@ -1927,15 +1930,24 @@ def cmd_shadow(a, cfg):
         from .engine import PermitError
         try:
             st = shadow_run.start(state_dir=cfg["state_dir"], artifacts_dir=cfg["artifacts_dir"], connect_api=lambda: _connect(cfg, "prod"),
-                                  fees=_fees(cfg), stop_file=_stop_file(cfg), notify=_sd_notify, evaluator=_evaluator(cfg))
+                                  fees=_fees(cfg), stop_file=_stop_file(cfg), notify=_sd_notify, evaluator=_evaluator(cfg),
+                                  seal_key=cfg["blind"].get("seal_public_key"))
         except (guards.IsolationError, PermitError):             # a refusal: exit 2, which the unit never retries
             raise
         except Exception as e:  # noqa: BLE001 - a fault of the run: exit 3; a restart goes on only if the authorization allows resuming
             print(f"SHADOW RUN FAILED: {type(e).__name__}: {e}", file=sys.stderr)
             return 3
-        _p({k: st.get(k) for k in ("run_id", "phase", "ended", "restart", "counts", "feed", "markets_left_unreported", "paper", "what_this_is") if k in st})
+        _p(st if st.get("blind") else {k: st.get(k) for k in ("run_id", "phase", "ended", "restart", "counts", "feed", "markets_left_unreported", "paper",
+                                                              "what_this_is") if k in st})
         print(f"shadow run ended: {st['ended']}   (read-only: no order was sent, and none could be)")
         return 0
+    blind, seal_key = getattr(a, "blind", False), cfg["blind"].get("seal_public_key")
+    def sealable(phase):                                         # what a blind observation needs before anything else is looked at
+        from .modes import blind as blinded
+        shadow.permits_for(phase, blind=True)
+        blinded.usable(seal_key)
+    if blind:
+        sealable(a.phase)
     control = _db(cfg, "control.db")
     def observed(phase):                                         # the paper phase reads what the observe phase's own record shows
         if phase != "paper":
@@ -1945,10 +1957,11 @@ def cmd_shadow(a, cfg):
     with_evaluator = _evaluator(cfg) is not None                  # then a paper run needs the pilot's permission as well
     if a.sh_cmd == "check":
         fs = observed(a.phase)
-        r = shadow.readiness(control, cfg["artifacts_dir"], fs, phase=a.phase, permits=shadow.permits_for(a.phase, evaluator=with_evaluator and a.phase == "paper"))
+        r = shadow.readiness(control, cfg["artifacts_dir"], fs, phase=a.phase,
+                             permits=shadow.permits_for(a.phase, evaluator=with_evaluator and a.phase == "paper", blind=blind))
         _p(r)
         say = "BLOCKED, model unarmed" if not r["ready"] else "ready" if shadow.waits_for(fs) is None else "ready to start WAITING, and for nothing else"
-        print(f"SHADOW ({a.phase} phase): {say}   (shadow can never send an order)")
+        print(f"SHADOW ({a.phase} phase{', blind' if blind else ''}): {say}   (shadow can never send an order)")
         return 0 if r["ready"] else 1
     # Every gate is checked BEFORE anything connects: while the window is sealed nothing here touches a network. The
     # paper phase reads each input's readiness from the observe phase's own record and the spot record, files only
@@ -1962,8 +1975,12 @@ def cmd_shadow(a, cfg):
         if row is not None:
             stored = json.loads(row["preview"])
             phase, with_evaluator = stored.get("phase", "paper"), bool((stored.get("pilot_evaluator") or {}).get("configured"))
+            blind = bool(stored.get("blind"))
+            if blind:
+                sealable(phase)
     fs = observed(phase)
-    shadow.require_ready(control, cfg["artifacts_dir"], fs, phase=phase, permits=shadow.permits_for(phase, evaluator=with_evaluator and phase == "paper"))
+    shadow.require_ready(control, cfg["artifacts_dir"], fs, phase=phase,
+                         permits=shadow.permits_for(phase, evaluator=with_evaluator and phase == "paper", blind=blind))
     if not cfg["production"].get("read_enabled"):
         print("REFUSED: production read access is disabled (production.read_enabled is false in config).")
         return 2
@@ -1974,16 +1991,17 @@ def cmd_shadow(a, cfg):
             raise shadow.ShadowBlocked("--history-from belongs to the observe phase")
         p = shadow.preview(control, led, cfg["artifacts_dir"], env=api.env, account=api.account, end_ts=_utc_ms(a.until),
                            resume_after_restart=a.resume_after_restart, phase=phase, feed_status=fs,
-                           history_from_s=_utc_ms(a.history_from) // 1000 if a.history_from else None, evaluator=with_evaluator)
+                           history_from_s=_utc_ms(a.history_from) // 1000 if a.history_from else None, evaluator=with_evaluator, blind=blind, seal_key=seal_key)
         _p(p)
-        what = "OBSERVATION ONLY (no decision, no paper order, no profit and loss)" if phase == "observe" else "OBSERVATION AND PAPER TRADING ONLY"
+        what = ("A BLIND OBSERVATION ONLY (what the rule answers is sealed; you see the health of the feeds)" if blind else
+                "OBSERVATION ONLY (no decision, no paper order, no profit and loss)" if phase == "observe" else "OBSERVATION AND PAPER TRADING ONLY")
         print(f"\nThis authorizes {what}. To arm it, run within five minutes:\n"
               f"  kt --config <cfg> shadow arm --run-id {p['run_id']} --approve \"{p['approval_phrase']}\"\n"
               "and then start the run itself with:  kt --config <cfg> shadow run")
     else:
         permit = shadow.arm(control, led, cfg["artifacts_dir"], run_id=a.run_id, approval=a.approve, env=api.env, account=api.account,
-                            feed_status=fs)
-        _p(dict(armed=permit.run_id, phase=permit.phase, until_ts=permit.end_ts, can_send_orders=False))
+                            feed_status=fs, seal_key=seal_key)
+        _p(dict(armed=permit.run_id, phase=permit.phase, until_ts=permit.end_ts, can_send_orders=False, **({"blind": True} if permit.blind else {})))
     return 0
 
 
@@ -2515,6 +2533,7 @@ def parser() -> argparse.ArgumentParser:
     d = s.add_subparsers(dest="sh_cmd", required=True)
     o = d.add_parser("check", help="every blocker of a phase (read-only, no network)")
     o.add_argument("--phase", choices=("paper", "observe"), default="paper")
+    o.add_argument("--blind", action="store_true", help="observe phase: what a blind observation would lack")
     d.add_parser("status", help="the run on record, the last status it wrote, the spot record's coverage (files only)")
     o = d.add_parser("preview", help="what the shadow authorization would cover (refused until every gate of the phase is met)")
     o.add_argument("--until", required=True, help="end of the window, UTC, e.g. 2027-01-15T00:00 (at most 31 days)")
@@ -2522,6 +2541,8 @@ def parser() -> argparse.ArgumentParser:
     o.add_argument("--history-from", help="observe phase: the earliest UTC minute the spot record's candle history may be asked for "
                                           "(default, and the earliest: when the run's permission began; never inside the protected window)")
     o.add_argument("--resume-after-restart", action="store_true", help="let THIS authorization survive a restart within its window")
+    o.add_argument("--blind", action="store_true", help="observe phase: seal what the rule answers to the configuration's public key "
+                                                        "([blind] seal_public_key); you see the health of the feeds and nothing else")
     o = d.add_parser("arm", help="single-use: consume a fresh shadow preview with its exact phrase")
     o.add_argument("--run-id", required=True)
     o.add_argument("--approve", required=True)
