@@ -134,6 +134,11 @@ def test_the_terms_are_refused_unless_they_say_everything_and_a_refusal_writes_n
     with pytest.raises(guards.IsolationError, match="protected"):
         permissions.terms(control, "diagnostic", **{**ok, "from_ts": window + 1, "until_ts": window + HOUR})
     assert counts(control) == before and os.listdir(this_boot.run) == []
+    control._clock.t = NOW
+    os.rmdir(this_boot.run)                                                       # this boot cannot record it: said before anything is shown to be typed back
+    with pytest.raises(permissions.NotPermitted, match="this boot's own record cannot be written.*Nothing was recorded"):
+        permissions.terms(control, "paper", **ok)
+    assert counts(control) == before
 
 
 def test_it_is_recorded_only_when_the_line_shown_is_typed_within_five_minutes_and_nothing_was_changed(control, this_boot, clock):
@@ -393,6 +398,30 @@ def test_a_ledger_of_another_machine_and_a_record_written_by_hand_open_nothing(t
     os.remove(mark)
     os.symlink("/etc/hostname", mark)
     assert not opens(control, "pilot")
+
+
+def test_a_record_this_build_would_not_make_opens_nothing_whatever_its_digest_and_this_boots_mark_say(control, this_boot):
+    """As after an update that changed a text or a limit: what the owner confirmed is then not what this build would open.
+    Everything about the record is right but the one thing named, its own digest and this boot's mark included."""
+    def on_record(under="paper", **changed) -> dict:
+        rec = {**this_boot.terms(control, "paper"), **changed}
+        rec["digest"] = permissions.digest(rec)
+        control.set_meta(f"permission:{under}", json.dumps(rec, sort_keys=True))
+        permissions._mark(rec["id"], "given", rec["digest"] + "\n")
+        return rec
+    on_record()
+    assert open_now(control) == ["paper"]                                         # written like this, a right one does open
+    control.db.execute("DELETE FROM meta WHERE k='permission:paper'")
+    for changed in (dict(facts=permissions.FACTS + " And more."), dict(opens=permissions.OPENS["paper"] + " And more."), dict(until_ts=NOW + 31 * DAY + 1),
+                    dict(until_ts=NOW), dict(from_ts=NOW - 1), dict(from_ts=NOW + 7 * DAY + 1, until_ts=NOW + 8 * DAY), dict(form=2), dict(closed=[[2, 1]]), dict(closed=None),
+                    dict(basis="because"), dict(by=" "), dict(research=None), dict(research={"name": "part1.pdf", "sha256": "5e" * 31})):
+        rec = on_record(**changed)
+        assert open_now(control) == [] and "was changed, or is of another form" in permissions.problem(control, "paper"), changed
+        with pytest.raises(permissions.NotPermitted, match="not the terms this build made"):
+            permissions.give(control, rec, permissions.phrase(rec))
+        control.db.execute("DELETE FROM meta WHERE k='permission:paper'")
+    on_record(under="pilot", opens=permissions.OPENS["pilot"])                    # the visible paper's, put in the pilot's place
+    assert open_now(control) == [] and "was changed, or is of another form" in permissions.problem(control, "pilot")
 
 
 def test_this_boots_record_is_written_once_follows_no_link_and_is_read_by_the_group(control, this_boot):
@@ -724,6 +753,22 @@ def test_a_pass_is_made_by_the_gate_alone_and_is_not_changed(control, this_boot)
 
 
 # ------------------------------------------------------------------------------------------------ closed intervals, protected dates, 5 pm
+def test_a_gate_that_needs_two_opens_at_the_later_closes_at_the_earlier_and_keeps_the_closed_intervals_of_both(control, this_boot, clock):
+    a, b = [NOW + 3 * HOUR, NOW + 4 * HOUR], [NOW + 5 * HOUR, NOW + 6 * HOUR]
+    for first, second in (("paper", "pilot"), ("pilot", "paper")):                # whichever of the two it is
+        this_boot.give(control, first, until_ts=NOW + 20 * HOUR, closed=[a])
+        this_boot.give(control, second, from_ts=NOW + 2 * HOUR, until_ts=NOW + 10 * HOUR, closed=[b])
+        with pytest.raises(permissions.NotPermitted, match="it begins at"):
+            permissions.require(control, ("paper", "pilot"))
+        clock.t = NOW + 2 * HOUR
+        p = permissions.require(control, ("paper", "pilot"))
+        assert (p.ts, p.until, sorted(p.closed), len(p.revocations)) == (NOW + 2 * HOUR, NOW + 10 * HOUR, [tuple(a), tuple(b)], 2)
+        assert p.first_s(clock.t) == (NOW + 2 * HOUR) // 1000
+        clock.t = NOW
+        for use in (first, second):
+            this_boot.revoke(control, use)
+
+
 def test_with_every_permission_given_the_protected_dates_and_the_five_pm_events_stay_closed(gates, this_boot, clock):
     this_boot.give(gates.led, *ALL)
     asked = []
@@ -771,6 +816,22 @@ def test_a_closed_interval_is_refused_at_every_gate_and_no_candle_of_one_is_aske
             with pytest.raises(live.SourceBlocked, match="touches a closed interval"):
                 fetch()
             assert len(asked) == n
+    strikes, told = [], []
+
+    class Api:
+        def candles_text(self, tickers, start_ts, end_ts, *, control_ledger):
+            strikes.append((start_ts, end_ts))
+            return "{}"
+    for first, end, ok in ((jan(15, 30), jan(16), True), (jan(15, 30), jan(16, 1), False), (jan(17), jan(17, 5), False), (jan(17, 1), jan(17, 5), True)):   # a candle is named by its END
+        told.append(dict(market=BTC, tickers=["KXBTCD-27JAN0513-T100000"], start_ts=first, end_ts=end, round=0))
+        fetch = live.ladder_candle_fetch(gates.path, Api(), lambda: told[-1], permits=("paper",))
+        n = len(strikes)
+        if ok:
+            assert json.loads(fetch())["asked"]["start_ts"] == first and strikes[n:] == [(first, end)]
+        else:
+            with pytest.raises(live.SourceBlocked, match="touches a closed interval"):
+                fetch()
+            assert len(strikes) == n
     clock.t = jan(18, 30) * 1000
     for kw, ok in ((dict(from_s=jan(15), until_s=jan(16)), True), (dict(from_s=jan(15), until_s=jan(16, 1)), False), (dict(from_s=jan(16, 59), until_s=jan(17, 5)), False),
                    (dict(from_s=jan(17), until_s=jan(17, 5)), True)):
@@ -805,6 +866,39 @@ def test_nothing_is_authorized_for_a_time_its_permission_does_not_cover(gates, t
     with pytest.raises(shadow.ShadowBlocked, match="ends at 2027-01-05 16:01:00 UTC, before"):
         shadow.arm(gates.led, gates.sh, gates.art, run_id=p["run_id"], approval=p["approval_phrase"], env="prod", account="acct", feed_status=gates.feeds)
     assert shadow.active(gates.sh) is None and gates.led.exposures() == []
+
+
+@pytest.mark.parametrize("how", ["revoked", "restart"])
+def test_what_a_connection_or_request_asks_first_is_refused_by_the_permission_alone(tmp_path, control, clock, this_boot, how):
+    """`guards.grants_hold` and `route_holds`, which every connection and request calls in its own thread: with every grant
+    standing, a permission that ended since refuses it."""
+    path = str(tmp_path / "control.db")
+    grant_all(control)
+    this_boot.every_ledger_reads(clock)
+    guards.grant_data(control, "deribit", ["diagnostic"], basis="made up, in a test", by="owner", regions=["US"], expires_ts=NOW + 7 * DAY)
+    first_asked = {"paper": lambda: guards.grants_hold(path, ("coinbase", "kraken"), ("observe",), ("paper",)),
+                   "history": lambda: guards.grants_hold(path, ("coinbase_candles",), ("history",), ("history",)),
+                   "diagnostic": lambda: guards.route_holds(path, "deribit", "diagnostic", "US-OH", ("diagnostic",))}
+    for use, ask in first_asked.items():
+        with pytest.raises(permissions.NotPermitted, match="none is on record"):
+            ask()
+        this_boot.give(control, use)
+        assert ask() is None
+        this_boot.revoke(control, use) if how == "revoked" else this_boot.again()
+        with pytest.raises(permissions.NotPermitted, match="it was revoked" if how == "revoked" else "a restart ends a permission"):
+            ask()
+        control.db.execute("DELETE FROM meta WHERE k=?", (f"permission:{use}",))
+
+
+def test_a_backfill_is_not_armed_for_a_range_its_present_permission_keeps_closed(gates, this_boot, clock):
+    clock.t = jan(18, 30) * 1000
+    this_boot.give(gates.led, "history")
+    p = backfill.preview(gates.led, gates.bf, str(gates.tmp / "spot-minutes.db"), enabled=True, permission=BASIS, open_hours=1, from_s=jan(15), until_s=jan(17))
+    this_boot.revoke(gates.led, "history")
+    this_boot.give(gates.led, "history", closed=[(jan(16) * 1000, jan(16, 30) * 1000)])   # replaced since by one that keeps half an hour of it closed
+    with pytest.raises(backfill.BackfillBlocked, match="the range approved touches a closed interval of the permission now in force: preview again"):
+        backfill.arm(gates.led, gates.bf, run_id=p["run_id"], approval=p["approval_phrase"], enabled=True)
+    assert backfill.active(gates.bf) is None
 
 
 # ------------------------------------------------------------------------------------------------ runs that are going
@@ -919,6 +1013,36 @@ def test_a_shadow_run_whose_permission_closes_is_over_for_good_and_ends_cleanly(
     assert len(fw.sockets) == n
 
 
+def test_a_permission_that_closes_just_before_the_run_begins_refuses_the_start_and_ends_no_authorization(tmp_path, monkeypatch, this_boot):
+    """Revoked between the start's own checks and the run's gate. Nothing began, so nothing is over: the refusal is the whole
+    answer (exit 2, which the unit never retries), and the authorization stands as it did."""
+    import test_shadow_run as tsr
+    monkeypatch.setattr(shadow, "parity_blocker", lambda artifacts_dir, pin: None)
+    base = tsr.World(tmp_path / "w", released=False)
+    this_boot.every_ledger_reads(base.clock)
+    grant_all(base.control)
+    this_boot.give(base.control, "paper", hours=3)
+    base.arm(base.preview(phase="observe"))
+    fw = this_boot.from_before(lambda: FakeWorld(tmp_path / "fw"))
+    fw.account = "acct"
+    monkeypatch.delenv("KT_OFFLINE")
+    state = os.path.dirname(base.art)
+    path = os.path.join(state, "control.db")
+    this_boot.every_ledger_reads(fw.clock)
+    real, late = series.live_run, []
+
+    def revoked_first(**kw):
+        late.append(this_boot.revoke(path, "paper", clock=fw.clock))
+        return real(**kw)
+    monkeypatch.setattr(series, "live_run", revoked_first)
+    with pytest.raises(permissions.NotPermitted, match="it was revoked"):
+        tsr.go(base, fw, state)
+    assert late and fw.sockets == [] and "shadow_ended" not in [k for k, _b in tsr.journal(state)]
+    led = L.Ledger(os.path.join(state, "shadow.db"), readonly=True, clock=fw.clock)
+    assert shadow.active(led) is not None
+    led.close()
+
+
 def test_after_a_restart_of_the_machine_a_run_that_may_resume_waits_for_its_permission_to_be_given_again(tmp_path, monkeypatch, this_boot):
     """The run's own authorization outlives the restart (its preview said so); its permission does not. The unit that starts
     at boot is refused before anything is asked, and is not started again (a refusal). Given again by hand, the same run goes
@@ -980,6 +1104,7 @@ def test_the_feed_check_runs_under_its_own_permission_and_stops_when_it_closes(t
     said = json.dumps(rep)
     assert "its permission ended, was revoked or came to a closed interval while it ran, and it stopped at once" in said
     assert rep["qualifies_nothing"] is True and rep["can_send_orders"] is False and rep["first_blocking_reason"] is not None
+    assert rep["diagnostic_result"]["success"] is False and any("its permission ended, was revoked or came" in x for x in rep["diagnostic_result"]["why_not"])
 
 
 def test_a_diagnostic_hands_the_rule_no_history_and_a_visible_run_does(tmp_path, online, this_boot):
@@ -1101,6 +1226,34 @@ def test_the_preview_is_refused_when_a_permission_does_not_reach_the_market_s_cl
         assert x.w.ex.create_calls == 0
     x = Pilot(tmp_path / "reaches", this_boot, "paper", "pilot", until_ts=jan(15, 16, 5) * 1000)      # to the millisecond of the close: enough
     assert x.w.preview()["run_id"]
+
+
+def test_the_arm_itself_refuses_a_permission_that_no_longer_reaches_the_pilots_end(gates, this_boot, clock, monkeypatch):
+    """`pilot.arm`, whoever calls it: the owner approved the preview, then replaced the permission by a shorter one."""
+    monkeypatch.setattr(pilot, "gates", lambda *a, **kw: [])
+    run_id, end = "pilot-made-up", NOW + 2 * HOUR
+    p = dict(run_id=run_id, ticker=BTC, end_ts=end, rehearsal=False, five_pm_exclusion={"policy": fivepm.POLICY})
+    led = L.Ledger(str(gates.tmp / "pilot.db"), clock=clock)
+    h = pilot._hash(p)
+    led.create_authorization(run_id=run_id, kind=pilot.KIND, preview_hash=h, account="acct", env="prod", expires_ts=NOW + 300_000, preview=p)
+
+    class Api:
+        env = "prod"
+
+        def __getattr__(self, name):
+            raise Reached(name)
+
+    def arm():
+        pilot.arm(Api(), gates.led, led, gates.art, run_id=run_id, approval=pilot.phrase(run_id, h), account="acct")
+    this_boot.give(gates.led, "paper", "pilot", until_ts=end)
+    with pytest.raises(Reached):                                                  # they reach its end: the next thing asked is the market
+        arm()
+    this_boot.revoke(gates.led, "pilot")
+    this_boot.give(gates.led, "pilot", until_ts=end - 1)
+    with pytest.raises(pilot.PilotBlocked, match="ends at 2027-01-05 17:00:59 UTC, before"):
+        arm()
+    assert led.db.execute("SELECT consumed_ts FROM authorizations").fetchone()[0] is None and led.get_meta("pilot_armed") is None
+    led.close()
 
 
 def test_a_revocation_ends_an_armed_pilot_and_no_later_instruction_is_sent(tmp_path, sender_gates, this_boot):
