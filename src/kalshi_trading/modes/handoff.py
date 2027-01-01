@@ -8,6 +8,8 @@ all of them, inside the transport, with the connection open and not one byte of 
 (`kalshi_client.https_transport`). In this order:
 
   stop           the STOP switch is set                                    refused; not a fault (the switch stops the pilot)
+  permission     one the pilot stands on was revoked or has ended, or a    refused; not a fault (the sender's loop stops the pilot)
+                 closed interval began (`permissions.Pass.ended`)
   break          a market-data connection broke inside the market's life  refused; a fault (halts)
                  (`live.BreakLatch`), even one mended since
   feed           the hub's health AT THIS INSTANT, not at the decision     refused; a fault
@@ -46,7 +48,7 @@ from collections import deque
 from .. import fivepm, guards
 
 HANDOFF_CEILING_MS = 300      # PROVISIONAL and conservative (owner, 22 December 2026): from the scheduled second to the handoff
-KINDS = ("stop", "break", "feed", "market", "authorization", "key", "late")
+KINDS = ("stop", "permission", "break", "feed", "market", "authorization", "key", "late")
 FAULTS = frozenset({"break", "feed", "market", "authorization", "key"})
 
 
@@ -67,10 +69,10 @@ class Handoff:
     monotonic deadline anchored to the scheduled second. Every other input is read, never changed."""
 
     def __init__(self, *, clock, stop_file: str, ledger, permit, env: str, account: str, ticker: str, open_ms: int, close_ms: int,
-                 ceiling_ms: int = HANDOFF_CEILING_MS, guard=None, health=None, latch=None, stop_files=(), mono=time.monotonic_ns):
+                 ceiling_ms: int = HANDOFF_CEILING_MS, guard=None, health=None, latch=None, stop_files=(), ended=None, mono=time.monotonic_ns):
         self.clock, self.stop_file, self.ledger, self.permit = clock, stop_file, ledger, permit
         self.stop_files = (stop_file, *[p for p in stop_files if p != stop_file])
-        self.mono = mono
+        self.ended, self.mono = ended, mono          # `ended(now_ms)`: why the owner's permissions are over, or None
         self.deadlines: dict[int, int] = {}          # decision second (ms) -> its deadline on CLOCK_MONOTONIC (ns)
         self.env, self.account, self.ticker, self.open_ms, self.close_ms = env, account, ticker, open_ms, close_ms
         self.ceiling_ms, self.guard, self.health, self.latch = int(ceiling_ms), guard, health, latch
@@ -98,6 +100,9 @@ class Handoff:
         for path in self.stop_files:
             if stop_set(path):
                 raise Refused("stop", "the STOP switch is set" if path == self.stop_file else f"a STOP switch is set ({os.path.basename(os.path.dirname(path)) or path})")
+        over = None if self.ended is None else self.ended(self.clock())
+        if over is not None:
+            raise Refused("permission", over)
         if self.latch is not None:
             b = self.latch.first_within(self.open_ms, self.close_ms)
             if b is not None:
@@ -128,9 +133,9 @@ class Handoff:
             raise Refused("late", f"handed over {late} ms after its second; the ceiling is {self.ceiling_ms} ms")
         deadline = self.deadlines.get(sig.decision_ts)
         if deadline is not None:
-            over = self.mono() - deadline
-            if over > 0:
-                raise Refused("late", f"handed over {over / 1e6:.3f} ms after the deadline anchored to its second (CLOCK_MONOTONIC)")
+            past = self.mono() - deadline
+            if past > 0:
+                raise Refused("late", f"handed over {past / 1e6:.3f} ms after the deadline anchored to its second (CLOCK_MONOTONIC)")
 
     def __call__(self, sig, intent_id: str) -> None:
         decided = self.decided.get(sig.decision_ts)

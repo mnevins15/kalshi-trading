@@ -287,6 +287,7 @@ class SeriesRun:
         self.control_ledger, self.parity_verified, self.result_wait_s = control_ledger, parity_verified, result_wait_s
         self.permits = tuple(permits)                            # the permissions this run stands on (`permissions.USES`)
         self.watch_permits = False                               # set by `live_run`: they are then checked every second
+        self.opened = None                                       # and the pass they gave last (`permissions.Pass`)
         self.data_rights = None                                  # (subjects, uses), set by `live_run`: checked every second
         self.route_rights = None                                 # (subject, use, server region) of the feed check's options route: the same
         self.run_id = run_id or (permit.run_id if permit is not None else "series")
@@ -356,8 +357,8 @@ class SeriesRun:
         s = second // 1000
         if self.permit is not None:
             self.permit.require_live(now_ms)                     # the window is over: the run ends here
-        if self.watch_permits:                                   # a permission ended, revoked or in a closed interval: the run ends here
-            permissions.require(self.control_ledger, self.permits)
+        if self.watch_permits:                                   # a permission ended, revoked or in a closed interval: the run ends here. Read
+            self.opened = permissions.require_file(self.control_ledger.path, self.permits)     # by its path: a ledger put in this one's place counts
         if self.data_rights is not None:                         # a grant withdrawn: the run ends here, within a second
             guards.require_grants(self.control_ledger, *self.data_rights)
         if self.route_rights is not None:                        # the options route's grant withdrawn, expired or out of region: the same
@@ -903,7 +904,7 @@ def assemble(run: SeriesRun, clock, *, openers: dict, fetchers: dict, ladder_ser
         p.before_tick.append(follow)
         p.before_tick.append(a.ladder_reader)
         if ladder_store is not None:
-            a.backcheck = ladder.Backcheck(ladder_store)
+            a.backcheck = ladder.Backcheck(ladder_store, withheld=lambda first, end: run.opened is not None and run.opened.touches_closed(first, end))
             told = run.sink
 
             def sink(rep):                                       # a market reported: its strikes' published candles are due
@@ -1226,7 +1227,7 @@ def options_inputs(control_path: str, *, check, now_ms: int, connect=None, get=l
                 raise guards.IsolationError("options history: the window touches the protected December 2026 window; nothing is asked")
             opened = gate()
             if history and opened.touches_closed(int(params["start_timestamp"]) // 1000, -(-int(params["end_timestamp"]) // 1000)):
-                raise guards.IsolationError("options history: the window touches a closed interval of the permission in force; nothing is asked")
+                raise guards.IsolationError("options history: the window touches a closed interval on record; nothing is asked")
             return get(deribit.HOST, f"/api/v2/{method}?{urlencode(params)}", timeout)
         return ask
     return dict(opener=open_, ask=rest(deribit.HISTORY_METHOD, True), ask_instruments=rest(deribit.INSTRUMENTS_METHOD, False), gate=gate,
@@ -1369,7 +1370,7 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
                                        **({"sealer": sealer} if blinded else {}), **(run_kw or {}))
         if ("blind" in permits) != (getattr(run, "sealer", None) is not None):          # the run itself is asked, whatever made it
             raise shadow.ShadowBlocked("the permission named blind is for a run that seals what it records, and for no other")
-        run.watch_permits = True
+        run.watch_permits, run.opened = True, opened
         run.data_rights = (sorted({s for n in attach for s in guards.SOURCE_SUBJECTS[n]}), uses)
         if route_said is not None and route_said.get("attached"):           # the route's region, with its grant, every second too
             run.route_rights = ("deribit", "diagnostic", str(options_route.get("server_region") or ""))

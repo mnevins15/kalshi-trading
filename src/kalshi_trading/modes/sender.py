@@ -528,9 +528,9 @@ def run(*, state_dir: str, feed_state_dir: str, published_dir: str, artifacts_di
             again = pilot_keys.records(state_dir, api, until_ms=close_ms, **kw)
             pilot_live._same_as_previewed(stored, again)
             proof = pilot_keys.prove(api, again, moment="arm")
-            # A revocation of a permission it stands on ends the armed pilot at once, and is looked for again just before an
-            # order's first byte, as the STOP switches are (`permissions.revoke` writes this boot's record first).
-            revocations = pilot.standing(ro, led.now(), close_ms).revocations
+            # The permissions it stands on are looked at again at every turn of the loop below and once more just before an
+            # order's first byte, as the STOP switches are (`permissions.Pass.ended`, this boot's record: no ledger is opened).
+            stands = pilot.standing(ro, led.now(), close_ms)
             permit, _ = pilot.arm(api, _Control(ro, led), led, artifacts_dir, run_id=run_id, approval=approval, account=api.account,
                                   account_reconciled=True, fees=fees, money=money, **ev["gate_kw"])
         except (pilot.PilotBlocked, pilot_keys.BindingRefused, NotYet) as e:
@@ -555,7 +555,7 @@ def run(*, state_dir: str, feed_state_dir: str, published_dir: str, artifacts_di
                                 required_margin=pilot.REQUIRED_MARGIN, expected_user_id=again["user_id"], pre_send=guard)
         view = FeedView(mono)
         view.last_ns = mono()                                    # the evaluator's first health line is due within the stale limit
-        hand = handoff.Handoff(clock=clock, stop_file=own_stop, stop_files=(*stops, *revocations), ledger=led, permit=permit, env=api.env, account=api.account,
+        hand = handoff.Handoff(clock=clock, stop_file=own_stop, stop_files=stops, ended=stands.ended, ledger=led, permit=permit, env=api.env, account=api.account,
                                ticker=ticker, open_ms=open_ms, close_ms=close_ms, guard=guard, health=view.status, latch=view, mono=mono)
         session.engine.handoff = hand
         st["session"], st["handoff"] = session, hand
@@ -574,7 +574,7 @@ def run(*, state_dir: str, feed_state_dir: str, published_dir: str, artifacts_di
                     pass
         loop = _Loop(led=led, ep=ep, session=session, hand=hand, view=view, guard=guard, token=token, run_id=run_id, ticker=ticker,
                      open_ms=open_ms, close_ms=close_ms, armed_ms=armed_ms, clock=clock, mono=mono, stops=stops, notify=notify,
-                     revocations=revocations)
+                     ended=stands.ended)
         try:
             st["why"] = loop.run(pending, halt) or st["why"]
         except BaseException as e:  # noqa: BLE001 - armed: whatever happened, the pilot is stopped, reconciled and reported
@@ -617,11 +617,11 @@ class _Loop:
     """The armed sender's one thread: read the link, latch what ends the pilot, act on each instruction in order."""
 
     def __init__(self, *, led, ep, session, hand, view, guard, token, run_id, ticker, open_ms, close_ms, armed_ms, clock, mono, stops, notify,
-                 revocations=()):
+                 ended=None):
         self.led, self.ep, self.session, self.hand, self.view, self.guard = led, ep, session, hand, view, guard
         self.token, self.run_id, self.ticker = token, run_id, ticker
         self.open_ms, self.close_ms, self.armed_ms = open_ms, close_ms, armed_ms
-        self.clock, self.mono, self.stops, self.notify, self.revocations = clock, mono, stops, notify, revocations
+        self.clock, self.mono, self.stops, self.notify, self.ended = clock, mono, stops, notify, ended
         self.offset_ns = clock.offset_ns
         self.last_ts: int | None = None
         self.counts = {"instructions": 0, "submitted_to_the_engine": 0, "late_at_the_sender": 0, "after_the_stop": 0, "health_lines": 0}
@@ -671,9 +671,10 @@ class _Loop:
             if why is None and any(handoff.stop_set(p) for p in self.stops):
                 pilot_live._stop(self.led, "stop_switch")
                 why = "the STOP switch was set"
-            if why is None and any(handoff.stop_set(p) for p in self.revocations):
-                pilot_live._stop(self.led, "permission_revoked")
-                why = "a permission the pilot stands on was revoked"
+            if why is None and self.ended is not None:
+                why = self.ended(self.clock())
+                if why is not None:
+                    pilot_live._stop(self.led, "permission_ended")
             for m, got_ns in orders:
                 self.counts["instructions"] += 1
                 if why is not None:

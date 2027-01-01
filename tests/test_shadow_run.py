@@ -84,6 +84,11 @@ def test_the_armed_run_begins_once_observes_read_only_and_stops_cleanly(tmp_path
     st = go(w, fw, state, lambda a: a.run.counts["seconds"] >= 2 and a.run.counts["markets_begun"] == 1 and a.backfill.counts["minutes_stored"] > 0,
             notes=notes, calls=calls, say=lines.append)
     said = [json.loads(x) for x in lines]                                         # what the journal shows: the beginning, then a line now and then
+    lacks = said[0].pop("spot_minutes_nobody_asks_for")                           # nothing was downloaded first, and this run never asks for what came before its history
+    assert lacks == dict(minutes=7 * 1440, first="2026-12-29 15:00:00 UTC", last="2027-01-05 14:59:00 UTC", the_rule_has_no_value_before="2027-01-12 15:01:00 UTC",
+                         of_those_in_the_protected_window=9 * 60,
+                         note=lacks["note"]) and "`kt backfill` does, before the run is started" in lacks["note"]
+    assert journal(state)[-2][1]["spot_minutes_nobody_asks_for"] == lacks
     assert said[0] == {"shadow_run": st["run_id"], "phase": "observe", "series": "KXBTC15M", "began": "now", "until_ts": shadow.active(w.led).end_ts,
                        "can_send_orders": False}
     assert len(said) >= 3 and all(x["can_send_orders"] is False and x["shadow_run"] == st["run_id"] for x in said)
@@ -368,6 +373,10 @@ def test_the_observe_phase_has_its_own_gates_on_the_command_line(tmp_path, capsy
     out = capsys.readouterr().out
     p = json.loads(out[:out.index("\nThis authorizes")])
     assert p["phase"] == "observe" and p["candle_history_from_s"] == jan(0) - 4 * 86_400 and "OBSERVATION ONLY" in out and "shadow run" in out
+    lacks = p["spot_minutes_nobody_asks_for"]                                     # no spot record here: of the last seven days, all that came before that history
+    assert (lacks["first"], lacks["last"], lacks["minutes"]) == ("2026-12-29 14:58:00 UTC", "2026-12-31 23:59:00 UTC", 2 * 1440 + 9 * 60 + 2)
+    assert lacks["of_those_in_the_protected_window"] == 9 * 60 + 2 and "\n542 of them lie in the protected window: nothing ever asks for those" in out
+    assert f"NOTE, before you arm this: {lacks['minutes']} minutes" in out[out.index("\nThis authorizes"):] and "no value before 2027-01-08 00:01:00 UTC" in out
     assert cli.main(on + ["shadow", "preview", "--until", "2027-01-05T17:00", "--history-from", "2027-01-01T00:00"]) == 2
     capsys.readouterr()
     assert cli.main(on + ["shadow", "arm", "--run-id", p["run_id"], "--approve", "SHADOW wrong"]) == 2

@@ -41,6 +41,7 @@ RELEASE_EVIDENCE_MIN = 12           # characters: what the owner checked, where 
 RELEASE_CLOSED = ("the release acknowledgment is closed in this build: it states that the December read was an eligible one, and the owner "
                   "holds that read (E-021: inconclusive, with documented departures) ineligible for it. Each BTC activity has a permission "
                   "of its own instead (kt permit status)")
+SERVER_RECORDS = "/var/lib/kt/"     # the server's own records (its state folder and the artifacts): never the place of a rehearsal's acknowledgment
 BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"   # Linux draws a new one at every boot
 
 _CRYPTO_WORDS = ("BTC", "BITCOIN", "ETH", "ETHEREUM", "CRYPTO", "SOL", "SOLANA", "XRP", "DOGE", "BRTI",
@@ -225,9 +226,14 @@ def ack_release(control_ledger, statement: str, by: str, *, read_completed_ms: i
     scheduled start, and it needs the owner's statement that the read is complete, was eligible and is archived, the
     time the read completed (between that start and now), the owner's evidence (what they checked, where and when)
     and their name. Nothing is recorded when anything is refused. Closed altogether outside an offline process
-    (`RELEASE_CLOSED`)."""
+    (`RELEASE_CLOSED`), and for the server's own records in an offline one too: nothing here would be opened by it, but a
+    build from before this one, put back later, would open its BTC gates on it."""
     if not STARTED_OFFLINE:
         raise NotReleased(RELEASE_CLOSED)
+    path = str(getattr(control_ledger, "path", ""))
+    if any(p.startswith(SERVER_RECORDS) for p in (os.path.abspath(path), os.path.realpath(path))):
+        raise NotReleased("the release acknowledgment is never written into the server's own records: an earlier build, put back, would "
+                          "open on it. A rehearsal keeps records of its own")
     now = control_ledger.now()
     if now < READ_SCHEDULED_MS:
         raise NotReleased("the official read is scheduled for 2026-12-30 00:40 UTC; acknowledgment refused before then")

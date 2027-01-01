@@ -14,7 +14,8 @@ What it is not, by construction (tests/test_feed_check.py):
   process's memory alone;
 * no qualification: its run lives in a temporary folder that is removed when it ends. Nothing is written where the
   paper phase's or the pilot's gates read (`<state>/shadow/`, `<state>/spot-minutes.db`, the shadow, pilot and control
-  ledgers). The spot record is COPIED into that folder for the strategy to read; minutes it fetches go into the copy;
+  ledgers). The spot record is COPIED into that folder and minutes it fetches go into the copy. Of the copy the strategy is
+  handed nothing at the start, and while it runs only the minutes since the permission began: no value, in any second;
 * no identifier: counts, durations and the code's own reasons, with every market or strike name replaced by
   `<market>`; no price, strike, connection id, key or account.
 
@@ -518,7 +519,7 @@ def refusal(*, state_dir: str, artifacts_dir: str, seconds: int, permission: str
     if len(" ".join(str(permission or "").split())) < 12:
         return ("state the basis on which this use of the sources' market data is permitted (--permission \"...\"): it is shown "
                 "in the report, never stored, and the engine does not judge it")
-    if os.environ.get("KT_OFFLINE") == "1":
+    if guards.offline():
         return "offline (KT_OFFLINE=1): every source would be refused; nothing was opened"
     control_path = os.path.join(state_dir, "control.db")
     if not os.path.exists(control_path):

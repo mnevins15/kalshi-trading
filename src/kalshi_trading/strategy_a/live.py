@@ -97,7 +97,7 @@ def gates_open(control_path: str, check=None, permits=()) -> permissions.Pass:
     """The gates every guarded read passes at EVERY call, before anything leaves this machine: not offline, the caller's
     authorization still open (`check` raises otherwise), and the permissions the caller names in force at this moment, read
     from the control ledger's file (`permissions.require`). Returns the pass: what the exchange client asks to be shown, and
-    the closed intervals whose candles are not asked for. A caller that waits between two requests asks it meanwhile too."""
+    the closed intervals, of which nothing is asked for. A caller that waits between two requests asks it meanwhile too."""
     if guards.offline():
         raise SourceBlocked("KT_OFFLINE=1: no data request is made")
     if check is not None:
@@ -157,7 +157,7 @@ def candle_fetch(control_path: str, want, *, earliest_s: int, get=https_get, che
         if a < earliest_s:
             raise SourceBlocked("candles: the range begins before the history is allowed to begin")
         if opened.touches_closed(a, b):
-            raise SourceBlocked("candles: the range touches a closed interval of the permission in force; nothing is asked")
+            raise SourceBlocked("candles: the range touches a closed interval on record; nothing is asked")
         if held is None and store.outside_window(a, b) != [(a, b)]:
             raise SourceBlocked("candles: the range touches the protected window; nothing is asked")
         if held is not None and held.parts(a, b) != [(a, b)]:
@@ -180,12 +180,41 @@ def candle_fetch(control_path: str, want, *, earliest_s: int, get=https_get, che
     return fetch
 
 
+def _without_closed(text: str, over: list, *, ladder: bool) -> str:
+    """A listing answer without what belongs to the closed intervals `over` ([a, b) in milliseconds, all of them past): of the
+    15-minute series every market that was open in one, and every one that does not say when it opened; of the hourly ladder
+    every strike that closed in one (a strike still open after it is a strike of now). Untouched when nothing is taken out."""
+    from .roll import epoch_s
+    try:
+        d = json.loads(text)
+        kept = []
+        for m in d["markets"]:
+            opened, closes = epoch_s(m.get("open_time")), epoch_s(m.get("close_time"))
+            if closes is None:
+                raise ValueError("a record without a readable close time")
+            if ladder:
+                inside = any(a < closes * 1000 <= b for a, b in over)
+            else:
+                inside = opened is None or any(opened * 1000 < b and a < closes * 1000 for a, b in over)
+            if not inside:
+                kept.append(m)
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as e:
+        raise ExchangeError("a listing answer could not be held against the closed intervals on record; it was discarded unread") from e
+    return text if len(kept) == len(d["markets"]) else json.dumps(dict(d, markets=kept), separators=(",", ":"))
+
+
 def listing_fetch(control_path: str, api, query, *, check=None, pages: bool = False, policy=None, permits=()):
     """`fetch()` for a poller of a Kalshi listing (`pump.Poller`): the 15-minute series, or the hourly ladder with
     `pages=True` (its listing may take several requests and must be whole, `roll.paged`). `api` is a read-only view of
     the exchange client (`modes.shadow.ReadOnlyApi`); `query()` gives the filters for this moment. The gates of
-    `gates_open` are passed at every call, and the pass they give is shown to the client, which refuses a
-    BTC listing without it. A lower close-time bound that reaches back into the protected window is moved to its end:
+    `gates_open` are passed before every request, each page of a listing included, and the pass they give is shown to the
+    client, which refuses a BTC listing without it.
+
+    Under a permission, nothing that closed before it began is asked for, nor anything that closed before the end of a closed
+    interval that has passed: the lower close-time bound is raised to that moment (`Pass.first_s`). What the answer still
+    holds of such an interval is taken out before anything reads it (`_without_closed`).
+
+    A lower close-time bound that reaches back into the protected window is moved to its end:
     a market that closed inside it is not asked for. An UPPER bound inside the window is never moved (moving it to
     the window's end would widen the request across the whole window): the request is refused. With the clock right,
     an upper bound is an hour or two after a moment after the release, so this happens only with a clock weeks
@@ -208,8 +237,18 @@ def listing_fetch(control_path: str, api, query, *, check=None, pages: bool = Fa
         return out
 
     def fetch() -> str:
-        shown = gates_open(control_path, check, permits)
+        opened = [gates_open(control_path, check, permits)]
         q = dict(query())
+        if not opened[0].released:
+            q["min_close_ts"] = max(int(q.get("min_close_ts") or 0), opened[0].first_s())
+
+        def page(one: dict) -> str:
+            shown = opened.pop() if opened else gates_open(control_path, check, permits)     # every page is a request of its own
+            text = screened(api.markets_text(one, control_ledger=shown), one)
+            # An interval that ended before every close asked for (for the 15-minute series: a day before) has nothing in this answer.
+            reach = (int(one.get("min_close_ts") or 0) - (0 if pages else 86_400)) * 1000
+            over = [(a, b) for a, b in shown.over() if b >= reach]
+            return _without_closed(text, over, ladder=pages) if over else text
         if q.get("max_close_ts") is not None and guards.is_protected_ts(int(q["max_close_ts"]) * 1000):
             raise guards.IsolationError("listing filter max_close_ts falls inside the protected window: moving it would "
                                         "widen the request across the window, so nothing is asked (is the clock right?)")
@@ -219,12 +258,12 @@ def listing_fetch(control_path: str, api, query, *, check=None, pages: bool = Fa
         if not pages:
             if len(asks) != 1:
                 raise ExchangeError("a one-page listing cannot be split around the protected instants")
-            return screened(api.markets_text(asks[0], control_ledger=shown), asks[0])
+            return page(asks[0])
         if len(asks) == 1:
-            return roll.paged(lambda one: screened(api.markets_text(one, control_ledger=shown), one), asks[0])
+            return roll.paged(page, asks[0])
         seen, out = set(), []
         for one in asks:
-            for m in json.loads(roll.paged(lambda x: screened(api.markets_text(x, control_ledger=shown), x), one))["markets"]:
+            for m in json.loads(roll.paged(page, one))["markets"]:
                 if m.get("ticker") not in seen:
                     seen.add(m.get("ticker"))
                     out.append(m)
@@ -248,7 +287,7 @@ def ladder_candle_fetch(control_path: str, api, want, *, check=None, policy=None
         if policy is not None and any(policy.names_protected(t) for t in asked["tickers"]):
             raise guards.IsolationError("5 pm policy: a protected strike's candles are never asked for")
         if shown.touches_closed(int(asked["start_ts"]) - 60, int(asked["end_ts"])):
-            raise SourceBlocked("ladder candles: the range touches a closed interval of the permission in force; nothing is asked")
+            raise SourceBlocked("ladder candles: the range touches a closed interval on record; nothing is asked")
         text = api.candles_text(asked["tickers"], asked["start_ts"], asked["end_ts"], control_ledger=shown)
         try:
             answer = json.loads(text)

@@ -7,11 +7,13 @@ transports are fakes, and no test grants anything outside its own folder.
 that were not started offline, so that the release acknowledgment opens nothing, as on the server."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import select
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -21,14 +23,15 @@ from datetime import datetime
 
 import pytest
 from conftest import Clock, FakeTerminal, grant_all
-from test_series import FakeWorld, jan, permit_for
+from test_series import FakeWorld, iso, jan, permit_for
 
 from kalshi_trading import cli, fivepm, guards, permissions
 from kalshi_trading import importer as im
 from kalshi_trading import ledger as L
+from kalshi_trading.exchange import ExchangeError
 from kalshi_trading.live_loop import LiveLoop
 from kalshi_trading.modes import backfill, feed_check, options_diagnostic, pilot, series, shadow, warmup
-from kalshi_trading.strategy_a import live, store
+from kalshi_trading.strategy_a import live, roll, store
 
 HOUR, DAY = 3_600_000, 86_400_000
 NOW = jan(15, 1) * 1000                              # 5 January 2027, 15:01:00 UTC, made up
@@ -116,6 +119,9 @@ def test_the_terms_are_refused_unless_they_say_everything_and_a_refusal_writes_n
         (dict(from_ts=NOW - 1), "begins now or within 7 days"), (dict(from_ts=NOW + 7 * DAY + 1, until_ts=NOW + 8 * DAY), "begins now or within 7 days"),
         (dict(basis="because"), "state why"), (dict(basis=" " * 40), "state why"), (dict(by="  "), "the owner's name"),
         (dict(closed=[(NOW + 2, NOW + 1)]), "a closed interval is two times"), (dict(closed=[(NOW, NOW)]), "a closed interval"), (dict(closed=[(NOW,)]), "a closed interval"),
+        (dict(closed=[(NOW - 120 * DAY - 1, NOW)]), "no earlier than 120 days ago.*Is its date right\\? No command takes one back"),      # a date of the wrong year
+        (dict(closed=[(NOW, NOW + HOUR + 1)]), "no later than the permission it is named with"),
+        (dict(closed=[(NOW - DAY, NOW + 1_800_000), (NOW + 1_800_000, NOW + HOUR)]), "its whole time lies in a closed interval"),
         (dict(research=None), "name research's statement"), (dict(research={"name": "x", "sha256": "5e" * 32}), "name research's statement"),
         (dict(research={"name": "part1.pdf", "sha256": "5E" * 32}), "SHA-256"), (dict(research={"name": "part1.pdf", "sha256": "5e" * 31}), "SHA-256"),
         (dict(research={"name": "part1.pdf"}), "SHA-256")]
@@ -166,7 +172,7 @@ def test_it_is_recorded_only_when_the_line_shown_is_typed_within_five_minutes_an
     clock.t = NOW + permissions.CONFIRM_WITHIN_MS
     permissions.give(control, rec, f"  {permissions.phrase(rec)}  ")              # spaces around a pasted line are no reason to refuse
     assert open_now(control) == ["paper"]
-    with pytest.raises(permissions.NotPermitted, match="on record already: revoke it first"):
+    with pytest.raises(permissions.NotPermitted, match=r"was given on this boot already, and stands: revoke it first \(kt permit revoke paper\)"):
         permissions.give(control, rec, permissions.phrase(rec))                  # used: the same line gives nothing twice
     rows = control.db.execute("SELECT kind, body FROM journal WHERE kind LIKE 'permission_%'").fetchall()
     assert [r[0] for r in rows] == ["permission_given"] and json.loads(rows[0][1])["id"] == rec["id"]
@@ -174,17 +180,24 @@ def test_it_is_recorded_only_when_the_line_shown_is_typed_within_five_minutes_an
 
 def test_what_the_owner_reads_holds_every_term_and_declares_no_eligibility(control, this_boot):
     spans = [(NOW + HOUR, NOW + 2 * HOUR), (NOW + 3 * HOUR, NOW + 4 * HOUR)]
+    this_boot.give(control, "history", closed=[(NOW - HOUR, NOW)])
+    this_boot.revoke(control, "history")
     for use in USES:
         rec = this_boot.terms(control, use, from_ts=NOW + 60_000, closed=spans, research=this_boot.STATEMENT, basis=BASIS, by="A. Owner")
+        assert rec["closed_before"] == [[NOW - HOUR, NOW]]                       # the one already on record
         text = "\n".join(permissions.lines(rec))
         for said in (permissions.OPENS[use], permissions.FACTS, BASIS, "Given by: A. Owner", "Begins:  2027-01-05 15:02:00 UTC", "Ends:    2027-01-06 03:01:00 UTC, or at a restart",
                      "Closed:  2027-01-05 16:01:00 UTC to 2027-01-05 17:01:00 UTC", "Closed:  2027-01-05 18:01:00 UTC to 2027-01-05 19:01:00 UTC",
+                     "Closed already, on record here:  2027-01-05 14:01:00 UTC to 2027-01-05 15:01:00 UTC", permissions.CLOSED_MEANS, permissions.CLOSED_COSTS,
                      "Always closed: whatever this says: 7 to 29 December 2026", "the 5 pm events", this_boot.STATEMENT["name"], this_boot.STATEMENT["sha256"],
                      f"kt permit revoke {use}"):
             assert said in text, (use, said)
         shown = {k for k, v in rec.items() if k in ("facts", "opens", "basis", "by") and v in text}
         assert shown == {"facts", "opens", "basis", "by"}
-        assert set(rec) == {"form", "id", "use", "facts", "opens", "basis", "research", "from_ts", "until_ts", "closed", "by", "ts", "boot", "digest"}
+        assert set(rec) == {"form", "id", "use", "facts", "opens", "basis", "research", "from_ts", "until_ts", "closed", "closed_before", "by", "ts", "boot",
+                            "digest"}
+    for said in ("no command takes it back", "seven days after", "about 64 days after"):      # what it costs is part of what is confirmed
+        assert said in permissions.CLOSED_MEANS + permissions.CLOSED_COSTS
     for text in (permissions.FACTS, *permissions.OPENS.values()):
         assert "eligible read" not in text and guards.RELEASE_STATEMENT not in text
     assert "ineligible" in permissions.FACTS and "declares no research eligibility" in permissions.FACTS and "no evidence of a right to any data" in permissions.FACTS
@@ -223,11 +236,11 @@ def test_of_two_given_at_the_same_moment_the_second_sees_the_first(tmp_path, clo
     blind, paper = this_boot.terms(here, "blind"), this_boot.terms(there, "paper")
     real, tried = permissions._conflicts, []
 
-    def meanwhile(control, use):
-        real(control, use)
-        if control is here and not tried:                                        # the first has just been checked, and is not written yet
+    def meanwhile(use, around):
+        real(use, around)
+        if use == "blind" and not tried:                                         # the first has just been checked, and is not written yet
             tried.append(True)
-            with pytest.raises(sqlite3.OperationalError, match="locked"):
+            with pytest.raises(permissions.NotPermitted, match="the control ledger could not be written .*locked.*it is NOT in force, and nothing was recorded"):
                 permissions.give(there, paper, permissions.phrase(paper))
     monkeypatch.setattr(permissions, "_conflicts", meanwhile)
     permissions.give(here, blind, permissions.phrase(blind))
@@ -243,7 +256,7 @@ def test_it_begins_and_ends_to_the_millisecond_and_is_closed_in_its_closed_inter
     a, b = NOW + 2 * HOUR, NOW + 3 * HOUR
     this_boot.give(control, "diagnostic", from_ts=NOW + HOUR, until_ts=NOW + 5 * HOUR, closed=[(a, b)])
     for at, want, why in ((NOW, False, "it begins at 2027-01-05 16:01:00 UTC"), (NOW + HOUR - 1, False, "it begins at"), (NOW + HOUR, True, None), (a - 1, True, None),
-                          (a, False, "one of its closed intervals, until 2027-01-05 18:01:00 UTC"), (b - 1, False, "one of its closed intervals"), (b, True, None),
+                          (a, False, "this is one of the closed intervals, until 2027-01-05 18:01:00 UTC"), (b - 1, False, "one of the closed intervals"), (b, True, None),
                           (NOW + 5 * HOUR - 1, True, None), (NOW + 5 * HOUR, False, "it ended at 2027-01-05 20:01:00 UTC"), (NOW + 50 * DAY, False, "it ended at")):
         clock.t = at
         assert opens(control, "diagnostic") is want, at - NOW
@@ -267,7 +280,7 @@ def test_a_revocation_closes_it_at_once_and_says_who_and_why(control, this_boot)
     assert open_now(control) == ["pilot"] and permissions.problem(control, "paper") == "it was revoked"
     assert sorted(os.listdir(this_boot.run))[-1] == f"revoked-{rec['id']}"
     row = json.loads(control.db.execute("SELECT body FROM journal WHERE kind='permission_revoked'").fetchone()[0])
-    assert row == {"use": "paper", "id": rec["id"], "ts": NOW, "by": "owner", "why": BASIS, "on_this_boots_record": True}
+    assert row == {"use": "paper", "ids": [rec["id"]], "ts": NOW, "by": "owner", "why": BASIS, "on_this_boots_record": True}
     assert permissions.revoke(control, "paper", by="owner", why=BASIS)["this_boot"] is True          # once more: still closed
     with pytest.raises(permissions.NotPermitted, match="none is on record, so there is nothing to revoke"):
         permissions.revoke(control, "history", by="owner", why=BASIS)
@@ -275,18 +288,81 @@ def test_a_revocation_closes_it_at_once_and_says_who_and_why(control, this_boot)
     assert open_now(control) == ["paper", "pilot"]
 
 
-def test_a_revocation_works_whatever_is_broken(control, this_boot, clock, monkeypatch):
+def _full(path, text):
+    raise OSError(28, "No space left on device")
+
+
+def test_a_revocation_works_whatever_is_broken(tmp_path, control, this_boot, clock, monkeypatch):
+    """On this boot its own file closes it; where that cannot be written, what opened it is taken away; and the ledger says so
+    too. Each of the two is enough for every gate, and only the first for an armed pilot: the answer says which were done."""
+    def revoke(led, use="history"):
+        return permissions.revoke(led, use, by="owner", why=BASIS)
     rec = this_boot.give(control, "history")
-    monkeypatch.setattr(permissions, "RUN_DIR", str(this_boot.tmp / "gone"))      # this boot's record cannot be written
-    assert permissions.revoke(control, "history", by="owner", why=BASIS) == {"this_boot": False, "ledger": True}
-    monkeypatch.setattr(permissions, "RUN_DIR", this_boot.run)
-    assert os.listdir(this_boot.run) == [f"given-{rec['id']}"] and not opens(control, "history")    # the ledger's own word closes it
+    with monkeypatch.context() as m:                                              # this boot's folder is gone: nothing it holds opens anything
+        m.setattr(permissions, "RUN_DIR", str(this_boot.tmp / "gone"))
+        assert not opens(control, "history") and revoke(control) == {"this_boot": True, "ledger": True}
+    assert os.listdir(this_boot.run) == [f"given-{rec['id']}"] and not opens(control, "history")    # back, it opens nothing: the ledger's own word closes it
+    # a full file system, on which no file can be made: what opened it is taken away
+    assert revoke(control) == {"this_boot": True, "ledger": True}
+    rec = this_boot.give(control, "history")
+    p = permissions.require(control, "history")
+    with monkeypatch.context() as m:
+        m.setattr(permissions, "_new_file", _full)
+        assert revoke(control) == {"this_boot": True, "ledger": True}
+    assert not [x for x in os.listdir(this_boot.run) if rec["id"] in x] and not opens(control, "history")
+    assert p.ended(NOW) == "this boot's record of the permission for history is gone, or was changed"       # and an armed pilot would see it
+    # nothing can be written or taken away there: the ledger alone closes it, and an armed pilot is not ended by that
+    rec = this_boot.give(control, "history")
+    p = permissions.require(control, "history")
+    with monkeypatch.context() as m:
+        m.setattr(permissions, "_new_file", _full)
+        m.setattr(permissions.os, "unlink", lambda path: (_ for _ in ()).throw(OSError(30, "Read-only file system")))
+        assert revoke(control) == {"this_boot": False, "ledger": True}
+    assert not opens(control, "history") and p.ended(NOW) is None
+    assert json.loads(control.db.execute("SELECT body FROM journal WHERE kind='permission_revoked' ORDER BY rowid DESC").fetchone()[0])["on_this_boots_record"] is False
+    assert revoke(control)["this_boot"] is True and p.ended(NOW) == "the permission for history was revoked"            # once it can be
+    # no ledger, or one that cannot be written: closed on this boot all the same
+    for led, said in ((None, {"this_boot": True, "ledger": False}), (L.Ledger(control.path, readonly=True, clock=clock), {"this_boot": True, "ledger": False})):
+        rec = this_boot.give(control, "history")
+        assert revoke(led) == said
+        assert permissions.problem(control, "history") == "it was revoked on this boot" and os.path.exists(os.path.join(this_boot.run, f"revoked-{rec['id']}"))
+        if led is not None:
+            led.close()
+    # whatever the ledger holds in its place, and whatever another ledger of this machine gave: every one of this use given on this boot is closed
+    other = L.Ledger(str(tmp_path / "other.db"), clock=clock)
+    made = this_boot.give(other, "history")
+    was = set(os.listdir(this_boot.run))
     for raw in ("not json", "[1]", "{}", json.dumps({"id": "../../etc/passwd", "use": "history"})):
         control.set_meta("permission:history", raw)
         assert not opens(control, "history")
-        assert permissions.revoke(control, "history", by="owner", why=BASIS) == {"this_boot": False, "ledger": True}
-        assert not opens(control, "history")
-    assert os.listdir(this_boot.run) == [f"given-{rec['id']}"]                    # nothing was written outside the record, and nothing in it
+        assert revoke(control) == {"this_boot": True, "ledger": True}
+        assert not opens(control, "history") and permissions.problem(other, "history") == "it was revoked on this boot"
+    assert set(os.listdir(this_boot.run)) == was | {f"revoked-{made['id']}"}     # nothing was written outside the record
+    other.close()
+
+
+def test_one_that_was_never_finished_is_revoked_and_given_again(control, this_boot):
+    """A file of this boot without a record in the ledger, as a crash leaves it: it opens nothing, and it does not stand in
+    the way for longer than the owner needs to revoke it. So does a file that cannot be read."""
+    rec = this_boot.terms(control, "paper")
+    permissions._put_given(rec, ())
+    assert permissions.problem(control, "paper") == "none is on record" and open_now(control) == []
+    with pytest.raises(permissions.NotPermitted, match="was given on this boot already, and stands: revoke it first"):
+        this_boot.terms(control, "paper")
+    assert this_boot.revoke(control, "paper") == {"this_boot": True, "ledger": True} and control.get_meta("permission:paper") is None
+    this_boot.give(control, "paper")
+    with open(os.path.join(this_boot.run, "given-permit-" + "9" * 16), "w") as fh:          # another that cannot be read: it may be any of them
+        fh.write("{}")
+    assert open_now(control) == [] and "a file of this boot's own record cannot be read" in permissions.problem(control, "paper")
+    assert "`kt permit revoke paper` closes it, and so does a restart" in permissions.problem(control, "paper")
+    with pytest.raises(permissions.NotPermitted, match="cannot be read .*so nothing is given. `kt permit revoke diagnostic` closes a file of it"):
+        this_boot.terms(control, "diagnostic")
+    this_boot.revoke(control, "paper")
+    this_boot.give(control, "paper")
+    assert open_now(control) == ["paper"]
+    for name in ("given-permit-" + "9" * 15, "given-permit-XYZ", "revoked-", "given-permit-" + "8" * 16 + ".new", "STOP"):   # other files are nothing to it
+        open(os.path.join(this_boot.run, name), "w").close()
+    assert open_now(control) == ["paper"]
 
 
 def test_a_restart_of_the_machine_ends_every_permission_and_a_restart_of_a_service_ends_none(tmp_path, clock, this_boot):
@@ -407,32 +483,46 @@ def test_a_record_this_build_would_not_make_opens_nothing_whatever_its_digest_an
         rec = {**this_boot.terms(control, "paper"), **changed}
         rec["digest"] = permissions.digest(rec)
         control.set_meta(f"permission:{under}", json.dumps(rec, sort_keys=True))
-        permissions._mark(rec["id"], "given", rec["digest"] + "\n")
+        permissions._put_given(rec, ())
         return rec
-    on_record()
+
+    def away(rec):
+        control.db.execute("DELETE FROM meta WHERE k='permission:paper'")
+        os.unlink(os.path.join(this_boot.run, f"given-{rec['id']}"))
+    rec = on_record()
     assert open_now(control) == ["paper"]                                         # written like this, a right one does open
-    control.db.execute("DELETE FROM meta WHERE k='permission:paper'")
+    away(rec)
     for changed in (dict(facts=permissions.FACTS + " And more."), dict(opens=permissions.OPENS["paper"] + " And more."), dict(until_ts=NOW + 31 * DAY + 1),
                     dict(until_ts=NOW), dict(from_ts=NOW - 1), dict(from_ts=NOW + 7 * DAY + 1, until_ts=NOW + 8 * DAY), dict(form=2), dict(closed=[[2, 1]]), dict(closed=None),
-                    dict(basis="because"), dict(by=" "), dict(research=None), dict(research={"name": "part1.pdf", "sha256": "5e" * 31})):
+                    dict(closed_before=[[2, 1]]), dict(closed_before=None), dict(basis="because"), dict(by=" "), dict(research=None), dict(research={"name": "part1.pdf", "sha256": "5e" * 31})):
         rec = on_record(**changed)
-        assert open_now(control) == [] and "was changed, or is of another form" in permissions.problem(control, "paper"), changed
+        assert open_now(control) == [] and "under another build's words or limits, was changed, or cannot be read: read the terms and give it again" in permissions.problem(
+            control, "paper"), changed
         with pytest.raises(permissions.NotPermitted, match="not the terms this build made"):
             permissions.give(control, rec, permissions.phrase(rec))
-        control.db.execute("DELETE FROM meta WHERE k='permission:paper'")
+        away(rec)
     on_record(under="pilot", opens=permissions.OPENS["pilot"])                    # the visible paper's, put in the pilot's place
-    assert open_now(control) == [] and "was changed, or is of another form" in permissions.problem(control, "pilot")
+    assert open_now(control) == [] and "was changed, or cannot be read" in permissions.problem(control, "pilot")
 
 
-def test_this_boots_record_is_written_once_follows_no_link_and_is_read_by_the_group(control, this_boot):
+def test_this_boots_record_is_written_once_follows_no_link_and_is_read_by_the_group(control, this_boot, monkeypatch):
     old = os.umask(0o077)                                                         # as sudo may leave it
     try:
-        rec = this_boot.terms(control, "paper")
-        trap = os.path.join(this_boot.tmp, "elsewhere")
-        os.symlink(trap, os.path.join(this_boot.run, f"given-{rec['id']}"))
-        with pytest.raises(permissions.NotPermitted, match="could not be written .*it is NOT in force"):
-            permissions.give(control, rec, permissions.phrase(rec))
-        assert not os.path.exists(trap) and not opens(control, "paper")
+        trap, real = os.path.join(this_boot.tmp, "elsewhere"), permissions._new_file
+        for name, late in (("given-{}", False), ("given-{}.new", False), ("given-{}", True)):      # planted before, or in the middle of the write
+            rec = this_boot.terms(control, "paper")
+            link = os.path.join(this_boot.run, name.format(rec["id"]))
+            if late:
+                monkeypatch.setattr(permissions, "_new_file", lambda path, text, link=link: (real(path, text), os.symlink(trap, link)))
+            else:
+                os.symlink(trap, link)
+            with pytest.raises(permissions.NotPermitted, match="could not be written .*it is NOT in force|cannot be read .*so nothing is given"):
+                permissions.give(control, rec, permissions.phrase(rec))
+            monkeypatch.setattr(permissions, "_new_file", real)
+            assert not os.path.exists(trap) and not opens(control, "paper") and control.get_meta("permission:paper") is None
+            if os.path.lexists(link):
+                os.unlink(link)
+            assert os.listdir(this_boot.run) == []                                # no draft is left either
         rec = this_boot.give(control, "diagnostic")
     finally:
         os.umask(old)
@@ -441,6 +531,202 @@ def test_this_boots_record_is_written_once_follows_no_link_and_is_read_by_the_gr
     for bad in ("permit-XYZ", "../x", "permit-" + "a" * 17, ""):
         with pytest.raises(permissions.NotPermitted):
             permissions._name(bad, "given")
+
+
+@pytest.mark.parametrize("where", ["the draft", "the link", "after it"])
+def test_a_give_that_is_killed_at_any_point_leaves_it_closed(tmp_path, this_boot, clock, where):
+    """A process of its own, killed (SIGKILL) while it writes what opens the permission: before the file has its name, and
+    after. The ledger has not taken the record, so nothing is open; revoked and given again, it is."""
+    path = str(tmp_path / "control.db")
+    L.Ledger(path, clock=clock).close()
+
+    def die(*a, **kw):
+        os.kill(os.getpid(), signal.SIGKILL)
+    pid = os.fork()
+    if pid == 0:
+        try:
+            led = L.Ledger(path, clock=clock)
+            rec = this_boot.terms(led, "paper")
+            if where == "the draft":
+                permissions._new_file = die
+            elif where == "the link":
+                permissions.os.link = die
+            else:
+                real = permissions._put_given
+                permissions._put_given = lambda *a: (real(*a), die())
+            permissions.give(led, rec, permissions.phrase(rec))
+        finally:
+            os._exit(1)
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == -signal.SIGKILL
+    led = L.Ledger(path, clock=clock)
+    assert open_now(led) == [] and permissions.problem(led, "paper") == "none is on record" and counts(led)[1] == 0
+    made = [x for x in os.listdir(this_boot.run) if x.startswith("given-") and not x.endswith(".new")]
+    assert len(made) == (1 if where == "after it" else 0)
+    if made:
+        with pytest.raises(permissions.NotPermitted, match="stands: revoke it first"):
+            this_boot.give(led, "paper")
+        this_boot.revoke(led, "paper")
+    this_boot.give(led, "paper")
+    assert open_now(led) == ["paper"]
+    led.close()
+
+
+def test_a_ledger_that_does_not_take_it_leaves_nothing_behind_on_this_boot(control, this_boot, monkeypatch):
+    """The commit itself fails, after this boot's file was made: the file goes again, and the owner is told what happened."""
+    real = control.tx
+
+    @contextlib.contextmanager
+    def fails():
+        with real() as db:
+            yield db
+            raise sqlite3.OperationalError("disk I/O error")
+    before = counts(control)
+    with monkeypatch.context() as m:
+        m.setattr(control, "tx", fails)
+        with pytest.raises(permissions.NotPermitted, match="the control ledger could not be written .*disk I/O error.*: it is NOT in force, and nothing was recorded"):
+            this_boot.give(control, "paper", closed=[(NOW, NOW + 1)])
+    assert os.listdir(this_boot.run) == [] and counts(control) == before and open_now(control) == []
+    this_boot.give(control, "paper")
+    assert open_now(control) == ["paper"] and permissions.closed_intervals(control) == []
+
+
+def test_blind_and_visible_exclude_each_other_whichever_ledger_each_was_written_into(tmp_path, this_boot, clock):
+    """Two state folders on one machine: what stands is read from this boot's own record, which both share."""
+    here, there = (L.Ledger(str(tmp_path / f"{n}.db"), clock=clock) for n in ("here", "there"))
+    early = {u: this_boot.terms(there, u) for u in ("paper", "pilot")}             # terms shown before, and confirmed after
+    this_boot.give(here, "blind")
+    for use in ("paper", "pilot"):
+        with pytest.raises(permissions.NotPermitted, match="cannot stand beside blind observation: the rule's results would be seen. Revoke blind first"):
+            this_boot.terms(there, use)
+        with pytest.raises(permissions.NotPermitted, match="cannot stand beside blind observation"):
+            permissions.give(there, early[use], permissions.phrase(early[use]))
+    with pytest.raises(permissions.NotPermitted) as e:                            # and the gate of an ordinary run says what to do about it
+        permissions.require(there, "paper")
+    assert str(e.value).endswith("Blind observation was given on this boot: nothing whose results can be read runs beside it. A blind run is the observe run previewed with --blind")
+    this_boot.give(there, "diagnostic")
+    assert (open_now(here), open_now(there)) == (["blind"], ["diagnostic"])
+    # both there all the same, as two writes that saw nothing of each other would leave them: each closes the other, whichever ledger is asked
+    monkey = this_boot.terms(here, "history")                                     # any good record of this boot; its use and words are changed below
+    rec = {**monkey, "use": "paper", "opens": permissions.OPENS["paper"], "research": this_boot.STATEMENT}
+    rec["digest"] = permissions.digest(rec)
+    there.set_meta("permission:paper", json.dumps(rec, sort_keys=True))
+    permissions._put_given(rec, ())
+    assert permissions.problem(there, "paper") == "blind observation was given on this boot too, and each excludes the other: revoke one of them"
+    assert permissions.problem(here, "blind") == "visible paper was given on this boot too, and each excludes the other: revoke one of them"
+    assert (open_now(here), open_now(there)) == ([], ["diagnostic"])
+    this_boot.revoke(here, "paper")                                               # from either ledger: it is this boot's record that closes it
+    assert (open_now(here), open_now(there)) == (["blind"], ["diagnostic"]) and permissions.problem(there, "paper") == "it was revoked on this boot"
+    here.close(), there.close()
+
+
+# ------------------------------------------------------------------------------------------------ a closed interval belongs to the machine
+def test_a_closed_interval_is_kept_by_every_permission_and_for_good(tmp_path, this_boot, clock):
+    """Named once, with any one of them: those given before it, those given after it and those of the next boot keep it,
+    whatever becomes of the one it was named with."""
+    path = str(tmp_path / "control.db")
+    control = L.Ledger(path, clock=clock)
+    older = _copy(path, tmp_path / "older.db")
+    a, b = NOW + 2 * HOUR, NOW + 3 * HOUR
+    this_boot.give(control, "history")
+    early = permissions.require(control, "history")                               # a pass from before it was named, as an armed pilot holds one
+    this_boot.give(control, "diagnostic", closed=[(a, b)])
+    later = this_boot.give(control, "paper")
+    assert later["closed"] == [] and later["closed_before"] == [[a, b]]
+
+    def open_at(ms) -> list:
+        clock.t = ms
+        try:
+            return open_now(control)
+        finally:
+            clock.t = NOW
+    assert open_at(a - 1) == ["diagnostic", "history", "paper"] == open_at(b) and open_at(a) == [] == open_at(b - 1)
+    assert early.closed == () and [early.ended(x) for x in (a - 1, a, b - 1, b)] == [None, *["a closed interval began at 2027-01-05 17:01:00 UTC"] * 2, None]
+    this_boot.revoke(control, "diagnostic")
+    assert open_at(a) == [] and permissions.closed_intervals(control) == ["2027-01-05 17:01:00 UTC to 2027-01-05 18:01:00 UTC"]
+    this_boot.again()                                                             # the next boot: nothing is given, and the list is still on record
+    assert permissions.closed_intervals(control) == ["2027-01-05 17:01:00 UTC to 2027-01-05 18:01:00 UTC"]
+    this_boot.give(control, "paper", closed=[(b, b + HOUR), (a - 60_000, a + 1)])         # touching, and overlapping: one interval
+    assert permissions.closed_intervals(control) == ["2027-01-05 17:00:00 UTC to 2027-01-05 19:01:00 UTC"]
+    assert open_at(a - 60_001) == ["paper"] == open_at(b + HOUR) and open_at(a - 60_000) == [] == open_at(b + HOUR - 1)
+    # an older copy of the ledger put back during this boot: this boot's own files still hold it
+    control.close()
+    _put_back(older, path)
+    control = L.Ledger(path, clock=clock)
+    assert control.get_meta("permission:closed") is None and permissions.closed_intervals(control) == ["2027-01-05 17:00:00 UTC to 2027-01-05 19:01:00 UTC"]
+    this_boot.revoke(control, "paper")                                            # and so does the file of one that was revoked
+    assert permissions.closed_intervals(control) == ["2027-01-05 17:00:00 UTC to 2027-01-05 19:01:00 UTC"]
+    rec = this_boot.give(control, "history")
+    assert rec["closed_before"] == [[a - 60_000, b + HOUR]] == json.loads(control.get_meta("permission:closed"))["spans"]
+    assert open_at(a) == [] and open_at(b + HOUR) == ["history"]
+    # a list that cannot be read: nothing is open, and nothing is given
+    good = control.get_meta("permission:closed")
+    for raw in ("not json", "[]", "{}", json.dumps({"form": 1, "spans": [[2, 1]]}), json.dumps({"form": 1, "spans": [[1, "2"]]}), json.dumps({"form": 2, "spans": []}), ""):
+        control.set_meta("permission:closed", raw)
+        assert open_now(control) == [] and permissions.problem(control, "history") == "the list of closed intervals on record cannot be read, so nothing is open"
+        with pytest.raises(permissions.NotPermitted, match="the list of closed intervals on record cannot be read, so nothing is given"):
+            this_boot.terms(control, "diagnostic")
+        assert permissions.closed_intervals(control) == ["the list on record cannot be read, so nothing is open"]
+    control.set_meta("permission:closed", good)
+    assert open_now(control) == ["history"]
+    control.close()
+
+
+def test_what_opens_by_itself_later_is_said(control, this_boot, clock):
+    """A permission that is not open now and will open without anything more from the owner: the time is shown."""
+    this_boot.give(control, "diagnostic", from_ts=NOW + HOUR, until_ts=NOW + 9 * HOUR, closed=[(NOW + HOUR, NOW + 2 * HOUR), (NOW + 2 * HOUR, NOW + 3 * HOUR)])
+    this_boot.give(control, "paper", until_ts=NOW + 3 * HOUR)
+    this_boot.give(control, "pilot", closed=[(NOW - DAY, NOW - DAY + 1)])
+    st = permissions.state(control)
+    assert st["diagnostic"]["open"] is False and st["diagnostic"]["opens_by_itself"] == "2027-01-05 18:01:00 UTC"       # its beginning lies in one, which leads into the next
+    assert st["paper"]["open"] is True and "opens_by_itself" not in st["paper"] and "opens_by_itself" not in st["history"]
+    clock.t = NOW + 90 * 60_000
+    st = permissions.state(control)
+    assert st["paper"]["open"] is False and "opens_by_itself" not in st["paper"]      # its end is the interval's: it never opens again
+    assert st["pilot"]["opens_by_itself"] == "2027-01-05 18:01:00 UTC" and st["history"] == {"open": False, "why": "none is on record"}
+    this_boot.revoke(control, "pilot")
+    assert "opens_by_itself" not in permissions.state(control)["pilot"]
+
+
+def test_an_armed_pilot_finds_everything_that_ends_what_it_stands_on(control, this_boot, clock):
+    """`Pass.ended`, which reads this boot's own record alone: the ledger is closed here, and nothing below needs it."""
+    this_boot.give(control, "paper", until_ts=NOW + 5 * HOUR)
+    recs = {"paper": json.loads(control.get_meta("permission:paper")), "pilot": this_boot.give(control, "pilot", until_ts=NOW + 4 * HOUR)}
+    p = permissions.require(control, ("paper", "pilot"))
+    other = L.Ledger(str(this_boot.tmp / "another.db"), clock=clock)
+    control.close()
+    assert p.ended(NOW) is None and p.ended(NOW + 4 * HOUR - 1) is None
+    assert p.ended(NOW + 4 * HOUR) == "the permission for visible paper and the pilot ended at 2027-01-05 19:01:00 UTC"
+    mine = {u: os.path.join(this_boot.run, f"given-{r['id']}") for u, r in recs.items()}
+    whole = open(mine["pilot"]).read()
+    for broken in (None, "", "{}", whole.replace(recs["pilot"]["digest"], "0" * 64)):
+        os.remove(mine["pilot"])
+        if broken is not None:
+            with open(mine["pilot"], "w") as fh:
+                fh.write(broken)
+        else:
+            open(mine["pilot"] + ".new", "w").close()                              # (a draft is no file of it)
+        assert p.ended(NOW) == "this boot's record of the permission for the pilot is gone, or was changed", broken
+        if broken is None:
+            os.remove(mine["pilot"] + ".new")
+            open(mine["pilot"], "w").close()
+    with open(mine["pilot"], "w") as fh:
+        fh.write(whole)
+    assert p.ended(NOW) is None
+    with open(os.path.join(this_boot.run, "given-permit-" + "7" * 16), "w") as fh:          # one that cannot be read: it may be any of them, so nothing stands
+        fh.write("{}")
+    assert p.ended(NOW) == "a file of this boot's record of the permissions cannot be read"
+    os.remove(os.path.join(this_boot.run, "given-permit-" + "7" * 16))
+    this_boot.give(other, "diagnostic", closed=[(NOW + HOUR, NOW + 2 * HOUR)])      # named since, with another one, in another ledger even
+    assert p.ended(NOW + HOUR - 1) is None and p.ended(NOW + HOUR) == "a closed interval began at 2027-01-05 16:01:00 UTC"
+    blind = {**this_boot.terms(other, "history"), "use": "blind"}
+    permissions._put_given(blind, ())                                             # forced in: a blind permission beside these
+    assert p.ended(NOW) == "a permission was given that excludes visible paper"
+    os.remove(os.path.join(this_boot.run, f"given-{blind['id']}"))
+    this_boot.revoke(other, "paper")
+    assert p.ended(NOW) == "the permission for visible paper was revoked"
+    os.rename(this_boot.run, this_boot.run + "-gone")
+    assert p.ended(NOW) == "this boot's own record of the permissions cannot be read"
+    other.close()
 
 
 # ------------------------------------------------------------------------------------------------ the old form, closed
@@ -457,6 +743,32 @@ def test_the_old_acknowledgment_opens_nothing_in_a_process_that_was_not_started_
     with pytest.raises(guards.NotReleased, match="ineligible for it"):
         guards.ack_release(led, guards.RELEASE_STATEMENT, "owner", read_completed_ms=guards.READ_SCHEDULED_MS, evidence="made up, in a test")
     led.close()
+
+
+def test_the_old_acknowledgment_is_never_written_into_the_servers_own_records(tmp_path, monkeypatch):
+    """Nothing here would open on it, but a build from before this one, put back later, would. So a rehearsal on the server
+    (`kt-offline`) cannot leave one in the engine's ledger: not by its path, nor by any other way to the same file."""
+    server, folder = tmp_path / "var-lib-kt", tmp_path / "a-rehearsal"
+    (server / "state").mkdir(parents=True)
+    folder.mkdir()
+    os.symlink(server / "state", tmp_path / "a-way-round")
+    monkeypatch.setattr(guards, "SERVER_RECORDS", str(server) + "/")
+
+    def ack(path) -> str | None:
+        led = L.Ledger(str(path), clock=Clock(NOW))
+        try:
+            guards.ack_release(led, guards.RELEASE_STATEMENT, "owner", read_completed_ms=NOW - DAY, evidence="made up, in a test of the old form")
+        except guards.NotReleased as e:
+            assert led.get_meta("release") is None and counts(led)[1] == 0
+            return str(e)
+        finally:
+            led.close()
+        return None
+    monkeypatch.chdir(server / "state")
+    for path in (server / "state" / "control.db", tmp_path / "a-way-round" / "control.db", server / "state" / ".." / "state" / "control.db", "control.db"):
+        assert "never written into the server's own records" in (ack(path) or ""), path
+    assert ack(folder / "control.db") is None                                     # a rehearsal's own folder takes it
+    assert guards.SERVER_RECORDS != "/var/lib/kt/" and os.listdir(folder)
 
 
 def test_a_real_process_of_the_server_refuses_the_old_form_and_one_made_offline_opens_nothing_there(tmp_path):
@@ -749,7 +1061,7 @@ def test_a_pass_is_made_by_the_gate_alone_and_is_not_changed(control, this_boot)
     a, b = (NOW + HOUR) // 1000, (NOW + 2 * HOUR) // 1000
     assert [p.touches_closed(*x) for x in ((a - 60, a), (a - 60, a + 1), (a, b), (b - 1, b + 60), (b, b + 60))] == [False, True, True, True, False]
     assert p.first_s(NOW) == NOW // 1000 and p.first_s(NOW + HOUR - 1) == NOW // 1000 and p.first_s(NOW + 2 * HOUR) == b
-    assert p.revocations == tuple(os.path.join(this_boot.run, f"revoked-{json.loads(control.get_meta('permission:' + u))['id']}") for u in ("paper", "pilot"))
+    assert p.given == tuple((u, r["id"], r["digest"]) for u, r in ((u, json.loads(control.get_meta("permission:" + u))) for u in ("paper", "pilot")))
 
 
 # ------------------------------------------------------------------------------------------------ closed intervals, protected dates, 5 pm
@@ -762,7 +1074,7 @@ def test_a_gate_that_needs_two_opens_at_the_later_closes_at_the_earlier_and_keep
             permissions.require(control, ("paper", "pilot"))
         clock.t = NOW + 2 * HOUR
         p = permissions.require(control, ("paper", "pilot"))
-        assert (p.ts, p.until, sorted(p.closed), len(p.revocations)) == (NOW + 2 * HOUR, NOW + 10 * HOUR, [tuple(a), tuple(b)], 2)
+        assert (p.ts, p.until, p.closed, len(p.given)) == (NOW + 2 * HOUR, NOW + 10 * HOUR, (tuple(a), tuple(b)), 2)
         assert p.first_s(clock.t) == (NOW + 2 * HOUR) // 1000
         clock.t = NOW
         for use in (first, second):
@@ -800,7 +1112,7 @@ def test_a_closed_interval_is_refused_at_every_gate_and_no_candle_of_one_is_aske
     for name, needs in NEEDS.items():
         if "blind" not in needs:
             why = getattr(gates, name)()
-            assert why is not None and ("one of its closed intervals, until 2027-01-05 17:00:00 UTC" in why or name == "warmup_exception"), (name, why)
+            assert why is not None and ("one of the closed intervals, until 2027-01-05 17:00:00 UTC" in why or name == "warmup_exception"), (name, why)
     clock.t = b
     asked = []
 
@@ -841,6 +1153,117 @@ def test_a_closed_interval_is_refused_at_every_gate_and_no_candle_of_one_is_aske
         else:
             with pytest.raises(backfill.BackfillBlocked, match="touches a closed interval"):
                 call()
+
+
+class Listings:
+    """The exchange client's listing read: what was asked, and answers made up for it."""
+
+    def __init__(self, *pages, then=None):
+        self.pages, self.then, self.asked = list(pages), then, []
+
+    def markets_text(self, query, *, control_ledger):
+        assert isinstance(control_ledger, permissions.Pass) and not control_ledger.released
+        self.asked.append(dict(query))
+        n = int(query.get("cursor") or 0)
+        if self.then is not None:
+            self.then(n)
+        return json.dumps({"markets": self.pages[n], "cursor": str(n + 1) if n + 1 < len(self.pages) else ""})
+
+
+def _row(ticker, opens, closes, **more):
+    return {"ticker": ticker, "event_ticker": ticker, "open_time": None if opens is None else iso(opens), "close_time": None if closes is None else iso(closes), **more}
+
+
+def test_a_listing_asks_for_nothing_from_before_the_permission_and_takes_in_nothing_of_a_closed_interval(gates, this_boot, clock):
+    """A market's result is in its listing. One that closed before the permission began, or in a closed interval that has
+    passed, is neither asked for nor taken in; a strike still open after the interval is one of now."""
+    this_boot.give(gates.led, "paper")                                            # at 15:01:00
+    series_, ladder_ = roll.Series("KXBTC15M"), roll.Ladder("KXBTCD")
+    clock.t = jan(15, 5) * 1000
+    quarter = [_row(f"KXBTC15M-{n}", jan(15, 15 * n), jan(15, 15 * n + 15)) for n in range(3)]
+    api = Listings(quarter)
+    text = live.listing_fetch(gates.path, api, lambda: series_.query(jan(15, 5)), permits=("paper",))()
+    assert api.asked[0]["min_close_ts"] == jan(15, 1) > series_.query(jan(15, 5))["min_close_ts"]
+    assert json.loads(text)["markets"] == quarter                                 # nothing is taken out where no interval has passed
+    # an interval of twenty minutes, 16:00 to 16:20: still ahead at 15:58, when the market that will reach into it is needed
+    this_boot.give(gates.led, "diagnostic", closed=[(jan(16) * 1000, jan(16, 20) * 1000)])
+    listed = [_row("KXBTC15M-BEFORE", jan(15, 45), jan(16)), _row("KXBTC15M-IN", jan(16), jan(16, 15)), _row("KXBTC15M-PARTLY", jan(16, 15), jan(16, 30)),
+              _row("KXBTC15M-LATER", jan(16, 30), jan(16, 45)), _row("KXBTC15M-UNSAID", None, jan(16, 45))]
+    clock.t = jan(15, 58) * 1000
+    api = Listings(listed)
+    assert json.loads(live.listing_fetch(gates.path, api, lambda: series_.query(jan(15, 58)), permits=("paper",))())["markets"] == listed
+    # and passed since. At 16:40 no close before 16:25 is asked for any more, and the market of 16:15 was open in it all the same
+    for minute, asked in ((22, 20), (40, 25)):
+        clock.t = jan(16, minute) * 1000
+        api = Listings(listed)
+        fetch = live.listing_fetch(gates.path, api, lambda minute=minute: series_.query(jan(16, minute)), permits=("paper",))
+        assert [m["ticker"] for m in json.loads(fetch())["markets"]] == ["KXBTC15M-BEFORE", "KXBTC15M-LATER"]  # not one that was open in it, nor one that does not say
+        assert api.asked[0]["min_close_ts"] == jan(16, asked)
+    clock.t = jan(16, 22) * 1000
+    # the hourly strikes: none that closed in it; those of the next close are taken in, though they were open during it
+    hours = [_row(f"KXBTCD-{h}-{k}", jan(h) - 86_400, jan(h)) for h in (16, 17, 18) for k in range(2)] + [_row("KXBTCD-ODD", jan(15), jan(16, 20))]
+    api = Listings(hours[:3], hours[3:])
+    text = live.listing_fetch(gates.path, api, lambda: ladder_.query(jan(16, 22)), pages=True, permits=("paper",))()
+    assert [m["ticker"] for m in json.loads(text)["markets"]] == [f"KXBTCD-{h}-{k}" for h in (16, 17, 18) for k in range(2)]
+    assert [q["min_close_ts"] for q in api.asked] == [jan(16, 20)] * 2
+    # an answer that cannot be held against the interval is discarded whole
+    for bad in (_row("KXBTC15M-X", jan(16, 30), None), {"ticker": "KXBTC15M-X", "close_time": 5, "open_time": []}, "a string", None):
+        api = Listings([_row("KXBTC15M-LATER", jan(16, 30), jan(16, 45)), bad])
+        for kind, pages in ((series_, False), (ladder_, True)):
+            with pytest.raises(ExchangeError, match="could not be held against the closed intervals on record; it was discarded unread") as e:
+                live.listing_fetch(gates.path, api, lambda kind=kind: kind.query(jan(16, 22)), pages=pages, permits=("paper",))()
+            assert "KXBTC15M-X" not in str(e.value)
+    # a day later nothing listed can be of that interval: the answer is handed on as it came
+    clock.t = jan(18) * 1000 + DAY
+    this_boot.revoke(gates.led, "paper")
+    this_boot.give(gates.led, "paper")
+    api = Listings([{"ticker": "KXBTC15M-AS-IT-CAME", "close_time": "unreadable"}])
+    now_s = clock() // 1000
+    assert "AS-IT-CAME" in live.listing_fetch(gates.path, api, lambda: series_.query(now_s), permits=("paper",))()
+
+
+def test_every_page_of_a_listing_asks_the_gate_again(gates, this_boot, clock):
+    """Revoked while the first page was on its way: the second is not asked for. So with the part behind a 5 pm event."""
+    clock.t = jan(16, 22) * 1000
+    for close in (lambda: this_boot.revoke(gates.led, "paper"), lambda: setattr(clock, "t", clock.t + 13 * HOUR)):
+        this_boot.give(gates.led, "paper")
+        api = Listings([_row("KXBTCD-17-1", jan(15), jan(17))], [_row("KXBTCD-17-2", jan(15), jan(17))], then=lambda n, close=close: close())
+        now_s = clock() // 1000
+        with pytest.raises(permissions.NotPermitted, match="it was revoked|it ended at"):
+            live.listing_fetch(gates.path, api, lambda: roll.Ladder("KXBTCD").query(now_s), pages=True, permits=("paper",))()
+        assert len(api.asked) == 1 and "cursor" not in api.asked[0]
+    this_boot.revoke(gates.led, "paper")
+    clock.t = jan(21, 30) * 1000 + DAY                                            # the 5 pm event of 6 January closes at 22:00: the request is split around it
+    this_boot.give(gates.led, "paper")
+    now_s, api = clock() // 1000, Listings([], then=lambda n: this_boot.revoke(gates.led, "paper"))
+    assert len(fivepm.Policy().narrow(roll.Ladder("KXBTCD").query(now_s))) == 2
+    with pytest.raises(permissions.NotPermitted, match="it was revoked"):
+        live.listing_fetch(gates.path, api, lambda: roll.Ladder("KXBTCD").query(now_s), pages=True, policy=fivepm.Policy(), permits=("paper",))()
+    assert len(api.asked) == 1
+
+
+def test_the_options_history_asks_for_no_window_that_touches_a_closed_interval(gates, this_boot, clock):
+    """The venue is a fake, and its route is one only a test opens."""
+    this_boot.give(gates.led, "diagnostic", closed=[(jan(14) * 1000, jan(14, 30) * 1000)])
+    guards.grant_data(gates.led, "deribit", ["diagnostic"], basis="made up, in a test", by="owner", regions=["US"], expires_ts=NOW + 7 * DAY)
+    asked = []
+
+    def get(host, path, timeout):
+        asked.append(path)
+        return 200, b"{}"
+    inputs = series.options_inputs(gates.path, check=None, now_ms=NOW, get=get, connect=_reach, permits=("diagnostic",),
+                                   route={"enabled": True, "server_region": "US-OH"})
+    ask = inputs["ask"]
+    for first, end, ok in ((jan(13), jan(14), True), (jan(13), jan(14, 1), False), (jan(14, 29), jan(15), False), (jan(14, 30), jan(15), True)):
+        params = {"currency": "BTC", "kind": "option", "start_timestamp": first * 1000, "end_timestamp": end * 1000, "count": 1000}
+        n = len(asked)
+        if ok:
+            ask(params)
+            assert len(asked) == n + 1
+        else:
+            with pytest.raises(guards.IsolationError, match="options history: the window touches a closed interval on record; nothing is asked"):
+                ask(params)
+            assert len(asked) == n
 
 
 def test_nothing_is_authorized_for_a_time_its_permission_does_not_cover(gates, this_boot, clock):
@@ -919,7 +1342,7 @@ def _given_for(this_boot, w, use, how, **kw):
     return this_boot.give(w.control, use, clock=w.clock, **kw)
 
 
-SAID = {"revoked": "it was revoked", "ended": "it ended at", "a closed interval": "one of its closed intervals"}
+SAID = {"revoked": "it was revoked", "ended": "it ended at", "a closed interval": "one of the closed intervals"}
 
 
 @pytest.fixture
@@ -929,14 +1352,22 @@ def online(monkeypatch):
 
 
 @pytest.mark.parametrize("how", sorted(SAID))
-def test_an_observe_run_ends_within_a_second_of_its_permission_closing(tmp_path, online, this_boot, how):
+def test_an_observe_run_ends_within_a_second_of_its_permission_closing(tmp_path, online, this_boot, how, monkeypatch):
     w = this_boot.from_before(lambda: FakeWorld(tmp_path))                        # (the old acknowledgment in it opens nothing here)
     this_boot.every_ledger_reads(w.clock)
     with pytest.raises(permissions.NotPermitted, match="visible paper: none is on record"):
         w.run(permit_for(), lambda a: True, artifacts=str(tmp_path / "artifacts"))
     assert (w.sockets, w.gets, w.listings) == ([], [], [])
     _given_for(this_boot, w, "paper", how)
-    close, seen = _closes(this_boot, w, "paper", how), {}
+    close, seen, looks, real = _closes(this_boot, w, "paper", how), {}, [], series.SeriesRun.tick
+
+    def tick(run, now_ms):                                                        # (each of the run's seconds, by whether its look at the permission let it go on)
+        looks.append(None)
+        real(run, now_ms)
+        looks[-1] = now_ms // 1000
+    monkeypatch.setattr(series.SeriesRun, "tick", tick)
+    asked = []
+    monkeypatch.setattr(permissions, "require_file", lambda path, uses, real=permissions.require_file: (asked.append(threading.current_thread().name), real(path, uses))[1])
 
     def until(a):
         if "at" not in seen and a.run.counts["seconds"] >= 2:
@@ -945,6 +1376,9 @@ def test_an_observe_run_ends_within_a_second_of_its_permission_closing(tmp_path,
         return False                                                              # never: the run must end by itself
     with pytest.raises(permissions.NotPermitted, match=SAID[how]):
         w.run(permit_for(), until, artifacts=str(tmp_path / "artifacts"), timeout_s=20)
+    handled = [s for s in looks if s is not None]
+    assert looks[-1] is None and looks.count(None) == 1 and w.assembly.run.counts["seconds"] == len(handled) >= 2     # the look that refused was the last thing it did
+    assert asked.count(threading.current_thread().name) >= len(looks)             # every second has one of its own
     assert w.clock() - seen["at"] < 8_000 and all(ws.closed for ws in w.sockets) and len(w.sockets) == seen["sockets"]
     assert w.gets == []                                                           # no minute from before the permission began: none has ended since
     w.shadow.close()
@@ -963,6 +1397,72 @@ def test_a_run_asks_for_no_minute_from_before_its_permission_began(tmp_path, onl
     w.run(permit_for(), lambda a: a.run.counts["seconds"] >= 2 and a.backfill.counts["minutes_stored"] > 0, artifacts=str(tmp_path / "artifacts"))
     asked = [datetime.fromisoformat(p.split("start=")[1].split("&")[0].replace("Z", "+00:00")).timestamp() for _h, p in w.gets]
     assert asked and min(asked) == jan(15, 1)
+    w.shadow.close()
+
+
+def test_the_minutes_nobody_will_ask_for_are_named_from_the_record(tmp_path):
+    """`shadow.left_out`: of the rule's last seven days, what is on no record and came before the first second this run may ask
+    for. The first of them is the oldest minute a value needs; a minute Coinbase itself left out is on record as such."""
+    path, now_s = str(tmp_path / "spot-minutes.db"), jan(15, 1) + 30 + 3 * 86_400   # 8 January
+    oldest = (now_s // 60 - store.WEEK_MIN - 1) * 60
+    assert shadow.left_out(path, oldest, now_s) is None and shadow.left_out(path, oldest - 3_600, now_s) is None       # it may ask for all of them itself
+    assert shadow.left_out(path, oldest + 1, now_s) == dict(minutes=1, first=permissions._utc(oldest * 1000), last=permissions._utc(oldest * 1000),
+                                                            the_rule_has_no_value_before=permissions._utc((oldest + 60 * (store.WEEK_MIN + 2)) * 1000),
+                                                            note="on no record, and this run never asks for them: `kt backfill` does, before the run is started")
+    st = store.MinuteStore(path)
+    st.put([[t, 96990.0, 97010.0, 97000.0, 97005.0, 2.5] for t in range(oldest, jan(14, 30), 60) if t not in (jan(9, 7), jan(14, 4), jan(14, 5))], "rest", now_s)
+    st.close()
+    got = shadow.left_out(path, jan(14, 30), now_s)
+    assert (got["minutes"], got["first"], got["last"]) == (3, "2027-01-05 09:07:00 UTC", "2027-01-05 14:05:00 UTC")
+    assert got["the_rule_has_no_value_before"] == "2027-01-12 14:07:00 UTC"       # seven days and two minutes after the last of them began
+    assert shadow.left_out(path, jan(14, 5), now_s)["minutes"] == 2 and shadow.left_out(path, jan(9, 7), now_s) is None
+    # in the first days of January the seven days reach into the protected window, whose minutes nothing ever asks for
+    early = shadow.left_out(str(tmp_path / "none.db"), jan(0), jan(0) + 59)
+    assert (early["first"], early["minutes"], early["of_those_in_the_protected_window"]) == ("2026-12-28 23:59:00 UTC", 7 * 1440 + 1, 1441)
+    assert early["note"].endswith(", except for those of the protected window, which nothing ever asks for")
+    assert "of_those_in_the_protected_window" not in shadow.left_out(str(tmp_path / "none.db"), jan(0), jan(0) + 86_400 + 60) and "protected" not in got["note"]
+
+
+def test_a_ledger_put_in_the_place_of_the_runs_own_ends_the_run(tmp_path, online, this_boot):
+    """Its own open handle still reads the file that is no longer there, in which the permission stands. The run asks by the path."""
+    w = this_boot.from_before(lambda: FakeWorld(tmp_path))
+    this_boot.every_ledger_reads(w.clock)
+    older = _copy(w.control, tmp_path / "older.db")                               # a backup from before it was given
+    this_boot.give(w.control, "paper", clock=w.clock)
+    seen = {}
+
+    def until(a):
+        if "at" not in seen and a.run.counts["seconds"] >= 2:
+            kept = _copy(w.control, tmp_path / "as-it-was.db")
+            os.replace(older, w.control)
+            led = L.Ledger(kept, readonly=True, clock=w.clock)
+            seen.update(at=w.clock(), before=permissions.problem(led, "paper"))
+            led.close()
+        return False
+    with pytest.raises(permissions.NotPermitted, match="visible paper: none is on record"):
+        w.run(permit_for(), until, artifacts=str(tmp_path / "artifacts"), timeout_s=20)
+    assert seen["before"] is None and w.clock() - seen["at"] < 8_000 and all(ws.closed for ws in w.sockets)
+    w.shadow.close()
+
+
+def test_a_run_hands_its_candle_check_the_closed_intervals_on_record(tmp_path, online, this_boot):
+    """The published candles of a market's strikes are asked for after its close: never those of a closed interval, one named
+    while the run went on included."""
+    w = this_boot.from_before(lambda: FakeWorld(tmp_path))
+    this_boot.every_ledger_reads(w.clock)
+    t = w.clock() // 1000 * 1000
+    a, b = t - 3 * HOUR, t - 2 * HOUR
+    this_boot.give(w.control, "paper", clock=w.clock, closed=[(a, b)])
+    seen = {}
+
+    def until(x):
+        if x.run.counts["seconds"] >= 1 and not seen:
+            seen["first"] = [x.backcheck.withheld(*r) for r in ((a // 1000 - 60, a // 1000), (a // 1000, a // 1000 + 1), (b // 1000, b // 1000 + 60))]
+            this_boot.give(w.control, "diagnostic", clock=w.clock, closed=[(b, b + HOUR)])
+            seen["until"] = x.run.counts["seconds"] + 2
+        return bool(seen) and x.run.counts["seconds"] >= seen["until"]
+    w.run(permit_for(), until, artifacts=str(tmp_path / "artifacts"))
+    assert seen["first"] == [False, True, False] and w.assembly.backcheck.withheld(b // 1000, b // 1000 + 60) is True
     w.shadow.close()
 
 
@@ -1193,11 +1693,11 @@ class Pilot:
 
 def test_the_pilot_needs_both_its_own_and_the_visible_paper_permission_and_sends_under_them(tmp_path, sender_gates, this_boot):
     for i, uses in enumerate(((), ("paper",), ("pilot",), ("diagnostic", "history"))):
-        x = Pilot(tmp_path / str(i), this_boot, *uses)
+        x = Pilot(tmp_path / str(i), this_boot.again(), *uses)                     # (each a boot of its own: a machine has one record of what was given)
         with pytest.raises(pilot.PilotBlocked, match="release: BTC modes are sealed"):
             x.w.preview()
         assert x.w.ex.create_calls == 0
-    x = Pilot(tmp_path / "both", this_boot, "paper", "pilot")
+    x = Pilot(tmp_path / "both", this_boot.again(), "paper", "pilot")
     p = x.w.preview()
 
     def script(peer):
@@ -1220,11 +1720,11 @@ def test_a_revocation_between_the_preview_and_the_arming_arms_nothing_and_spends
 
 def test_the_preview_is_refused_when_a_permission_does_not_reach_the_market_s_close(tmp_path, sender_gates, this_boot):
     for i, kw in enumerate((dict(until_ts=jan(15, 16) * 1000), dict(closed=[(jan(15, 10) * 1000, jan(15, 12) * 1000)]))):
-        x = Pilot(tmp_path / str(i), this_boot, "paper", "pilot", **kw)
+        x = Pilot(tmp_path / str(i), this_boot.again(), "paper", "pilot", **kw)
         with pytest.raises(pilot.PilotBlocked, match="ends at|has a closed interval"):
             x.w.preview()
         assert x.w.ex.create_calls == 0
-    x = Pilot(tmp_path / "reaches", this_boot, "paper", "pilot", until_ts=jan(15, 16, 5) * 1000)      # to the millisecond of the close: enough
+    x = Pilot(tmp_path / "reaches", this_boot.again(), "paper", "pilot", until_ts=jan(15, 16, 5) * 1000)      # to the millisecond of the close: enough
     assert x.w.preview()["run_id"]
 
 
@@ -1266,10 +1766,36 @@ def test_a_revocation_ends_an_armed_pilot_and_no_later_instruction_is_sent(tmp_p
         x.order(peer, 2)
     box = x.go(p, script)
     out = box["out"]
-    assert x.w.ex.create_calls == 1 and out["orders_sent"] == 1 and out["pilot_stopped"] == "permission_revoked"
+    assert x.w.ex.create_calls == 1 and out["orders_sent"] == 1 and out["pilot_stopped"] == "permission_ended"
     assert out["reconciled"] and not out["unresolved"]
     with pytest.raises(pilot.PilotBlocked):                                       # given again or not: that run is over
         x.w.run(p)
+
+
+@pytest.mark.parametrize("what", ["its own file is taken away", "a closed interval is named", "one that cannot be read"])
+def test_an_armed_pilot_ends_by_whatever_closes_it_on_this_boot(tmp_path, sender_gates, this_boot, what, monkeypatch):
+    """The revocation's own file could not be written (a full disk), so what opened it was taken away; or a closed interval was
+    named since, with a permission that has nothing to do with the pilot; or this boot's record holds what cannot be read."""
+    x = Pilot(tmp_path, this_boot, "paper", "pilot")
+    p = x.w.preview()
+
+    def script(peer):
+        x.order(peer, 1)
+        t = x.w.clock()
+        if what == "its own file is taken away":
+            monkeypatch.setattr(permissions, "_new_file", _full)
+            assert this_boot.revoke(x.w.control, "pilot", clock=x.w.clock) == {"this_boot": True, "ledger": True}
+        elif what == "a closed interval is named":
+            this_boot.give(x.w.control, "diagnostic", clock=x.w.clock, closed=[(t + 1_000, t + HOUR)])
+        else:
+            open(os.path.join(this_boot.run, "given-permit-" + "7" * 16), "w").close()
+        x.order(peer, 3)
+    out = x.go(p, script)["out"]
+    assert x.w.ex.create_calls == 1 and out["orders_sent"] == 1 and out["pilot_stopped"] == "permission_ended"
+    said = {"its own file is taken away": "this boot's record of the permission for the pilot is gone, or was changed", "a closed interval is named": "a closed interval began at ",
+            "one that cannot be read": "a file of this boot's record of the permissions cannot be read"}[what]
+    assert said in json.dumps(out, default=str), out
+    assert out["reconciled"] and not out["unresolved"]
 
 
 def test_a_revocation_while_an_order_s_checks_run_leaves_it_unsent(tmp_path, sender_gates, this_boot):
@@ -1288,7 +1814,7 @@ def test_a_revocation_while_an_order_s_checks_run_leaves_it_unsent(tmp_path, sen
     w.ex.get_market = get_market
     box = x.go(p, lambda peer: x.order(peer, 1))
     out = box["out"]
-    assert seen["n"] == 1 and w.ex.create_calls == 0 and out["orders_sent"] == 0 and out["pilot_stopped"] == "permission_revoked"
+    assert seen["n"] == 1 and w.ex.create_calls == 0 and out["orders_sent"] == 0 and out["pilot_stopped"] == "permission_ended"
     assert not out["unresolved"]
 
 
@@ -1319,7 +1845,8 @@ GIVE = ("permit", "give", "diagnostic", "--until", "2027-01-06T00:00:00Z", "--ba
 
 def test_the_command_shows_the_terms_on_the_terminal_and_records_only_the_line_typed_back(kt, monkeypatch, clock):
     rc, out = kt("permit", "status")
-    assert rc == 0 and {u: x["open"] for u, x in json.loads(out).items()} == {u: False for u in USES}
+    st = json.loads(out)
+    assert rc == 0 and st.pop("closed_intervals_every_permission_keeps") == [] and {u: x["open"] for u, x in st.items()} == {u: False for u in USES}
     assert not os.path.exists(os.path.join(kt.state, "control.db"))               # looking makes nothing
     rc, out = kt(*GIVE)                                                            # nothing typed
     assert rc == 2 and "nothing was typed" in out
@@ -1345,17 +1872,49 @@ def test_the_command_shows_the_terms_on_the_terminal_and_records_only_the_line_t
     assert rc == 2 and "not the one shown" in out
     rc, out = give(*GIVE, wait=permissions.CONFIRM_WITHIN_MS + 1)
     assert rc == 2 and "more than five minutes" in out
-    assert not any(x["open"] for x in json.loads(kt("permit", "status")[1]).values())
+    assert not any(json.loads(kt("permit", "status")[1])[u]["open"] for u in USES)
     rc, out = give(*GIVE)
     assert rc == 0 and out.startswith("given: feed diagnostics, until 2027-01-06 00:00:00 UTC or this machine's next restart. It starts and arms nothing.")
     assert not re.search(FakeTerminal.PERMIT, out)                                # the line is on the terminal alone
     st = json.loads(kt("permit", "status")[1])
-    assert st["diagnostic"]["open"] is True and [u for u in USES if st[u]["open"]] == ["diagnostic"]
+    assert st["diagnostic"]["open"] is True and [u for u in USES if st[u]["open"]] == ["diagnostic"] and st.pop("closed_intervals_every_permission_keeps") == []
     full = json.loads(kt("status")[1])
     assert full["permissions"] == st and BASIS not in json.dumps(full) and full["release_acknowledged"] is False
     rc, out = kt("permit", "revoke", "diagnostic", "--by", "owner", "--why", BASIS)
-    assert rc == 0 and out.startswith("revoked: feed diagnostics. What it opened is refused from now on")
+    assert rc == 0 and out.startswith("revoked: feed diagnostics. Every new connection and request it stood behind is refused from now on. A run under it ends at its next "
+                                      "second, for good, and so does an armed pilot.")
     assert json.loads(kt("permit", "status")[1])["diagnostic"]["why"] == "it was revoked"
+
+
+def test_the_revoke_command_says_what_it_closed_and_ends_0_only_when_that_is_everything(kt, this_boot, clock, monkeypatch):
+    path = os.path.join(kt.state, "control.db")
+
+    def revoke():
+        return kt("permit", "revoke", "pilot", "--by", "owner", "--why", BASIS)
+    this_boot.give(path, "pilot", clock=clock)
+    with monkeypatch.context() as m:                                              # this boot's record can be neither written nor changed
+        m.setattr(permissions, "_shut_here", lambda permit_id: False)
+        rc, out = revoke()
+    assert rc == 1 and out.startswith("the pilot: revoked in the ledger, so every new connection, request, preview and run is refused.")
+    assert "an armed pilot is NOT ended by this. Use the emergency stop (sudo kt-emergency-stop)" in out
+    rc, out = revoke()                                                            # again, once it can
+    assert rc == 0 and out.startswith("revoked: the pilot.")
+    this_boot.give(path, "pilot", clock=clock)
+    for side in ("", "-wal", "-shm"):
+        if os.path.exists(path + side):
+            os.remove(path + side)
+    with open(path, "wb") as fh:                                                  # a ledger that is not one any more
+        fh.write(b"not a database, whatever its name says" * 200)
+    with monkeypatch.context() as m:
+        m.setattr(permissions, "_shut_here", lambda permit_id: False)
+        rc, out = revoke()
+    assert rc == 1 and "the control ledger cannot be opened (DatabaseError): closing it on this boot's own record alone" in out
+    assert "the pilot: NOT REVOKED. Neither this boot's own record nor the ledger could be written" in out and "sudo kt-emergency-stop" in out
+    assert not [x for x in os.listdir(this_boot.run) if x.startswith("revoked-") and len(os.listdir(this_boot.run)) == 1]
+    rc, out = revoke()
+    assert rc == 1 and "the pilot: CLOSED ON THIS BOOT, as a revocation is" in out and "`kt permit status`" in out
+    (given, done) = (sorted(x for x in os.listdir(this_boot.run) if x.startswith(w)) for w in ("given-", "revoked-"))
+    assert {x[6:] for x in given} == {x[8:] for x in done}                        # every one of them, in this boot's own record
 
 
 def test_the_command_takes_no_phrase_no_wildcard_and_no_terminal_less_run(kt, this_boot):
@@ -1405,3 +1964,11 @@ def test_the_services_heartbeat_names_the_open_permissions_and_nothing_else_of_t
     assert cli.cmd_service(A(), cli._cfg(kt.cfg), sleep=lambda s: None, beats=1) == 0
     beat = next(json.loads(x) for x in capsys.readouterr().out.splitlines() if x.startswith("{"))
     assert beat["permissions_open"] == ["diagnostic", "history"] and beat["release_acknowledged"] is False and BASIS not in json.dumps(beat)
+    assert beat["permissions_that_open_by_themselves"] == {}
+    led = L.Ledger(path, clock=clock)
+    this_boot.give(led, "paper", from_ts=(later := guards.parse_utc_ms("2027-01-06T00:00Z")))
+    led.close()
+    assert cli.cmd_service(A(), cli._cfg(kt.cfg), sleep=lambda s: None, beats=1) == 0
+    beat = next(json.loads(x) for x in capsys.readouterr().out.splitlines() if x.startswith("{"))
+    assert beat["permissions_open"] == ["diagnostic", "history"] and later > clock()
+    assert beat["permissions_that_open_by_themselves"] == {"paper": "2027-01-06 00:00:00 UTC"}

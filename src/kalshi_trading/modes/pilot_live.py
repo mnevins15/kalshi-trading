@@ -445,7 +445,8 @@ def _seven_days(state_dir: str, now_s: int, *, entering: bool = False) -> tuple:
     if lacking and now_s - lacking[0] <= ENTER_WITHIN_S:
         return (True, f"every minute of the frozen clock's seven-day window is on record up to one that ended {now_s - lacking[0]} s ago (at most "
                       f"{ENTER_WITHIN_S}), and {len(lacking)} since then are missing: enough for the paper process to start WAITING, and for nothing else. "
-                      "It asks the venue for them and begins no market before the window is whole and every input is shown ready again",
+                      "It asks the venue for those since its permission began (`kt backfill` asks for earlier ones) and begins no market before the "
+                      "window is whole and every input is shown ready again",
                 dict(on_record_up_to_s=lacking[0], age_s=now_s - lacking[0], minutes_missing=len(lacking)))
     if not whole:
         return (False, f"the frozen clock's seven-day window is not whole ({c['minutes_in_the_last_seven_days']} of {c['of']} minutes, and the one "

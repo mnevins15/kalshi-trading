@@ -12,7 +12,7 @@ Everything it takes, before a single minute of the window can be asked for (`doc
 
   1. `ADOPTED` below is True. It is False in this build: the owner's policy is in force, and nothing here lifts
      anything, whatever is on record. Adopting the exception is a reviewed change of that one line;
-  2. the owner's permission for history in force (`permissions.require`): the official read has occurred;
+  2. the owner's permission for history in force (`permissions.require`). It says nothing of the evaluation: item 3 does;
   3. the owner's statement that the official evaluation is complete and archived, and where;
   4. the owner's statement of the scope of the data permission: that it covers these dates and this use;
   5. the owner's approval of the exception for ONE forward start: a preview that shows the exact interval and its

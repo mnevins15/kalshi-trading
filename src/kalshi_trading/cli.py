@@ -16,6 +16,7 @@ import json
 import os
 import re
 import signal
+import sqlite3
 import sys
 import threading
 from contextlib import contextmanager
@@ -611,6 +612,7 @@ def cmd_service(a, cfg, *, sleep=None, beats: int | None = None):
             st = _status(cfg)
             beat = dict(heartbeat=n, stop_switch=st["stop_switch"], release_acknowledged=st["release_acknowledged"],
                         permissions_open=sorted(u for u, p in st["permissions"].items() if p["open"]),
+                        permissions_that_open_by_themselves={u: p["opens_by_itself"] for u, p in st["permissions"].items() if "opens_by_itself" in p},
                         halted=sorted(k for k, v in st["ledgers"].items() if v["halted"]),
                         unresolved=sum(v["unresolved"] for v in st["ledgers"].values()),
                         armed=sum(len(v["armed_authorizations"]) for v in st["ledgers"].values()),
@@ -776,8 +778,38 @@ def cmd_fees(a, cfg):
 def cmd_ack_release(a, cfg):
     guards.ack_release(_db(cfg, "control.db"), a.statement, a.by, read_completed_ms=guards.parse_utc_ms(a.read_completed_at),
                        evidence=a.evidence)
-    print("release acknowledgment recorded. BTC modes still need import, parity, data grants, feeds and a separate arm.")
+    print("recorded in this offline rehearsal's own ledger, for offline processes only: on a machine that can reach a venue the form is "
+          "closed, and this opens nothing there.")
     return 0
+
+
+def _permit_revoke(a, cfg) -> int:
+    """`kt permit revoke`: exit 0 only when it is closed on this boot AND in the ledger. A ledger that cannot be opened or
+    written does not keep a permission open: what closes one at once is this boot's own record, which needs no ledger."""
+    control, name = None, permissions.NAMES[a.use]
+    try:
+        control = _db(cfg, "control.db", clock=_clocks()[0])
+    except (LedgerError, sqlite3.Error, OSError) as e:
+        print(f"the control ledger cannot be opened ({type(e).__name__}): closing it on this boot's own record alone", file=sys.stderr)
+    try:
+        done = permissions.revoke(control, a.use, by=a.by, why=a.why)
+    finally:
+        if control is not None:
+            control.close()
+    if done["this_boot"] and done["ledger"]:
+        print(f"revoked: {name}. Every new connection and request it stood behind is refused from now on. A run under it ends at its next "
+              "second, for good, and so does an armed pilot.")
+        return 0
+    if done["this_boot"]:
+        print(f"{name}: CLOSED ON THIS BOOT, as a revocation is, and a restart of this machine ends it too. But the control ledger could "
+              "not be written: it does not show the revocation. Run `kt permit status`, and look at the disk before anything else")
+    elif done["ledger"]:
+        print(f"{name}: revoked in the ledger, so every new connection, request, preview and run is refused. But this boot's own record could not "
+              "be changed: an armed pilot is NOT ended by this. Use the emergency stop (sudo kt-emergency-stop)")
+    else:
+        print(f"{name}: NOT REVOKED. Neither this boot's own record nor the ledger could be written, so it may still be in force. Use the "
+              "emergency stop (sudo kt-emergency-stop); a restart of this machine ends the permission")
+    return 1
 
 
 def cmd_permit(a, cfg):
@@ -787,18 +819,15 @@ def cmd_permit(a, cfg):
     if a.pm_cmd == "status":
         control = _db(cfg, "control.db", readonly=True) if os.path.exists(os.path.join(cfg["state_dir"], "control.db")) else None
         try:
-            _p(permissions.state(control))
+            _p(dict(permissions.state(control), closed_intervals_every_permission_keeps=permissions.closed_intervals(control)))
         finally:
             if control is not None:
                 control.close()
         return 0
+    if a.pm_cmd == "revoke":
+        return _permit_revoke(a, cfg)
     control = _db(cfg, "control.db", clock=_clocks()[0])          # the wall clock (moved only by an offline test's offset)
     try:
-        if a.pm_cmd == "revoke":
-            done = permissions.revoke(control, a.use, by=a.by, why=a.why)
-            print(f"revoked: {permissions.NAMES[a.use]}. What it opened is refused from now on, and a run under it ends within a second."
-                  + ("" if done["this_boot"] else " This boot's own record could not be written; the ledger's revocation closes it."))
-            return 0
         research = None if a.research_file is None and a.research_sha256 is None else {"name": a.research_file, "sha256": a.research_sha256}
         rec = permissions.terms(control, a.use, basis=a.basis, by=a.by, until_ts=guards.parse_utc_ms(a.until),
                                 from_ts=None if a.begin is None else guards.parse_utc_ms(a.begin), research=research,
@@ -1991,13 +2020,22 @@ def cmd_shadow(a, cfg):
             raise shadow.ShadowBlocked("--history-from belongs to the observe phase")
         p = shadow.preview(control, led, cfg["artifacts_dir"], env=api.env, account=api.account, end_ts=_utc_ms(a.until),
                            resume_after_restart=a.resume_after_restart, phase=phase, feed_status=fs,
-                           history_from_s=_utc_ms(a.history_from) // 1000 if a.history_from else None, evaluator=with_evaluator, blind=blind, seal_key=seal_key)
+                           history_from_s=_utc_ms(a.history_from) // 1000 if a.history_from else None, evaluator=with_evaluator, blind=blind, seal_key=seal_key,
+                           spot_record=os.path.join(cfg["state_dir"], "spot-minutes.db"))
         _p(p)
         what = ("A BLIND OBSERVATION ONLY (what the rule answers is sealed; you see the health of the feeds)" if blind else
                 "OBSERVATION ONLY (no decision, no paper order, no profit and loss)" if phase == "observe" else "OBSERVATION AND PAPER TRADING ONLY")
         print(f"\nThis authorizes {what}. To arm it, run within five minutes:\n"
               f"  kt --config <cfg> shadow arm --run-id {p['run_id']} --approve \"{p['approval_phrase']}\"\n"
               "and then start the run itself with:  kt --config <cfg> shadow run")
+        lacks = p.get("spot_minutes_nobody_asks_for")
+        if lacks:                                                # last, just above the prompt
+            print(f"\nNOTE, before you arm this: {lacks['minutes']} minutes of the rule's last seven days ({lacks['first']} to {lacks['last']}) are\n"
+                  f"on no record, and this run never asks for them: the rule would have no value before {lacks['the_rule_has_no_value_before']}.\n"
+                  "Only  kt backfill  asks for them, from an hour and two minutes after this run's permission began. Run it first, then preview this again.")
+            sealed = lacks.get("of_those_in_the_protected_window")
+            if sealed:
+                print(f"{sealed} of them lie in the protected window: nothing ever asks for those, and the rule waits until seven days after its end.")
     else:
         permit = shadow.arm(control, led, cfg["artifacts_dir"], run_id=a.run_id, approval=a.approve, env=api.env, account=api.account,
                             feed_status=fs, seal_key=seal_key)
@@ -2425,7 +2463,8 @@ def parser() -> argparse.ArgumentParser:
         s.add_argument("--" + n, required=True)
     s.add_argument("--date", help="YYYY-MM-DD for effective-dated rules")
     s.set_defaults(fn=cmd_fees)
-    s = sub.add_parser("ack-release", help="CLOSED in this build: it states that the December read was an eligible one (see `kt permit`)")
+    s = sub.add_parser("ack-release", help="CLOSED in this build: it states that the December read was an eligible one (see `kt permit`). Only an "
+                                           "offline rehearsal writes it, into records of its own")
     s.add_argument("--statement", required=True)
     s.add_argument("--by", required=True)
     s.add_argument("--read-completed-at", required=True, help="when the read completed, UTC, as 2026-12-30T00:52:00Z")
@@ -2438,14 +2477,16 @@ def parser() -> argparse.ArgumentParser:
     o.add_argument("use", choices=permissions.USES)
     o.add_argument("--until", required=True, help="when it ends, UTC, as 2027-01-05T00:00Z (diagnostic, history, pilot: 7 days at most; "
                                                   "blind, paper: 31). A restart of this machine ends it too")
-    o.add_argument("--from", dest="begin", help="when it begins, UTC (default: now)")
-    o.add_argument("--closed", nargs=2, action="append", metavar=("FROM", "TO"), help="a time inside it in which nothing may run, and whose "
-                                                                                      "candles are not asked for; repeat for more")
+    o.add_argument("--from", dest="begin", help="when it begins, UTC (default: the moment its terms are shown)")
+    o.add_argument("--closed", nargs=2, action="append", metavar=("FROM", "TO"),
+                   help="a time in which nothing of BTC runs on this machine and whose candles and markets are never asked for, UTC; repeat for more. "
+                        "PERMANENT: every later permission keeps it and no command takes it back. The rule has no value until seven days after it")
     o.add_argument("--basis", required=True, help="why you give it, in your own words: what you read or were told, by whom and when")
     o.add_argument("--by", required=True)
     o.add_argument("--research-file", help="blind, paper, pilot: the name of research's statement this rests on (this engine does not read it)")
     o.add_argument("--research-sha256", help="blind, paper, pilot: that statement's SHA-256, as research sent it to you")
-    o = d.add_parser("revoke", help="close one now: what it opened is refused, and a run under it ends within a second")
+    o = d.add_parser("revoke", help="close one now: every new connection and request is refused, a run under it ends at its next second and an "
+                                    "armed pilot ends (exit 0 only when that is so and it is in the ledger)")
     o.add_argument("use", choices=permissions.USES)
     o.add_argument("--by", required=True)
     o.add_argument("--why", required=True)

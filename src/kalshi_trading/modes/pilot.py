@@ -66,7 +66,7 @@ class PilotBlocked(Exception):
 
 def standing(control_ledger, now_ms: int, end_ms: int) -> permissions.Pass:
     """The pass the pilot stands on, in force now and until `end_ms` (the market's close), with no closed interval between;
-    `PilotBlocked` otherwise. Files only. Its `revocations` are looked for while the pilot is armed (`modes/sender.py`)."""
+    `PilotBlocked` otherwise. Files only. While the pilot is armed it is asked again and again (`Pass.ended`, `modes/sender.py`)."""
     try:
         opened = permissions.require(control_ledger, PERMITS)
     except guards.NotReleased as e:

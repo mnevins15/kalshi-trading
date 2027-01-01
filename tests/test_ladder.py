@@ -487,6 +487,36 @@ def test_a_request_never_names_the_protected_window(tmp_path):
     st.close()
 
 
+def test_a_market_read_beside_a_closed_interval_is_settled_and_never_asked_for(tmp_path):
+    """`withheld` says of which seconds nothing is ever asked (the owner's closed intervals). It is asked for the same range
+    as the request's own check reads, so that no request is planned that would then be refused: a refused one ends its
+    source, and the run's health with it."""
+    st = ladder.QuoteStore(str(tmp_path / "ladder.db"))
+    hour, asked_of = E + 3600, []
+
+    def read(market, e):
+        st.put_read({"market": market, "minute": e, "hour": hour, "strike": 50100.0, "event": "E", "read": [["E-T1", 50000.0]], "below": 1, "whole": True, "unknown": {},
+                     "young": [], "problem": None})
+    for e in (E, E + 60):
+        read(A, e)
+    read(B, E + 600)
+
+    def withheld(first, end):
+        asked_of.append((first, end))
+        return first < E - 60 and E - 120 < end                                   # the interval ended 60 s before the first read
+    back = ladder.Backcheck(st, withheld=withheld)
+    back.closed(A, E + 120, "yes")
+    back.closed(B, E + 660, "no")
+    back.plan(E + 900)
+    assert asked_of == [(E - 120, E + 120), (E + 480, E + 660)]                   # from the start of the minute before the first read to a minute after the last
+    assert st.markets()[A]["note"] == "a closed interval: never asked" and back.counts["markets_never_asked_as_a_closed_interval"] == 1
+    assert back.request()["market"] == B and back.counts["requests_planned"] == 1 and back.counts["markets_never_asked_as_protected"] == 0
+    back.want = None
+    back.plan(E + 905)
+    assert len(asked_of) == 2                                                     # settled for good, and B was asked for a moment ago
+    st.close()
+
+
 def test_the_candle_read_is_refused_before_anything_is_sent(tmp_path):
     class Transport:
         def __init__(self, *answers):

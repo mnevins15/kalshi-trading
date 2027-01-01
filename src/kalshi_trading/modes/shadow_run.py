@@ -129,6 +129,9 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
             if not restart:
                 led.set_meta("shadow_started", led.now())
             waiting = {} if waits_for is None else {"waiting_for": waits_for}
+            lacks = None if a.backfill is None else shadow.left_out(os.path.join(state_dir, "spot-minutes.db"), a.backfill.earliest_s, led.now() // 1000)
+            if lacks is not None:                                # said at once: the rule is without a value for a week after the last of them
+                waiting["spot_minutes_nobody_asks_for"] = lacks
             if waits_for is not None:
                 a.run.hold_back(waits_for)
             led.journal("shadow_process_started", {"run_id": permit.run_id, "phase": permit.phase, "restart": restart, **waiting})

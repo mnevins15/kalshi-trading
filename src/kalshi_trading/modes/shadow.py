@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import uuid
 from dataclasses import asdict, dataclass
 
@@ -182,6 +183,34 @@ def _reaches(control_ledger, permits: tuple, now_ms: int, end_ms: int) -> permis
     return opened
 
 
+def left_out(spot_record: str, from_s: int, now_s: int) -> dict | None:
+    """The minutes of the rule's last seven days that are on no record and that a run which may ask from `from_s` on will never ask
+    for (`permissions.Pass.first_s`: none from before its permission began); None when there are none. Files only.
+
+    One such minute leaves the rule without a value until seven days and two minutes after it began. What asks for earlier minutes
+    is `kt backfill`, before the run is started: a running process does not read what is fetched meanwhile. Nothing ever asks for
+    those of the protected window, which the last seven days reach until 6 January 2027: they are counted apart."""
+    from ..strategy_a import store
+    first, end = (now_s // 60 - store.WEEK_MIN - 1) * 60, -(-int(from_s) // 60) * 60
+    if os.path.exists(spot_record):
+        st = store.MinuteStore(spot_record, readonly=True)
+        try:
+            runs = st.missing(first, end)
+        finally:
+            st.close()
+    else:
+        runs = [(first, end)] if first < end else []
+    if not runs:
+        return None
+    last, edge = runs[-1][1] - 60, guards.PROTECTED_END_MS // 1000
+    sealed = sum((min(b, edge) - a) // 60 for a, b in runs if a < edge)
+    return dict(minutes=sum((b - a) // 60 for a, b in runs), first=permissions._utc(runs[0][0] * 1000), last=permissions._utc(last * 1000),
+                **({"of_those_in_the_protected_window": sealed} if sealed else {}),
+                the_rule_has_no_value_before=permissions._utc((last + store.WEEK_MIN * 60 + 120) * 1000),
+                note="on no record, and this run never asks for them: `kt backfill` does, before the run is started"
+                     + (", except for those of the protected window, which nothing ever asks for" if sealed else ""))
+
+
 def _hash(p: dict) -> str:
     return hashlib.sha256(json.dumps(p, sort_keys=True).encode()).hexdigest()
 
@@ -206,11 +235,12 @@ WAITING_NOTE = ("the process may start before the newest spot minutes are on rec
 
 def preview(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, env: str, account: str, end_ts: int,
             feed_status: dict | None = None, resume_after_restart: bool = False, phase: str = "paper", history_from_s: int | None = None,
-            evaluator: bool = False, blind: bool = False, seal_key: str | None = None) -> dict:
+            evaluator: bool = False, blind: bool = False, seal_key: str | None = None, spot_record: str | None = None) -> dict:
     """What the owner is asked to authorize. Read-only; creates an unused authorization that expires in five minutes.
     `history_from_s` is where the spot record's candle history may begin (observe phase): never inside the protected
-    window, and by default not before the moment the owner's permission began. `blind` asks for a blind observation, sealed
-    to `seal_key`, the public key of the configuration."""
+    window, and by default not before the moment the owner's permission began; with the path of the `spot_record`, the minutes
+    nobody will then ask for are named (`left_out`). `blind` asks for a blind observation, sealed to `seal_key`, the public key
+    of the configuration."""
     permits = permits_for(phase, evaluator=evaluator and phase == "paper", blind=blind)
     if blind:
         from . import blind as blinded                           # (imported here: it imports this module)
@@ -266,6 +296,9 @@ def preview(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, env:
                  candle_history_from_s=first,
                  candle_history_note="minutes before this second are never asked of the venue; minutes of the protected window are never "
                                      "asked or stored whatever this says")
+        lacks = None if spot_record is None else left_out(spot_record, first, now // 1000)
+        if lacks is not None:
+            p["spot_minutes_nobody_asks_for"] = lacks
     if blind:
         p.update(what_it_does="BLIND OBSERVATION ONLY: connects to the sources listed, fills the spot-minute record and runs the pinned rule "
                               "every second on what it receives. What the rule answers and how each market ended is sealed as it is recorded: "

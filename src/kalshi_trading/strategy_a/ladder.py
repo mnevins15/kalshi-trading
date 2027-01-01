@@ -589,16 +589,21 @@ class Backcheck:
     pump's thread; `request` is all the poller's thread reads.
 
     The candles go to the record only. They are NEVER handed to the rule: the rule has already decided on the rows it
-    was given, and the strategy process ignores a later copy in any case."""
+    was given, and the strategy process ignores a later copy in any case.
+
+    `withheld(first_s, end_s)` says whether candles of that time are never to be asked for (the closed intervals on record,
+    `permissions.Pass.touches_closed`): such a market is settled here, as one of the protected window is."""
 
     MOST_TICKERS = 100                                           # the documented limit of one request
 
-    def __init__(self, store: QuoteStore, *, first_s: int = FIRST_ASK_S, second_s: int = SECOND_ASK_S, give_up_s: int = GIVE_UP_S, again_s: int = 60):
+    def __init__(self, store: QuoteStore, *, first_s: int = FIRST_ASK_S, second_s: int = SECOND_ASK_S, give_up_s: int = GIVE_UP_S, again_s: int = 60,
+                 withheld=None):
         self.store, self.first_s, self.second_s, self.give_up_s, self.again_s = store, first_s, second_s, give_up_s, again_s
+        self.withheld = withheld
         self.want: dict | None = None
         self.counts = {"requests_planned": 0, "requests_answered": 0, "candles_stored": 0, "candles_seen_again": 0, "candles_seen_again_and_different": 0,
                        "candles_refused_as_protected": 0, "candles_unreadable": 0, "unreadable_answers": 0, "markets_given_up": 0, "markets_without_a_read": 0,
-                       "markets_never_asked_as_protected": 0, "markets_with_more_strikes_than_one_request_takes": 0}
+                       "markets_never_asked_as_protected": 0, "markets_never_asked_as_a_closed_interval": 0, "markets_with_more_strikes_than_one_request_takes": 0}
 
     def closed(self, market: str, close_s: int, result: str | None) -> None:
         self.store.put_market(market, close_s, result)
@@ -628,6 +633,10 @@ class Backcheck:
                     or any(self.store.policy.names_protected(t) for t in tickers) or any(fivepm.protected_close(r["hour_s"]) for r in reads)):
                 self.store.settle(market, "the protected window: never asked")
                 self.counts["markets_never_asked_as_protected"] += 1
+                continue
+            if self.withheld is not None and self.withheld(first - 120, last + 60):          # the range as the request's own check reads it
+                self.store.settle(market, "a closed interval: never asked")
+                self.counts["markets_never_asked_as_a_closed_interval"] += 1
                 continue
             tickers = sorted(tickers)
             if len(tickers) > self.MOST_TICKERS:

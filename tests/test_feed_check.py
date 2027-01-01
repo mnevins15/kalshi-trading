@@ -150,9 +150,13 @@ def test_every_refusal_comes_before_anything_is_opened_and_leaves_nothing(tmp_pa
     for kw, why in cases:
         with pytest.raises(fc.FeedCheckBlocked, match=why):
             start(w, **{"seconds": 60, **kw})
-    monkeypatch.setenv("KT_OFFLINE", "1")
-    with pytest.raises(fc.FeedCheckBlocked, match="KT_OFFLINE=1"):
-        start(w, seconds=60)
+    asked = dict(state_dir=w.state_dir, artifacts_dir=w.art, seconds=60, permission=PERMISSION, stop_files=w.stops)
+    for value, offline in (("1", True), ("yes", True), (" true", True), (" 0 ", False), ("", False)):      # read as every other place reads it
+        monkeypatch.setenv("KT_OFFLINE", value)
+        assert (fc.refusal(**asked) == "offline (KT_OFFLINE=1): every source would be refused; nothing was opened") is offline
+        if offline:
+            with pytest.raises(fc.FeedCheckBlocked, match="KT_OFFLINE=1"):
+                start(w, seconds=60)
     monkeypatch.delenv("KT_OFFLINE")
     os.rename(os.path.join(w.art, "APPROVED_MODEL.json"), os.path.join(w.art, "moved"))
     with pytest.raises(fc.FeedCheckBlocked, match="model: Strategy A artifact not imported and approved"):
