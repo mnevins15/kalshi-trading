@@ -1088,7 +1088,8 @@ def cmd_feed_check(a, cfg):
                                          options_route=_options_route(cfg, "options_health"), to_the_end=getattr(a, "whole_process", False))
         else:
             rep = fc.run(state_dir=cfg["state_dir"], artifacts_dir=cfg["artifacts_dir"], connect_api=lambda: _connect(cfg, "prod"),
-                         stop_files=_stop_files(cfg), seconds=a.seconds, permission=a.permission, options_route=_options_route(cfg))
+                         stop_files=_stop_files(cfg), seconds=a.seconds, permission=a.permission, options_route=_options_route(cfg),
+                         to_the_end=getattr(a, "whole_process", False))
     except (fc.FeedCheckBlocked, guards.IsolationError, shadow.ShadowBlocked) as e:
         print(f"REFUSED: {fc.redact(e)}")
         return 2

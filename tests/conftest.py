@@ -1,4 +1,5 @@
 import os
+import signal
 import socket
 from decimal import Decimal
 
@@ -40,6 +41,15 @@ def no_network(monkeypatch):
         deny()
     monkeypatch.setattr(socket.socket, "connect", local_only)
     monkeypatch.setattr(socket, "create_connection", deny)
+
+
+@pytest.fixture
+def handlers():
+    """This process's own signal handlers, put back after a run that set its own (`signals=True`)."""
+    old = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    yield old
+    for sig, handler in old.items():
+        signal.signal(sig, handler)
 
 
 def stage_b_on(led, folder) -> str:

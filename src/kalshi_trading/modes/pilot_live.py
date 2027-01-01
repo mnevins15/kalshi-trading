@@ -57,6 +57,7 @@ ms after its second) and the block is recorded. That is an execution effect of t
 """
 from __future__ import annotations
 
+import _thread
 import fcntl
 import glob
 import json
@@ -866,8 +867,10 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
                 extra_ready(a)
 
         def on_signal(*_):
+            # It interrupts the main thread wherever it is, with the locks it holds, and a lost terminal sends more than one signal:
+            # nothing is waited for here. `halt` has a plain lock of its own, so another thread sets it.
             state["why"] = state["why"] or "stopped by a signal"
-            halt.set()
+            _thread.start_new_thread(halt.set, ())
         if signals:
             for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
                 try:

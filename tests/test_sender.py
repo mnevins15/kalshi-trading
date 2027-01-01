@@ -9,13 +9,14 @@ from __future__ import annotations
 import json
 import os
 import queue
+import signal
 import threading
 import time
 from decimal import Decimal as D
 
 import pytest
 import test_pilot_live as tpl
-from kit import MS
+from kit import MS, Interrupted
 
 from kalshi_trading import guards
 from kalshi_trading import ledger as L
@@ -92,8 +93,9 @@ class World(tpl.PilotWorld):
     def run(self, p, *, phrase=None, **kw):
         kw.setdefault("handover_within_s", 10.0)
         kw.setdefault("mono", self.mono)
+        kw.setdefault("signals", False)
         self.mono.go_on()                          # the made-up timeline begins with the sender (`kit.HeldMono`)
-        return sender.run(run_id=p["run_id"], approval_file=self.approve(phrase or p["approval_phrase"]), peer_uid=os.getuid(), signals=False,
+        return sender.run(run_id=p["run_id"], approval_file=self.approve(phrase or p["approval_phrase"]), peer_uid=os.getuid(),
                           say=lambda line: None, **self.where(**kw))
 
     def open_market(self):
@@ -661,6 +663,28 @@ def test_disarm_from_outside_ends_the_pilot_within_the_watch_interval(tmp_path, 
 
 
 # ------------------------------------------------------------------------------------------ the parts
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP], ids=lambda s: s.name)
+def test_a_signal_waits_for_no_lock_that_the_thread_it_interrupts_may_hold(tmp_path, gates, handlers, sig):
+    """`kt-emergency-stop` and systemd end the sender with a signal, and a second may follow. Handled inside the lock of the
+    first, the armed sender waited for itself: it sent nothing more, but neither disarmed, reconciled nor reported until systemd
+    killed it. It ends stopped for good, and says so."""
+    w = World(tmp_path)
+    p = w.preview()
+    peer, halt = Peer(w), Interrupted(sig, lambda: True)                          # the event is first looked at once the sender is armed
+    peer.start()
+    try:
+        out = w.run(p, signals=True, halt=halt)
+    finally:
+        peer.quit.set()
+        peer.join(2)
+    assert halt.returned and out["ended"] == "stopped by a signal" and out["orders_sent"] == 0 and w.ex.create_calls == 0 and not out["unresolved"]
+    led = L.Ledger(os.path.join(w.state, "pilot.db"), readonly=True)
+    try:
+        assert led.get_meta("pilot_armed") and led.get_meta("pilot_stopped") and led.armed() == []
+    finally:
+        led.close()
+
+
 def test_feed_view_latches_and_goes_stale():
     now = {"t": 0}
     v = sender.FeedView(lambda: now["t"], stale_ms=2500)

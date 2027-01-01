@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 import pathlib
+import signal
 import subprocess
 import threading
 import time
@@ -26,7 +27,7 @@ from kalshi_trading.modes import backfill, pilot, pilot_keys, pilot_live, prodch
 from kalshi_trading.money import TickTable
 from kalshi_trading.strategy_a import ladder, roll, sources, store
 from kalshi_trading.strategy_a import lookback
-from kit import NS, HeldMono, listing
+from kit import NS, HeldMono, Interrupted, listing
 
 BTC, jan = ts.BTC, ts.jan
 T0 = standin.T0_S
@@ -437,8 +438,8 @@ class PilotWorld(ts.FakeWorld):
     def preview(self, **kw):
         return pilot_live.preview(ticker=BTC, clock=self.clock, **self.common(**kw))
 
-    def start(self, p, until, *, timeout_s=20.0, ready=None, **kw):
-        halt = threading.Event()
+    def start(self, p, until, *, timeout_s=20.0, ready=None, halt=None, signals=False, **kw):
+        halt = halt or threading.Event()
 
         def on_ready(a):
             self.assembly = a
@@ -459,7 +460,7 @@ class PilotWorld(ts.FakeWorld):
         kw.setdefault("run_id", p["run_id"])
         kw.setdefault("approval", p["approval_phrase"])
         self.mono.go_on()                                                         # the made-up timeline begins with the run
-        return pilot_live.start(stop_file=os.path.join(self.state, "STOP"), halt=halt, signals=False, say=lambda line: None, clock=self.clock,
+        return pilot_live.start(stop_file=os.path.join(self.state, "STOP"), halt=halt, signals=signals, say=lambda line: None, clock=self.clock,
                                 connect=self.connect, get=self.get, core=self.core, view=lambda market: ts.ApprovedView(market, self.core),
                                 sim=series.InlineSim(self.core.worker), on_ready=on_ready, **self.common(**kw))
 
@@ -1015,6 +1016,18 @@ def test_a_fault_after_arming_leaves_the_pilot_stopped_and_a_restart_arms_nothin
     cfg.write_text(f'state_dir = "{w.state}"\nartifacts_dir = "{w.art}"\n')
     assert cli.main(["--config", str(cfg), "recover"]) == 0
     assert "pilot.db: revoked 0 outstanding authorization(s)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP], ids=lambda s: s.name)
+def test_a_signal_waits_for_no_lock_that_the_thread_it_interrupts_may_hold(tmp_path, gates_open, handlers, sig):
+    """See the same test of the sender (test_sender.py)."""
+    w, seconds = PilotWorld(tmp_path), []
+    halt = Interrupted(sig, lambda: len(seconds) >= 2)
+    out = w.start(w.preview(), lambda a: False, ready=lambda a: a.run.after.append(seconds.append), signals=True, halt=halt)
+    assert halt.returned and out["ended"] == "stopped by a signal" and out["pilot_stopped"] and out["unresolved"] == [] and len(seconds) <= 4
+    led = w.ledger()
+    assert led.get_meta("pilot_armed") and led.armed() == [] and led.get_meta("pilot_stopped")
+    led.close()
 
 
 def test_an_armed_pilot_whose_process_died_is_stopped_by_the_next_start(tmp_path, gates_open, capsys):

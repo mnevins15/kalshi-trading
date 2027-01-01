@@ -1,7 +1,9 @@
 """Shared pieces for tests of the live plumbing: a clock moved by hand, a stand-in for a market run, and the items a
 source's thread would hand to the pump. Everything is made up; nothing here opens a connection."""
 import json
+import os
 import queue
+import threading
 import time
 
 from kalshi_trading.modes import standin
@@ -78,6 +80,65 @@ class HeldMono:
         if h is not None:
             self.stood = time.monotonic_ns() - h    # before `held`: a reader sees the held moment or the time after it
             self.held = None
+
+
+class OwnLock:
+    """A plain lock, as `threading.Event` has one, that says so where the real one would wait for ever: when the thread that holds
+    it asks for it again."""
+
+    def __init__(self):
+        self.lock, self.owner = threading.Lock(), None
+
+    def acquire(self, *a):
+        assert not self._is_owned(), "the thread waits for the lock that it holds itself: nothing but SIGKILL ends it"
+        got = self.lock.acquire(*a)
+        self.owner = threading.get_ident() if got else self.owner
+        return got
+
+    def release(self):
+        self.owner = None
+        self.lock.release()
+
+    def _is_owned(self):
+        return self.owner == threading.get_ident()
+
+    def __enter__(self):
+        return self.acquire()
+
+    def __exit__(self, *_):
+        self.release()
+
+
+class Interrupted(threading.Event):
+    """A run's `halt` event, in whose own lock the main thread is when `sig` comes, once `when()` says so. That is where a second
+    signal finds it while the first one's handler sets the event, and for a moment each `halt.wait()`. A handler that asks for
+    the lock there waits for its own thread, for ever: here it raises (`OwnLock`), and `returned` stays False (a run may take
+    what a handler raises for a fault of its own and end all the same)."""
+
+    def __init__(self, sig: int, when):
+        super().__init__()
+        self._cond = threading.Condition(OwnLock())
+        self.sig, self.when, self.sent, self.returned = sig, when, 0, False
+
+    def interrupt(self) -> None:
+        self.sent += 1
+        with self._cond:
+            os.kill(os.getpid(), self.sig)
+            for _ in range(1000):                               # the handler runs in here
+                pass
+        self.returned = True
+
+    def _look(self) -> None:
+        if not self.sent and threading.current_thread() is threading.main_thread() and self.when():
+            self.interrupt()
+
+    def is_set(self) -> bool:
+        self._look()
+        return super().is_set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        self._look()
+        return super().wait(timeout)
 
 
 class Recorder:

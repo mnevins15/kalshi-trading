@@ -21,6 +21,7 @@ NEVER RUN AGAINST A HOST by this engine. Tests call `start` with fake transports
 """
 from __future__ import annotations
 
+import _thread
 import fcntl
 import json
 import os
@@ -177,8 +178,10 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
                 extra(a)
 
         def on_signal(*_):
+            # It interrupts the main thread wherever it is, with the locks it holds, and a lost terminal sends more than one signal:
+            # nothing is waited for here. `halt` has a plain lock of its own, so another thread sets it.
             why["ended"] = why["ended"] or "stopped by a signal"
-            halt.set()
+            _thread.start_new_thread(halt.set, ())
         if signals:
             for sig in (signal.SIGTERM, signal.SIGINT):
                 try:

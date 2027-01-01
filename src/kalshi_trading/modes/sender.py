@@ -54,6 +54,7 @@ read-only; the pilot's exposure is recorded in the sender's own ledger); whether
 verified handoff (the model's approval records, read only, as the strategy sandbox reads them)."""
 from __future__ import annotations
 
+import _thread
 import fcntl
 import json
 import os
@@ -564,8 +565,10 @@ def run(*, state_dir: str, feed_state_dir: str, published_dir: str, artifacts_di
         notify("READY=1")
 
         def on_signal(*_):
+            # It interrupts the main thread wherever it is, with the locks it holds, and a lost terminal sends more than one signal:
+            # nothing is waited for here. `halt` has a plain lock of its own, so another thread sets it.
             st["why"] = st["why"] or "stopped by a signal"
-            halt.set()
+            _thread.start_new_thread(halt.set, ())
         if signals:
             for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
                 try:

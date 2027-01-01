@@ -9,10 +9,12 @@ import hashlib
 import json
 import os
 import queue
+import signal
 import time
 from datetime import datetime, timezone
 
 import pytest
+from kit import Interrupted
 from test_series import BTC, Approved, FakeWorld, FakeWs, jan
 
 from kalshi_trading import cli, guards
@@ -137,7 +139,8 @@ def gates(monkeypatch):
 def start(w, seconds=4, **kw):
     kw.setdefault("permission", PERMISSION)
     kw.setdefault("stop_files", w.stops)
-    return fc.run(state_dir=w.state_dir, artifacts_dir=w.art, connect_api=w.connect_api, seconds=seconds, signals=False,
+    kw.setdefault("signals", False)
+    return fc.run(state_dir=w.state_dir, artifacts_dir=w.art, connect_api=w.connect_api, seconds=seconds,
                   clock=w.clock, connect=w.connect, get=w.get, core=Approved(), **kw)
 
 
@@ -330,6 +333,24 @@ def test_a_dropped_connection_is_counted_with_its_reconnection_and_its_reason_is
     assert opened.count("coinbase") >= 2 and c["events"]["closed"] >= 1 and c["events"]["connected"] >= 2 and c["reconnections"] >= 1
     assert c["ended"] is None and c["messages"] >= 10                             # it came back, and went on
     assert "203.0.113.7" not in json.dumps(rep) and all(ws.closed for ws in w.sockets)
+
+
+@pytest.mark.parametrize("sig", [signal.SIGHUP, signal.SIGINT, signal.SIGTERM], ids=lambda s: s.name)
+def test_a_signal_waits_for_no_lock_that_the_thread_it_interrupts_may_hold(tmp_path, gates, monkeypatch, handlers, sig):
+    """The owner runs this check on a terminal, and a page that goes away sends more than one signal: see the same test of the
+    options check (test_options_diagnostic.py), where it was found. Its report is still given, and `kt` itself lets no later
+    signal cost it (`to_the_end`)."""
+    monkeypatch.setattr(fc, "MIN_SECONDS", 3)
+    monkeypatch.setattr(fc, "GRACE_S", 1)
+    w, seconds = World(tmp_path), []
+    halt = Interrupted(sig, lambda: len(seconds) >= 2)
+    rep = start(w, seconds=60, signals=True, to_the_end=True, halt=halt, on_ready_extra=lambda a: a.run.after.append(seconds.append))
+    assert halt.returned and rep["ended"] == "stopped by a signal" and rep["seconds_run"] <= 5 and all(ws.closed for ws in w.sockets)
+    assert {signal.getsignal(s) for s in handlers} == {signal.SIG_IGN}
+    for s, handler in handlers.items():
+        signal.signal(s, handler)
+    start(w, seconds=3, signals=True)
+    assert {s: signal.getsignal(s) for s in handlers} == handlers                 # for any other caller, as it was
 
 
 def test_redaction_replaces_every_market_and_strike_name():

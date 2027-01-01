@@ -61,6 +61,7 @@ themselves and the others are named. It qualifies no market, opens no gate and g
 which this build cannot attach, is named as not covered."""
 from __future__ import annotations
 
+import _thread
 import fcntl
 import json
 import os
@@ -668,14 +669,16 @@ def frozen_reading(tally: Tally, frozen) -> dict:
 
 
 def run(*, state_dir: str, artifacts_dir: str, connect_api, stop_files, seconds: int = DEFAULT_SECONDS, permission: str,
-        repo_root: str | None = None, clock=None, halt: threading.Event | None = None, signals: bool = True, options_route: dict | None = None,
-        frozen=None, **fakes) -> dict:
+        repo_root: str | None = None, clock=None, halt: threading.Event | None = None, signals: bool = True, to_the_end: bool = False,
+        options_route: dict | None = None, frozen=None, **fakes) -> dict:
     """Run the feed check and return its report. Every refusal is raised (`FeedCheckBlocked`) before anything is
     started or opened. `stop_files`: every STOP switch (the feed owner's first), each of which must be set, and stay
-    set. `options_route` is the `[options_diagnostic]` settings when they switch the options route on (None, the
-    default, leaves the venue unopened). `frozen` is the frozen reader to ask (`frozen_reading`); None starts the
-    approved one (`frozen_reader`), unless a test stood a stand-in in for the run's strategy process (`core`), in
-    which case the reading is "not checked". `**fakes` goes on to `series.live_run` so that a test can stand fake
+    set. `to_the_end`: the caller is `kt` itself and only prints the report: a signal that still comes then (a lost
+    terminal sends more than one) is ignored, or the report would be lost with the process. `options_route` is the
+    `[options_diagnostic]` settings when they switch the options route on (None, the default, leaves the venue
+    unopened). `frozen` is the frozen reader to ask (`frozen_reading`); None starts the approved one
+    (`frozen_reader`), unless a test stood a stand-in in for the run's strategy process (`core`), in which case the
+    reading is "not checked". `**fakes` goes on to `series.live_run` so that a test can stand fake
     transports in."""
     why = refusal(state_dir=state_dir, artifacts_dir=artifacts_dir, seconds=seconds, permission=permission, stop_files=stop_files)
     if why is not None:
@@ -742,8 +745,10 @@ def run(*, state_dir: str, artifacts_dir: str, connect_api, stop_files, seconds:
         old = {}
 
         def on_signal(*_):
+            # It interrupts the main thread wherever it is, with the locks it holds, and a lost terminal sends more than one signal:
+            # nothing is waited for here. `halt` has a plain lock of its own, so another thread sets it.
             held["ended"] = "stopped by a signal"
-            halt.set()
+            _thread.start_new_thread(halt.set, ())
         if signals:
             for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
                 try:
@@ -775,7 +780,7 @@ def run(*, state_dir: str, artifacts_dir: str, connect_api, stop_files, seconds:
                 status = json.load(fh)
         finally:
             for sig, h in old.items():
-                signal.signal(sig, h)
+                signal.signal(sig, signal.SIG_IGN if to_the_end else h)
         tally.finish(clock())
         markets = series.read_markets(os.path.join(tmp, FOLDER, f"{window.run_id}.markets.jsonl"))
         # The feeds are closed. Now, and only now, the frozen reader is asked what it makes of the text as received.
