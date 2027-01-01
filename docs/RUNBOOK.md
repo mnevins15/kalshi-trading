@@ -110,6 +110,12 @@ sign of life every minute, and the recipient raises its own alarm after five min
 - It does not see when the account was last compared with Kalshi: this build has no such comparison outside a run.
 - Turn it off before `kt-exec-migrate` and before going back to an earlier build, which does not know it.
 
+### Going back to an earlier build
+
+- `kt disarm` first. An earlier build cannot read the record of a blind run that is still open.
+- It does not know the five permissions, a revocation or a closed interval. Its BTC commands ask for the old acknowledgment
+  instead. This build never writes that one into the server's records, so nothing of BTC opens there either. Do not write one.
+
 ### An order whose outcome is not proven
 
 An order that was sent and whose end is not proven stays open (`SENT`, `ACKED` or `UNKNOWN`): its whole reservation stays
@@ -327,7 +333,7 @@ give it, and none opens another.
 |---|---|---|
 | `diagnostic` | `kt feed-check` and `kt feed-check --options-health`: counts of messages, never a value of the rule | 7 days |
 | `history` | `kt backfill`: Coinbase's one-minute candles of earlier days | 7 days |
-| `blind` | an observe run whose results are sealed | 31 days |
+| `blind` | an observe run previewed with `--blind`, whose results are sealed | 31 days |
 | `paper` | an observe run whose results you can read, and the paper run | 31 days |
 | `pilot` | the pilot's evaluator, preview, arming and sender, beside `paper` | 7 days |
 
@@ -338,26 +344,45 @@ kt permit revoke history --by "<owner>" --why "<reason>"
 ```
 
 `give` shows the exact terms and one line. You type or paste that line back within five minutes; it is not shown as you
-type. Giving one starts nothing, arms nothing and asks no venue anything.
+type. Giving one starts nothing, arms nothing and asks no venue anything. `revoke` closes one at once. It says so and ends
+with exit 0; if it says anything else, use `sudo kt-emergency-stop`.
 
 * **What it is.** Your decision for that one use, on the facts as research reported them: the December read (E-021) was
   inconclusive, with documented departures from its registration. The permission declares no research result and no
   eligibility. It is no right to anyone's data either: your data grants are asked beside it, with every other check.
 * **What ends it:** its end, `revoke`, or a restart of the machine. After a restart you give it again. A service that
-  restarts keeps it. A ledger from a backup, or a whole machine from a snapshot, opens nothing.
-* **A run under it** ends within a second of its end or its revocation, for good. Nothing starts again by itself. After a
-  restart of the machine a shadow run that may resume (`--resume-after-restart`) is refused until you give the permission
-  again and start it.
-* **Closed intervals:** `--closed <from> <to>`, as often as you need. Nothing runs in one, and no candle of one is asked
-  for. A run that reaches one ends there.
+  restarts keeps it. So does an update of the engine, unless it changes a word of what you confirmed: then you read it and
+  give it again. A ledger from a backup, or a machine started from a disk snapshot, opens nothing.
+* **A run under it ends with it,** for good. From that moment every new connection and every request is refused, and the run
+  ends at its next second. Only if its strategy process is slow to answer just then does it end later: when it has answered,
+  two minutes at most. An armed pilot ends too, and sends nothing more.
+* **Nothing starts again by itself.** After a restart of the machine, first the steps of "After a restart of the machine"
+  below.
+* **Closed intervals:** `--closed <from> <to>`, as often as you need. They belong to this machine, not to the one permission:
+  nothing of BTC runs here in one, and no candle and no market of one is ever asked for, under this permission or any later
+  one. No command takes one back. `kt permit status` lists them. **What one costs:** the rule has no value until seven days
+  after it, and no market counts for the launch until about 64 days after it.
 * **`blind`, `paper` and `pilot`** also want research's written statement named: `--research-file <its file's name>
   --research-sha256 <the 64 characters research sent>`. The engine records both and does not read the file.
 * **`blind` never stands beside `paper` or `pilot`.** Seeing the rule's results is what a blind observation excludes.
 * **It begins now, or up to 7 days ahead** (`--from <UTC>`). A run asks for no minute from before its permission began;
   only `kt backfill` asks for earlier ones.
-* **For an observation, give its permission first.** Wait an hour, then preview and run the backfill, then preview the
-  run. The backfill's newest minute is an hour old, so the other order leaves minutes between the two that nobody asks
-  for, and one missing minute leaves the rule without a value for a week.
+* **For an observation, give its permission first.** Wait an hour and two minutes, then preview and run the backfill, then
+  preview the run. The backfill's newest minute is an hour old, so the other order leaves minutes between the two that
+  nobody asks for, and one missing minute leaves the rule without a value for a week. If the run's preview shows
+  `spot_minutes_nobody_asks_for`, run the backfill once more before you arm it. (Minutes of 7 to 29 December are counted
+  apart there. Nothing ever asks for those.)
+
+**After a restart of the machine** every permission is closed, and nobody recorded the minutes in between. A run that may
+resume (`--resume-after-restart`) is refused until its permission is given again. In this order:
+
+1. `kt permit give` for `history` and for the run (`blind` or `paper`, and `pilot` if its preview showed the evaluator).
+2. Wait an hour and two minutes.
+3. `kt backfill preview`, `arm`, `run` ("The spot history" below).
+4. `sudo systemctl start kt-shadow`.
+
+Started sooner, the run never asks for the minutes before its new permission, and the rule has no value for a week. Its first
+line in the journal then names them (`spot_minutes_nobody_asks_for`).
 
 Whatever you give, these stay closed: 7 to 29 December 2026, the 5 pm events with the four markets that depend on each,
 the options input of the rule, and the Coinbase warm-up exception.
@@ -365,8 +390,9 @@ the options input of the rule, and the Coinbase warm-up exception.
 The old acknowledgment (`kt ack-release`) is closed in this build. Its one sentence says the December read was an eligible
 read, and it was not. One that is on record opens nothing (`guards.release_problem`, tests/test_release_gate.py).
 
-Each was tested on made-up cases, in real processes and under a real systemd (`tests/test_permissions.py`,
-`tests/systemd/permits.sh`). A calendar date still opens nothing. December 8-28 data never enters this repo: no listing
+All five were tested on made-up cases in real processes (`tests/test_permissions.py`, `tests/test_blind.py`). Under a real
+systemd one of them was given, used by the services and revoked (`tests/systemd/permits.sh`). A calendar date still opens
+nothing. December 8-28 data never enters this repo: no listing
 dated inside the protected window is used, no candle of it is asked for or stored, and no clock inside it is decided on.
 
 ### The shadow run
@@ -464,11 +490,11 @@ phases. Each phase has its own authorization, and neither can send an order.
 | | observe | paper |
 |---|---|---|
 | What it is for | proving the inputs against their hosts and filling the spot-minute record | the three-ledger measurement on paper |
-| Needs | your permission (`blind` or `paper`); model approved for infrastructure development; verified parity | the same with approval for paper trading, and every input reported ready |
+| Needs | your permission: `paper`, or `blind` for a run previewed with `--blind`; model approved for infrastructure development; verified parity | your permission `paper`; approval for paper trading too; every input reported ready |
 | Connects to | Kalshi (the 15-minute books and trades, the index channel, the hourly ladder, the two listings); Coinbase, Kraken and Bitstamp trades; Coinbase one-minute candle history | the same, and an options source once one is permitted |
 | Never opens | the options source (rights unresolved) | |
 | Keeps for each market | counts about its inputs: seconds with a book, an index, a value, a ladder value, flow; seconds the feed was unhealthy; the listed strike and settlement value against the ones computed from the index | those counts, the rule's decisions, the frozen one-second simulation of them, and a capped paper pilot on an in-process exchange |
-| Never keeps | a side, a limit, an order count, a fill or a profit and loss: the model is unarmed | |
+| Never keeps | a side, a limit, an order count, a fill or a profit and loss: the model is unarmed. (A blind run seals what the rule answered; nobody here can read it) | |
 | Today | can be armed once its permission is given | cannot be armed: the options input has no permitted source, and there is no fallback |
 
 ```
@@ -700,6 +726,81 @@ none may be used to tune the rule, and none goes to the research repository.
 An order decided on a read that was not whole, or on a read whose window held a strike in its first minute, is
 blocked in the paper pilot (and would be in the real one) and recorded with its kind. `shadow report` sums these
 blocks by kind and shows what they cost against the frozen ledger (`frozen_minus_pilot_by_cause`).
+
+### Blind observation (`--blind`)
+
+An observe run whose answers nobody on this side can read. What the rule answers, every second, and how each market ended is
+sealed to a public key as it is recorded. This server can write those files and cannot open them. You see the health of the
+feeds and of the process, and nothing else. It sends no order.
+
+**First, in writing with Research:** who keeps the private key, and when the log may be opened. They make the key pair on a
+machine of theirs and give you the PUBLIC half (64 characters) and its SHA-256. The private half never comes to this server,
+to this repository or into a chat.
+
+1. Once, add the public key at the end of the configuration. (Any edit of that file switches Stage B off and voids its
+   approvals.)
+
+   ```
+   sudo tee -a /etc/kt/local.toml > /dev/null <<'EOF'
+
+   [blind]
+   seal_public_key = "<THE 64 CHARACTERS>"
+   EOF
+   ```
+
+2. Look, then preview. Neither starts anything. The `blind` permission must be in force already ("Permissions" above), and
+   both commands need `--blind`: without it they speak of a run whose results you could read, and refuse it. Do not give the
+   `paper` permission to get past that.
+
+   ```
+   kt permit status
+   kt shadow check --phase observe --blind
+   kt shadow preview --phase observe --blind --until <UTC END, e.g. 2027-01-31T00:00>
+   ```
+
+   In the preview, `sealed_to_key_sha256` must be the SHA-256 Research gave you. If it is not, stop: what is sealed to a
+   wrong key can never be read. The preview lists everything that will be visible and everything that is sealed.
+
+3. Arm within five minutes, then start. Like every shadow run it refuses while the engine's STOP switch is set.
+
+   ```
+   kt shadow arm --run-id <RUN_ID> --approve "<PHRASE FROM THE PREVIEW>"
+   sudo systemctl start kt-shadow
+   ```
+
+4. Look at it whenever you like. Nothing these show depends on what the rule answered.
+
+   ```
+   kt shadow status                  # the feeds, the seconds handled, the records sealed
+   kt shadow report                  # that it is blind, and how many sealed files there are
+   journalctl -u kt-shadow -n 20     # one line every ten minutes
+   ```
+
+5. End it with `kt disarm`. A permission and a run last at most 31 days each. A longer observation takes a new permission,
+   preview and approval.
+
+| You see | It means |
+|---|---|
+| A refusal that the run would show its results | `--blind` is missing. Type the command again with it. |
+| `a_record_could_not_be_sealed: true`, or "ended on SealError" | A record could not be written. The run ended: it never goes on unrecorded, and the market in progress is lost. Look at the disk (`df -h`) and at who owns `/var/lib/kt/state/shadow`. The service tries again only if the run may resume, five times in 15 minutes at most. |
+| "ended on" any other name | A fault. What it said is in the sealed record only. The service starts the run again if its preview said `--resume-after-restart`. |
+| The run does not begin | The reason is in `journalctl -u kt-shadow`. If the strategy process did not come up: `sudo kt-offline model-check`, then `sudo kt-offline parity`. Its own error output is kept nowhere. |
+| "does not name the key this blind observation was approved with" | `[blind]` was changed. Put the approved key back, or preview again. |
+
+**On the disk:** `/var/lib/kt/state/shadow/<run id>.sealed/`, one file for each start, each market and each end of the
+process. Every file is exactly 1 MiB whatever it holds, so neither a name nor a size says anything: about 100 MB a day, 3 GB
+in 31 days. Never delete, rename or edit one. Each names the one before it, and a gap shows when the log is opened. It is the
+only copy.
+
+**What it earns here:** nothing. None of its markets counts toward the eight observed ones, and no gate can read it. Whether
+the interval was blind, and what it may be used for, is Research's to say.
+
+**What it does not hide:** the memory of the process from someone who is root on this server; the times at which things
+happen; anything from someone who runs the same rule on the same data elsewhere.
+
+**Before an older build is put back:** `kt disarm` first. A build from before this one cannot read the record of a blind run
+that is still open: its `kt status` lists `shadow.db` as unreadable and its `kt disarm` says INCOMPLETE. Once the run is
+ended, it can.
 
 ### The spot history: `kt backfill` (its own authorization)
 

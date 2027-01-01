@@ -326,7 +326,7 @@ Stage B follows the same rule through its own command and its own record; the on
 Computed from the gates' own functions on an invented spot record (`tests/test_launch_calendar.py`, 16 tests, CI).
 **"Released" in this section means the moment from which a run may ask for data.** The tests use the old acknowledgment,
 which only offline processes accept. On the server it is the beginning of your permission for the run. Give that
-permission more than an hour earlier, so that the backfill made after it reaches it (`RUNBOOK.md`, "Permissions").
+permission an hour and two minutes earlier or more, so that the backfill made after it reaches it (`RUNBOOK.md`, "Permissions").
 Every date after the release is invented. A calendar bound is not readiness: each line assumes every source permitted
 and healthy, which is not so today (the options input is blocked, so in the stock build the paper phase's gate is
 never met, whatever the date).

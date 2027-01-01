@@ -358,12 +358,13 @@ the armed process on fakes):
 the second is decided, before any request (`pilot_run.MarketRun._sink`). Every pilot order now also has a LAST check
 (`modes/handoff.py`), made inside the transport with the connection open and nothing written yet, after the six
 reads, the first order's proof, the reservation, the durable SENT marker and the signature
-(`kalshi_client.https_transport`). It refuses, in this order: STOP; a market-data connection that broke inside the
+(`kalshi_client.https_transport`). It refuses, in this order: STOP; a permission of the owner that ended, was revoked or came
+to a closed interval; a market-data connection that broke inside the
 market's life; the hub's health at that instant; the market's validity (its life, the 5 pm policy, the permit's
 ticker); the authorization (pilot stopped, ledger halted, permit); the key guard's local half; and, last, more than
 `HANDOFF_CEILING_MS` (300, provisional) after the scheduled second, on the run's monotonic timeline. A refusal is
 proven unsent: in one transaction the intent becomes UNSENT with nothing charged and the signal is recorded
-(`handoff_<kind>`); a fault halts, STOP and lateness do not. Nothing waits to send a stale order. Once anything is
+(`handoff_<kind>`); a fault halts; STOP, an ended permission and lateness do not. Nothing waits to send a stale order. Once anything is
 written, a failure stays UNKNOWN, is reconciled read-only by the data key and is never resent. Each order keeps apart
 its decision's lateness, its handoff time, its acknowledgment (`ack_ts`) and its reconciled fills; the run's report
 counts decisions on time at their second but late at the handoff. Research's one second to arrival is a simulation

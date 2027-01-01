@@ -2,8 +2,9 @@
 
 **On the server the release acknowledgment opens nothing any more** (1 January 2027: the December read was not an eligible
 one). Five separate permissions stand in its place (`RUNBOOK.md` section 4; `tests/test_permissions.py`). The rehearsals
-in this file use the acknowledgment, which only processes started offline accept. Everything after that one step is the
-same code and the same gates.
+in this file use the acknowledgment, which only processes started offline accept. Everything after that one step is the same
+code and the same gates, but for what only a permission has: its end, its revocation, its closed intervals and the first
+minute a run may ask for (`tests/test_permissions.py`, and the two continuous rehearsals).
 
 Everything here runs offline on invented times and made-up data. Nothing is fetched or sent, and no key is used.
 New York is UTC−5 on these dates. "Owner decision" marks a step only the owner can take; no instruction for lifting

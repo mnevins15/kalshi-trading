@@ -435,7 +435,8 @@ your approval recorded here, and `parity` ending in `PASS`).
    kt permit status
    ```
 
-   It ends at that time, when you revoke it, or when the server restarts.
+   It ends at that time, when you revoke it, or when the server restarts. If you will fetch the spot history first, do it an
+   hour and two minutes after this step (`RUNBOOK.md` section 4, "Permissions").
 
 2. Remove the STOP switch (nothing starts while it exists; removing it arms nothing), and see what the observe
    phase still needs. The last line must begin `SHADOW (observe phase): ready`; if it says `BLOCKED`, the
@@ -445,6 +446,8 @@ your approval recorded here, and `parity` ending in `PASS`).
    kt resume --confirm REMOVE-STOP
    kt shadow check --phase observe
    ```
+
+   For a blind run add `--blind` here and in step 3, and do its key first (`RUNBOOK.md`, "Blind observation").
 
 3. Preview. Put a UTC end time at most 31 days ahead in place of the placeholder, in the form
    `2027-01-15T00:00`. The preview contacts no host. It reads the key installed on this server, to bind the
@@ -491,8 +494,9 @@ does both and stops everything else. The run also ends by itself when its window
 stop the unit and do not start it again (a run does not go on across a change of code without a restart,
 and never under another key: a changed key needs a new preview). After a reboot
 nothing goes on by itself: a restart of the server ends the permission, so a start at boot is refused (it is tried
-at all only if you ran `sudo systemctl enable kt-shadow.service`). Give the permission again and start the unit, and a
-run that may resume goes on. A start that is refused (nothing armed, a gate no longer met, a changed key) is not retried;
+at all only if you ran `sudo systemctl enable kt-shadow.service`). Before you start the unit again, do the four steps of
+"After a restart of the machine" in `RUNBOOK.md` section 4: a run started straight away leaves minutes nobody asks for, and
+the rule without a value for a week. A start that is refused (nothing armed, a gate no longer met, a changed key) is not retried;
 a fault is retried up to five times in fifteen minutes.
 
 **If a start is refused.** `systemctl` then prints `Job for kt-shadow.service failed`, and `sudo
