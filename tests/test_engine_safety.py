@@ -1,8 +1,11 @@
 """Failure-injection tests: nothing here may ever produce an unintended order."""
 import os
+import random
+import signal
 import sqlite3
 import subprocess
 import sys
+import time
 from decimal import Decimal as D
 
 import pytest
@@ -250,42 +253,70 @@ def test_loss_of_durable_storage_stops_everything(rig):
 
 
 class _At:
-    """A connection on which `then` happens in place of (or, with `after`, right after) the statement that starts with `sql`."""
+    """A connection on which `then` happens right after the statement that starts with `sql`."""
 
-    def __init__(self, db, sql, then, after=False):
-        self._db, self._sql, self._then, self._after = db, sql, then, after
+    def __init__(self, db, sql, then):
+        self._db, self._sql, self._then = db, sql, then
 
     def execute(self, sql, *a):
-        if not sql.startswith(self._sql):
-            return self._db.execute(sql, *a)
-        r = self._db.execute(sql, *a) if self._after else None
-        self._then()
+        r = self._db.execute(sql, *a)
+        if sql.startswith(self._sql):
+            self._then()
         return r
 
     def __getattr__(self, name):
         return getattr(self._db, name)
 
 
-def _interrupt():
+def _interrupt(*_):
     raise KeyboardInterrupt
 
 
-def _full():
-    raise sqlite3.OperationalError("database or disk is full")
-
-
-@pytest.mark.parametrize("then,after,stored", [(_interrupt, False, None), (_full, False, None), (_interrupt, True, "1")],
-                         ids=["a signal before the COMMIT", "a disk that takes no more", "a signal once it is done"])
-def test_a_write_cut_short_at_its_commit_shows_on_its_own_connection_as_the_file_has_it(tmp_path, then, after, stored):
-    """Left open, the write showed on that connection as if it were on record (`prodcheck execute` then said of an approval
-    that it was used up, and the file held it open), and no later write, a halt among them, could be stored."""
+def test_no_signal_leaves_a_write_open_or_shown_otherwise_than_the_file_has_it(tmp_path):
+    """Real signals, at random moments of two thousand small writes. With the write's end written in Python, about one in
+    fifty of those interrupted stayed open: the command read it as stored (`prodcheck execute` said of an approval that it
+    was used up, and the file held it open), and no later write of it, a halt among them, could be stored."""
     led = L.Ledger(str(tmp_path / "l.db"), writer=True)
-    whole, led.db = led.db, _At(led.db, "COMMIT", then, after)
-    with pytest.raises((KeyboardInterrupt, sqlite3.OperationalError)):
-        led.set_meta("k", "1")
+    led.db.execute("PRAGMA synchronous=OFF")                # no waiting for the disk here: the signals are to land around a write's end
+    other, rng = L.Ledger(led.path, readonly=True), random.Random(20270101)
+    before, until, n, cut = signal.signal(signal.SIGALRM, _interrupt), time.monotonic() + 60, 0, 0
+    try:
+        while cut < 2000 and time.monotonic() < until:
+            n += 1
+            returned = False
+            try:
+                signal.setitimer(signal.ITIMER_REAL, rng.uniform(0.000002, 0.0002))
+                with led.tx() as db:
+                    db.execute("INSERT INTO meta(k,v) VALUES('a',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (str(n),))
+                    db.execute("INSERT INTO meta(k,v) VALUES('b',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (str(n),))
+                returned = True
+                signal.setitimer(signal.ITIMER_REAL, 0)
+            except KeyboardInterrupt:                       # what is read here is read while the signal's error is still held, as a command does
+                cut += 1
+                mine, file = [[x.get_meta("a"), x.get_meta("b")] for x in (led, other)]
+                assert mine == file and file[0] == file[1] and not led.db.in_transaction, (n, mine, file)
+                assert file[0] == str(n) or not returned
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, before)
+    assert cut == 2000, f"only {cut} of {n} writes were interrupted in a minute"
+    led.halt("a later write goes through")
+    assert other.halted() == "a later write goes through"
+    other.close()
+    led.close()
+
+
+def test_a_write_whose_commit_fails_is_taken_back(tmp_path):
+    """A COMMIT that fails for real, and of the kind after which SQLite itself leaves the write open."""
+    led = L.Ledger(str(tmp_path / "l.db"), writer=True)
+    led.db.executescript("PRAGMA foreign_keys=ON; CREATE TABLE p(i INTEGER PRIMARY KEY); "
+                         "CREATE TABLE c(i INTEGER REFERENCES p(i) DEFERRABLE INITIALLY DEFERRED);")
+    with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+        with led.tx() as db:
+            db.execute("INSERT INTO meta(k,v) VALUES('k','1')")
+            db.execute("INSERT INTO c VALUES(7)")
     other = L.Ledger(led.path, readonly=True)
-    assert led.get_meta("k") == other.get_meta("k") == stored and not led.db.in_transaction
-    led.db = whole
+    assert led.get_meta("k") is other.get_meta("k") is None and not led.db.in_transaction
     led.halt("a later write goes through")
     assert other.halted() == "a later write goes through"
     other.close()
@@ -310,7 +341,7 @@ def test_a_write_inside_another_is_refused_and_the_outer_one_is_stored_or_not_as
 
 def test_a_signal_right_after_a_write_was_opened_leaves_none_open(tmp_path):
     led = L.Ledger(str(tmp_path / "l.db"), writer=True)
-    whole, led.db = led.db, _At(led.db, "BEGIN", _interrupt, after=True)
+    whole, led.db = led.db, _At(led.db, "BEGIN", _interrupt)
     with pytest.raises(KeyboardInterrupt):
         led.set_meta("k", "1")
     assert not led.db.in_transaction

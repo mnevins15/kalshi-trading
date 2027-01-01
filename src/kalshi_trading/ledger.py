@@ -16,7 +16,6 @@ import fcntl
 import json
 import os
 import sqlite3
-from contextlib import contextmanager
 from decimal import Decimal
 
 from .fees import PRECISION
@@ -144,17 +143,19 @@ class Ledger:
                 self._lock_fh.close()
                 self._lock_fh = None
 
-    @contextmanager
-    def tx(self):
-        """One write, stored whole or not at all. That holds too where it was its COMMIT that was cut short (a signal, a disk that
-        takes no more): left open, the write would still show on this connection as if it were on record, and what a command
-        then says of an approval or an order would not be what the file holds."""
+    def tx(self) -> sqlite3.Connection:
+        """`with ledger.tx() as db:`, one write, stored whole or not at all, whatever stops it.
+
+        It is begun here, and the connection itself ends it: sqlite3's own `with` is one step of the library, which commits, or
+        takes the write back after an error or a COMMIT that failed. A signal's handler runs between Python's steps and never
+        inside one, so no signal can come between the write's last statement and its end. Written in Python (as this was,
+        with `contextlib`), the end has such a place: a write left open there holds the file's write lock, every later write
+        of the command is refused (its own disarming too), and what it reads on this connection is not what the file holds."""
         if self.db.in_transaction:
             raise sqlite3.OperationalError("a write is already open on this ledger; one is not started inside another")
         try:
             self.db.execute("BEGIN IMMEDIATE")
-            yield self.db
-            self.db.execute("COMMIT")
+            return self.db
         except BaseException:
             if self.db.in_transaction:
                 self.db.execute("ROLLBACK")

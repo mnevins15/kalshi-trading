@@ -540,20 +540,32 @@ def test_an_identity_that_cannot_be_read_as_the_engine_starts_says_that_the_appr
 
 
 class CutShort:
-    """A ledger's own connection, whose next COMMIT that ends a write naming `of` is cut short as `how` says: a signal that
-    lands on it, or a disk that takes no more. Nothing of that write is on record then. Everything else goes through."""
+    """A ledger's own connection, on which the next write that names `of` ends as `how` says, after its last statement: by a
+    signal, or by a COMMIT that fails. Either way the connection takes the write back, as sqlite3 does it (that `Ledger.tx`
+    leaves no other way for a signal is shown with real ones, in test_engine_safety). Everything else goes through."""
 
     def __init__(self, db, of, how):
         self._db, self._of, self._how, self._seen, self.cut = db, of, how, False, 0
 
     def execute(self, sql, *a):
-        if sql == "COMMIT" and self._seen and not self.cut:
-            self.cut += 1
-            if self._how == "a full disk":
-                raise sqlite3.OperationalError("database or disk is full")
-            signal.raise_signal(signal.SIGINT)          # the command's own handler takes it from here
         self._seen = self._seen or self._of in sql
         return self._db.execute(sql, *a)
+
+    def __enter__(self):
+        self._db.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        if not self._seen or self.cut:
+            return self._db.__exit__(*exc)
+        self.cut += 1
+        try:
+            if self._how == "a COMMIT that fails":
+                raise sqlite3.OperationalError("database or disk is full")
+            signal.raise_signal(signal.SIGINT)          # the command's own handler takes it from here
+        except BaseException as e:
+            self._db.__exit__(type(e), e, e.__traceback__)
+            raise
 
     def __getattr__(self, name):
         return getattr(self._db, name)
@@ -572,7 +584,7 @@ def cut_short(monkeypatch, of, how):
     return made
 
 
-@pytest.mark.parametrize("how", ["Ctrl-C", "a full disk"])
+@pytest.mark.parametrize("how", ["Ctrl-C", "a COMMIT that fails"])
 def test_an_approval_whose_use_was_cut_short_at_its_commit_is_said_to_be_unused_as_the_record_has_it(host, how):
     """The approval is marked used in one write, and that write's COMMIT never happened: the record still holds the
     approval open, and the same phrase is good until it expires. The command said "used up: nothing can be sent with it
@@ -593,10 +605,11 @@ def test_an_approval_whose_use_was_cut_short_at_its_commit_is_said_to_be_unused_
     assert [x[1] for x in writes(host, n)] == ["POST"] and record(host)["intents"] == ["FILLED"]
 
 
-@pytest.mark.parametrize("how", ["Ctrl-C", "a full disk"])
+@pytest.mark.parametrize("how", ["Ctrl-C", "a COMMIT that fails"])
 def test_a_reservation_cut_short_at_its_commit_is_not_said_to_be_on_record(host, how):
     """The same a moment later, at the write that puts the order on record: the attempt's line is in the witness file by
-    then, so the one attempt is spent, the command says so, and it does not say that an order is on record."""
+    then, so the one attempt is spent, the command says so, and it does not say that an order is on record. What the command
+    writes after it, its own disarming, is stored: a write left open here would have refused it."""
     armed_host(host)
     rc, p = host.preview_now("0.15")
     assert rc == 0, p
