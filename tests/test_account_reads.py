@@ -18,6 +18,8 @@ and Stage B code and the real clients, signed by made-up keys, against the stric
 no request leaves the process."""
 import gc
 import json
+import signal
+import sqlite3
 from decimal import Decimal as D
 
 import pytest
@@ -535,6 +537,78 @@ def test_an_identity_that_cannot_be_read_as_the_engine_starts_says_that_the_appr
     assert rc == 2 and not writes(host, n) and record(host) == dict(NOTHING, approvals=1)     # never good again
     rc, p = host.preview_now("0.15")                              # a new preview is, and the one attempt is still there
     assert rc == 0, p
+
+
+class CutShort:
+    """A ledger's own connection, whose next COMMIT that ends a write naming `of` is cut short as `how` says: a signal that
+    lands on it, or a disk that takes no more. Nothing of that write is on record then. Everything else goes through."""
+
+    def __init__(self, db, of, how):
+        self._db, self._of, self._how, self._seen, self.cut = db, of, how, False, 0
+
+    def execute(self, sql, *a):
+        if sql == "COMMIT" and self._seen and not self.cut:
+            self.cut += 1
+            if self._how == "a full disk":
+                raise sqlite3.OperationalError("database or disk is full")
+            signal.raise_signal(signal.SIGINT)          # the command's own handler takes it from here
+        self._seen = self._seen or self._of in sql
+        return self._db.execute(sql, *a)
+
+    def __getattr__(self, name):
+        return getattr(self._db, name)
+
+
+def cut_short(monkeypatch, of, how):
+    """Every ledger opened from here on for writing has such a connection. The list holds them."""
+    made, real = [], L.Ledger.__init__
+
+    def opened(self, *a, **k):
+        real(self, *a, **k)
+        if not k.get("readonly"):
+            self.db = CutShort(self.db, of, how)
+            made.append(self.db)
+    monkeypatch.setattr(L.Ledger, "__init__", opened)
+    return made
+
+
+@pytest.mark.parametrize("how", ["Ctrl-C", "a full disk"])
+def test_an_approval_whose_use_was_cut_short_at_its_commit_is_said_to_be_unused_as_the_record_has_it(host, how):
+    """The approval is marked used in one write, and that write's COMMIT never happened: the record still holds the
+    approval open, and the same phrase is good until it expires. The command said "used up: nothing can be sent with it
+    any more", read on its own connection, where the write still showed (found by the second independent review)."""
+    armed_host(host)
+    rc, p = host.preview_now("0.15")
+    assert rc == 0, p
+    n = len(host.k.log)
+    with pytest.MonkeyPatch.context() as broken:
+        made = cut_short(broken, "SET consumed_ts", how)
+        rc, out, err = host.execute("kt-exec", p["approval_phrase"])
+    assert sum(db.cut for db in made) == 1 and rc == 2 and not writes(host, n), out + err
+    assert "The approval you typed was not used." in out and "used up" not in out + err, out + err
+    assert ("Stopped (SIGINT)" in out) is (how == "Ctrl-C") and ("disk is full" in err) is (how != "Ctrl-C")
+    assert record(host) == dict(NOTHING, armed=1, approvals=1)    # and that is what the record holds
+    rc, out, err = host.execute("kt-exec", p["approval_phrase"])
+    assert rc == 0, out + err                                     # the words were true: it was still good, for one order
+    assert [x[1] for x in writes(host, n)] == ["POST"] and record(host)["intents"] == ["FILLED"]
+
+
+@pytest.mark.parametrize("how", ["Ctrl-C", "a full disk"])
+def test_a_reservation_cut_short_at_its_commit_is_not_said_to_be_on_record(host, how):
+    """The same a moment later, at the write that puts the order on record: the attempt's line is in the witness file by
+    then, so the one attempt is spent, the command says so, and it does not say that an order is on record."""
+    armed_host(host)
+    rc, p = host.preview_now("0.15")
+    assert rc == 0, p
+    n = len(host.k.log)
+    with pytest.MonkeyPatch.context() as broken:
+        made = cut_short(broken, "INSERT INTO intents", how)
+        rc, out, err = host.execute("kt-exec", p["approval_phrase"])
+    assert sum(db.cut for db in made) == 1 and rc == 2 and not writes(host, n), out + err
+    assert ("Stopped (SIGINT) before any order was put on record: no order was sent." in out if how == "Ctrl-C" else "disk is full" in err), out + err
+    assert "The approval you typed is used up" in out and "The one attempt is spent all the same" in out, out + err
+    assert "STOPPED AFTER ITS ORDER WAS PUT ON RECORD" not in out
+    assert record(host) == dict(NOTHING, approvals=1, witness=1)
 
 
 def test_another_accounts_identity_still_halts_the_record_at_the_engines_start(host):

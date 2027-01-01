@@ -146,14 +146,19 @@ class Ledger:
 
     @contextmanager
     def tx(self):
-        self.db.execute("BEGIN IMMEDIATE")
+        """One write, stored whole or not at all. That holds too where it was its COMMIT that was cut short (a signal, a disk that
+        takes no more): left open, the write would still show on this connection as if it were on record, and what a command
+        then says of an approval or an order would not be what the file holds."""
+        if self.db.in_transaction:
+            raise sqlite3.OperationalError("a write is already open on this ledger; one is not started inside another")
         try:
+            self.db.execute("BEGIN IMMEDIATE")
             yield self.db
-        except BaseException:
-            self.db.execute("ROLLBACK")
-            raise
-        else:
             self.db.execute("COMMIT")
+        except BaseException:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
 
     # ---- meta / journal / halt -------------------------------------------------
     def get_meta(self, k, default=None):

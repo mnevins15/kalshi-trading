@@ -1,5 +1,6 @@
 """Failure-injection tests: nothing here may ever produce an unintended order."""
 import os
+import sqlite3
 import subprocess
 import sys
 from decimal import Decimal as D
@@ -246,6 +247,77 @@ def test_loss_of_durable_storage_stops_everything(rig):
         rig.buy()
     assert rig.buy().reason == "storage_lost" and rig.ex.create_calls == 0
     rig.ledger.db = __import__("sqlite3").connect(rig.path)                    # for fixture teardown
+
+
+class _At:
+    """A connection on which `then` happens in place of (or, with `after`, right after) the statement that starts with `sql`."""
+
+    def __init__(self, db, sql, then, after=False):
+        self._db, self._sql, self._then, self._after = db, sql, then, after
+
+    def execute(self, sql, *a):
+        if not sql.startswith(self._sql):
+            return self._db.execute(sql, *a)
+        r = self._db.execute(sql, *a) if self._after else None
+        self._then()
+        return r
+
+    def __getattr__(self, name):
+        return getattr(self._db, name)
+
+
+def _interrupt():
+    raise KeyboardInterrupt
+
+
+def _full():
+    raise sqlite3.OperationalError("database or disk is full")
+
+
+@pytest.mark.parametrize("then,after,stored", [(_interrupt, False, None), (_full, False, None), (_interrupt, True, "1")],
+                         ids=["a signal before the COMMIT", "a disk that takes no more", "a signal once it is done"])
+def test_a_write_cut_short_at_its_commit_shows_on_its_own_connection_as_the_file_has_it(tmp_path, then, after, stored):
+    """Left open, the write showed on that connection as if it were on record (`prodcheck execute` then said of an approval
+    that it was used up, and the file held it open), and no later write, a halt among them, could be stored."""
+    led = L.Ledger(str(tmp_path / "l.db"), writer=True)
+    whole, led.db = led.db, _At(led.db, "COMMIT", then, after)
+    with pytest.raises((KeyboardInterrupt, sqlite3.OperationalError)):
+        led.set_meta("k", "1")
+    other = L.Ledger(led.path, readonly=True)
+    assert led.get_meta("k") == other.get_meta("k") == stored and not led.db.in_transaction
+    led.db = whole
+    led.halt("a later write goes through")
+    assert other.halted() == "a later write goes through"
+    other.close()
+    led.close()
+
+
+def test_a_write_inside_another_is_refused_and_the_outer_one_is_stored_or_not_as_a_whole(tmp_path):
+    led = L.Ledger(str(tmp_path / "l.db"), writer=True)
+    with led.tx() as db:
+        db.execute("INSERT INTO meta(k,v) VALUES('outer','1')")
+        with pytest.raises(sqlite3.OperationalError, match="already open"):
+            led.set_meta("inner", "1")
+        db.execute("INSERT INTO meta(k,v) VALUES('outer 2','1')")          # the refusal took nothing of the outer one back
+    assert (led.get_meta("outer"), led.get_meta("outer 2"), led.get_meta("inner")) == ("1", "1", None)
+    with pytest.raises(sqlite3.OperationalError, match="already open"):
+        with led.tx() as db:
+            db.execute("INSERT INTO meta(k,v) VALUES('another','1')")
+            led.set_meta("inner", "1")
+    assert led.get_meta("another") is None and not led.db.in_transaction
+    led.close()
+
+
+def test_a_signal_right_after_a_write_was_opened_leaves_none_open(tmp_path):
+    led = L.Ledger(str(tmp_path / "l.db"), writer=True)
+    whole, led.db = led.db, _At(led.db, "BEGIN", _interrupt, after=True)
+    with pytest.raises(KeyboardInterrupt):
+        led.set_meta("k", "1")
+    assert not led.db.in_transaction
+    led.db = whole
+    led.set_meta("k", "2")
+    assert led.get_meta("k") == "2"
+    led.close()
 
 
 # ---- wrong environment -------------------------------------------------------------------------
