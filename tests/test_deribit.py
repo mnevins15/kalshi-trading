@@ -156,7 +156,9 @@ def test_nothing_outside_the_adapter_and_its_tests_attaches_or_imports_it():
     pat = re.compile(r"^\s*(from\s+[\w.]*\s+import\s+[^\n]*\bderibit\b|import\s+[\w.]*\bderibit\b|from\s+[\w.]*\bderibit\b\s+import)", re.M)
     users = [os.path.relpath(os.path.join(d, f), root) for d, _, fs in os.walk(root) for f in fs
              if f.endswith(".py") and f != "deribit.py" and pat.search(open(os.path.join(d, f)).read())]
-    assert users == [os.path.join("modes", "series.py")]                   # the run's assembly, which hands it `options`
+    # the run's assembly, which hands it `options`, and the options diagnostic, which takes its route from that same
+    # module's check and inputs (test_options_diagnostic.py) and never touches the lock
+    assert sorted(users) == [os.path.join("modes", "options_diagnostic.py"), os.path.join("modes", "series.py")]
     callers = [os.path.relpath(os.path.join(d, f), root) for d, _, fs in os.walk(root) for f in fs
                if f.endswith(".py") and re.search(r"assemble\([^)]*\boptions\s*=", open(os.path.join(d, f)).read(), re.S)]
     assert callers == [os.path.join("modes", "series.py")]                 # one caller: the live run (Prompt 22), ...

@@ -1143,8 +1143,8 @@ def options_inputs(control_path: str, *, check, now_ms: int, connect=None, get=l
 
     `route` (the `[options_diagnostic]` settings) is the feed check's diagnostic route: its check
     (`options_route_check`) stands where the adapter's lock stands below, before anything is built and at every
-    connection and request, and it is handed to `deribit.attach` as its refusal. Only `live_run` with
-    `data_use="diagnostic"` passes it.
+    connection and request, and it is handed to `deribit.attach` as its refusal. Only the two diagnostics pass it:
+    `live_run` with `data_use="diagnostic"`, and `modes/options_diagnostic.py`, which attaches this venue alone.
 
     REFUSED (`deribit.AdapterDisabled`) while the adapter is disabled or its host blocked: here, before anything is
     built, and again at every connection and every request, each of which also passes the gates of every guarded read

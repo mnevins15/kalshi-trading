@@ -1,0 +1,916 @@
+"""`kt feed-check --options-health` (modes/options_diagnostic.py): the options venue's two public routes, counted.
+
+NOTHING HERE MEETS THE VENUE. conftest forbids every socket; the venue, its trades, its refusals and its clock are made
+up, and stamped in February 2027. What its answers look like is taken from its public documentation as far as search
+excerpts show it (docs/OPTIONS_ADAPTER_SPEC.md), so a test that passes shows what this engine would say of such an
+answer, never what the venue sends. Most tests step a clock of their own (`Sim`): fifteen minutes of the check, with the
+real pump, adapter, record, paces and windows, take about a second and do not depend on the machine."""
+from __future__ import annotations
+
+import bisect
+import fcntl
+import functools
+import json
+import os
+import re
+import ssl
+import threading
+import time
+from collections import Counter
+from urllib.parse import parse_qsl
+
+import pytest
+from test_deribit import FAR, G, MIN, NEAR, trade
+from test_feed_check import PERMISSION, World, files
+from test_options_route import BASIS, ROUTE, grant, withdraw
+
+from kalshi_trading import cli, guards
+from kalshi_trading import ledger as L
+from kalshi_trading.exchange import RateLimited
+from kalshi_trading.modes import feed_check as fc
+from kalshi_trading.modes import options_diagnostic as od
+from kalshi_trading.modes import series
+from kalshi_trading.strategy_a import deribit, sources
+from kalshi_trading.strategy_a.wsclient import WsClosed, WsRefused
+
+S, HOUR = 1_000_000_000, 60 * MIN
+T0 = G + 100_000                                    # 2 February 2027, 12:01:40 UTC: the record starts a day before 12:00
+START = G - 24 * HOUR + 1
+COUNTRY_PAGE = (b"<html><head><title>Access denied</title></head><body><h1>Error</h1><p>The owner of this website (made.up) has banned the\n"
+                b"country or region your IP address is in (US) from accessing this website.</p></body></html>")
+
+
+# ------------------------------------------------------------------------------------------------ a made-up venue
+class Sim:
+    """The check's time, stepped here. The pump's own reader and poller do their work (their gates, commands, requests
+    and answers); this stands where their threads and the waiting would be. The poller's requests run on a time of their
+    own that starts when it wakes, so the stream goes on while they do and an answer is stamped when it came."""
+    STEP = S // 10
+
+    def __init__(self, at_ms: int = T0):
+        self.ns, self.poll_ns = at_ms * deribit.MS, None
+
+    def now_ns(self) -> int:
+        return self.ns if self.poll_ns is None else self.poll_ns
+
+    wall_ns = now_ns
+
+    def __call__(self) -> int:
+        return self.now_ns() // deribit.MS
+
+    def stepped_ms(self) -> int:
+        return 0
+
+    def sleep(self, s: float) -> None:
+        self.poll_ns += int(s * S)
+
+    def mono(self) -> float:
+        return self.now_ns() / S
+
+    def drive(self, p, halt) -> None:
+        reader, poller = p.sources["deribit"], p.sources["deribit_history"]
+        ws, again, free, dead = None, self.ns, self.ns, set()
+        p.next_s = self.ns // S + 1
+        while not halt.is_set():
+            self.ns += self.STEP
+            if ws is None and reader not in dead and self.ns >= again:
+                try:
+                    ws = reader.opener()
+                    reader.gen += 1
+                    reader._live = True
+                    reader._emit("connected")
+                except guards.IsolationError as e:
+                    dead.add(reader)
+                    reader._emit("refused", str(e))
+                except (OSError, WsClosed) as e:
+                    if isinstance(e, WsRefused) and e.status is not None and 400 <= e.status < 500:
+                        dead.add(reader)
+                        reader._emit("refused", str(e))
+                    else:
+                        again = self.ns + 2 * S
+                        reader._emit("failed", type(e).__name__)
+            if ws is not None:
+                try:
+                    reader._flush(ws)
+                    while (text := ws.recv(0)) is not None:
+                        reader._emit("raw", text)
+                except (OSError, WsClosed) as e:
+                    ws, again, reader._live = None, self.ns + 2 * S, False
+                    reader._emit("closed", type(e).__name__)
+            if poller not in dead and self.ns >= free:
+                self.poll_ns = self.ns
+                try:
+                    poller._emit("raw", poller.fetch())
+                except (guards.IsolationError, RateLimited) as e:
+                    dead.add(poller)
+                    poller._emit("refused", str(e))
+                free, self.poll_ns = self.poll_ns + S, None
+            p.round()
+
+
+class Ws:
+    """The venue's side of one WebSocket connection, as its documentation describes it."""
+
+    def __init__(self, venue):
+        self.v, self.q, self.on, self.closed, self.pongs = venue, [], False, False, 0
+        self.sent_to = venue.sim() + venue.skew_ms
+        self.beat = self.asked_at = None
+
+    def send_text(self, text):
+        m = json.loads(text)
+        self.v.commands.append(m["method"])
+        answer = self.v.on_command(m) if self.v.on_command else None
+        if answer is None:
+            answer = {"result": "ok"} if m["method"] == "public/set_heartbeat" else {"result": {"version": "made up"}}
+            if m["method"] == "public/subscribe":
+                answer = {"result": list(m["params"]["channels"])}
+        if m["method"] == "public/set_heartbeat":
+            self.beat = self.v.sim() + m["params"]["interval"] * 1000
+        if m["method"] == "public/subscribe" and deribit.CHANNEL in (answer.get("result") or ()):
+            self.on, self.sent_to = True, self.v.sim()
+        if m["method"] == "public/test":
+            self.asked_at = None
+        self.q.append(json.dumps({"jsonrpc": "2.0", "id": m["id"], **answer}))
+
+    def recv(self, timeout):
+        now = self.v.sim()
+        if self.v.drops and now >= self.v.drops[0]:
+            self.v.drops.pop(0)
+            e = WsClosed("closed by the server")
+            e.code, e.reason = self.v.closing
+            raise e
+        if self.beat is not None and now >= self.beat:
+            if self.asked_at is not None:
+                raise WsClosed("closed by the server: no answer to its test request")
+            self.beat, self.asked_at = now + 30_000, now
+            self.q.append(json.dumps({"jsonrpc": "2.0", "method": "heartbeat", "params": {"type": "test_request"}}))
+        if self.q:
+            return self.q.pop(0)
+        if self.on and now > self.sent_to:
+            rows = [r for at, r in self.v.published(self.sent_to, now) if r["trade_id"] not in self.v.unsent]
+            self.sent_to = now
+            if rows:
+                rows = [self.v.on_stream_row(dict(r)) for r in rows] if self.v.on_stream_row else rows
+                return json.dumps({"jsonrpc": "2.0", "method": "subscription", "params": {"channel": deribit.CHANNEL, "data": rows}})
+        if timeout:                                             # `Sim` never waits here
+            time.sleep(min(timeout, 0.02))
+        return None
+
+    def ping(self):
+        self.pongs += 1
+
+    def close(self):
+        self.closed = True
+
+
+class Venue:
+    """Trades, each with the moment it is published, on both routes. `script(method, params, n)` answers request `n` in
+    the venue's place: an exception, a (status, body), or None for the usual answer."""
+
+    def __init__(self, sim, *, every_ms=20_000, until_ms=T0 + 20 * MIN, from_ms=START):
+        self.sim, self.rtt_ms, self.skew_ms = sim, 80, 0
+        self.rows, self.times, self.asked, self.starts, self.commands, self.sockets, self.drops, self.unsent = [], [], [], [], [], [], [], set()
+        self.script = self.on_command = self.on_connect = self.on_stream_row = None
+        self.listed = {f"BTC-{NEAR}-90000-C": from_ms - 30 * 24 * HOUR, f"BTC-{FAR}-90000-C": from_ms - 30 * 24 * HOUR}
+        self.history_delay_ms, self.closing = 0, (None, b"")
+        self.held_back = {}                                     # trade id -> when the history first has it
+        n = 0
+        for n, ts in enumerate(range(from_ms + 7_000, until_ms, every_ms), 1) if every_ms else ():
+            self.add(trade(ts, n, seq=(n + 1) // 2, exp=NEAR if n % 2 else FAR))
+        self.n = n
+
+    def add(self, row, *, published_ms=None, history_ms=None):
+        at = row["timestamp"] + 50 if published_ms is None else published_ms
+        i = bisect.bisect_right(self.times, at)
+        self.times.insert(i, at)
+        self.rows.insert(i, (at, row))
+        if history_ms is not None:
+            self.held_back[row["trade_id"]] = history_ms
+
+    def more(self, ts, **fields):
+        """One more trade at `ts`, after every other of its instrument."""
+        self.n += 1
+        return trade(ts, self.n, **{"seq": 1_000_000 + self.n, **fields})
+
+    def published(self, after, to):
+        return self.rows[bisect.bisect_right(self.times, after):bisect.bisect_right(self.times, to)]
+
+    def connect(self, host, path, headers=None):
+        assert (host, path, headers) == (deribit.HOST, deribit.WS_PATH, {})
+        n = len(self.sockets)
+        x = self.on_connect(n) if self.on_connect else None
+        self.sockets.append(None if x is not None else Ws(self))
+        if x is not None:
+            raise x
+        return self.sockets[-1]
+
+    def get(self, host, path, timeout):
+        assert host == deribit.HOST
+        method, _, query = path.partition("?")
+        method, params, at = method.removeprefix("/api/v2/"), dict(parse_qsl(query)), self.sim()
+        self.asked.append((method, params, at))
+        self.starts.append(self.sim.now_ns())
+        x = self.script(method, params, len(self.asked)) if self.script else None
+        self.sim.sleep(self.rtt_ms / 1000)
+        if isinstance(x, BaseException):
+            raise x
+        if x is not None:
+            return x
+        there = at + self.rtt_ms // 2
+        if method == deribit.INSTRUMENTS_METHOD:
+            result = [{"instrument_name": k, "creation_timestamp": v} for k, v in self.listed.items()]
+        else:
+            assert method == deribit.HISTORY_METHOD, method
+            a, b, n = int(params["start_timestamp"]), int(params["end_timestamp"]), int(params["count"])
+            rows = [r for pub, r in self.published(0, there) if a <= r["timestamp"] <= b
+                    and self.held_back.get(r["trade_id"], pub + self.history_delay_ms) <= there]
+            rows.sort(key=lambda r: int(r["trade_id"]))         # documented: ordered by trade id, not by time
+            result = {"trades": rows[:n], "has_more": len(rows) > n}
+        us = int((there + self.skew_ms) * 1000)
+        return 200, json.dumps({"jsonrpc": "2.0", "result": result, "usIn": us, "usOut": us + 900, "usDiff": 900, "testnet": False}).encode()
+
+    def history(self):
+        return [(int(p["start_timestamp"]), int(p["end_timestamp"]), at) for m, p, at in self.asked if m == deribit.HISTORY_METHOD]
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    """A state folder with the release and the owner's grant on record (made up) and both STOPs set; the venue's lock
+    is never touched."""
+    monkeypatch.delenv("KT_OFFLINE")                            # sockets stay forbidden by conftest; the transports are fakes
+    w = World(tmp_path)
+    grant(w)
+    yield w
+    assert deribit.ENABLED is False and deribit.HOST in sources.BLOCKED_HOSTS and all(os.path.exists(s) for s in w.stops)
+
+
+def check(w, venue, *, seconds=900, **kw):
+    kw.setdefault("options_route", ROUTE)
+    kw.setdefault("drive", venue.sim.drive)
+    return od.run(state_dir=w.state_dir, stop_files=w.stops, permission=PERMISSION, seconds=seconds, signals=False, clock=venue.sim,
+                  connect=venue.connect, get=venue.get, sleep=venue.sim.sleep, now=venue.sim.mono, **kw)
+
+
+def outcomes(rep):
+    return rep["stream"]["outcome"], rep["history"]["outcome"]
+
+
+# ------------------------------------------------------------------------------------------------ the whole check
+def test_a_full_day_start_then_the_five_minute_updates_all_whole_and_in_time(world):
+    """15 minutes: the 24-hour start in hourly windows a quarter of a second apart, then the updates of 12:05, 12:10
+    and 12:15, each asked 30 s before its time and in hand before it."""
+    v = Venue(Sim())
+    before = files(world.state_dir)
+    rep = check(world, v)
+    assert outcomes(rep) == (od.USABLE, od.USABLE), (rep["stream"], rep["history"])
+    assert rep["ran_its_whole_time"] is True and rep["seconds_run"] == 900 and rep["diagnostic_result"]["success"] is True
+    assert rep["can_send_orders"] is False and rep["qualifies_nothing"] is True
+    # the requests: the instrument list, 24 whole hours and the minutes since, then one for each update, never more
+    asked = v.history()
+    assert v.asked[0][0] == deribit.INSTRUMENTS_METHOD and [m for m, _p, _t in v.asked].count(deribit.INSTRUMENTS_METHOD) == 1
+    assert asked[0][0] == START and all(b - a + 1 == HOUR for a, b, _t in asked[:24]) and len(asked) == 25 + 3
+    assert [b for _a, b, _t in asked[25:]] == [G + m * MIN - 60_000 for m in (5, 10, 15)]
+    assert all(x[1] + 1 == y[0] for x, y in zip(asked, asked[1:]))                # one after the other, nothing between them
+    assert [round((t - (G + m * MIN)) / 1000) for m, (_a, _b, t) in zip((5, 10, 15), asked[25:])] == [-30, -30, -30]
+    assert min(y - x for x, y in zip(v.starts, v.starts[1:])) >= 250_000_000 - 1_000          # 4 a second at most
+    h, s = rep["history"], rep["stream"]
+    assert h["requests"] == {deribit.INSTRUMENTS_METHOD: 1, deribit.HISTORY_METHOD: 28} and h["pages_split"] == 0 and h["requests_allowed"] == 600
+    assert h["start"]["complete"] is True and h["start"]["hours_asked"] == 24.0 and 6 <= h["start"]["seconds"] <= 8
+    assert h["updates"] == {"due": 3, "in_hand_in_time": 3, "late": 0, "not_judged": 0, "least_seconds_to_spare": 29}
+    held = [r for _at, r in v.rows if START <= r["timestamp"] <= G + 14 * MIN]
+    assert h["trades"] == len(held) and h["trade_numbers_missing"] == 0 and h["iv_values_by_size"] == {"5 or more": len(held)}
+    assert s["connections"] == s["subscriptions_confirmed"] == 1 and s["trades"] >= 40 and s["on_screen_trades_missed"] == 0
+    assert s["test_requests_answered"] == v.commands.count("public/test") == 29   # every 30 s, or the venue would have hung up
+    assert rep["clock"]["venue_ahead_of_this_machine_ms"] == {"at_least": -39.1, "at_most": 40.0}
+    # nothing of the venue is in the report, and nothing was written but the empty lock
+    text = json.dumps(rep)
+    for word in (NEAR, FAR, "90000", "97012.5", "0.0525", "52.5", "BTC-", *(r["trade_id"] for _at, r in v.rows)):
+        assert word not in text, word
+    after = files(world.state_dir)
+    assert {k: x for k, x in after.items() if k != "shadow.lock"} == before and os.path.getsize(os.path.join(world.state_dir, "shadow.lock")) == 0
+
+
+@pytest.mark.parametrize("page,trades,splits", [(1_000, 4_800, 0), (1_000, 48_000, 24), (100, 9_600, 24 * 3), (100, 19_200, 24 * 7)])
+def test_a_busier_day_costs_more_requests_and_every_trade_is_found_once(world, monkeypatch, page, trades, splits):
+    """Made-up days, their trades spread evenly: an hour with more than a page is halved until each part fits, so an hour
+    costs 1, 3, 7 or 15 requests up to one, two, four or eight pages of trades. The requests are the 25 windows, two for
+    every halving, and the instrument list. (A page of 100 is for the test alone, so that the busiest days stay small.)"""
+    monkeypatch.setattr(deribit, "PAGE", page)
+    v = Venue(Sim(), every_ms=24 * HOUR // trades, until_ms=T0)
+    rep = check(world, v, seconds=120)
+    h = rep["history"]
+    assert h["pages_split"] == splits and h["requests"][deribit.HISTORY_METHOD] == 25 + 2 * splits and h["start"]["complete"] is True
+    assert h["trades"] == sum(1 for at, r in v.rows if r["timestamp"] <= v.history()[24 + 2 * splits][1]) and h["repeated_copies"] == 0
+    assert rep["history"]["start"]["seconds"] <= (25 + 2 * splits) * 0.25 + 2
+
+
+def test_a_day_too_busy_for_600_requests_ends_the_check_at_the_ceiling(world, monkeypatch):
+    """More than eight pages in every hour cost 31 requests an hour, 744 for the day."""
+    monkeypatch.setattr(deribit, "PAGE", 100)                   # TEST ONLY: a page of 100, so that the made-up day stays small
+    v = Venue(Sim(), every_ms=HOUR // 900, until_ms=T0)
+    rep = check(world, v)
+    assert len(v.asked) == 600 and rep["ended"] == "its 600 requests were spent" and rep["history"]["outcome"] == od.HISTORY
+    assert 149.75 <= (v.starts[-1] - v.starts[0]) / S <= 152 and rep["history"]["start"]["complete"] is False    # four a second at most
+
+
+def test_pages_that_always_say_there_is_more_end_by_themselves(world):
+    v = Venue(Sim(), every_ms=0)
+    full = [{"trade_id": "x"}] * 1_000
+    v.script = lambda method, params, n: (200, json.dumps({"result": {"trades": full, "has_more": True}})) if method == deribit.HISTORY_METHOD else None
+    rep = check(world, v)                                       # halved down to a single millisecond, then asked again after a growing wait
+    assert len(v.asked) < 200 and rep["history"]["outcome"] == od.HISTORY and rep["history"]["why"] == "the 24-hour start was not complete in the time"
+
+
+def test_one_request_more_than_the_ceiling_is_never_sent(world, monkeypatch):
+    monkeypatch.setattr(od, "MAX_REQUESTS", 27)                 # the list, the 25 windows and one update
+    v = Venue(Sim())
+    rep = check(world, v)
+    assert len(v.asked) == 27 and rep["ended"] == "its 27 requests were spent" and rep["history"]["outcome"] == od.HISTORY
+    assert rep["history"]["why"] == "every request allowed was spent before the check was done" and rep["stream"]["outcome"] == od.UNDETERMINED
+
+
+def test_an_answer_that_cannot_be_read_or_a_trade_the_history_never_shows_is_not_asked_for_in_a_loop(world):
+    """What would once have spent the 600 requests: here the check ends, or the adapter waits longer each time."""
+    v = Venue(Sim())
+    v.rows[3][1]["iv"] = 0.5
+    rep = check(world, v)
+    assert rep["history"]["outcome"] == od.INCOMPATIBLE and len(v.history()) == 1
+    v = Venue(Sim())
+    lost = v.more(T0 + MIN)
+    v.add(lost, history_ms=10 ** 15)                            # the stream brings it, the history never does
+    rep = check(world, v)
+    assert outcomes(rep) == (od.USABLE, od.HISTORY) and rep["history"]["why"] == "1 on-screen trade(s) were not in the answer that covered their stamp"
+    assert len(v.history()) <= 25 + 3 + 6 and rep["ran_its_whole_time"] is True
+
+
+# ------------------------------------------------------------------------------------------------ what an answer says
+@pytest.mark.parametrize("status,body,outcome", [
+    (403, COUNTRY_PAGE, od.PLACE),
+    (403, b"error code: 1009", od.PLACE),                                         # a front server's own number for a country ban
+    (403, b"<p>The distribution is configured to block access from your country.</p>", od.PLACE),
+    (200, b'{"error": {"code": 13021, "message": "forbidden", "data": {"reason": "restricted_country"}}}', od.PLACE),
+    (400, b'{"error": {"code": 13021, "message": "Not available to U.S. persons."}}', od.PLACE),
+    (None, '{"id": 2, "error": {"code": 13021, "message": "not permitted in your jurisdiction"}}', od.PLACE),
+    (200, b"<html>This service is not available in your region.</html>", od.PLACE),
+    (451, b"Unavailable for legal reasons", od.REFUSED),                          # legal, and it does not say that it is the place
+    (403, b"", od.REFUSED), (401, b"", od.REFUSED), (403, b"Forbidden", od.REFUSED), (403, b"error code: 1020", od.REFUSED),
+    (403, b"Your country is supported. Access is denied.", od.REFUSED),           # two sentences
+    (403, b"Access denied\nRegion: us-east-2", od.REFUSED),                       # a region of its own, not the asker's
+    (403, b"<script>var t='country',u='blocked';</script><p>Access denied</p>", od.REFUSED),
+    (403, b"Your IP address has been blocked.", od.REFUSED),                      # an address is not a place
+    (200, b'{"error": {"code": 13778, "message": "raw_subscriptions_not_available_for_unauthorized"}}', od.REFUSED),
+    (429, b"", od.RATE), (200, b'{"error": {"code": 10028, "message": "too_many_requests"}}', od.RATE),
+    (400, b'{"error": {"code": 10066, "message": "too_many_concurrent_requests"}}', od.RATE), (429, COUNTRY_PAGE, od.RATE),
+    (500, b"", od.OUTAGE), (503, b"busy", od.OUTAGE), (504, b"", od.OUTAGE), (200, b'{"error": {"code": 10040, "message": "retry"}}', od.OUTAGE),
+    (400, b'{"error": {"code": 11051, "message": "system_maintenance"}}', od.OUTAGE),
+    (503, b"<p>The service is temporarily unavailable in your region.</p>", od.OUTAGE), (503, b"Not available in your country.", od.PLACE),
+    (200, b'{"error": {"code": 13028, "message": "temporarily_unavailable", "data": {"reason": "not available in this region"}}}', od.OUTAGE),
+    (400, b'{"error": {"code": -32602, "message": "Invalid params"}}', od.INCOMPATIBLE), (404, b"", od.INCOMPATIBLE),
+    (200, b"<html>hello</html>", od.INCOMPATIBLE), (200, b"[]", od.INCOMPATIBLE), (200, b'{"result": ', od.INCOMPATIBLE),
+    (302, b"", od.UNDETERMINED), (None, '{"id": 2, "error": {"code": 11052, "message": "subscribe_error"}}', od.SUBSCRIPTION),
+    (200, b'{"result": {"trades": [], "has_more": false}}', None), (None, '{"id": 2, "result": []}', None)])
+def test_what_an_answer_says(status, body, outcome):
+    s = od.said(status, body)
+    assert (s.outcome if s else None) == outcome, s
+    if s is not None:                                           # this engine's words, the status and the number: never the venue's text
+        assert "made.up" not in s.why and "raw_subs" not in s.why and "busy" not in s.why and len(s.why) < 160
+
+
+@pytest.mark.parametrize("where", ["handshake", "instrument list", "history", "subscription", "closing message"])
+def test_a_refusal_that_names_the_place_is_told_as_one_and_ends_the_check_at_once(world, where):
+    v = Venue(Sim())
+    refusal = {"error": {"code": 13021, "message": "forbidden", "data": {"reason": "not available in your country"}}}
+    if where == "handshake":
+        v.on_connect = lambda n: WsRefused("HTTP/1.1 403 Forbidden", COUNTRY_PAGE)
+    elif where == "subscription":
+        v.on_command = lambda m: refusal if m["method"] == "public/subscribe" else None
+    elif where == "closing message":
+        v.drops, v.closing = [T0], (1008, b"Access from your region is not permitted")
+    else:
+        v.script = lambda method, params, n: ((403, COUNTRY_PAGE) if method == deribit.INSTRUMENTS_METHOD and where == "instrument list"
+                                              else (200, json.dumps(refusal)) if n == 4 and where == "history" else None)
+    rep = check(world, v)
+    route, other = ("history", "stream") if where in ("instrument list", "history") else ("stream", "history")
+    assert rep[route]["outcome"] == od.PLACE and rep["diagnostic_result"]["success"] is False
+    assert ("your region" if where == "closing message" else "country") in rep[route]["why"]
+    assert rep["ended"] == f"the {route}: {od.PLACE}" and rep["seconds_run"] <= 5 and rep["ran_its_whole_time"] is False
+    assert len(v.sockets) == 1 and len(v.asked) == {"instrument list": 1, "history": 4}.get(where, 0)
+    assert rep[other]["outcome"] == od.UNDETERMINED                               # what was not asked, or not for long enough, is not judged
+    assert "made.up" not in json.dumps(rep) and "forbidden" not in json.dumps(rep)
+
+
+@pytest.mark.parametrize("status,outcome", [(403, od.REFUSED), (451, od.REFUSED), (429, od.RATE), (404, od.INCOMPATIBLE)])
+@pytest.mark.parametrize("route", ["stream", "history"])
+def test_a_bare_refusal_is_never_called_geographic_and_is_not_asked_again(world, route, status, outcome):
+    v = Venue(Sim())
+    if route == "stream":
+        v.on_connect = lambda n: WsRefused(f"HTTP/1.1 {status} x")
+    else:
+        v.script = lambda method, params, n: (status, b"") if method == deribit.HISTORY_METHOD else None
+    rep = check(world, v)
+    assert rep[route]["outcome"] == outcome and str(status) in rep[route]["why"]
+    assert len(v.sockets) == 1 and len(v.history()) == (0 if route == "stream" else 1)
+
+
+def test_a_closing_message_for_a_policy_is_a_refusal_and_any_other_is_a_dropped_connection(world):
+    v = Venue(Sim())
+    v.drops, v.closing = [T0 + MIN], (1008, b"policy")
+    rep = check(world, v)
+    assert outcomes(rep)[0] == od.REFUSED and rep["stream"]["why"] == "closing code 1008: a refusal that names no place" and len(v.sockets) == 1
+    for closing in ((1001, b"server restart"), (4000, b"no message from the client"), (None, b"")):
+        v = Venue(Sim())
+        v.drops, v.closing = [T0 + 7 * MIN], closing
+        rep = check(world, v)
+        assert outcomes(rep) == (od.OUTAGE, od.USABLE) and len(v.sockets) == 2
+
+
+@pytest.mark.parametrize("answer", [(429, b""), (200, b'{"error": {"code": 10028, "message": "too_many_requests"}}'),
+                                    (400, b'{"error": {"code": 10028, "message": "too_many_requests"}}'),
+                                    (200, b'{"error": {"code": 10066, "message": "too_many_concurrent_requests"}}')])
+def test_a_rate_limit_ends_the_check_whatever_the_http_status_and_nothing_more_is_asked(world, answer):
+    v = Venue(Sim())
+    v.script = lambda method, params, n: answer if n == 10 else None
+    rep = check(world, v)
+    assert outcomes(rep) == (od.UNDETERMINED, od.RATE) and len(v.asked) == 10 and rep["seconds_run"] <= 10
+
+
+@pytest.mark.parametrize("command,answer,outcome", [
+    ("public/subscribe", {"error": {"code": 10028, "message": "too_many_requests"}}, od.RATE),
+    ("public/subscribe", {"error": {"code": 11051, "message": "system_maintenance"}}, od.OUTAGE),
+    ("public/subscribe", {"error": {"code": 13778, "message": "raw_subscriptions_not_available_for_unauthorized"}}, od.REFUSED),
+    ("public/subscribe", {"error": {"code": 11052, "message": "subscribe_error_unsubscribed"}}, od.SUBSCRIPTION),
+    ("public/subscribe", {"result": []}, od.SUBSCRIPTION),                        # documented: a channel can be missing with no error
+    ("public/subscribe", {"result": ["trades.option.ETH.100ms"]}, od.SUBSCRIPTION),
+    ("public/set_heartbeat", {"error": {"code": -32602, "message": "Invalid params"}}, od.INCOMPATIBLE)])
+def test_a_subscription_not_made_is_told_apart_and_the_history_is_then_never_asked(world, command, answer, outcome):
+    v = Venue(Sim())
+    v.on_command = lambda m: answer if m["method"] == command else None
+    rep = check(world, v)
+    assert outcomes(rep)[0] == outcome, rep["stream"]
+    assert rep["history"]["outcome"] == od.UNDETERMINED and rep["seconds_run"] <= 3 and len(v.sockets) == 1
+
+
+# ------------------------------------------------------------------------------------------------ silence, outages
+def test_a_confirmed_stream_that_stays_silent_is_judged_by_what_the_history_holds(world):
+    v = Venue(Sim(), until_ms=T0)                               # no trade at all after the start: the history has none either
+    rep = check(world, v)
+    assert outcomes(rep) == (od.UNDETERMINED, od.USABLE) and "silence shows neither a quiet market nor a refusal" in rep["stream"]["why"]
+    v = Venue(Sim(T0))                                          # trades in the history, none of them on the stream
+    v.unsent = {r["trade_id"] for _at, r in v.rows}
+    rep = check(world, v)
+    assert outcomes(rep) == (od.SUBSCRIPTION, od.USABLE) and rep["stream"]["notices"] == 0
+    assert re.fullmatch(r"(\d+) of the \1 on-screen trades the history holds for its time never came on the stream", rep["stream"]["why"])
+
+
+def test_one_trade_of_many_missed_by_the_stream_is_enough_to_say_so(world):
+    v = Venue(Sim())
+    v.unsent = {next(r["trade_id"] for _at, r in v.rows if r["timestamp"] > T0 + 2 * MIN)}
+    rep = check(world, v)
+    assert outcomes(rep) == (od.SUBSCRIPTION, od.USABLE) and rep["stream"]["on_screen_trades_missed"] == 1
+
+
+def test_only_empty_answers_show_nothing_and_end_the_check_after_the_start(world):
+    v = Venue(Sim(), every_ms=0)
+    rep = check(world, v)
+    assert outcomes(rep) == (od.UNDETERMINED, od.UNDETERMINED) and "neither an empty market nor a refusal" in rep["history"]["why"]
+    assert rep["ended"] == "its whole start held not one trade" and len(v.history()) <= 27
+
+
+@pytest.mark.parametrize("fault", [ConnectionRefusedError("made up"), TimeoutError("timed out"), ssl.SSLCertVerificationError("made up"),
+                                   OSError(113, "No route to host"), WsRefused("HTTP/1.1 503 Service Unavailable"), WsRefused("no answer to the opening request")])
+def test_no_connection_is_an_outage_never_a_refusal_for_a_place(world, fault):
+    v = Venue(Sim())
+    v.on_connect = lambda n: fault
+    rep = check(world, v, seconds=60)
+    assert rep["stream"]["outcome"] == od.OUTAGE and rep["stream"]["connections"] == 0 and len(v.sockets) > 1
+    assert rep["history"]["outcome"] == od.UNDETERMINED and "asks it nothing before its stream is subscribed" in rep["history"]["why"] and v.asked == []
+    assert "made up" not in json.dumps(rep)
+
+
+@pytest.mark.parametrize("fault", [(503, b""), (200, b'{"error": {"code": 10040, "message": "retry"}}'), TimeoutError("timed out"), ssl.SSLError("made up")])
+def test_a_history_that_fails_for_good_or_for_a_while_is_an_outage(world, fault):
+    v = Venue(Sim())
+    v.script = lambda method, params, n: fault
+    rep = check(world, v)
+    assert outcomes(rep) == (od.USABLE, od.OUTAGE) and "it never answered" in rep["history"]["why"]
+    starts = [t for _m, _p, t in v.asked]
+    assert len(starts) <= 8 and all(y - x >= 15_000 for x, y in zip(starts, starts[1:]))     # asked again only after a growing wait
+    v = Venue(Sim())
+    v.script = lambda method, params, n: fault if n == 5 else None                   # once, then it answers
+    rep = check(world, v)
+    assert outcomes(rep) == (od.USABLE, od.OUTAGE) and "another request worked" in rep["history"]["why"] and rep["history"]["start"]["complete"] is True
+
+
+def test_a_dropped_stream_that_comes_back_is_an_outage_and_the_gap_is_read_from_the_history(world):
+    v = Venue(Sim())
+    v.drops = [T0 + 7 * MIN]
+    rep = check(world, v)
+    assert outcomes(rep) == (od.OUTAGE, od.USABLE) and rep["stream"]["why"] == "the connection dropped 1 time(s) and came back"
+    assert rep["stream"]["subscriptions_confirmed"] == 2 and rep["stream"]["on_screen_trades_missed"] == 0
+
+
+# ------------------------------------------------------------------------------------------------ the data itself
+def percent(x):
+    return lambda r: {**r, "iv": x}
+
+
+@pytest.mark.parametrize("change,field", [
+    (percent(0.525), "iv (below 1: a fraction, not percent)"), (percent("52.5"), "iv"), (lambda r: {k: x for k, x in r.items() if k != "iv"}, "iv"),
+    (lambda r: {**{k: x for k, x in r.items() if k != "index_price"}, "index": r["index_price"]}, "index_price"),
+    (lambda r: {**r, "timestamp": str(r["timestamp"])}, "timestamp"), (lambda r: {**r, "trade_id": None}, "trade_id"),
+    (lambda r: {**r, "trade_seq": "7"}, "trade_seq"), (lambda r: {**r, "instrument_name": "BTC-PERPETUAL"}, "instrument_name"),
+    (lambda r: {**r, "block_rfq_id": "154"}, "block_rfq_id"), (lambda r: {**r, "block_trade_id": ""}, "block_trade_id"),
+    (lambda r: {**r, "block_delayed": r["timestamp"] + 5}, "block_delayed (a late block publication on a trade with no block id)")])
+@pytest.mark.parametrize("route", ["stream", "history"])
+def test_one_row_that_is_not_as_the_adapter_reads_it_names_its_field(world, route, change, field):
+    """One contradicting row among hundreds is enough: the unit of iv, a field renamed or of another type, a trade that
+    says it was published late and has no block id."""
+    v = Venue(Sim())
+    i = next(i for i, (_at, r) in enumerate(v.rows) if r["timestamp"] > (T0 + MIN if route == "stream" else START + 90 * MIN))
+    if route == "stream":
+        odd = v.rows[i][1]["trade_id"]
+        v.on_stream_row = lambda r: change(r) if r["trade_id"] == odd else r
+    else:
+        at, row = v.rows[i]
+        bad = json.dumps(change(row))
+        good = v.get
+
+        def get(host, path, timeout):
+            status, body = good(host, path, timeout)
+            return status, body.replace(json.dumps(row).encode(), bad.encode())
+        v.get = get
+    rep = check(world, v, seconds=150)
+    assert rep[route]["outcome"] == od.INCOMPATIBLE and rep[route]["why"].startswith(f"{field} x"), rep[route]
+    assert "52.5" not in json.dumps(rep) and "0.525" not in json.dumps(rep)
+    if route == "history":                                      # it cannot be loaded: nothing more is asked
+        assert rep["ended"] == "the history could not be read as the adapter reads it" and len(v.history()) <= 6
+
+
+@pytest.mark.parametrize("change,what", [
+    (lambda d: {**d, "result": d["result"]["trades"]}, "the page (result.trades, has_more)"),
+    (lambda d: {**d, "result": {"trades": d["result"]["trades"]}}, "the page (result.trades, has_more)"),
+    (lambda d: {**d, "result": {**d["result"], "has_more": "false"}}, "the page (result.trades, has_more)")])
+def test_a_page_in_another_shape_is_incompatible(world, change, what):
+    v = Venue(Sim())
+    good = v.get
+
+    def get(host, path, timeout):
+        status, body = good(host, path, timeout)
+        return status, json.dumps(change(json.loads(body))) if deribit.HISTORY_METHOD in path else body
+    v.get = get
+    rep = check(world, v)
+    assert rep["history"]["outcome"] == od.INCOMPATIBLE and rep["history"]["why"] == f"{what} x1" and len(v.history()) == 1
+
+
+def test_an_instrument_list_without_its_fields_is_incompatible(world):
+    v = Venue(Sim())
+    v.script = lambda m, p, n: (200, json.dumps({"result": [{"name": f"BTC-{NEAR}-90000-C"}]})) if m == deribit.INSTRUMENTS_METHOD else None
+    rep = check(world, v)
+    assert rep["history"]["outcome"] == od.INCOMPATIBLE and "instrument list" in rep["history"]["why"] and v.history() == []
+
+
+def test_volatilities_that_could_be_either_unit_leave_it_undetermined(world):
+    v = Venue(Sim())
+    for _at, r in v.rows:
+        r["iv"] = 2.5
+    rep = check(world, v)
+    assert outcomes(rep) == (od.USABLE, od.UNDETERMINED) and "the unit is not shown" in rep["history"]["why"]
+    v = Venue(Sim())
+    for i, (_at, r) in enumerate(v.rows):                       # a third without one: valid, and the frozen screen leaves them out
+        r["iv"] = 0 if i % 3 == 0 else r["iv"]
+    rep = check(world, v)
+    assert outcomes(rep) == (od.USABLE, od.USABLE) and rep["history"]["iv_values_by_size"]["zero"] > 1_000
+
+
+def test_the_same_copy_twice_is_one_trade_and_two_different_copies_are_incompatible(world):
+    v = Venue(Sim())
+    twice = [r for _at, r in v.rows if T0 + MIN < r["timestamp"] < T0 + 3 * MIN]
+    for r in twice:                                             # each again two minutes later, unchanged, on both routes
+        v.add(dict(r), published_ms=r["timestamp"] + 2 * MIN)
+    held = [r for _at, r in v.rows if r["timestamp"] < START + HOUR][:7]
+    for r in held:
+        v.add(dict(r), published_ms=r["timestamp"] + 3)
+    rep = check(world, v)
+    assert outcomes(rep) == (od.USABLE, od.USABLE), rep["history"]
+    assert rep["stream"]["repeated_copies"] == len(twice) == 6 and rep["history"]["repeated_copies"] >= len(held) == 7
+    v = Venue(Sim())                                            # the stream's copy and the history's disagree in one field
+    odd = next(r["trade_id"] for _at, r in v.rows if r["timestamp"] > T0 + MIN)
+    v.on_stream_row = lambda r: {**r, "iv": 52.4} if r["trade_id"] == odd else r
+    rep = check(world, v)
+    assert rep["history"]["outcome"] == od.INCOMPATIBLE and rep["history"]["why"] == "iv (two copies of one trade differ) x1"
+    v = Venue(Sim())                                            # one number of one instrument on two trades
+    first = next(r for _at, r in v.rows if r["timestamp"] > START + 30 * MIN)
+    v.add(v.more(first["timestamp"] + 5, seq=first["trade_seq"], exp=first["instrument_name"].split("-")[1]))
+    rep = check(world, v)
+    assert rep["history"]["outcome"] == od.INCOMPATIBLE and rep["history"]["why"] == "trade_seq (one number on two trades) x1"
+
+
+def test_a_full_page_that_says_nothing_is_left_leaves_it_undetermined(world):
+    v = Venue(Sim(), every_ms=3_600, until_ms=T0)               # exactly 1,000 in every hour
+    rep = check(world, v)
+    assert rep["history"]["outcome"] == od.UNDETERMINED and "23 page(s) came full" in rep["history"]["why"]
+
+
+def test_an_hour_without_a_trade_is_missing_never_quiet(world):
+    v = Venue(Sim())
+    keep = [(at, r) for at, r in v.rows if not START + 5 * HOUR < r["timestamp"] < START + 6 * HOUR + 2 * MIN]
+    v.rows, v.times = keep, [at for at, _r in keep]
+    rep = check(world, v)
+    assert rep["history"]["outcome"] == od.HISTORY and rep["history"]["longest_minutes_without_a_trade"] >= 60
+    assert rep["history"]["trade_numbers_missing"] > 100                          # and the numbers say that there were trades
+
+
+# ------------------------------------------------------------------------------------------------ late block prints
+def test_a_block_rfq_trade_published_hours_late_is_expected_and_only_its_missing_number_shows_before(world):
+    """A Block RFQ trade made at 06:00 and published at 12:09 (documented: with its original stamp and number, and
+    `block_delayed`, the time it is published). Before that its number is missing, exactly as a lost trade's would be."""
+    v = Venue(Sim())
+    made, out = START + 18 * HOUR, G + 9 * MIN + 500
+    near = [r for _at, r in v.rows if NEAR in r["instrument_name"] and r["timestamp"] > made]
+    for r in near:
+        r["trade_seq"] += 1                                     # the number before these is the delayed trade's
+    late = v.more(made + 11, seq=near[0]["trade_seq"] - 1, block_rfq_id=77, block_trade_id="154", block_delayed=out)
+    v.add(late, published_ms=out)
+    rep = check(world, v)
+    assert outcomes(rep) == (od.USABLE, od.USABLE), rep["history"]
+    assert rep["stream"]["block_trades_published_late"] == 1 and rep["stream"]["on_screen_trades_late"] == 0
+    h = rep["history"]
+    assert h["trade_numbers_missing"] == 0 and h["missing_at_the_start_and_filled_since"] == 1 and h["open_faults"] == 0
+    assert h["rows_with_block_rfq_id"] == h["rows_with_block_trade_id"] == h["block_trades"] == 0     # the history was not asked for 06:00 again
+    # published before the check instead: in the start-up load, and no fault
+    v = Venue(Sim())
+    v.add(v.more(made + 11, seq=5_000, block_rfq_id=77, block_trade_id="154", block_delayed=made + 5 * HOUR), published_ms=made + 5 * HOUR)
+    h = check(world, v)["history"]
+    assert h["outcome"] == od.USABLE and h["block_trades"] == h["rows_with_block_rfq_id"] == 1
+    assert h["published_late"] == {"rows": 1, "longest_minutes": 299}
+
+
+def test_a_number_still_missing_at_the_end_is_counted_and_proves_nothing(world):
+    v = Venue(Sim())
+    i = next(i for i, (_at, r) in enumerate(v.rows) if r["timestamp"] > START + 3 * HOUR)
+    del v.rows[i], v.times[i]                                   # lost, or a block trade not published yet: it cannot be told which
+    rep = check(world, v)
+    assert outcomes(rep) == (od.USABLE, od.USABLE) and rep["history"]["trade_numbers_missing"] == 1
+    assert "that the history is complete, or equal to research's record: only that it held what the stream brought" in rep["does_not_show"]
+
+
+def test_an_on_screen_trade_the_history_publishes_late_makes_it_incomplete(world):
+    """The rule reads on-screen trades to g - 60 s, the history is asked at g - 30 s: a trade made at g - 65 s that the
+    history holds only at g - 20 s is not in the value at g."""
+    g = G + 10 * MIN
+    v = Venue(Sim())
+    v.add(v.more(g - 65_000), history_ms=g - 20_000)
+    rep = check(world, v)
+    assert outcomes(rep) == (od.USABLE, od.HISTORY) and rep["history"]["on_screen_trades_absent_or_added_late"] == 1
+    v = Venue(Sim())                                            # 30 s after its stamp is soon enough
+    v.add(v.more(g - 65_000), history_ms=g - 31_000)
+    rep = check(world, v)
+    assert outcomes(rep) == (od.USABLE, od.USABLE) and rep["history"]["on_screen_trades_absent_or_added_late"] == 0
+    v = Venue(Sim())                                            # the stream brings one 61 s after its stamp, the history has it in time
+    late = v.more(T0 + 2 * MIN)
+    v.add(late, published_ms=late["timestamp"] + 61_000, history_ms=0)
+    rep = check(world, v)
+    assert rep["stream"]["outcome"] == od.SUBSCRIPTION and rep["stream"]["on_screen_trades_late"] == 1
+
+
+def test_an_update_that_is_not_in_hand_at_its_grid_time_is_late(world):
+    v = Venue(Sim())
+
+    def script(method, params, n):
+        v.rtt_ms = 31_000 if int(params.get("end_timestamp", 0)) == G + 9 * MIN else 80
+    v.script = script
+    rep = check(world, v)
+    u = rep["history"]["updates"]
+    assert rep["history"]["outcome"] == od.HISTORY and (u["due"], u["in_hand_in_time"], u["late"]) == (3, 2, 1)
+    assert "1 of the 3 five-minute update(s) due" in rep["history"]["why"]
+
+
+def test_a_check_too_short_for_an_update_says_that_none_was_judged(world):
+    rep = check(world, Venue(Sim()), seconds=120)
+    assert outcomes(rep) == (od.USABLE, od.UNDETERMINED) and "no five-minute update could be judged" in rep["history"]["why"]
+    assert rep["history"]["start"]["complete"] is True and rep["ran_its_whole_time"] is True and rep["diagnostic_result"]["success"] is False
+
+
+def test_an_update_held_up_by_this_engine_s_own_reading_is_not_the_venue_s(world):
+    """An expiry listed before the record and never traded in it is read back first, hour by hour to its creation: an
+    update that waits behind that is counted apart."""
+    v = Venue(Sim(G + 220_000))                                 # started 80 s before 12:05
+    v.listed["BTC-5FEB27-90000-C"] = START - 300 * HOUR         # nearer than both others, and not one trade: 300 requests, 75 s
+    rep = check(world, v)
+    u = rep["history"]["updates"]
+    assert outcomes(rep) == (od.USABLE, od.USABLE) and (u["due"], u["in_hand_in_time"], u["late"], u["not_judged"]) == (3, 2, 0, 1), rep["history"]
+    assert rep["history"]["requests"][deribit.HISTORY_METHOD] >= 25 + 300 and rep["history"]["expiries_listed"] == 3
+
+
+# ------------------------------------------------------------------------------------------------ the clocks
+@pytest.mark.parametrize("skew", [3_000, -3_000])
+def test_clocks_apart_leave_every_timing_undetermined_and_the_difference_is_measured(world, skew):
+    v = Venue(Sim())
+    v.skew_ms = skew
+    rep = check(world, v, seconds=300)
+    assert outcomes(rep) == (od.UNDETERMINED, od.UNDETERMINED) and "put the clock right" in rep["history"]["why"]
+    c = rep["clock"]["venue_ahead_of_this_machine_ms"]
+    assert c["at_least"] <= skew <= c["at_most"] and c["at_most"] - c["at_least"] < 100
+    v = Venue(Sim())
+    v.skew_ms = 900 if skew > 0 else -900                       # within a second: no finding
+    assert outcomes(check(world, v)) == (od.USABLE, od.USABLE)
+
+
+def test_a_trade_from_the_future_is_the_stamp_s_fault_only_when_the_clocks_agree(world):
+    v = Venue(Sim())
+    ahead = v.more(T0 + 5 * MIN)
+    v.add(ahead, published_ms=T0 + 4 * MIN)
+    rep = check(world, v)
+    assert rep["stream"]["outcome"] == od.INCOMPATIBLE and rep["stream"]["why"].startswith("timestamp: 1 trade(s) stamped in this machine's future")
+    v = Venue(Sim())
+    v.add(v.more(T0 + 5 * MIN), published_ms=T0 + 4 * MIN)
+    good = v.get
+    v.get = lambda *a: (lambda st, b: (st, json.dumps({k: x for k, x in json.loads(b).items() if k not in ("usIn", "usOut")})))(*good(*a))
+    rep = check(world, v)
+    assert rep["clock"]["answers_with_the_venue_s_time"] == 0 and rep["stream"]["outcome"] == od.UNDETERMINED
+
+
+# ------------------------------------------------------------------------------------------------ the gate
+def nothing_opened(v):
+    return v.sockets == [] and v.asked == [] and v.commands == []
+
+
+@pytest.mark.parametrize("case", ["route off", "no region", "no grant", "other region", "withdrawn", "expired", "no release", "no control ledger",
+                                  "a STOP not set", "offline", "no basis", "seconds", "a shadow run"])
+def test_every_part_of_the_gate_refuses_before_anything_is_opened(world, monkeypatch, case):
+    v, kw, lock = Venue(Sim()), {}, None
+    if case == "route off":
+        kw["options_route"] = None
+    elif case == "no region":
+        kw["options_route"] = {"enabled": True, "server_region": ""}
+    elif case in ("no grant", "no release", "no control ledger"):
+        os.remove(world.control)
+        if case != "no control ledger":                         # every other source granted, and another use of this one refused by guards
+            led = L.Ledger(world.control, clock=lambda: guards.EARLIEST_ACK_MS + 1)
+            if case == "no grant":
+                guards.ack_release(led, guards.RELEASE_STATEMENT, "owner", read_completed_ms=guards.READ_SCHEDULED_MS, evidence="made up, in a test")
+                for s in guards.DATA_SUBJECTS:
+                    if s != "deribit":
+                        guards.grant_data(led, s, list(guards.DATA_USES), basis=BASIS, by="owner")
+            led.close()
+            if case == "no release":
+                grant(world)
+    elif case == "other region":
+        grant(world, regions=("US-NY",))
+    elif case == "withdrawn":
+        withdraw(world)
+    elif case == "expired":
+        now = int(time.time() * 1000)
+        grant(world, clock=lambda: now - 3 * 24 * HOUR, expires_ms=now - 1_000)
+    elif case == "a STOP not set":
+        os.remove(world.stops[1])
+    elif case == "offline":
+        monkeypatch.setenv("KT_OFFLINE", "1")
+    elif case == "a shadow run":
+        lock = open(os.path.join(world.state_dir, "shadow.lock"), "a+")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    why = {"route off": "the options route is off", "no region": "declares no region", "no grant": "data rights: .*no grant on record",
+           "other region": "holds in US-NY", "withdrawn": "the grant was withdrawn", "expired": "the grant expired", "no release": "^release: .*sealed",
+           "no control ledger": "^release: .*no control ledger", "a STOP not set": "^STOP: the order sender's STOP switch is not set",
+           "offline": "KT_OFFLINE=1", "no basis": "state the basis", "seconds": "--seconds must be", "a shadow run": "a shadow run holds the feeds"}[case]
+    with pytest.raises(fc.FeedCheckBlocked, match=why):
+        od.run(state_dir=world.state_dir, stop_files=world.stops, permission="yes" if case == "no basis" else PERMISSION,
+               seconds=901 if case == "seconds" else 900, signals=False, clock=v.sim, connect=v.connect, get=v.get, drive=v.sim.drive,
+               sleep=v.sim.sleep, now=v.sim.mono, **{"options_route": ROUTE, **kw})
+    assert nothing_opened(v)
+    if lock is not None:
+        lock.close()
+    open(world.stops[1], "a").close()
+
+
+@pytest.mark.parametrize("what", ["grant", "STOP"])
+def test_a_permission_or_a_stop_that_goes_while_it_runs_ends_it_within_a_second_and_is_never_usable(world, what):
+    v = Venue(Sim())
+    sim_step, at = v.published, T0 + 8 * MIN
+
+    def published(after, to):                                   # the owner acts at 12:09:40
+        if to >= at and not v.__dict__.setdefault("done", []):
+            v.done.append(len(v.asked))
+            withdraw(world) if what == "grant" else os.remove(world.stops[0])
+        return sim_step(after, to)
+    v.published = published
+    rep = check(world, v)
+    open(world.stops[0], "a").close()
+    assert rep["seconds_run"] <= 8 * 60 + 2 and rep["ran_its_whole_time"] is False and len(v.asked) == v.done[0]
+    assert ("stopped holding" if what == "grant" else "was lifted") in rep["ended"]
+    assert outcomes(rep) == (od.UNDETERMINED, od.UNDETERMINED) and rep["diagnostic_result"]["success"] is False
+
+
+def test_no_other_permission_opens_it_and_it_opens_nothing_else(world):
+    """Its result is read by nothing: the paper and pilot gates still see no options input, and the adapter's own lock
+    refuses a run."""
+    v = Venue(Sim())
+    assert outcomes(check(world, v)) == (od.USABLE, od.USABLE)
+    with pytest.raises(deribit.AdapterDisabled):
+        series.options_inputs(world.control, check=lambda: None, now_ms=T0)
+    with pytest.raises(guards.DataNotGranted, match="does not cover observe use"):
+        guards.route_holds(world.control, "deribit", "observe", "US-OH")
+    assert any(b.startswith("input options:") for b in fc.paper_phase_blockers(world.state_dir, world.art, T0 // 1000))
+    src = os.path.dirname(os.path.dirname(od.__file__))
+    users = sorted(os.path.relpath(os.path.join(d, f), src) for d, _dirs, names in os.walk(src) for f in names
+                   if f.endswith(".py") and re.search(r"import [^\n]*\boptions_diagnostic\b|options_diagnostic import", open(os.path.join(d, f)).read()))
+    assert users == ["cli.py"]                                  # no mode reads its result: the command alone runs it, and prints it
+    with open(od.__file__) as fh:
+        text = fh.read()
+    for word in ("KALSHI_", "exec_key", "connect_api", "start_verified", "approved_pin", "open(tmp", "strategy_a.client", "Ledger("):
+        assert word not in text, word
+
+
+# ------------------------------------------------------------------------------------------------ the command
+def command(w, v, monkeypatch, *, seconds="900", read=True, route=True):
+    """`kt feed-check --options-health` with the fake venue and its time stood in for the transports."""
+    monkeypatch.setattr(cli, "_connect", lambda *a, **kw: pytest.fail("no key may be loaded"))
+    monkeypatch.setattr(fc, "run", lambda **kw: pytest.fail("the feed check proper may not run"))
+    monkeypatch.setattr(od, "run", functools.partial(od.run, signals=False, clock=v.sim, connect=v.connect, get=v.get, drive=v.sim.drive,
+                                                     sleep=v.sim.sleep, now=v.sim.mono))
+    cfg = {"production": {"read_enabled": read}, "state_dir": w.state_dir, "artifacts_dir": "/nonexistent",
+           "pilot": {"sender_state_dir": os.path.dirname(w.stops[1])},
+           "options_diagnostic": {"enabled": route, "server_region": "US-OH"}}
+    a = cli.parser().parse_args(["--config", "kt.toml", "feed-check", "--options-health", "--seconds", seconds, "--permission", PERMISSION])
+    assert cli.needs_execution_settings(a) is False
+    return cli.cmd_feed_check(a, cfg)
+
+
+def test_the_command_loads_no_key_and_its_exit_code_says_which(world, monkeypatch, capsys):
+    v = Venue(Sim())
+    assert command(world, v, monkeypatch) == 0
+    got = capsys.readouterr()
+    rep = json.loads(got.out)
+    assert rep["what_this_is"] == od.WHAT and got.err.splitlines() == [f"stream: {od.USABLE} (confirmed, whole and in time for the whole check)",
+                                                                       f"history: {od.USABLE} (the start and every update due were whole and in hand in time)",
+                                                                       "ended: its time was up"]
+    monkeypatch.undo()
+    monkeypatch.delenv("KT_OFFLINE")
+    assert command(world, Venue(Sim()), monkeypatch, seconds="60") == 3          # too short to judge an update
+    assert "no five-minute update could be judged" in capsys.readouterr().err
+    monkeypatch.undo()
+    monkeypatch.delenv("KT_OFFLINE")
+    for kw in (dict(read=False), dict(route=False)):
+        v = Venue(Sim())
+        assert command(world, v, monkeypatch, **kw) == 2 and nothing_opened(v)
+        assert capsys.readouterr().out.startswith("REFUSED: ")
+        monkeypatch.undo()
+        monkeypatch.delenv("KT_OFFLINE")
+
+
+def test_with_its_real_threads_and_waits_it_runs_for_its_time_and_stops_clean(world, monkeypatch):
+    """Six seconds of real time: the pump's own threads and its clock, in the place of `Sim`."""
+    monkeypatch.setattr(fc, "MIN_SECONDS", 3)
+    monkeypatch.setattr(deribit, "MIN_START_GAP_S", 0.01)       # TEST ONLY: the pace has its own test above
+
+    class RealTime:
+        now_ns, sleep, __call__ = staticmethod(world.clock.now_ns), staticmethod(time.sleep), staticmethod(world.clock)
+    at = world.clock()
+    v = Venue(RealTime(), from_ms=at - 25 * HOUR, until_ms=at)
+    for ts in range(at, at + 20_000, 300):
+        v.add(v.more(ts))
+    before, threads = files(world.state_dir), set(threading.enumerate())
+    rep = od.run(state_dir=world.state_dir, stop_files=world.stops, permission=PERMISSION, seconds=6, signals=False, clock=world.clock,
+                 connect=v.connect, get=v.get, options_route=ROUTE)
+    assert len(v.sockets) == 1 and v.sockets[0].closed and world.sockets == [] and world.calls == 0 and set(threading.enumerate()) <= threads
+    assert rep["ran_its_whole_time"] is True and outcomes(rep) == (od.USABLE, od.UNDETERMINED), (rep["stream"], rep["history"])
+    assert rep["stream"]["trades"] >= 10 and rep["history"]["start"]["complete"] is True and "no five-minute update" in rep["history"]["why"]
+    assert {k: x for k, x in files(world.state_dir).items() if k != "shadow.lock"} == before
+
+
+# ------------------------------------------------------------------------------------------------ the outcomes' own order
+STREAM = dict(ended=od.TIME_UP, offset=(-40, 40), refusal=None, failures=Counter(), bad=Counter(), trades=40, expected=40, missed=0, late=0, tried=1, opened=1,
+              confirmed=1, drops=0, future=0)
+HIST = {**dict(ended=od.TIME_UP, offset=(-40, 40), refusal=None, failures=Counter(), bad=Counter(), trades=4000, asked=28, spent=0, loaded=True, absent=0,
+               quiet_minutes=3, open_faults=0, iv=Counter({"5 or more": 4000}), subscribed=True, pages=27, splits=0, full=0, due=3, late=0), "held up": 0}
+DOWN, APART = Counter({od.Said(od.OUTAGE, "HTTP 503"): 2}), (3000, 3100)
+REDIRECTS, PLACED, ODD = Counter({od.Said(od.UNDETERMINED, "HTTP 302"): 1}), od.Said(od.PLACE, "x"), Counter(iv=1)
+
+
+@pytest.mark.parametrize("change,outcome", [
+    ({}, od.USABLE), ({"ended": "x"}, od.UNDETERMINED), ({"trades": 4}, od.UNDETERMINED), ({"confirmed": 0, "trades": 0}, od.SUBSCRIPTION),
+    ({"confirmed": 0, "trades": 0, "ended": "x"}, od.UNDETERMINED), ({"tried": 0, "opened": 0, "confirmed": 0}, od.UNDETERMINED),
+    ({"opened": 0, "confirmed": 0, "failures": DOWN}, od.OUTAGE), ({"opened": 0, "confirmed": 0, "failures": REDIRECTS}, od.UNDETERMINED),
+    ({"drops": 1, "opened": 2}, od.OUTAGE), ({"failures": DOWN}, od.OUTAGE), ({"missed": 1, "ended": "x"}, od.SUBSCRIPTION), ({"late": 1}, od.SUBSCRIPTION),
+    ({"bad": ODD, "offset": APART}, od.INCOMPATIBLE), ({"missed": 1, "offset": APART}, od.UNDETERMINED), ({"offset": None}, od.USABLE),
+    ({"refusal": PLACED, "bad": ODD}, od.PLACE), ({"future": 1}, od.INCOMPATIBLE), ({"future": 1, "offset": None}, od.UNDETERMINED)])
+def test_the_stream_s_outcome_is_the_first_its_facts_show(change, outcome):
+    assert od.stream_outcome({**STREAM, **change}).outcome == outcome
+
+
+@pytest.mark.parametrize("change,outcome", [
+    ({}, od.USABLE), ({"ended": "x"}, od.UNDETERMINED), ({"due": 0}, od.UNDETERMINED), ({"held up": 3}, od.UNDETERMINED), ({"late": 1, "ended": "x"}, od.HISTORY),
+    ({"loaded": False, "due": 0}, od.HISTORY), ({"loaded": False, "due": 0, "ended": "x"}, od.UNDETERMINED), ({"trades": 0}, od.UNDETERMINED),
+    ({"trades": 0, "splits": 27, "loaded": False}, od.HISTORY),
+    ({"trades": 0, "absent": 2}, od.HISTORY), ({"quiet_minutes": 60}, od.HISTORY), ({"quiet_minutes": 59}, od.USABLE), ({"absent": 1}, od.HISTORY),
+    ({"full": 1}, od.UNDETERMINED), ({"spent": 1, "ended": "x"}, od.HISTORY), ({"open_faults": 1}, od.HISTORY), ({"failures": DOWN}, od.OUTAGE),
+    ({"failures": DOWN, "late": 1}, od.OUTAGE), ({"failures": DOWN, "pages": 0}, od.OUTAGE), ({"failures": REDIRECTS, "pages": 0}, od.UNDETERMINED),
+    ({"asked": 0, "pages": 0, "loaded": False, "subscribed": False}, od.UNDETERMINED), ({"bad": ODD, "late": 1}, od.INCOMPATIBLE),
+    ({"offset": APART, "late": 1}, od.UNDETERMINED), ({"iv": Counter(zero=10)}, od.UNDETERMINED), ({"iv": Counter({"1 to 5": 6, "5 or more": 5})}, od.UNDETERMINED),
+    ({"iv": Counter({"1 to 5": 4, "5 or more": 5})}, od.USABLE), ({"refusal": PLACED, "bad": ODD}, od.PLACE)])
+def test_the_history_s_outcome_is_the_first_its_facts_show(change, outcome):
+    assert od.history_outcome({**HIST, **change}).outcome == outcome
+
+
+def test_the_outcomes_are_a_closed_set():
+    assert len(set(od.OUTCOMES)) == 9 and od.NOT_SHOWN and all(x in od.OUTCOMES for x in od.FINAL)
