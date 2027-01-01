@@ -71,6 +71,7 @@ KINDS = {
     # ---- these ask for the STOP switches
     "ORDER_UNKNOWN": Kind("How an order ended is not known ({subject}). Nothing is sent again and its money stays reserved." + STOPPING, stop=True),
     "SENDER_SILENT": Kind("A run is armed and its sender is not running or does not answer." + STOPPING, stop=True, hold_ms=10_000),
+    "SENDER_NOT_SEEN": Kind("A run is armed, and whether its sender is running cannot be told: the service manager does not answer." + STOPPING, stop=True, hold_ms=30_000),
     "RUN_PAST_END": Kind("A run is still armed after its end time." + STOPPING, stop=True),
     "OVER_LIMIT": Kind("A record charges more to a spending limit than the limit allows ({subject}). This must never happen." + STOPPING, stop=True),
     "ORDERS_NOT_SEEN": Kind("The state of orders cannot be seen ({subject}) while something could be sending." + STOPPING, stop=True, hold_ms=30_000),
@@ -276,7 +277,7 @@ def could_send(look: Look, last: dict) -> bool:
 
 # What is read from the facts of one side, and so cannot be judged while that side's facts are missing, too old or unreadable.
 OF_THE_LEDGERS = ("ORDER_UNKNOWN", "RECORD_HALTED", "OVER_LIMIT")            # (the side is the subject)
-OF_A_RUN = ("SENDER_SILENT", "RUN_PAST_END")
+OF_A_RUN = ("SENDER_SILENT", "SENDER_NOT_SEEN", "RUN_PAST_END")
 OF_THE_AGES = tuple(("FEED_STALE", s) for s in SOURCES) + (("ALL_FEEDS_STALE", ""),)
 OF_AN_OBSERVATION = (*OF_THE_AGES, ("FEED_AGES_UNKNOWN", ""), ("FEED_OWNER_SILENT", ""))
 OF_SYSTEMD = (("SENDER_SILENT", ""), ("FEED_OWNER_SILENT", ""), ("ENGINE_SILENT", ""))
@@ -319,7 +320,9 @@ def conditions(look: Look, last: dict, no_sender_since_ms: int | None) -> tuple[
             # Gone is judged on facts written after the sender was first seen gone: a run that ends as it should stops its
             # ledger first and its process after. A sender that is still starting, or ending, is not judged by its answers.
             gone = not senders and no_sender_since_ms is not None and f["mono_ms"] > no_sender_since_ms
-            if look.units is None or gone or any(u.state == "active" and silent(u, SENDER_ANSWER_MS) for u in senders):
+            if look.units is None:
+                out.add(("SENDER_NOT_SEEN", ""))
+            elif gone or any(u.state == "active" and silent(u, SENDER_ANSWER_MS) for u in senders):
                 out.add(("SENDER_SILENT", ""))
         if f["observing"]:
             stale = _stale_feeds(f, look.wall_ms)

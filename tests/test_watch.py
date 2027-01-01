@@ -204,10 +204,45 @@ def test_a_lost_sender_while_a_run_is_armed_sets_both_switches(bench, how):
     else:
         bench.w.systemd = False
     bench.go(55)
-    assert ("SENDER_SILENT", "") in bench.told("began") and bench.both_set()
+    which = {"SENDER_NOT_SEEN" if how == "systemd silent" else "SENDER_SILENT"}
+    assert which == bench.codes() & {"SENDER_SILENT", "SENDER_NOT_SEEN"} and bench.both_set()
     asked = bench.w.asks
     bench.go(600)
     assert bench.w.asks == asked == 2, "asked once for each switch, seen set, and not again"
+
+
+def test_a_short_silence_of_the_service_manager_ends_no_healthy_run(bench):
+    """It does not answer for 25 seconds, while D-Bus is restarted, say: nobody has seen the sender gone. Longer, and the run is
+    ended, because nobody could tell if it were; and that is what the alert says, not that the sender is gone."""
+    put_run(bench)
+    bench.w.states[SENDER] = "active"
+    bench.go(60)
+    for _ in range(3):
+        bench.w.systemd = False
+        bench.go(25)
+        bench.w.systemd = True
+        bench.go(5)
+    assert bench.codes() == set() and bench.w.asks == 0
+    bench.w.systemd = False
+    bench.go(45)
+    assert bench.told("began") == [("SENDER_NOT_SEEN", ""), ("SYSTEMD_SILENT", "")] and bench.both_set()
+    bench.w.systemd = True
+    bench.go(70)
+    assert bench.told("ended") == [("SENDER_NOT_SEEN", ""), ("SYSTEMD_SILENT", "")] and bench.w.asks == 2
+
+
+def test_a_sender_seen_gone_before_the_service_manager_fell_silent_is_told_as_soon_as_it_answers(bench):
+    put_run(bench)
+    bench.w.states[SENDER] = "active"
+    bench.go(60)
+    del bench.w.states[SENDER]
+    bench.go(10)
+    bench.w.systemd = False
+    bench.go(15)
+    assert bench.codes() == set()
+    bench.w.systemd = True
+    bench.go(5)
+    assert bench.told("began") == [("SENDER_SILENT", "")]
 
 
 @pytest.mark.parametrize("late_s", [0, 20])

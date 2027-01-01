@@ -74,6 +74,7 @@ sign of life every minute, and the recipient raises its own alarm after five min
 |---|---|---|
 | `ORDER_UNKNOWN` | an order's outcome is not known, or an order is still open 30 s after it was made | yes |
 | `SENDER_SILENT` | a run is armed, and its sender is gone or has not answered for 30 s | yes |
+| `SENDER_NOT_SEEN` | a run is armed, and systemd has not answered for 30 s: whether the sender runs cannot be told | yes |
 | `RUN_PAST_END` | a run is still armed two minutes after its end | yes |
 | `OVER_LIMIT` | a ledger charges more to a limit than the limit allows | yes |
 | `ORDERS_NOT_SEEN` | the state of orders has been unreadable for 30 s while something could be sending | yes |
@@ -87,7 +88,7 @@ sign of life every minute, and the recipient raises its own alarm after five min
 | `FEED_AGES_UNKNOWN` | an observation is open and the age of its data cannot be told | no |
 | `FACTS_STALE` | the health facts of one side are missing or older than 30 s | no |
 | `FACTS_BAD` | the health facts of one side, or a ledger behind them, cannot be read | no |
-| `SYSTEMD_SILENT` | systemd does not answer, so no heartbeat can be judged | no |
+| `SYSTEMD_SILENT` | systemd does not answer, so no heartbeat can be judged (under an armed run: `SENDER_NOT_SEEN` as well) | no |
 | `DISK_LOW` | less than 2 GB free | no |
 | `DISK_FULL` | less than 200 MB free, or a write was refused | no |
 | `CLOCK_NOT_SYNCHRONISED` | the clock has not been synchronised for 20 minutes | no |
