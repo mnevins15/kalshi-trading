@@ -14,6 +14,7 @@ import json
 import os
 import resource
 import stat
+import threading
 import time
 
 import pytest
@@ -167,20 +168,44 @@ def test_the_file_is_the_owners_alone_appended_and_never_a_followed_link(tmp_pat
     assert target.read_text() == "untouched"
 
 
+def without_waiting(pipe, do):
+    """`do()` while `pipe` is there, or a failed test after 5 s (never a test that hangs: the one that waits is let go)."""
+    got: list = []
+    t = threading.Thread(target=lambda: got.append(do()), daemon=True)
+    t.start()
+    t.join(5)
+    if t.is_alive():
+        os.close(os.open(pipe, os.O_RDWR | os.O_NONBLOCK))                  # both ends: whichever it waits for is there
+        pytest.fail("it waited for the other end of the pipe")
+    return got[0]
+
+
 @pytest.mark.parametrize("read", [False, True], ids=["nobody reads it", "somebody reads it"])
 def test_a_pipe_of_that_name_is_not_waited_for_and_gets_nothing(tmp_path, read):
     """Opened as a plain file is, a pipe would have held the order's path, after the order was sent, until somebody read it."""
     os.mkfifo(tmp_path / oa.NAME)
     reader = os.open(tmp_path / oa.NAME, os.O_RDONLY | os.O_NONBLOCK) if read else None
     try:
-        k, since = oa.Keeper(str(tmp_path), mode="prodcheck", now=lambda: 5), time.monotonic()
-        k(client_order_id="kt-1", ticker="T", status=400, body=b"{}")
-        assert time.monotonic() - since < 5 and (k.kept, k.failed) == (0, ["OSError"])
+        k = oa.Keeper(str(tmp_path), mode="prodcheck", now=lambda: 5)
+        without_waiting(tmp_path / oa.NAME, lambda: k(client_order_id="kt-1", ticker="T", status=400, body=b"{}"))
+        assert (k.kept, k.failed) == (0, ["OSError"])
         if read:
             assert os.read(reader, 1000) == b""
     finally:
         if reader is not None:
             os.close(reader)
+
+
+@pytest.mark.parametrize("what", ["a pipe", "a link to the real one", "a folder"])
+def test_a_reader_says_unreadable_and_neither_waits_nor_follows(tmp_path, what):
+    """The lines are shown at the end of `prodcheck recover`: with a pipe of that name it printed its report and never ended."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    oa.append(str(elsewhere), oa.line(at_ms=1, mode="prodcheck", client_order_id="kt-1", ticker="T", status=201, body=b"{}"))
+    at = tmp_path / oa.NAME
+    os.mkfifo(at) if what == "a pipe" else os.symlink(elsewhere / oa.NAME, at) if what.startswith("a link") else at.mkdir()
+    assert without_waiting(at, lambda: oa.entries(str(tmp_path))) == [{"unreadable": True}]
+    assert oa.lines_for(str(tmp_path), ["kt-1"]) == [] and len(oa.entries(str(elsewhere))) == 1
 
 
 def test_a_line_of_which_only_part_could_be_written_is_taken_off_again_and_counted(tmp_path):
@@ -433,6 +458,11 @@ def test_a_refused_order_says_why_on_the_screen_in_the_record_and_in_the_file(ho
     json.loads(out[out.index("{"):out.rindex("}") + 1])
     tail = out[out.index("What the exchange answered"):]
     assert rec["client_order_id"] not in tail and "{" not in tail
+    # Something else of that name (a pipe, which a plain opening would wait for): said, and the command ends.
+    os.replace(host.new_dir / oa.NAME, host.new_dir / "kept-aside")
+    os.mkfifo(host.new_dir / oa.NAME)
+    rc2, out, err = without_waiting(host.new_dir / oa.NAME, lambda: host.run("kt-exec", "prodcheck", "recover"))
+    assert rc2 == rc and "What the exchange answered" not in out and "1 part(s) of it cannot be read as an answer this engine kept" in out
 
 
 @pytest.mark.parametrize("status,payload,code", [(409, {"error": {"code": "TRADING_BLOCKED"}}, "TRADING_BLOCKED"),

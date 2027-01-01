@@ -1049,12 +1049,15 @@ def _show_order_answers(led) -> None:
     try:
         folder = os.path.dirname(os.path.abspath(led.path))
         lines = order_answers.lines_for(folder, [r["client_order_id"] for r in led.intents()])
+        odd = sum(1 for r in order_answers.entries(folder) if r.get("unreadable"))
     except Exception:  # noqa: BLE001
         return
     if lines:
         print("\nWhat the exchange answered when the order was sent (kept for you in " + os.path.join(folder, order_answers.NAME) + "):")
         for text in lines:
             print("  " + text)
+    if odd:
+        print(f"\n{os.path.join(folder, order_answers.NAME)}: {odd} part(s) of it cannot be read as an answer this engine kept.")
 
 
 def _prodcheck_recover(a, cfg) -> int:

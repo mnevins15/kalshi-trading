@@ -171,17 +171,26 @@ def line(*, at_ms: int, mode: str, client_order_id: str, ticker: str, status: in
                 body_bytes=len(raw), body_sha256=hashlib.sha256(raw).hexdigest() if raw else "")
 
 
+def _plain(path: str, flags: int) -> int:
+    """The file, opened: a plain file or an error, at once. A link is never followed, and a pipe of that name is never
+    waited for (opened as a plain file is, it holds whoever opens it until somebody opens its other end)."""
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OSError(errno.EINVAL, "not a plain file", path)
+    return fd
+
+
 def append(folder: str, record: dict) -> None:
-    """One whole line, synced with its folder, or an error and no line. The file is the owner's alone (0600); one that is a
-    link is never followed, and nothing but a plain file is waited for or written to (a pipe of that name would hold the
-    order's path until somebody read it). Part of a line (a disk that is nearly full) is taken off again: it could not be
-    read, and the next line would be written onto it. One process writes here at a time, the one that holds the ledger."""
+    """One whole line, synced with its folder, or an error and no line. The file is the owner's alone (0600) and a plain
+    one (`_plain`). Part of a line (a disk that is nearly full) is taken off again: it could not be read, and the next
+    line would be written onto it. That takes bytes off the END of the file, so it needs one writer at a time. Two
+    ledgers with a lock each write here, Stage B's and the pilot's, and what keeps them apart is their order: the pilot
+    is armed only on Stage B's stored proof, which is stored after the answer to Stage B's only order was written."""
     path = os.path.join(folder, NAME)
     data = (json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode()
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    fd = _plain(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise OSError(errno.EINVAL, "not a plain file", path)
         os.fchmod(fd, 0o600)
         wrote = os.write(fd, data)
         if wrote != len(data):
@@ -234,13 +243,16 @@ def keep_beside(ledger, api, *, mode: str):
 
 
 def entries(folder: str) -> list[dict]:
-    """Every line, oldest first. Never raises: no file is no line, and a line that does not read as one of these is
-    given as `{"unreadable": True}` (a reader of evidence must not fail on it)."""
+    """Every line, oldest first. Never raises and never waits: no file is no line, and a file that is not a plain one or
+    cannot be read, like a line that does not read as one of these, is given as `{"unreadable": True}` (a reader of
+    evidence must not fail on it)."""
     try:
-        with open(os.path.join(folder, NAME), encoding="utf-8", errors="replace") as fh:
+        with open(_plain(os.path.join(folder, NAME), os.O_RDONLY), encoding="utf-8", errors="replace") as fh:
             rows = fh.read().splitlines()
-    except OSError:
+    except FileNotFoundError:
         return []
+    except OSError:
+        return [{"unreadable": True}]
     out = []
     for row in rows:
         try:
