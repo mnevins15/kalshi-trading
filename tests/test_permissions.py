@@ -12,6 +12,7 @@ import os
 import re
 import select
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -208,6 +209,31 @@ def test_a_blind_permission_and_one_that_shows_results_never_stand_together(cont
 
 
 # ------------------------------------------------------------------------------------------------ what ends one
+def test_of_two_given_at_the_same_moment_the_second_sees_the_first(tmp_path, clock, this_boot, monkeypatch):
+    """Two terminals, a blind permission and a visible one, both lines already typed: whichever is written first, the other is
+    checked after it, because the check is part of the write."""
+    path = str(tmp_path / "control.db")
+    here, there = L.Ledger(path, clock=clock), L.Ledger(path, clock=clock)
+    there.db.execute("PRAGMA busy_timeout = 0")
+    blind, paper = this_boot.terms(here, "blind"), this_boot.terms(there, "paper")
+    real, tried = permissions._conflicts, []
+
+    def meanwhile(control, use):
+        real(control, use)
+        if control is here and not tried:                                        # the first has just been checked, and is not written yet
+            tried.append(True)
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                permissions.give(there, paper, permissions.phrase(paper))
+    monkeypatch.setattr(permissions, "_conflicts", meanwhile)
+    permissions.give(here, blind, permissions.phrase(blind))
+    assert tried
+    with pytest.raises(permissions.NotPermitted, match="cannot stand beside"):
+        permissions.give(there, paper, permissions.phrase(paper))
+    st = permissions.state(here)
+    assert {u for u, v in st.items() if v["open"]} == {"blind"} and there.get_meta("permission:paper") is None
+    here.close(), there.close()
+
+
 def test_it_begins_and_ends_to_the_millisecond_and_is_closed_in_its_closed_intervals(control, this_boot, clock):
     a, b = NOW + 2 * HOUR, NOW + 3 * HOUR
     this_boot.give(control, "diagnostic", from_ts=NOW + HOUR, until_ts=NOW + 5 * HOUR, closed=[(a, b)])
@@ -1121,6 +1147,7 @@ def kt(tmp_path, this_boot, clock, monkeypatch, capsys):
     cfg = tmp_path / "kt.toml"
     cfg.write_text(f'state_dir = "{state}"\nartifacts_dir = "{tmp_path / "artifacts"}"\n')
     this_boot.every_ledger_reads(clock)
+    monkeypatch.setattr(cli, "_clocks", lambda: (clock, None))     # `permit give` and `revoke` hold their ledger with the run's own clock
     term = FakeTerminal()
     monkeypatch.setattr(cli, "_terminal", term)
 

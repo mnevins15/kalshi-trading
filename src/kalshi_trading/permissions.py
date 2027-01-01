@@ -389,8 +389,7 @@ def give(control, rec: dict, typed: str) -> None:
         raise NotPermitted("more than five minutes passed since the terms were shown: nothing was recorded. Ask for them again")
     if rec["boot"] != guards.boot_id() or not _folder(os.R_OK | os.W_OK | os.X_OK):
         raise NotPermitted(f"this boot's own record cannot be written ({RUN_DIR}): nothing was recorded")
-    _conflicts(control, use)
-    _store(control, use, rec, "permission_given", rec)
+    _store(control, use, rec, "permission_given", rec, _conflicts)
     try:
         _mark(rec["id"], "given", rec["digest"] + "\n")        # this is what opens it; stopped before it, it stays closed
     except OSError as e:
@@ -426,8 +425,10 @@ def revoke(control, use: str, *, by: str, why: str) -> dict:
     return {"this_boot": here, "ledger": True}
 
 
-def _store(control, use: str, rec: dict, kind: str, body: dict) -> None:
+def _store(control, use: str, rec: dict, kind: str, body: dict, first=None) -> None:
     with control.tx() as db:                                   # the record and its line in the journal, both or neither
+        if first is not None:                                  # inside the same write: of two given at the same moment, the second sees the first
+            first(control, use)
         db.execute("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (_key(use), json.dumps(rec, sort_keys=True)))
         control.journal(kind, body)
 

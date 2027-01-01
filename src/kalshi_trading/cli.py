@@ -789,7 +789,7 @@ def cmd_permit(a, cfg):
             if control is not None:
                 control.close()
         return 0
-    control = _db(cfg, "control.db")
+    control = _db(cfg, "control.db", clock=_clocks()[0])          # the wall clock (moved only by an offline test's offset)
     try:
         if a.pm_cmd == "revoke":
             done = permissions.revoke(control, a.use, by=a.by, why=a.why)
