@@ -11,6 +11,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+from datetime import datetime, timezone
 
 import pytest
 
@@ -150,12 +151,24 @@ def test_the_warm_up_is_ready_only_once_the_frozen_clocks_seven_day_window_is_wh
     st.put(flat(end - 7 * 86_400, end), "rest", NOW)                              # the seven days, without the minute before them
     st.close()
     ok, why = pilot_live.observed_inputs(state, NOW)["warmup"]
-    assert ok is False and "10080 of 10080 minutes, and the one before them" in why and "2027-01-06 at 00:01 UTC" in why
+    assert ok is False and "10080 of 10080 minutes, and the one before them" in why
+    begins, whole = (datetime.fromtimestamp(s, tz=timezone.utc).strftime("%Y-%m-%d at %H:%M UTC") for s in (end - 7 * 86_400 - 60, end + 60))
+    assert f"Not on record: 1 minute(s), the first beginning {begins}, the last {begins}. If they never come, it is whole on {whole} at the earliest" in why
     st = store.MinuteStore(os.path.join(state, "spot-minutes.db"))
     st.put(flat(end - 7 * 86_400 - 60, end - 7 * 86_400), "rest", NOW)            # the preceding minute: the window is whole
     st.close()
     ok, why = pilot_live.observed_inputs(state, NOW)["warmup"]
     assert ok is True and "the pilot's own gate asks for all of them" in why
+
+
+def test_before_6_january_the_refusal_names_the_minutes_the_date_policy_never_holds_and_when_the_window_is_whole_without_them(tmp_path):
+    state, now = str(tmp_path), at(2027, 1, 3, 12)
+    st = store.MinuteStore(os.path.join(state, "spot-minutes.db"))
+    st.put(flat(at(2026, 12, 30), now), "rest", now)
+    st.close()
+    ok, why = pilot_live.observed_inputs(state, now)["warmup"]
+    assert ok is False and ("(6480 of 10080 minutes, and the one before them): it has no value yet. Not on record: 3601 minute(s), the first beginning "
+                            "2026-12-27 at 11:59 UTC, the last 2026-12-29 at 23:59 UTC. If they never come, it is whole on 2027-01-06 at 00:01 UTC at the earliest") in why
 
 
 def with_options(current: int = 900, judged: int = 900, why: dict | None = None) -> dict:

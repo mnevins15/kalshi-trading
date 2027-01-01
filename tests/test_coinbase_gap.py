@@ -346,12 +346,16 @@ def test_the_paper_phase_may_not_start_while_the_frozen_clock_is_silent_and_may_
     assert [paper_start(state, s) for s in (F + 59, F + 60, V - 1, V)] == [True, False, False, True]
     assert [let_in_to_wait(state, s) for s in (F + 60, F + 3_600, F + 3_601, V - 1, V)] == [True, True, False, False, True]
     ok, why, *rest = pilot_live._seven_days(state, F + 60)
-    assert why == ("the frozen clock's seven-day window is not whole (10079 of 10080 minutes, and the one before them): it has no value yet. "
-                   "Under the owner's date policy it is first whole on 2027-01-06 at 00:01 UTC")      # FINDING: a fixed date, which a later gap makes untrue
+    lacks = lambda have, n, last, then: (f"the frozen clock's seven-day window is not whole ({have} of 10080 minutes, and the one before them): it has no value yet. "   # noqa: E731
+                                         f"Not on record: {n} minute(s), the first beginning 2027-03-20 at 16:05 UTC, the last 2027-03-20 at {last} UTC. If they never "
+                                         f"come, it is whole on 2027-03-27 at {then} UTC at the earliest")
+    assert why == lacks(10_079, 1, "16:05", "16:07")                                                # what is missing and from when, and no fixed date
     assert pilot_live._seven_days(state, F + 3_600, entering=True)[2] == dict(on_record_up_to_s=F, age_s=3_600, minutes_missing=60)
     assert pilot_live.ENTER_WITHIN_S == 3_600
     # confirmed, unconfirmed or not asked for: this gate reads candles, so it says the same
-    assert not paper_start(state, LAST + 900) and "9952 of 10080" in pilot_live._seven_days(state, LAST + 900)[1]
+    assert not paper_start(state, LAST + 900) and pilot_live._seven_days(state, LAST + 900)[1] == lacks(9_952, 128, "18:12", "18:14")      # V, asserted above
+    later = pilot_live._seven_days(state, F + 3_601, entering=True)
+    assert later[0] is False and later[1].startswith(lacks(10_020, 60, "17:04", "17:06") + ". The paper process may not start waiting for them either: ")
 
 
 # ------------------------------------------------------------------------------------------ the arm, inside the blind spot

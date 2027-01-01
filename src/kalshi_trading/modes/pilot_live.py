@@ -65,6 +65,7 @@ import signal
 import threading
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import Decimal
 
 from .. import fivepm, guards, keyscope, measure, qualify, reconcile
@@ -435,22 +436,29 @@ def _seven_days(state_dir: str, now_s: int, *, entering: bool = False) -> tuple:
     try:
         c = st.coverage(now_s, lifted=lifted)
         whole, lacking, end = c["seven_day_window_whole"], [], now_s // 60 * 60   # completed minutes only: the one in progress is neither read nor missed
-        if entering and not whole:                               # the window's own minutes and the one before them, from either record
+        if not whole:                                            # the window's own minutes and the one before them, from either record
             span = (end - (store.WEEK_MIN + 1) * 60, end)
-            lacking = [t for t in st.not_on_record(*span) if lifted is None or t in lifted.not_on_record(t, t + 60)]
+            there_too = None if lifted is None else {*lifted.not_on_record(*span)}
+            lacking = [t for t in st.not_on_record(*span) if there_too is None or t in there_too]
     finally:
         st.close()
         if lifted is not None:
             lifted.close()
-    if lacking and now_s - lacking[0] <= ENTER_WITHIN_S:
+    if entering and lacking and now_s - lacking[0] <= ENTER_WITHIN_S:
         return (True, f"every minute of the frozen clock's seven-day window is on record up to one that ended {now_s - lacking[0]} s ago (at most "
                       f"{ENTER_WITHIN_S}), and {len(lacking)} since then are missing: enough for the paper process to start WAITING, and for nothing else. "
                       "It asks the venue for those since its permission began (`kt backfill` asks for earlier ones) and begins no market before the "
                       "window is whole and every input is shown ready again",
                 dict(on_record_up_to_s=lacking[0], age_s=now_s - lacking[0], minutes_missing=len(lacking)))
     if not whole:
+        which = ""
+        if lacking:
+            first, last, then = (datetime.fromtimestamp(s, tz=timezone.utc).strftime("%Y-%m-%d at %H:%M UTC")
+                                 for s in (lacking[0], lacking[-1], lacking[-1] + (store.WEEK_MIN + 2) * 60))
+            which = (f". Not on record: {len(lacking)} minute(s), the first beginning {first}, the last {last}. If they never come, it is whole on {then} "
+                     "at the earliest")
         return (False, f"the frozen clock's seven-day window is not whole ({c['minutes_in_the_last_seven_days']} of {c['of']} minutes, and the one "
-                       "before them): it has no value yet. Under the owner's date policy it is first whole on 2027-01-06 at 00:01 UTC"
+                       f"before them): it has no value yet{which}"
                 + (f". The paper process may not start waiting for them either: the last minute before the first missing one ended more than {ENTER_WITHIN_S} s ago"
                    if entering else ""))
     return (True, f"the frozen clock's seven-day window is whole; its seasonal profile rests on {c['whole_days_on_hand']} whole day(s) "
