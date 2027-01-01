@@ -13,6 +13,7 @@ import functools
 import json
 import os
 import re
+import socket
 import ssl
 import threading
 import time
@@ -23,6 +24,7 @@ import pytest
 from test_deribit import FAR, G, MIN, NEAR, trade
 from test_feed_check import PERMISSION, World, files
 from test_options_route import BASIS, ROUTE, grant, withdraw
+from test_pump import _client_frame, _serve
 
 from kalshi_trading import cli, guards
 from kalshi_trading import ledger as L
@@ -31,7 +33,7 @@ from kalshi_trading.modes import feed_check as fc
 from kalshi_trading.modes import options_diagnostic as od
 from kalshi_trading.modes import series
 from kalshi_trading.strategy_a import deribit, sources
-from kalshi_trading.strategy_a.wsclient import WsClosed, WsRefused
+from kalshi_trading.strategy_a.wsclient import WsClient, WsClosed, WsRefused
 
 S, HOUR = 1_000_000_000, 60 * MIN
 T0 = G + 100_000                                    # 2 February 2027, 12:01:40 UTC: the record starts a day before 12:00
@@ -876,6 +878,34 @@ def test_with_its_real_threads_and_waits_it_runs_for_its_time_and_stops_clean(wo
     assert rep["ran_its_whole_time"] is True and outcomes(rep) == (od.USABLE, od.UNDETERMINED), (rep["stream"], rep["history"])
     assert rep["stream"]["trades"] >= 10 and rep["history"]["start"]["complete"] is True and "no five-minute update" in rep["history"]["why"]
     assert {k: x for k, x in files(world.state_dir).items() if k != "shadow.lock"} == before
+
+
+@pytest.mark.parametrize("where", ["handshake", "closing message"])
+def test_the_engine_s_own_websocket_client_brings_the_server_s_words_to_the_outcome(world, where):
+    """`WsClient` itself on one end of a socket pair, and the pump's own threads: the words above are not only the fakes'."""
+    asked = []
+
+    def refuses(sock):
+        sock.recv(65536)
+        sock.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: %d\r\n\r\n" % len(COUNTRY_PAGE) + COUNTRY_PAGE)
+
+    def closes(frame, sock):
+        while asked[-1:] != ["public/subscribe"]:
+            m = json.loads(_client_frame(sock))
+            asked.append(m["method"])
+            frame(0x1, json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": m["params"].get("channels", "ok")}).encode())
+        frame(0x8, (1008).to_bytes(2, "big") + b"Access from your region is not permitted")
+
+    def connect(host, path, headers=None):
+        a, b = socket.socketpair()
+        b.settimeout(5)
+        threading.Thread(target=refuses if where == "handshake" else functools.partial(_serve, steps=[closes]), args=(b,), daemon=True).start()
+        return WsClient(host, path, headers=headers, sock=a)
+    rep = od.run(state_dir=world.state_dir, stop_files=world.stops, permission=PERMISSION, seconds=30, signals=False, clock=world.clock, connect=connect,
+                 get=lambda *a: (503, b""), options_route=ROUTE)
+    assert rep["stream"]["outcome"] == od.PLACE and rep["ended"] == f"the stream: {od.PLACE}" and rep["seconds_run"] <= 5
+    assert rep["stream"]["why"].startswith("HTTP 403: " if where == "handshake" else "closing code 1008: ") and "made.up" not in json.dumps(rep)
+    assert rep["stream"]["connections_tried"] == 1 and rep["stream"]["subscriptions_confirmed"] == (where != "handshake")
 
 
 # ------------------------------------------------------------------------------------------------ the outcomes' own order
