@@ -47,7 +47,7 @@ from decimal import Decimal
 from . import CODE_ROOT, fivepm, guards, keyscope, order_answers
 from .engine import NotYet, PermitError, WritePermit
 from .exchange import (AmbiguousSubmit, BalanceStampUnusable, ExchangeError, Fill, MarketInfo, NotSent, OfflineError, OrderAck,
-                       OrderRequest, OrderState, RateLimited, Rejected, hand_over)
+                       OrderRequest, OrderState, RateLimited, Rejected, hand_over, read_error)
 from .finality import REFUSALS
 from .money import ONE, ZERO, TickTable, dec, fmt_count, fmt_price
 
@@ -643,13 +643,13 @@ class KalshiClient:
         if status == 429:
             raise RateLimited("rate limited on read")
         if status != 200:
-            raise ExchangeError(f"read {path} returned HTTP {status}")
+            raise read_error(status, f"read {path} returned HTTP {status}")
         try:
             d = json.loads(data, parse_float=Decimal)
         except (ValueError, RecursionError) as e:
-            raise ExchangeError(f"read {path}: the answer is not JSON that can be read") from e
+            raise read_error(status, f"read {path}: the answer is not JSON that can be read") from e
         if not isinstance(d, dict):
-            raise ExchangeError(f"read {path}: the answer is not an object")
+            raise read_error(status, f"read {path}: the answer is not an object")
         return d
 
     def _get(self, path: str, query: dict | None = None) -> dict:
@@ -1030,7 +1030,7 @@ class KalshiClient:
                 raise ValueError("no balance_dollars")
             asked = dec(str(d["balance_dollars"]))
         except (TypeError, ValueError, ArithmeticError):
-            raise ExchangeError("read /portfolio/balance: the answer holds no balance that can be read") from None
+            raise read_error(200, "read /portfolio/balance: the answer holds no balance that can be read") from None
         return asked if exchange_index is None else min(asked, self._on_shard(d, exchange_index))
 
     @staticmethod

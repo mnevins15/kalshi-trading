@@ -106,11 +106,20 @@ def test_a_preview_and_an_execute_pass_a_one_a_second_balance_limit_at_any_speed
     assert [x[1] for x in writes(host, m)] == ["POST"] and record(host)["intents"] == ["FILLED"]
 
 
-def test_buckets_counted_for_each_key_alone_pass_as_well(host, monkeypatch):
+@pytest.mark.parametrize("spaced", [True, False])
+def test_buckets_counted_for_each_key_alone_pass_as_well(host, monkeypatch, spaced):
+    """If the exchange counts each key by itself, one preview asks each once and meets no limit either way. The execute
+    right after it is what needs the spacing: unspaced, the execution key asks twice within its own second."""
     armed_host(host)
     basic, clock = behind_basic(host, monkeypatch, latency_ms=20, shared=False)
+    if not spaced:
+        monkeypatch.setattr(kc, "OWNER_BALANCE_SPACING_MS", 0)
     rc, p = host.preview_now("0.15")
     assert rc == 0 and not refused_by_the_limit(basic), p
+    n = len(host.k.log)
+    rc, out, err = host.execute("kt-exec", p["approval_phrase"])
+    assert (rc == 0) is spaced and (not refused_by_the_limit(basic)) is spaced, out + err
+    assert [x[1] for x in writes(host, n)] == (["POST"] if spaced else [])
 
 
 @pytest.mark.parametrize("latency_ms", [20, 60, 100, 140])
@@ -239,12 +248,26 @@ def test_a_connection_that_fails_at_the_execution_keys_own_read_says_nothing_aga
     assert "may have been deleted" not in text and record(host) == NOTHING and not writes(host)
 
 
-def test_a_key_the_exchange_does_refuse_is_still_called_that(host):
+@pytest.mark.parametrize("status,body", [(500, b"oops"), (502, b"<html>Bad gateway</html>"), (503, b'{"error": {"code": "exchange_is_paused"}}'),
+                                         (400, b'{"error": {"code": "invalid_parameters"}}'), (200, b"<html>"), (200, b"{}"), (200, b"[]")],
+                         ids=["500", "502", "503", "400", "200, no JSON", "200, no balance", "200, a list"])
+def test_an_answer_that_is_not_about_the_key_says_nothing_against_it(host, status, body):
+    """An outage of the exchange, or an answer that accepted the key and holds no balance (the second independent review)."""
+    armed_host(host)
+    host.k.raw[("GET", BALANCE)] = lambda q: (status, body)
+    rc, text = host.preview_now("0.15")
+    assert rc == 2 and "was answered, but not with a balance" in text and "says nothing against the key: do not replace it" in " ".join(text.split()), text
+    assert ("HTTP" in text) is (status != 200) and "may have been deleted" not in text and "private half" not in text
+    assert record(host) == NOTHING and not writes(host)
+
+
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_a_key_the_exchange_does_refuse_is_still_called_that(host, status):
     """The other side of it: an answer that does speak against the key keeps its words."""
     armed_host(host)
-    host.k.raw[("GET", BALANCE)] = lambda q: (401, b'{"error": {"code": "authentication_error"}}')
+    host.k.raw[("GET", BALANCE)] = lambda q: (status, b'{"error": {"code": "authentication_error"}}')
     rc, text = host.preview_now("0.15")
-    assert rc == 2 and "may have been deleted" in text and "HTTP 401" in text, text
+    assert rc == 2 and "may have been deleted" in text and f"HTTP {status}" in text and "nothing against" not in text, text
     assert record(host) == NOTHING and not writes(host)
 
 

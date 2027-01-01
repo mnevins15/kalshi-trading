@@ -260,9 +260,13 @@ def read_pair(api) -> dict:
                        subaccount=int(getattr(api, "subaccount", 0) or 0))
 
 
+AGAINST_A_KEY = (401, 403, 404)          # deleted, or its private half does not match; refused; not known
+
+
 def execution_read(api) -> None:
-    """Step 2: the EXECUTION key's one permitted portfolio read (`GET /portfolio/balance` of its subaccount). A failure
-    (401: deleted, or the private half does not match; 403: refused) refuses, and nothing broader is tried."""
+    """Step 2: the EXECUTION key's one permitted portfolio read (`GET /portfolio/balance` of its subaccount). Every failure
+    refuses, and nothing broader is tried. Only an answer with one of `AGAINST_A_KEY` speaks against the key, and only then
+    does the refusal: an outage, a paused exchange or an answer without a balance must not have a good key replaced."""
     try:
         api.execution_read()
     except (PermitError, NotYet):                # NotYet: the machine's balance second is taken; the read was not made
@@ -278,6 +282,10 @@ def execution_read(api) -> None:
         if isinstance(e.__cause__, (OSError, http.client.HTTPException)):       # the connection, a name not found, a time limit: no answer came
             raise KeyScopeError(f"the execution key's own read got no answer ({type(e).__name__}: {e}). That says nothing against the "
                                 "key: do not replace it. Nothing is sent, and no other key or request is tried in its place") from e
+        if getattr(e, "http_status", None) not in (None, *AGAINST_A_KEY):
+            raise KeyScopeError(f"the execution key's own read was answered, but not with a balance ({type(e).__name__}: {e}). That says "
+                                "nothing against the key: do not replace it. Run the same command again later. Nothing is sent, and no "
+                                "other key or request is tried in its place") from e
         raise KeyScopeError(f"the execution key's own read failed ({type(e).__name__}: {e}): it may have been deleted, its "
                             "private half may not match, or the exchange refuses it. Nothing is sent, and no other key or "
                             "request is tried in its place") from e

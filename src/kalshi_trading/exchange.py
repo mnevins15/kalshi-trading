@@ -21,7 +21,16 @@ def _rfc3339(ms) -> str:
 
 
 class ExchangeError(Exception):
-    pass
+    """`http_status`: what the exchange answered a read with, where it did answer: another status than 200, or 200 with
+    something that is not what was asked for. None where no answer came, or where the error is about something else."""
+    http_status: int | None = None
+
+
+def read_error(status: int, why: str) -> ExchangeError:
+    """The error of a read that the exchange answered, but not with what was asked for."""
+    e = ExchangeError(why)
+    e.http_status = status
+    return e
 
 
 class Rejected(ExchangeError):
