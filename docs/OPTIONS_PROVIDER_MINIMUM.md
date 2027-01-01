@@ -11,7 +11,7 @@ Expiries are found from the trades, and the fit's windows are by time, so no sub
 | field | what is required | what reads it |
 |---|---|---|
 | exchange time | the venue's own trade stamp, integer UTC milliseconds. Not a receipt or publication time | the fit's window (g − 24 h, g − 60 s], to the millisecond |
-| identity | the venue's `trade_id` (one per currency) and `trade_seq` (per instrument), unaltered | `Record`: one execution is weighted once |
+| identity | the venue's `trade_id` (one per currency) and `trade_seq` (per instrument), unaltered. No page found says whether `trade_seq` runs without a gap | `Record`: one execution is weighted once |
 | instrument | expiry, strike in USD, call or put, spelled as the venue's instrument name or mapped to it exactly | `sources.deribit_trade_row`: the expiry is 08:00 UTC of the named day |
 | iv | the venue's own per-trade iv, in percent; another scale only if the conversion is exact (from decimal text) | `/ 100`, then regressed on log-moneyness |
 | index price | the venue's index at the trade, USD | standardizes the strikes |

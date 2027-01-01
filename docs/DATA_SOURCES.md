@@ -164,7 +164,7 @@ run within a second. Tests: `tests/test_data_rights.py`.
 | `coinbase_candles` | Coinbase Exchange BTC-USD one-minute candles | the run's candle history and `kt backfill` (its own subject, so history can be granted apart from live use) |
 | `kraken` | Kraken BTC/USD trades and book, live | the Kraken stream |
 | `bitstamp` | Bitstamp BTC/USD trades and book, live | the Bitstamp stream |
-| `deribit` | Deribit BTC option trades | the options input. In this build, **only for `diagnostic` use, through the feed check's default-off options route**, with `--region` and `--expires` (below) |
+| `deribit` | Deribit BTC option trades | the options input. In this build **only for `diagnostic` use (the plain feed check's options route) and for `health` use (`--options-health`)**, each behind a switch of its own that is off by default, with `--region` and `--expires` (both below) |
 
 | Phase or command | Use it needs | Sources it needs | Without a grant |
 |---|---|---|---|
@@ -196,8 +196,9 @@ provider.
 
 ### The options route (Prompt 24): a diagnostic of a permitted options source, default off
 
-The one way this build can open the options venue. It is for `kt feed-check` alone (and its `--options-health`, below),
-and opens nothing until all of these hold:
+One of the two ways in which this build can open the options venue. This one is for the plain `kt feed-check` alone. The
+health check below has a switch and a grant of its own, and neither way opens the other. It opens nothing until all of
+these hold:
 1. `[options_diagnostic] enabled = true` in `/etc/kt/local.toml`. The default is false, and a value that is not
    exactly `true` is refused.
 2. The server's region, declared there as an ISO 3166 code: `server_region = "US-OH"`.
@@ -227,38 +228,54 @@ routes alone, for at most 900 seconds: the WebSocket stream, and the history ove
 five-minute updates). It shows counts and one outcome for each (`modes/options_diagnostic.py`,
 `tests/test_options_diagnostic.py`).
 
-* **Its gate is the options route's, above, and nothing else opens it.** It also needs every STOP switch set,
-  `production.read_enabled`, a stated basis and no shadow run. Another source's grant opens nothing here. Its own opens
-  no other source.
+* **Its gate is its own.** All of these, or it opens nothing:
+  1. `[options_health] enabled = true` in `/etc/kt/local.toml`, with its own `server_region = "US-OH"`. The default is
+     false, and a value that is not exactly `true` is refused.
+  2. Your grant: `kt data-grant deribit --use health --region US-OH --expires <at most 7 days on> --basis "..." --by "..."`.
+     `health` means: the venue's two public routes looked at alone, counts and times, no key, no model, nothing kept. It is
+     accepted for `deribit` and for no other source. A new grant of a source replaces its earlier one, so an owner who wants
+     this check and the options route names both uses in one grant.
+  3. Your permission for `diagnostic` (`kt permit give diagnostic ...`).
+  4. `[production] read_enabled = true`, a stated basis, no shadow run, and the STOP switches set (which ones are looked
+     at: `docs/RUNBOOK.md`).
+
+  The options route's switch and its `diagnostic` grant do not open this check, and these do not open that route. Another
+  source's grant opens nothing here, and this one opens no other source.
 * **It is less than a plain feed check.** It loads no key, model, parity, strategy process or other source, and drops what the
   adapter would hand to the rule. A plain `kt feed-check` with the route on does hand the option trades to the
-  strategy process. A permission that leaves out strategy outputs therefore covers this check, and not that one.
-* **It keeps nothing it received.** Its counts go to the screen and to no file. No gate reads them.
+  strategy process. Where the venue's written answer leaves out strategy outputs, it covers this check and not that one:
+  grant `health` alone.
+* **It keeps nothing it received.** It prints its counts and writes no file of its own. No gate reads them.
 * **It asks at most 600 times in all**, at least 0.25 s apart, and stops asking at a refusal, a rate limit or a history
-  it cannot read. 900 seconds on a quiet day take 29 requests: the instrument list, 25 windows of at most an hour and 3 updates.
-  An hour with more than 1,000 trades takes 3, more than 2,000 takes 7, more than 4,000 takes 15.
+  it cannot read. 900 seconds on a quiet day take 30 requests: the instrument list, 25 windows of at most an hour, 3
+  updates, and one last read 30 seconds before the end, so that the stream can be compared up to 60 seconds before the end.
+  An hour that holds more than 1,000 trades is read in halves, and halved again until each part fits. Spread evenly, more
+  than 1,000 trades take 3 requests, more than 2,000 take 7 and more than 4,000 take 15. Trades close together take more:
+  1,001 within one minute can take 13.
 
 | Outcome | What it rests on |
 |---|---|
-| `usable for diagnosis only` | the whole time asked, with nothing missing and nothing late: the stream confirmed, with at least 5 trades and every on-screen trade that the history holds; the history's start and every update in hand by their grid time |
-| `refused for the place it was asked from` | the server SAID so: a word of refusal and a word of place in one sentence of its answer or closing message, or Cloudflare's country-ban number, 1009 |
-| `refused, no place named` | any other refusal. A bare 401, 403 or 451 is one: whether the place is the reason is unknown |
-| `rate limited` | HTTP 429, or the venue's error 10028 or 10066 |
-| `outage or no answer` | no connection, a timeout, TLS, HTTP 5xx, a "try again" code, a dropped connection |
+| `usable for diagnosis only` | it ran its whole time. The stream: confirmed, at least 5 trades, and every on-screen trade that the history holds for its time came on it, none more than 60 s late; the line says how many were compared and up to when. The history: its start and every update judged in hand by their grid time, no trade number missing, most on-screen trades with the values the frozen screen keeps, and the adapter ready and healthy at the end |
+| `refused for the place it was asked from` | the server SAID so: one sentence with a word of refusal, one place, and a word to or of the asker ("you", "your", "from ..."). The venue's own error, a closing message and a text on the stream are said to this asker alone and need no such word. Or Cloudflare's country-ban number, 1009 |
+| `refused, no word for a place recognised` | any other refusal. A bare 401, 403 or 451 is one. Whether the place is the reason is unknown: no page found says how this venue words a refusal, so a wording can go unrecognised |
+| `rate limited` | HTTP 429, the venue's error 10028 or 10066, or the words for it ("too many requests") in an answer, a closing message or a text on the stream |
+| `outage or no answer` | no connection, a timeout, TLS, an answer that breaks off on its way, HTTP 5xx, a "try again" code, a dropped connection |
 | `incomplete subscription` | never confirmed, confirmed without the channel, or on-screen trades missed or more than 60 s late |
-| `incompatible data` | a field, a page or the instrument list not in the form the adapter reads; it names which |
-| `incomplete history` | the start, an hour, an update or an on-screen trade missing or too late |
-| `undetermined` | too little was seen: silence, only empty answers, an early end, or clocks more than a second apart |
+| `incompatible data` | a field, a page or the instrument list not in the form or the unit the adapter reads, or most on-screen trades without the values the frozen screen keeps; it names which |
+| `incomplete history` | the start, an hour, an update or an on-screen trade missing or too late, or an expiry that cannot be settled from what may be read |
+| `undetermined` | too little was seen: silence, only empty answers, nothing to compare the stream with, trade numbers still missing at the end, an early end, no venue time in the answers, clocks more than a second apart, or a refusal that mentions a place without saying that it is the asker's (the check ends there as at any refusal) |
 
 Silence, an empty page and a failed connection are never a refusal for a place. An answer is never a right. The check
-does not show that the history is complete: a missing trade number is counted, and can be a block trade not published
-yet or a lost on-screen trade.
+does not show that the history is complete. Trade numbers (`trade_seq`, per instrument) that came on neither route are
+counted in its line. No page found documents that these numbers run without a gap, so a missing one can be a trade the
+history lost or a block trade not published yet, and the check cannot tell which. The units of the index price and of
+the size are not checked. After any refusal or rate limit nothing more is opened or asked.
 
 From a diagnostic to the pilot, each step separate, none automatic:
 1. The owner's written permission (geography and use).
-2. The diagnostic grant.
-3. `kt feed-check --options-health`, then `kt feed-check` with the route on.
-4. Owner review of its `source_states`.
+2. `kt feed-check --options-health`, under its own switch and the `health` grant.
+3. `kt feed-check` with the options route on, under that route's switch and the `diagnostic` grant.
+4. Owner review of both reports (the plain check's `source_states`).
 5. A reviewed code change that enables the adapter (`deribit.ENABLED`, the host's block) for the permitted route.
 6. Grants with regions for `observe`, `paper` and `pilot`.
 7. The observe phase with all seven sources, until eight consecutive clean observed markets show the options input
@@ -292,7 +309,7 @@ Three separate kinds of evidence. None stands in for another:
 | Kraken trades and book | kraken grant | the same | the same | built; untested. Terms for a New York resident not read |
 | Bitstamp trades and book | bitstamp grant | the same, and the venue's reconnect requests | the same | built; untested |
 | Coinbase minutes | coinbase_candles grant; the backfill's own authorization for history | minutes on hand, minutes missing | the seven-day window (6 January) and the 63 days (4 March) | built; untested |
-| Options | **no permitted route**: Deribit's host is blocked and the adapter disabled. The feed check's options route opens it for diagnosis only, after the owner's region-bound, expiring grant | with the route on and its grant: the stream's trades and their fields, the start-up load, open faults; `--options-health` adds one outcome for each of its two routes | never shown, so the paper phase cannot be armed | **BLOCKED** for observe, paper and pilot; diagnostic route built, default off |
+| Options | **no permitted route**: Deribit's host is blocked and the adapter disabled. The feed check's options route and the health check can open it for diagnosis only, each with its own switch and the owner's region-bound, expiring grant | with the route on and its grant: the stream's trades and their fields, the start-up load, open faults; `--options-health`, under its own: one outcome for each of its two routes | never shown, so the paper phase cannot be armed | **BLOCKED** for observe, paper and pilot; diagnostic route built, default off |
 
 A source counts only once the evaluator has read it. Its receipt, freshness and valid fields alone are not enough:
 the feed check names a source that was received but never reached a decision. A connection that opens is never

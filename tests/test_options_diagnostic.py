@@ -13,10 +13,13 @@ import functools
 import json
 import os
 import re
+import signal
 import socket
 import ssl
+import subprocess
 import threading
 import time
+import tomllib
 from collections import Counter
 from datetime import datetime, timezone
 from urllib.parse import parse_qsl
@@ -27,7 +30,7 @@ from test_feed_check import PERMISSION, World, files
 from test_options_route import BASIS, ROUTE, grant, withdraw
 from test_pump import _client_frame, _serve
 
-from kalshi_trading import cli, guards
+from kalshi_trading import cli, guards, permissions
 from kalshi_trading import ledger as L
 from kalshi_trading.exchange import RateLimited
 from kalshi_trading.modes import feed_check as fc
@@ -258,7 +261,8 @@ def world(tmp_path, monkeypatch):
 def check(w, venue, *, seconds=900, **kw):
     kw.setdefault("options_route", ROUTE)
     kw.setdefault("drive", venue.sim.drive)
-    return od.run(state_dir=w.state_dir, stop_files=w.stops, permission=PERMISSION, seconds=seconds, signals=False, clock=venue.sim,
+    kw.setdefault("signals", False)
+    return od.run(state_dir=w.state_dir, stop_files=w.stops, permission=PERMISSION, seconds=seconds, clock=venue.sim,
                   connect=venue.connect, get=venue.get, sleep=venue.sim.sleep, now=venue.sim.mono, **kw)
 
 
@@ -1114,6 +1118,24 @@ def test_every_part_of_the_gate_refuses_before_anything_is_opened(world, monkeyp
     open(world.stops[1], "a").close()
 
 
+@pytest.mark.parametrize("sig", [signal.SIGHUP, signal.SIGINT, signal.SIGTERM], ids=lambda s: s.name)
+def test_a_signal_ends_it_within_a_second_and_its_report_is_still_given(world, sig):
+    """The terminal went away, Ctrl-C, or the process was told to stop: the owner still gets what was counted until then."""
+    v, before = Venue(Sim()), signal.getsignal(sig)
+    sim_step, at = v.published, T0 + 8 * MIN
+
+    def published(after, to):
+        if to >= at and not v.__dict__.setdefault("done", []):
+            v.done.append(len(v.asked))
+            os.kill(os.getpid(), sig)
+        return sim_step(after, to)
+    v.published = published
+    rep = check(world, v, signals=True)
+    assert rep["ended"] == "stopped by a signal" and 8 * 60 - 1 <= rep["seconds_run"] <= 8 * 60 + 2 and len(v.asked) == v.done[0]
+    assert outcomes(rep) == (od.UNDETERMINED, od.UNDETERMINED) and rep["stream"]["trades"] > 0 and rep["diagnostic_result"]["success"] is False
+    assert signal.getsignal(sig) == before
+
+
 @pytest.mark.parametrize("what", ["grant", "STOP"])
 def test_a_permission_or_a_stop_that_goes_while_it_runs_ends_it_within_a_second_and_is_never_usable(world, what):
     v = Venue(Sim())
@@ -1221,6 +1243,125 @@ def test_neither_switch_and_neither_grant_opens_the_other_command(world, monkeyp
     else:
         with pytest.raises((deribit.AdapterDisabled, guards.DataNotGranted), match="the options route is off|does not cover diagnostic use"):
             series.options_route_check(world.control, given["options_route"])()
+
+
+# ------------------------------------------------------------------------------------------------ the owner's steps
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CONF = "/etc/kt/local.toml"
+
+
+def steps() -> list[str]:
+    """The pastes of docs/RUNBOOK.md, "The options venue alone", in their order."""
+    with open(os.path.join(REPO, "docs", "RUNBOOK.md")) as f:
+        text = f.read()
+    part = text[text.index("### The options venue alone"):]
+    return re.findall(r"^```sh\n(.*?)^```$", part[:part.index("\n### ")], re.S | re.M)
+
+
+class Terminal:
+    """Where the owner pastes: a shell with stand-ins for `sudo`, `kt` and `kt-server-check`, and a settings file of its own."""
+
+    def __init__(self, folder, settings: str):
+        self.home, self.bin, self.conf, self.calls = folder / "home", folder / "bin", folder / "local.toml", folder / "calls"
+        for d in (self.home, self.bin):
+            d.mkdir()
+        self.conf.write_text(settings)
+        for name, body in (("sudo", 'exec "$@"'),
+                           ("kt", 'printf "%s\\0" "$@" >> "$CALLS"; printf "\\n" >> "$CALLS"; echo "$SAYS"; echo "three lines" >&2; exit "${EXITS:-0}"'),
+                           ("kt-server-check", 'echo "PASS  STOP switch is set: no order can be sent"; echo "PASS  another line"\n'
+                                               'echo "PASS  the isolated sender (kt-exec): STOP switch is set: no order can be sent"; echo "FAILED=0"')):
+            (self.bin / name).write_text(f"#!/bin/sh\n{body}\n")
+            (self.bin / name).chmod(0o755)
+
+    def paste(self, block: str, *answers: str, **env):
+        assert CONF not in block or "/etc/" not in block.replace(CONF, ""), block
+        return subprocess.run(["bash", "-c", block.replace(CONF, str(self.conf))], input="".join(f"{a}\n" for a in answers), capture_output=True, text=True,
+                              env={"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.home), "CALLS": str(self.calls), "SAYS": "said", **env})
+
+    def called(self) -> list:
+        """What `kt` was given since the last look, each read as the engine reads it."""
+        given = self.calls.read_text() if self.calls.exists() else ""
+        self.calls.write_text("")
+        return [cli.parser().parse_args(c.split("\0")[:-1]) for c in given.split("\n") if c]
+
+    def settings(self) -> dict:
+        return tomllib.loads(self.conf.read_text())
+
+
+def test_the_runbook_s_pastes_are_valid_shell_without_anything_to_lose_or_to_fill_in():
+    assert len(steps()) == 6
+    for block in steps():
+        run = subprocess.run(["bash", "-n"], input=block, capture_output=True, text=True)
+        assert run.returncode == 0, block + run.stderr
+        assert "\t" not in block and "\\\n" not in block and not re.search(r"<[a-z]|\bPUT-|\b(nano|vim?)\b", block), block
+        assert not any(line.startswith(("$ ", "#")) for line in block.splitlines()), block
+
+
+@pytest.mark.parametrize("server", ["installed by this build", "older than this build", "step 1 pasted twice"])
+def test_the_runbook_s_steps_open_this_check_and_close_it_again(world, this_boot, tmp_path, server):
+    """A server's settings file is written once, at its first installation: one set up before this build has no table for the
+    check, which is off. The steps work on both, change nothing else there, and what they give is what the gate asks for."""
+    (switch, permit, give, stops, run, after), control = steps(), world.control
+    with open(os.path.join(REPO, "deploy", "etc", "local.toml")) as f:
+        shipped = f.read()
+    settings = re.sub(r"^\[options_health\]\n(?:.+\n)+", "", shipped, flags=re.M) if server.startswith("older") else shipped
+    assert ("[options_health]" in settings) is not server.startswith("older")
+    t = Terminal(tmp_path, settings)
+    before = {k: v for k, v in t.settings().items() if k != "options_health"}
+    withdraw(world)                                             # nothing is granted, and no permission is on record of this boot
+
+    def refused():
+        return od.refusal(control_path=control, seconds=900, permission=PERMISSION, stop_files=world.stops, route=cli._options_route(t.settings(), "options_health"))
+    assert "the options health check is off" in refused()
+    for _ in range(2 if "twice" in server else 1):
+        shown = t.paste(switch)
+        assert shown.returncode == 0 and [line.split("  ")[0].strip() for line in shown.stdout.splitlines()] == [
+            "[options_health]", "enabled = true", 'server_region = "US-OH"'], shown
+    assert t.settings() == {**before, "options_health": ROUTE} and cli._options_route(t.settings()) is None
+    assert "no permission is in force for it" in refused()
+    # the permission for one day, given as the command gives it once its line is pasted back (tests/test_permissions.py)
+    assert t.paste(permit, "made up, in a test of the steps", "the owner").returncode == 0
+    a, = t.called()
+    assert (a.cmd, a.pm_cmd, a.use, a.basis, a.by) == ("permit", "give", "diagnostic", "made up, in a test of the steps", "the owner")
+    led = L.Ledger(control)
+    rec = permissions.terms(led, a.use, basis=a.basis, by=a.by, until_ts=guards.parse_utc_ms(a.until))
+    assert 23 * HOUR < rec["until_ts"] - time.time() * 1000 <= 24 * HOUR
+    permissions.give(led, rec, permissions.phrase(rec))
+    led.close()
+    assert "the grant was withdrawn" in refused()
+    # the grant, given to the engine as the paste gives it
+    assert t.paste(give, "a made-up answer of 1 February 2027: counts only", "the owner").returncode == 0
+    a, = t.called()
+    assert a.cmd == "data-grant" and a.basis == "a made-up answer of 1 February 2027: counts only" and cli.cmd_data_grant(a, conf(world)) == 0
+    led = L.Ledger(control, readonly=True)
+    assert refused() is None and guards.grants_state(led)["deribit"] == ["health"]
+    led.close()
+    shown = t.paste(stops)
+    assert shown.returncode == 0 and shown.stdout.count("STOP switch is set: no order can be sent") == 2 == len(shown.stdout.splitlines())
+    with open(os.path.join(REPO, "deploy", "bin", "kt-server-check")) as f:
+        assert '"STOP switch is "' in f.read()
+    # the check: its report in a file of the owner's alone, its words and its exit code on the screen, a refusal's reason too
+    for code in (0, 3, 2):
+        said = t.paste(run, "a made-up basis for this use", EXITS=str(code), SAYS=f"report {code}")
+        a, = t.called()
+        assert (a.cmd, a.options_health, a.seconds, a.permission) == ("feed-check", True, 900, "a made-up basis for this use")
+        *shown, where, last = said.stdout.splitlines()
+        kept = where.removeprefix("report: ")
+        assert said.returncode == 0 and last == f"exit: {code}" and shown == (["report 2"] if code == 2 else []) and "three lines" in said.stderr
+        assert os.path.dirname(kept) == str(t.home) and oct(os.stat(kept).st_mode & 0o777) == "0o600" and open(kept).read() == f"report {code}\n"
+        os.remove(kept)
+    # and closed again: the switch, the grant, the permission
+    shown = t.paste(after, "the owner")
+    withdrawn, revoked = t.called()
+    assert shown.returncode == 0 and t.settings() == {**before, "options_health": {"enabled": False, "server_region": "US-OH"}}
+    assert (withdrawn.cmd, withdrawn.source) == ("data-withdraw", "deribit") and (revoked.pm_cmd, revoked.use, revoked.by) == ("revoke", "diagnostic", "the owner")
+    assert "the options health check is off" in refused()
+    assert cli.cmd_data_withdraw(withdrawn, conf(world)) == 0
+    with pytest.raises(guards.DataNotGranted, match="withdrawn"):
+        series.options_route_check(control, ROUTE, "health")()
+    assert cli.cmd_permit(revoked, conf(world)) == 0
+    with pytest.raises(guards.NotReleased, match="no permission is in force"):
+        series.options_route_check(control, ROUTE, "health")()
 
 
 def test_with_its_real_threads_and_waits_it_runs_for_its_time_and_stops_clean(world, monkeypatch):

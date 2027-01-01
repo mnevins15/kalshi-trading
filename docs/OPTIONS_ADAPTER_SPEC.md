@@ -332,7 +332,9 @@ differences `normal()` treats as harmless; the iv threshold of 1 percent; the ho
 BTC chain silence it implies); the one-second limit on future stamps; that only a row with neither a usable
 `trade_id` nor a usable stamp needs a fresh start; that an (instrument, `trade_seq`) names one trade, which is
 Deribit's documented meaning but has not been seen on its data. Breaks in an instrument's `trade_seq` are not
-treated as missing trades: whether the numbers are contiguous is not documented here. Not checked here, and left to the adapter of section 5: an
+treated as missing trades here: no page found documents that the numbers run without a gap. The health check
+(`kt feed-check --options-health`) counts them, and while any is missing it calls the history undetermined. Not checked
+here, and left to the adapter of section 5: an
 `index_price` within 5 % of the engine's own index, and an amount that is a multiple of the venue's lot.
 
 ## 5c. The Deribit adapter, built and disabled
@@ -341,7 +343,7 @@ treated as missing trades: whether the numbers are contiguous is not documented 
 history only (and, where the private handoff is present, `tests/test_deribit_private.py`). **Disabled**:
 `ENABLED = False` is a constant changed only by a reviewed change, and nothing reads it from a setting; `attach` and
 `opener` refuse first, for every observe, paper and pilot run; `www.deribit.com` stays blocked. Two read-only
-diagnostics may attach it under the options route's own gate, off by default (`docs/DATA_SOURCES.md`).
+diagnostics may attach it, each behind a switch and a grant of its own, both off by default (`docs/DATA_SOURCES.md`).
 
 * **Routes.** The stream: one connection subscribed to `trades.option.BTC.100ms` (the owner's proposal) with a
   heartbeat, read by the existing runner; its messages go to the adapter alone. The history:
@@ -411,8 +413,9 @@ diagnostics may attach it under the options route's own gate, off by default (`d
   the run's decisions equal research's reference exactly (private test).
 * **The two Ohio checks** (`ohio_verdict(obs, kind)`), separate and read-only, each with the owner's written
   permission; **neither is run**. The live one has its command since 1 January 2027, `kt feed-check --options-health`,
-  with finer outcomes of its own (`docs/DATA_SOURCES.md`): "restricted" below is any refusal, that command says
-  whether the venue named the place. Nothing makes the history one's requests. Each returns exactly one of unreachable, reachable
+  with its own switch, its own `health` grant and finer outcomes (`docs/DATA_SOURCES.md`): "restricted" below is any
+  refusal, and that command says whether it recognised in it that the asker's place is the reason. Nothing makes the
+  history one's requests. Each returns exactly one of unreachable, reachable
   (the host answered, nothing else established), restricted (401, 403, 451, an error naming a restriction, or, for
   the live check, a refused subscription), empty (readable 200 pages with no trade: shows the host answered, nothing
   about coverage or permission), incomplete and usable.

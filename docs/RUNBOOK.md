@@ -379,7 +379,8 @@ with exit 0; if it says anything else, use `sudo kt-emergency-stop`.
   --research-sha256 <the 64 characters research sent>`. The engine records both and does not read the file.
 * **`blind` never stands beside `paper` or `pilot`.** Seeing the rule's results is what a blind observation excludes.
 * **It begins now, or up to 7 days ahead** (`--from <UTC>`). A run asks for no minute from before its permission began;
-  only `kt backfill` asks for earlier ones.
+  only `kt backfill` asks for earlier ones. The options venue's history is the other exception, in both checks that may
+  open it: it starts 24 hours back, whenever the permission began (and never inside 7 to 29 December).
 * **For an observation, give its permission first.** Wait an hour and two minutes, then preview and run the backfill, then
   preview the run. The backfill's newest minute is an hour old, so the other order leaves minutes between the two that
   nobody asks for, and one missing minute leaves the rule without a value for a week. If the run's preview shows
@@ -418,8 +419,9 @@ kt --config $CFG data-withdraw coinbase --by "<owner>" --why "<reason>"
 ```
 
 **Data grants (Prompt 23):** every BTC source needs the owner's grant for the use of the run, recorded per source
-(`kalshi`, `brti`, `coinbase`, `coinbase_candles`, `kraken`, `bitstamp`; `deribit` cannot be granted in this build)
-and per use (`diagnostic`, `observe`, `paper`, `pilot`, `history`), with the basis the owner checked. A missing or
+(`kalshi`, `brti`, `coinbase`, `coinbase_candles`, `kraken`, `bitstamp`; `deribit` for `diagnostic` and `health` alone,
+each with a region and an end at most 7 days on) and per use (`diagnostic`, `observe`, `paper`, `pilot`, `history`,
+`health`), with the basis the owner checked. A missing or
 withdrawn grant refuses that source before anything is opened or asked; a running run ends within a second of a
 withdrawal. The feed check attaches only the sources granted for diagnostic use. Which grant blocks which phase:
 `docs/DATA_SOURCES.md`, "Data grants per source and use".
@@ -675,30 +677,108 @@ For a later decision of yours, not for now. It asks Deribit's own public API, on
 with what the adapter needs? It shows counts and one outcome for each of the two routes, the stream and the history
 (what each outcome rests on: `docs/DATA_SOURCES.md`).
 
+**First, a written basis.** Deribit lists the United States among its restricted jurisdictions, and an answer from its
+server is not a permission. Without a document that you can name in step 3, stop here.
+
 Without all of these it refuses, and opens nothing:
-1. Your permission for `diagnostic` ("Permissions" above).
-2. `[options_diagnostic] enabled = true` and `server_region = "US-OH"` in `/etc/kt/local.toml`.
-3. Your `deribit` grant for `diagnostic` and that region, for at most 7 days, on a basis you can show. Deribit lists the
-   United States among its restricted jurisdictions, and an answer from its server is not a permission.
-4. Both STOP switches set (it changes neither), and no shadow run.
 
-```
-kt feed-check --options-health --seconds 900 --permission "<your own statement of the basis for this use of Deribit's data>"
-echo "exit: $?"
+| It needs | Where it comes from |
+|---|---|
+| `read_enabled = true` under `[production]` in `/etc/kt/local.toml` | on since your read checks |
+| a switch of its own in that file, with this server's region: `[options_health]` | step 1. The plain feed check's `[options_diagnostic]` does not open it |
+| your permission for `diagnostic` | step 2 |
+| your `deribit` grant for `health` and that region, for at most 7 days | step 3. A grant for `diagnostic` does not open it |
+| the STOP switches set, and no shadow run | step 4. It changes no switch |
+
+Paste one block at a time.
+
+**1. Its switch.** Any edit of this file also switches Stage B off and voids every approval of it (docs/EXECUTION_KEY.md,
+"Stage B's switch, recorded").
+
+```sh
+if sudo grep -q '^\[options_health\]' /etc/kt/local.toml; then
+  sudo sed -i '/^\[options_health\]/,/^server_region/ { s/^enabled = false/enabled = true /; s/^server_region = ""/server_region = "US-OH"/ }' /etc/kt/local.toml
+else
+  printf '\n[options_health]\nenabled = true\nserver_region = "US-OH"\n' | sudo tee -a /etc/kt/local.toml > /dev/null
+fi
+sudo grep -A2 '^\[options_health\]' /etc/kt/local.toml
 ```
 
-The last three lines are the two outcomes and why it ended. Exit 0: both routes usable, for diagnosis only. 3: not
-both. 2: refused or failed.
+It shows three lines that begin with `[options_health]`, `enabled = true` and `server_region = "US-OH"`. If not, stop.
+
+**2. Your permission, for 24 hours.** A restart of the server ends it too. It shows the terms and one line, and you paste
+that line back.
+
+```sh
+(
+  read -r -p "Why you give it, in your own words: " why
+  read -r -p "Your name: " name
+  kt permit give diagnostic --until "$(date -u -d '+24 hours' +%Y-%m-%dT%H:%MZ)" --basis "$why" --by "$name"
+)
+```
+
+**3. Your grant, for 24 hours.** It takes the place of any earlier `deribit` grant. (If you also want the plain feed
+check's route, add `--use diagnostic` to its line.)
+
+```sh
+(
+  read -r -p "The document: which one, its date, what it covers: " basis
+  read -r -p "Your name: " name
+  kt data-grant deribit --use health --region US-OH --expires "$(date -u -d '+24 hours' +%Y-%m-%dT%H:%MZ)" --basis "$basis" --by "$name"
+)
+```
+
+**4. Both STOP switches.** The check looks at the engine's own. The sender's lies in a folder that its user cannot look
+into, so it counts that one as set, and its report says so. This shows both:
+
+```sh
+sudo kt-server-check | grep 'STOP switch is'
+```
+
+It shows two lines, each with `PASS` and `set: no order can be sent`. If not, stop.
+
+**5. The check, 15 minutes.** Leave the page open. The report goes into a file that only you can read. It holds counts,
+times and what you state here: no price, no trade, no text of the venue.
+
+```sh
+(
+  umask 077
+  read -r -p "The basis for this use of Deribit's data: " basis
+  f=~/options-health-$(date -u +%Y%m%dT%H%M%SZ).txt
+  kt feed-check --options-health --seconds 900 --permission "$basis" > "$f" < /dev/null
+  code=$?
+  [ "$code" = 2 ] && cat "$f"
+  echo "report: $f"
+  echo "exit: $code"
+)
+```
+
+It ends with five lines: the stream's outcome, the history's outcome, why it ended, the report's file and the exit code.
+Exit 0: both routes usable, for diagnosis only. 3: not both. 2: it refused or failed, and one line says why in place of
+the outcomes. If the page goes away, the check ends with it: the file then holds what it had counted until then, or
+nothing, which says nothing.
 
 | It says | Then |
 |---|---|
-| both `usable for diagnosis only` | the two routes worked from this server for these 15 minutes. Nothing is permitted, enabled or qualified by it |
+| both `usable for diagnosis only` | the two routes worked from this server for these 15 minutes, up to the time the stream's line names. Nothing is permitted, enabled or qualified by it |
 | `refused for the place it was asked from` | stop. Do not ask again, from here or by another way round. What is missing is a written answer from Deribit |
-| `refused, no place named`, or `rate limited` | stop, and keep the report. The reason is not known to be the place |
-| `incompatible data` | stop. The adapter needs a reviewed change first; the report names the field |
-| `outage or no answer`, `incomplete subscription`, `incomplete history`, `undetermined` | nothing is shown either way. A second run is a new decision of yours, never an automatic one |
+| `refused, no word for a place recognised`, `rate limited`, or `undetermined` with "a refusal that mentions a place" | stop, and keep the report. The reason is not known, and the place is not ruled out |
+| `incompatible data` | stop. The adapter needs a reviewed change first; the line names what it cannot use |
+| `outage or no answer`, `incomplete subscription`, `incomplete history`, any other `undetermined` | nothing is shown either way; the line says what was missing. A second run is a new decision of yours, never an automatic one |
 
-It does not show a right to use the data, that the history is complete or equal to research's, what the next hour
+**6. Afterwards, whatever it said:** the switch off, the grant and the permission taken back.
+
+```sh
+(
+  read -r -p "Your name: " name
+  sudo sed -i '/^\[options_health\]/,/^server_region/ s/^enabled = true/enabled = false/' /etc/kt/local.toml
+  sudo grep -A2 '^\[options_health\]' /etc/kt/local.toml
+  kt data-withdraw deribit --by "$name" --why "the options health check is over"
+  kt permit revoke diagnostic --by "$name" --why "the options health check is over"
+)
+```
+
+The check does not show a right to use the data, that the history is complete or equal to research's, what the next hour
 brings, or anything about the strategy.
 
 ### The hourly ladder: what was read, and what the exchange published afterwards
