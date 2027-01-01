@@ -1272,6 +1272,19 @@ def test_a_record_without_what_the_check_needs_is_not_guessed(tmp_path, change):
     assert (pr.exit_code(p), p.code) == (3, None) and "NOT READ WHOLE" in pr.render(p)
 
 
+@pytest.mark.parametrize("row", ["x", None, 7, {"position_fp": "0.00", "market_result": "yes"}, {"ticker": None}], ids=["text", "null", "number", "no market", "null market"])
+@pytest.mark.parametrize("path", ["/portfolio/settlements", "/portfolio/positions"])
+def test_a_settlement_or_a_position_that_cannot_be_read_could_be_this_markets_and_concludes_nothing(tmp_path, path, row):
+    w = lost_ack(tmp_path)
+    was = books(w)
+    w.k.view = lambda p, rows: [*rows, row] if p.endswith(path) else rows
+    p = inspect(w)
+    assert (pr.exit_code(p), p.code) == (3, None) and "NOT READ WHOLE" in pr.render(p), pr.render(p)
+    assert f"a row of the exchange's list of {path.rsplit('/', 1)[1]} cannot be read" in pr.render(p) and books(w) == was
+    w.k.view = lambda p, rows: [*rows, {"ticker": "KXOTHER-27JAN01-T1", "position_fp": "5.00"}] if p.endswith(path) else rows
+    assert inspect(w).code is not None                                     # another market's row is not this market's business
+
+
 def test_an_order_still_shown_resting_or_a_settlement_that_is_not_yes_or_no_waits(tmp_path):
     w = lost_ack(tmp_path)
     w.k.view = edit(order={"status": "resting"})

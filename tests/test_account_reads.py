@@ -91,9 +91,43 @@ LENIENT_BEFORE = {POSITIONS: {"404", "an object without its list", "a list that 
 CASES = [(route, name) for route in (POSITIONS, ORDERS) for name in unreadable(route)]
 
 
-def test_the_cases_the_older_build_took_for_nothing_are_all_among_the_cases():
-    for route, names in LENIENT_BEFORE.items():
-        assert names <= set(unreadable(route))
+def as_84cf7f3_read(route, answer) -> str:
+    """What the older client made of one answer, by its own rules, written out here from its source (84cf7f3
+    `kalshi_client.py`, `_get`, `get_position`, `_orders`): "nothing", "something" or "error"."""
+    status, data = answer({})
+    if status == 404:
+        d = {}
+    elif status != 200:
+        return "error"
+    else:
+        try:
+            d = json.loads(data)
+        except ValueError:
+            return "error"
+    try:
+        rows = d.get(KEY[route]) or []
+        if route == POSITIONS:                                # one page; the first row of the market, whatever else there is
+            return next(("nothing" if D(str(p["position_fp"])) == 0 else "something" for p in rows if p.get("ticker") == "T"), "nothing")
+        for _ in range(50):
+            for o in rows:
+                _ = o["order_id"], o["ticker"], o["status"], D(str(o["initial_count_fp"])), D(str(o["fill_count_fp"]))
+            if rows:
+                return "something"
+            if not d.get("cursor"):
+                return "nothing"
+            status, data = answer({"cursor": d["cursor"]})
+            d = json.loads(data)
+            rows = d.get(KEY[route]) or []
+        return "error"
+    except (KeyError, TypeError, AttributeError, ArithmeticError):
+        return "error"
+
+
+@pytest.mark.parametrize("route", [POSITIONS, ORDERS])
+def test_the_cases_the_older_build_took_for_nothing_are_the_ones_named(route):
+    """`LENIENT_BEFORE` against the older client's own rules, case by case: what is listed there is exactly what it read
+    as an account that holds nothing (and then went on), no more and no less."""
+    assert {name for name, answer in unreadable(route).items() if as_84cf7f3_read(route, answer) == "nothing"} == LENIENT_BEFORE[route]
 
 
 # ------------------------------------------------------------------------------------------------- the client's reads
@@ -164,6 +198,19 @@ def test_a_page_may_leave_its_cursor_out_only_where_the_documentation_makes_it_o
         c.get_position("T")
 
 
+def test_a_null_cursor_is_the_documented_empty_value_and_the_end_on_every_list():
+    """"An empty value of this field indicates there is no next page". Kept on purpose (`KalshiClient._page` says why): the
+    field is there, and refusing it could leave the records of an order that was sent unread."""
+    c, t = client({POSITIONS: (200, {"market_positions": [], "cursor": None}), SETTLEMENTS: (200, {"settlements": [], "cursor": None}),
+                   ORDERS: (200, {"orders": [], "cursor": None}), FILLS: (200, {"fills": [FILL], "cursor": None}),
+                   "/historical/fills": (200, {"fills": [], "cursor": None}), "/historical/orders": (200, {"orders": [], "cursor": None})})
+    assert c.get_position("T") == D(0) and c.get_settlement("T") is None and c.resting_orders("T") == [] and c.account_identity() is None
+    fills, more = c.get_fills(order_id="o1")
+    assert len(fills) == 1 and more is None
+    assert c.order_records("T", historical=True) == [] and c.fill_records(ticker="T", historical=True) == []
+    assert len(t.asked) == 7                                                 # one page each
+
+
 def test_resting_orders_are_read_to_the_end_of_the_list():
     order = {"order_id": "ord-1", "ticker": "T", "status": "resting", "initial_count_fp": "1.00", "fill_count_fp": "0.00"}
 
@@ -200,6 +247,11 @@ FILL = {"fill_id": "f1", "order_id": "o1", "ticker": "T", "outcome_side": "yes",
     ("settlements without their list", SETTLEMENTS, (200, {"cursor": ""}), lambda c: c.get_settlement("T")),
     ("two settlements of the market", SETTLEMENTS, (200, {"settlements": [{"ticker": "T", "market_result": "yes", "revenue_dollars": "1.0000"}] * 2,
                                                             "cursor": ""}), lambda c: c.get_settlement("T")),
+    ("a settlement that is no record", SETTLEMENTS, (200, {"settlements": ["x"], "cursor": ""}), lambda c: c.get_settlement("T")),
+    ("a settlement without its market", SETTLEMENTS, (200, {"settlements": [{"market_result": "yes", "revenue_dollars": "1.0000"}], "cursor": ""}),
+     lambda c: c.get_settlement("T")),
+    ("a settlement without its payout", SETTLEMENTS, (200, {"settlements": [{"ticker": "T", "market_result": "yes"}], "cursor": ""}),
+     lambda c: c.get_settlement("T")),
     ("orders that answer 404, asked who the account is", ORDERS, (404, {"error": {"code": "not_found"}}), lambda c: c.account_identity()),
     ("an order list without a cursor, asked who the account is", ORDERS, (200, {"orders": []}), lambda c: c.account_identity()),
     ("one order's answer without its order", ORDERS + "/o1", (200, {}), lambda c: c.get_order("o1")),
@@ -219,6 +271,8 @@ def test_what_a_404_still_means_where_the_documentation_gives_it_a_meaning():
     assert c.get_order("o1") is None
     c, _t = client({ORDERS: (200, {"orders": [], "cursor": ""})})
     assert c.account_identity() is None                                     # a readable, empty list: the account has no order yet
+    c, _t = client({ORDERS: (200, {"orders": [{"order_id": "o1"}], "cursor": "more"})})
+    assert c.account_identity() is None                                     # an order that names no user: nothing is pinned or claimed
     c, _t = client({SETTLEMENTS: (200, {"settlements": [], "cursor": ""})})
     assert c.get_settlement("T") is None                                    # a readable, empty list: not settled yet
     c, _t = client({FILLS: (200, {"fills": [FILL], "cursor": ""})})

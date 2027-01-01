@@ -780,8 +780,9 @@ class KalshiClient:
         return OrderState(oid, cid, ticker, status, count, filled, uid, sum(fees, Decimal(0)) if fees else None)
 
     def account_identity(self) -> str | None:
-        """Exchange-confirmed user id. Only order objects carry one, so this is None until the account has an order.
-        Account-wide (no subaccount: the documentation's "all subaccounts"), so that an order made on the website counts."""
+        """Exchange-confirmed user id. Only order objects carry one, so this is None until the account has an order, and
+        for a first order that shows none (then nothing is pinned, and nothing is claimed). Account-wide (no subaccount:
+        the documentation's "all subaccounts"), so that an order made on the website counts."""
         rows, _more = self._page("/portfolio/orders", {"limit": 1}, "orders")     # strictly: a 404 is not "no orders yet"
         if not rows:
             return None
@@ -869,10 +870,14 @@ class KalshiClient:
     def _page(self, path: str, query: dict, key: str) -> tuple[list, str]:
         """One page of a list, strictly: HTTP 200 with the list and its cursor. The cursor is a required field of every
         page of orders and of fills, live and archived; on positions and settlements the documentation leaves it
-        optional ("An empty value of this field indicates there is no next page"), and a page without it is the last
-        (`CURSOR_OPTIONAL`). Here a 404 is not an empty answer, and neither is anything else that is not that page. The
-        error names the fields the answer did hold (names only), so that a page of another shape can be told from one
-        that failed."""
+        optional, and a page without it is the last (`CURSOR_OPTIONAL`). Here a 404 is not an empty answer, and neither
+        is anything else that is not that page. The error names the fields the answer did hold (names only), so that a
+        page of another shape can be told from one that failed.
+
+        A cursor that is there and null is the end, on every list: "An empty value of this field indicates there is no
+        next page". The schema calls it text, so a null is not expected; but it says the same as "", nothing that
+        matters here could hide behind it (one page holds up to 200 rows of one market, and a single resting order
+        refuses already), and to refuse it could leave the records of an order that was sent unread."""
         d = self._object(path, query)
         cursor = d.get("cursor")
         if (not isinstance(d.get(key), list) or not isinstance(cursor, (str, type(None)))
@@ -981,8 +986,8 @@ class KalshiClient:
         """This subaccount's position in one market: zero ONLY where the exchange's list, read strictly and to its end
         (`_every`), holds no row of it. A 404, a page without its list, a cursor that repeats, too many pages, a row
         that cannot be read, two rows of the market or one without its count is an error: none of them says that
-        nothing is held (as the recoveries read it, `pilot_recovery.read_records`). The documentation leaves this
-        list's cursor optional, so a page without one is its last (`CURSOR_OPTIONAL`)."""
+        nothing is held (the pilot's recovery reads the list by the same rule, `pilot_recovery.read`). The documentation
+        leaves this list's cursor optional, so a page without one is its last (`CURSOR_OPTIONAL`)."""
         rows = self._every("/portfolio/positions", {"ticker": ticker, "subaccount": self.subaccount}, "market_positions", pages=5)
         if any(not isinstance(p, dict) or not isinstance(p.get("ticker"), str) for p in rows):
             raise ExchangeError("read /portfolio/positions: a row of the list cannot be read")
@@ -1016,10 +1021,13 @@ class KalshiClient:
 
     def get_settlement(self, ticker: str) -> dict | None:
         """This subaccount's settlement of one market, or None where the exchange's list, read strictly and to its end,
-        holds none (not settled yet, or nothing was held). A 404 or a page without its list is an error, as are two
-        settlements of the market and one whose payout cannot be read."""
+        holds none (not settled yet, or nothing was held). A 404 or a page without its list is an error, as are a row
+        that cannot be read (it could be this market's), two settlements of the market and one whose payout cannot be
+        read."""
         rows = self._every("/portfolio/settlements", {"ticker": ticker, "subaccount": self.subaccount}, "settlements", pages=5)
-        mine = [s for s in rows if isinstance(s, dict) and s.get("ticker") == ticker]
+        if any(not isinstance(s, dict) or not isinstance(s.get("ticker"), str) for s in rows):
+            raise ExchangeError("read /portfolio/settlements: a row of the list cannot be read")
+        mine = [s for s in rows if s["ticker"] == ticker]
         if not mine:
             return None
         try:

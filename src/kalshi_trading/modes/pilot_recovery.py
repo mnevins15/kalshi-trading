@@ -217,6 +217,13 @@ def _tiers(read, ticker: str, parse, key: str, same: tuple) -> tuple[dict, dict]
     return out, raw
 
 
+def _of(rows: list, ticker: str, what: str) -> list[dict]:
+    """The rows of one market. A row that cannot be read could be this market's: then the picture is not whole."""
+    if any(not isinstance(r, dict) or not isinstance(r.get("ticker"), str) for r in rows):
+        raise Incomplete(f"a row of the exchange's list of {what} cannot be read")
+    return [r for r in rows if r["ticker"] == ticker]
+
+
 def read(api, ticker: str) -> Records:
     """Every record of the market, or an exception: never a partial picture. Reads only; none is repeated. Both tiers
     of the orders and fills are always read whole, so where the archive begins (`/historical/cutoff`) decides nothing."""
@@ -226,7 +233,7 @@ def read(api, ticker: str) -> Records:
     fills, _ = _tiers(api.fill_records, ticker, parse_fill, "fill_id", ("order_id", "ticker", "side", "count", "paid", "fee"))
     if any(x.ticker != ticker for x in (*orders.values(), *fills.values())):
         raise Inconsistent("a list read for this market holds a record of another one")
-    st = [s for s in api.settlement_records(ticker) if isinstance(s, dict) and s.get("ticker") == ticker]
+    st = _of(api.settlement_records(ticker), ticker, "settlements")
     if len(st) > 1:
         raise Inconsistent("the exchange lists two settlements of this market")
     if st:
@@ -237,7 +244,7 @@ def read(api, ticker: str) -> Records:
         payout, yes, no, fee = (_d(st[0][k], k) for k in SETTLEMENT)
         return Records(orders, raw, fills, dict(result=result, payout=payout, yes=yes, no=no, fee=fee, ts=_ms(st[0].get("settled_time")),
                                                 raw=st[0]), None)
-    rows = [p for p in api.position_records(ticker) if isinstance(p, dict) and p.get("ticker") == ticker]
+    rows = _of(api.position_records(ticker), ticker, "positions")
     if len(rows) > 1 or (rows and rows[0].get("position_fp") is None):
         raise Incomplete("the position in this market does not read as one row with its count")
     return Records(orders, raw, fills, None, _d(rows[0]["position_fp"], "position_fp") if rows else ZERO)
