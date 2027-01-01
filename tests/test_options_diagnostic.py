@@ -18,6 +18,7 @@ import ssl
 import threading
 import time
 from collections import Counter
+from datetime import datetime, timezone
 from urllib.parse import parse_qsl
 
 import pytest
@@ -32,7 +33,7 @@ from kalshi_trading.exchange import RateLimited
 from kalshi_trading.modes import feed_check as fc
 from kalshi_trading.modes import options_diagnostic as od
 from kalshi_trading.modes import series
-from kalshi_trading.strategy_a import deribit, sources
+from kalshi_trading.strategy_a import deribit, pump, sources
 from kalshi_trading.strategy_a.wsclient import WsClient, WsClosed, WsRefused
 
 health = functools.partial(grant, uses=("health",))        # the owner's grant for this check's own use (made up)
@@ -191,9 +192,16 @@ class Venue:
             self.held_back[row["trade_id"]] = history_ms
 
     def more(self, ts, **fields):
-        """One more trade at `ts`, after every other of its instrument."""
+        """One more trade at `ts`, numbered in its place: every later one of its instrument moves up by one, so that no number is
+        missing (unless `seq` says otherwise)."""
         self.n += 1
-        return trade(ts, self.n, **{"seq": 1_000_000 + self.n, **fields})
+        row = trade(ts, self.n, **fields)
+        if "seq" not in fields:
+            same = [r for _at, r in self.rows if r["instrument_name"] == row["instrument_name"]]
+            row["trade_seq"] = 1 + max((r["trade_seq"] for r in same if r["timestamp"] <= ts), default=0)
+            for r in same:
+                r["trade_seq"] += r["timestamp"] > ts
+        return row
 
     def published(self, after, to):
         return self.rows[bisect.bisect_right(self.times, after):bisect.bisect_right(self.times, to)]
@@ -259,30 +267,34 @@ def outcomes(rep):
 
 
 # ------------------------------------------------------------------------------------------------ the whole check
-def test_a_full_day_start_then_the_five_minute_updates_all_whole_and_in_time(world):
+def test_a_full_day_start_then_the_five_minute_updates_then_one_last_read_all_in_time(world):
     """15 minutes: the 24-hour start in hourly windows a quarter of a second apart, then the updates of 12:05, 12:10
-    and 12:15, each asked 30 s before its time and in hand before it."""
+    and 12:15, each asked 30 s before its time and in hand before it, then, 30 s before the end, what came since the last."""
     v = Venue(Sim())
     before = files(world.state_dir)
     rep = check(world, v)
     assert outcomes(rep) == (od.USABLE, od.USABLE), (rep["stream"], rep["history"])
     assert rep["ran_its_whole_time"] is True and rep["seconds_run"] == 900 and rep["diagnostic_result"]["success"] is True
     assert rep["can_send_orders"] is False and rep["qualifies_nothing"] is True
-    # the requests: the instrument list, 24 whole hours and the minutes since, then one for each update, never more
+    # the requests: the instrument list, 24 whole hours and the minutes since, then one for each update and the last read, never more
     asked = v.history()
     assert v.asked[0][0] == deribit.INSTRUMENTS_METHOD and [m for m, _p, _t in v.asked].count(deribit.INSTRUMENTS_METHOD) == 1
-    assert asked[0][0] == START and all(b - a + 1 == HOUR for a, b, _t in asked[:24]) and len(asked) == 25 + 3
-    assert [b for _a, b, _t in asked[25:]] == [G + m * MIN - 60_000 for m in (5, 10, 15)]
+    assert asked[0][0] == START and all(b - a + 1 == HOUR for a, b, _t in asked[:24]) and len(asked) == 25 + 3 + 1
+    assert [b for _a, b, _t in asked[25:]] == [G + m * MIN - 60_000 for m in (5, 10, 15)] + [T0 + 14 * MIN]      # up to 60 s before the end
     assert all(x[1] + 1 == y[0] for x, y in zip(asked, asked[1:]))                # one after the other, nothing between them
     assert [round((t - (G + m * MIN)) / 1000) for m, (_a, _b, t) in zip((5, 10, 15), asked[25:])] == [-30, -30, -30]
+    assert -30 <= (asked[-1][2] - (T0 + 15 * MIN)) / 1000 <= -28.9             # the last read, planned at 30 s before the end, goes out within the second
     assert min(y - x for x, y in zip(v.starts, v.starts[1:])) >= 250_000_000 - 1_000          # 4 a second at most
     h, s = rep["history"], rep["stream"]
-    assert h["requests"] == {deribit.INSTRUMENTS_METHOD: 1, deribit.HISTORY_METHOD: 28} and h["pages_split"] == 0 and h["requests_allowed"] == 600
+    assert h["requests"] == {deribit.INSTRUMENTS_METHOD: 1, deribit.HISTORY_METHOD: 29} and h["pages_split"] == 0 and h["requests_allowed"] == 600
     assert h["start"]["complete"] is True and h["start"]["hours_asked"] == 24.0 and 6 <= h["start"]["seconds"] <= 8
     assert h["updates"] == {"due": 3, "in_hand_in_time": 3, "late": 0, "not_judged": 0, "least_seconds_to_spare": 29}
-    held = [r for _at, r in v.rows if START <= r["timestamp"] <= G + 14 * MIN]
-    assert h["trades"] == len(held) and h["trade_numbers_missing"] == 0 and h["iv_values_by_size"] == {"5 or more": len(held)}
+    held = [r for _at, r in v.rows if START <= r["timestamp"] <= T0 + 14 * MIN]
+    assert h["trades"] == len(held) and h["trade_numbers_missing"] == 0 and h["iv_values_by_size"] == {"5 to 500": len(held)}
+    assert h["on_screen_trades"] == h["on_screen_trades_the_frozen_screen_keeps"] == len(held) and h["adapter_healthy_when_the_time_was_up"] is True
     assert s["connections"] == s["subscriptions_confirmed"] == 1 and s["trades"] >= 40 and s["on_screen_trades_missed"] == 0
+    assert s["compared_with_the_history"] == {"on_screen_trades": 42, "up_to": "12:15:40 UTC"} and 0 <= s["last_trade_came_seconds_before_the_end"] <= 20
+    assert rep["still_open_at_the_end"] == {"openings": 0, "requests": 0}
     assert s["test_requests_answered"] == v.commands.count("public/test") == 29   # every 30 s, or the venue would have hung up
     assert rep["clock"]["venue_ahead_of_this_machine_ms"] == {"at_least": -39.1, "at_most": 40.0}
     # nothing of the venue is in the report, and nothing was written but the empty lock
@@ -297,13 +309,14 @@ def test_a_full_day_start_then_the_five_minute_updates_all_whole_and_in_time(wor
 def test_a_busier_day_costs_more_requests_and_every_trade_is_found_once(world, monkeypatch, page, trades, splits):
     """Made-up days, their trades spread evenly: an hour with more than a page is halved until each part fits, so an hour
     costs 1, 3, 7 or 15 requests up to one, two, four or eight pages of trades. The requests are the 25 windows, two for
-    every halving, and the instrument list. (A page of 100 is for the test alone, so that the busiest days stay small.)"""
+    every halving, the last read before the end, and the instrument list. (A page of 100 is for the test alone, so that the
+    busiest days stay small.)"""
     monkeypatch.setattr(deribit, "PAGE", page)
     v = Venue(Sim(), every_ms=24 * HOUR // trades, until_ms=T0)
     rep = check(world, v, seconds=120)
     h = rep["history"]
-    assert h["pages_split"] == splits and h["requests"][deribit.HISTORY_METHOD] == 25 + 2 * splits and h["start"]["complete"] is True
-    assert h["trades"] == sum(1 for at, r in v.rows if r["timestamp"] <= v.history()[24 + 2 * splits][1]) and h["repeated_copies"] == 0
+    assert h["pages_split"] == splits and h["requests"][deribit.HISTORY_METHOD] == 25 + 2 * splits + 1 and h["start"]["complete"] is True
+    assert h["trades"] == len(v.rows) and h["repeated_copies"] == 0 and h["trade_numbers_missing"] == 0
     assert rep["history"]["start"]["seconds"] <= (25 + 2 * splits) * 0.25 + 2
 
 
@@ -324,11 +337,12 @@ def test_pages_that_always_say_there_is_more_end_by_themselves(world):
     assert len(v.asked) < 200 and rep["history"]["outcome"] == od.HISTORY and rep["history"]["why"] == "the 24-hour start was not complete in the time"
 
 
-def test_one_request_more_than_the_ceiling_is_never_sent(world, monkeypatch):
-    monkeypatch.setattr(od, "MAX_REQUESTS", 27)                 # the list, the 25 windows and one update
+@pytest.mark.parametrize("most", [27, 29])
+def test_one_request_more_than_the_ceiling_is_never_sent(world, monkeypatch, most):
+    monkeypatch.setattr(od, "MAX_REQUESTS", most)               # the list, the 25 windows and one update, or all three: the last read counts too
     v = Venue(Sim())
     rep = check(world, v)
-    assert len(v.asked) == 27 and rep["ended"] == "its 27 requests were spent" and rep["history"]["outcome"] == od.HISTORY
+    assert len(v.asked) == most and rep["ended"] == f"its {most} requests were spent" and rep["history"]["outcome"] == od.HISTORY
     assert rep["history"]["why"] == "every request allowed was spent before the check was done" and rep["stream"]["outcome"] == od.UNDETERMINED
 
 
@@ -677,6 +691,40 @@ def test_one_trade_of_many_missed_by_the_stream_is_enough_to_say_so(world):
     assert outcomes(rep) == (od.SUBSCRIPTION, od.USABLE) and rep["stream"]["on_screen_trades_missed"] == 1
 
 
+@pytest.mark.parametrize("start_s,dead_s", [(269, 328), *((s, 85) for s in (0, 60, 100, 200, 275, 299))])
+def test_a_stream_that_dies_before_the_end_is_never_usable_whenever_the_check_starts(world, start_s, dead_s):
+    """It sends only heartbeats for its last minutes. The history was last asked for the last five-minute time, so how long that
+    went unnoticed once depended on the second of the start: 328 s for 12:04:29. A made-up trade every 20 s."""
+    at = G + start_s * 1000
+    v, end = Venue(Sim(at), until_ms=at + 20 * MIN), at + 15 * MIN
+    v.unsent = {r["trade_id"] for _at, r in v.rows if r["timestamp"] > end - dead_s * 1000}
+    rep = check(world, v)
+    lost = sum(1 for _at, r in v.rows if end - dead_s * 1000 < r["timestamp"] <= end - MIN)
+    assert outcomes(rep) == (od.SUBSCRIPTION, od.USABLE) and rep["stream"]["on_screen_trades_missed"] == lost >= 1 and rep["diagnostic_result"]["success"] is False
+    assert dead_s <= rep["stream"]["last_trade_came_seconds_before_the_end"] <= dead_s + 20
+
+
+def test_a_stream_with_nothing_to_compare_it_with_is_undetermined(world):
+    """The history answers 503 to everything, or has no trade of the stream's time. Five trades came, and nothing for the 13 minutes
+    after: that was once "confirmed, whole and in time for the whole check"."""
+    v = Venue(Sim())
+    v.script = lambda method, params, n: (503, b"")
+    v.unsent = {r["trade_id"] for _at, r in v.rows if r["timestamp"] > T0 + 100_000}
+    rep = check(world, v)
+    assert outcomes(rep) == (od.UNDETERMINED, od.OUTAGE) and rep["stream"]["trades"] == 5 and "there is nothing to compare it with" in rep["stream"]["why"]
+    assert rep["stream"]["compared_with_the_history"] == {"on_screen_trades": 0, "up_to": None} and rep["stream"]["last_trade_came_seconds_before_the_end"] > 780
+
+
+def test_without_the_history_s_last_read_the_stream_is_compared_no_further_than_it_says(world):
+    """The last read fails, and fails again after the adapter's own wait: what the stream missed since the last update is not known."""
+    v = Venue(Sim())
+    v.script = lambda method, params, n: (503, b"") if n > 29 else None
+    v.unsent = {r["trade_id"] for _at, r in v.rows if r["timestamp"] > G + 14 * MIN}
+    rep = check(world, v)
+    assert outcomes(rep) == (od.UNDETERMINED, od.OUTAGE) and len(v.asked) == 31 and v.asked[30][2] - v.asked[29][2] >= 15_000
+    assert rep["stream"]["compared_with_the_history"]["up_to"] == "12:14:00 UTC" and "up to 12:14:00 UTC; the history's last read, up to 12:15:40 UTC, was not in hand" in rep["stream"]["why"]
+
+
 def test_only_empty_answers_show_nothing_and_end_the_check_after_the_start(world):
     v = Venue(Sim(), every_ms=0)
     rep = check(world, v)
@@ -700,7 +748,7 @@ def test_a_history_that_fails_for_good_or_for_a_while_is_an_outage(world, fault)
     v = Venue(Sim())
     v.script = lambda method, params, n: fault
     rep = check(world, v)
-    assert outcomes(rep) == (od.USABLE, od.OUTAGE) and "it never answered" in rep["history"]["why"]
+    assert outcomes(rep) == (od.UNDETERMINED, od.OUTAGE) and "it never answered" in rep["history"]["why"]
     starts = [t for _m, _p, t in v.asked]
     assert len(starts) <= 8 and all(y - x >= 15_000 for x, y in zip(starts, starts[1:]))     # asked again only after a growing wait
     v = Venue(Sim())
@@ -715,6 +763,11 @@ def test_a_dropped_stream_that_comes_back_is_an_outage_and_the_gap_is_read_from_
     rep = check(world, v)
     assert outcomes(rep) == (od.OUTAGE, od.USABLE) and rep["stream"]["why"] == "the connection dropped 1 time(s) and came back"
     assert rep["stream"]["subscriptions_confirmed"] == 2 and rep["stream"]["on_screen_trades_missed"] == 0
+    v = Venue(Sim())                                            # 20 s before the end: back in time, and too late to read its gap again
+    v.drops = [T0 + 15 * MIN - 20_000]
+    rep = check(world, v)
+    assert outcomes(rep) == (od.OUTAGE, od.UNDETERMINED) and "would not rely on its input at the end" in rep["history"]["why"]
+    assert rep["history"]["adapter_healthy_when_the_time_was_up"] is False
 
 
 # ------------------------------------------------------------------------------------------------ the data itself
@@ -787,7 +840,60 @@ def test_volatilities_that_could_be_either_unit_leave_it_undetermined(world):
     for i, (_at, r) in enumerate(v.rows):                       # a third without one: valid, and the frozen screen leaves them out
         r["iv"] = 0 if i % 3 == 0 else r["iv"]
     rep = check(world, v)
-    assert outcomes(rep) == (od.USABLE, od.USABLE) and rep["history"]["iv_values_by_size"]["zero"] > 1_000
+    assert outcomes(rep) == (od.USABLE, od.USABLE) and rep["history"]["iv_values_by_size"]["zero or less"] > 1_000
+
+
+@pytest.mark.parametrize("field", ["iv", "index_price", "amount"])
+def test_values_the_rule_cannot_use_on_most_trades_are_incompatible_and_their_number_is_shown(world, field):
+    """A zero is a valid field, and the frozen screen leaves the trade out: an input of mostly such trades is none."""
+    v = Venue(Sim())
+    for i, (_at, r) in enumerate(v.rows):
+        r[field] = r[field] if i % 50 < 2 else 0                # two of fifty, one of each expiry
+    rep = check(world, v)
+    h = rep["history"]
+    assert outcomes(rep) == (od.USABLE, od.INCOMPATIBLE) and h["on_screen_trades_the_frozen_screen_keeps"] * 20 < h["on_screen_trades"] == h["trades"]
+    assert h["why"].startswith(f"only {h['on_screen_trades_the_frozen_screen_keeps']} of the {h['on_screen_trades']} on-screen trades have the values the frozen screen keeps")
+
+
+def test_volatilities_that_no_percent_could_be_are_incompatible_and_the_other_units_are_not_checked(world):
+    v = Venue(Sim())
+    for _at, r in v.rows:
+        r["iv"] *= 100
+    rep = check(world, v)
+    assert outcomes(rep) == (od.USABLE, od.INCOMPATIBLE) and rep["history"]["why"] == "iv: most volatilities are above 500, so they are not the percent the adapter reads"
+    for field, factor in (("index_price", 0.001), ("amount", 1_000)):           # a limit that the report names: it does not see these
+        v = Venue(Sim())
+        for _at, r in v.rows:
+            r[field] *= factor
+        rep = check(world, v)
+        assert outcomes(rep) == (od.USABLE, od.USABLE) and "the units of the index price and of the size" in rep["does_not_show"]
+
+
+def test_an_expiry_the_adapter_cannot_settle_is_named_and_not_usable(world):
+    """4 January 2027, 12:01:40. Listed inside the protected December days and never traded since: what it had before is never read,
+    so the adapter stays blocked for good. The check once said that both routes were usable."""
+    at = int(datetime(2027, 1, 4, 12, 1, 40, tzinfo=timezone.utc).timestamp() * 1000)
+    v = Venue(Sim(at), from_ms=at - 24 * HOUR - 100_000 + 1, until_ms=at + 20 * MIN)
+    v.listed["BTC-8JAN27-90000-C"] = int(datetime(2026, 12, 15, tzinfo=timezone.utc).timestamp() * 1000)
+    rep = check(world, v)
+    assert outcomes(rep) == (od.USABLE, od.HISTORY) and rep["history"]["expiries_the_adapter_could_not_settle"] == 1
+    assert rep["history"]["why"].startswith("1 expiry(ies) listed before the record began cannot be settled") and rep["diagnostic_result"]["success"] is False
+    assert rep["history"]["adapter_healthy_when_the_time_was_up"] is False and not re.search(r"8JAN27|\d{9}", json.dumps(rep["history"]))
+
+
+@pytest.mark.parametrize("hole,least", [("58 minutes", 170), ("every second trade", 2_000), ("nine of ten trades", 3_800), ("one of the two expiries", 2_000)])
+def test_a_history_with_holes_is_never_usable_and_says_how_many_numbers_are_missing(world, hole, least):
+    """Trades taken out of a made-up day, and none of them is an hour without a trade. Each was once "whole and in hand in time"."""
+    v = Venue(Sim())
+    late = T0 - 10 * MIN
+    keep = [(at, r) for i, (at, r) in enumerate(v.rows) if r["timestamp"] >= late or
+            {"58 minutes": not START + 5 * HOUR < r["timestamp"] < START + 5 * HOUR + 58 * MIN, "every second trade": i % 4 < 2,
+             "nine of ten trades": i % 20 < 2, "one of the two expiries": NEAR in r["instrument_name"] or i < 4}[hole]]
+    v.rows, v.times = keep, [at for at, _r in keep]
+    rep = check(world, v)
+    missing = rep["history"]["trade_numbers_missing"]
+    assert outcomes(rep) == (od.USABLE, od.UNDETERMINED) and missing >= least and rep["diagnostic_result"]["success"] is False
+    assert re.match(rf"{missing} of \d+ trade numbers came on neither route by the end: ", rep["history"]["why"])
 
 
 def test_the_same_copy_twice_is_one_trade_and_two_different_copies_are_incompatible(world):
@@ -847,7 +953,7 @@ def test_a_block_rfq_trade_published_hours_late_is_expected_and_only_its_missing
     assert h["rows_with_block_rfq_id"] == h["rows_with_block_trade_id"] == h["block_trades"] == 0     # the history was not asked for 06:00 again
     # published before the check instead: in the start-up load, and no fault
     v = Venue(Sim())
-    v.add(v.more(made + 11, seq=5_000, block_rfq_id=77, block_trade_id="154", block_delayed=made + 5 * HOUR), published_ms=made + 5 * HOUR)
+    v.add(v.more(made + 11, block_rfq_id=77, block_trade_id="154", block_delayed=made + 5 * HOUR), published_ms=made + 5 * HOUR)
     h = check(world, v)["history"]
     assert h["outcome"] == od.USABLE and h["block_trades"] == h["rows_with_block_rfq_id"] == 1
     assert h["published_late"] == {"rows": 1, "longest_minutes": 299}
@@ -858,7 +964,8 @@ def test_a_number_still_missing_at_the_end_is_counted_and_proves_nothing(world):
     i = next(i for i, (_at, r) in enumerate(v.rows) if r["timestamp"] > START + 3 * HOUR)
     del v.rows[i], v.times[i]                                   # lost, or a block trade not published yet: it cannot be told which
     rep = check(world, v)
-    assert outcomes(rep) == (od.USABLE, od.USABLE) and rep["history"]["trade_numbers_missing"] == 1
+    assert outcomes(rep) == (od.USABLE, od.UNDETERMINED) and rep["history"]["trade_numbers_missing"] == 1
+    assert "which" in rep["history"]["why"] and rep["history"]["why"].startswith("1 of 4") and "block trades not published yet" in rep["history"]["why"]
     assert "that the history is complete, or equal to research's record: only that it held what the stream brought" in rep["does_not_show"]
 
 
@@ -907,6 +1014,7 @@ def test_an_update_held_up_by_this_engine_s_own_reading_is_not_the_venue_s(world
     rep = check(world, v)
     u = rep["history"]["updates"]
     assert outcomes(rep) == (od.USABLE, od.USABLE) and (u["due"], u["in_hand_in_time"], u["late"], u["not_judged"]) == (3, 2, 0, 1), rep["history"]
+    assert rep["history"]["why"].startswith("the start and every update judged (2 of 3 due) were in hand in time, ")
     assert rep["history"]["requests"][deribit.HISTORY_METHOD] >= 25 + 300 and rep["history"]["expiries_listed"] == 3
 
 
@@ -922,6 +1030,19 @@ def test_clocks_apart_leave_every_timing_undetermined_and_the_difference_is_meas
     v = Venue(Sim())
     v.skew_ms = 900 if skew > 0 else -900                       # within a second: no finding
     assert outcomes(check(world, v)) == (od.USABLE, od.USABLE)
+
+
+@pytest.mark.parametrize("skew", [0, 25_000, -25_000])
+def test_without_the_venue_s_own_time_no_timing_is_judged(world, skew):
+    """Answers without `usIn` and `usOut`: how far the two clocks are apart is not known, and 25 s went unnoticed."""
+    v = Venue(Sim())
+    good = v.get
+    v.get = lambda *a: (lambda st, b: (st, json.dumps({k: x for k, x in json.loads(b).items() if k not in ("usIn", "usOut")})))(*good(*a))
+    for _at, r in v.rows:                                       # the venue's clock is `skew` ahead of this machine's: every stamp moves by it
+        r["timestamp"] += skew
+    rep = check(world, v)
+    assert outcomes(rep) == (od.UNDETERMINED, od.UNDETERMINED) and rep["clock"] == {"answers_with_the_venue_s_time": 0, "venue_ahead_of_this_machine_ms": None}
+    assert all("no answer carried the venue's own time" in rep[r]["why"] for r in ("stream", "history") if not skew or r == "history")
 
 
 def test_a_trade_from_the_future_is_the_stamp_s_fault_only_when_the_clocks_agree(world):
@@ -1055,9 +1176,12 @@ def test_the_command_loads_no_key_and_its_exit_code_says_which(world, monkeypatc
     assert command(world, v, monkeypatch) == 0
     got = capsys.readouterr()
     rep = json.loads(got.out)
-    assert rep["what_this_is"] == od.WHAT and got.err.splitlines() == [f"stream: {od.USABLE} (confirmed, whole and in time for the whole check)",
-                                                                       f"history: {od.USABLE} (the start and every update due were whole and in hand in time)",
-                                                                       "ended: its time was up"]
+    assert rep["what_this_is"] == od.WHAT and got.err.splitlines() == [
+        f"stream: {od.USABLE} (confirmed, and the 42 on-screen trades that the history holds for its time up to 12:15:40 UTC, 60 s before the end, all came on it, "
+        "none later than 60 s)",
+        f"history: {od.USABLE} (the start and every update judged (3 of 3 due) were in hand in time, no trade number is missing, and the adapter was ready and "
+        "healthy at the end)",
+        "ended: its time was up"]
     monkeypatch.undo()
     monkeypatch.delenv("KT_OFFLINE")
     assert command(world, Venue(Sim()), monkeypatch, seconds="60") == 3          # too short to judge an update
@@ -1114,9 +1238,27 @@ def test_with_its_real_threads_and_waits_it_runs_for_its_time_and_stops_clean(wo
     rep = od.run(state_dir=world.state_dir, stop_files=world.stops, permission=PERMISSION, seconds=6, signals=False, clock=world.clock,
                  connect=v.connect, get=v.get, options_route=ROUTE)
     assert len(v.sockets) == 1 and v.sockets[0].closed and world.sockets == [] and world.calls == 0 and set(threading.enumerate()) <= threads
-    assert rep["ran_its_whole_time"] is True and outcomes(rep) == (od.USABLE, od.UNDETERMINED), (rep["stream"], rep["history"])
-    assert rep["stream"]["trades"] >= 10 and rep["history"]["start"]["complete"] is True and "no five-minute update" in rep["history"]["why"]
+    assert rep["ran_its_whole_time"] is True and outcomes(rep) == (od.UNDETERMINED, od.UNDETERMINED), (rep["stream"], rep["history"])
+    assert rep["stream"]["trades"] >= 10 and "nothing to compare it with" in rep["stream"]["why"] and rep["history"]["start"]["complete"] is True and "no five-minute update" in rep["history"]["why"]
     assert {k: x for k, x in files(world.state_dir).items() if k != "shadow.lock"} == before
+
+
+@pytest.mark.parametrize("what", ["openings", "requests"])
+def test_what_is_still_open_when_the_check_returns_is_named(world, monkeypatch, what):
+    """Each thread of the pump is waited for 5 s and no longer (here 0.1 s, for the test): an opening or an answer that takes longer is
+    still under way when the report is made, and the report says so."""
+    monkeypatch.setattr(fc, "MIN_SECONDS", 1)
+    monkeypatch.setattr(pump.Pump, "stop", functools.partialmethod(pump.Pump.stop, 0.1))
+    come, v = threading.Event(), Venue(world.clock)
+    v.sim = type("RealTime", (), dict(now_ns=staticmethod(world.clock.now_ns), sleep=staticmethod(time.sleep), __call__=staticmethod(world.clock)))()
+
+    def slow(*a, **kw):
+        come.wait(20)
+        raise TimeoutError("made up")
+    rep = od.run(state_dir=world.state_dir, stop_files=world.stops, permission=PERMISSION, seconds=3, signals=False, clock=world.clock, options_route=ROUTE,
+                 connect=slow if what == "openings" else v.connect, get=slow if what == "requests" else v.get)
+    come.set()
+    assert rep["still_open_at_the_end"] == {"openings": 0, "requests": 0, what: 1} and rep["ran_its_whole_time"] is True
 
 
 @pytest.mark.parametrize("where", ["handshake", "closing message"])
@@ -1152,10 +1294,10 @@ def test_the_engine_s_own_websocket_client_brings_the_server_s_words_to_the_outc
 
 
 # ------------------------------------------------------------------------------------------------ the outcomes' own order
-STREAM = dict(ended=od.TIME_UP, offset=(-40, 40), refusal=None, failures=Counter(), bad=Counter(), trades=40, expected=40, missed=0, late=0, tried=1, opened=1,
-              confirmed=1, drops=0, future=0)
-HIST = {**dict(ended=od.TIME_UP, offset=(-40, 40), refusal=None, failures=Counter(), bad=Counter(), trades=4000, asked=28, spent=0, loaded=True, absent=0,
-               quiet_minutes=3, open_faults=0, iv=Counter({"5 or more": 4000}), subscribed=True, pages=27, splits=0, full=0, due=3, late=0), "held up": 0}
+BOTH = dict(ended=od.TIME_UP, offset=(-40, 40), answers=29, last=T0 + 14 * MIN, refusal=None, failures=Counter(), bad=Counter())
+STREAM = dict(BOTH, trades=40, expected=40, compared=T0 + 14 * MIN, missed=0, late=0, tried=1, opened=1, confirmed=1, drops=0, future=0)
+HIST = {**dict(BOTH, trades=4000, asked=28, spent=0, loaded=True, absent=0, quiet_minutes=3, open_faults=0, iv=Counter({"5 to 500": 4000}), subscribed=True, pages=27,
+               splits=0, full=0, due=3, late=0, on_screen=3900, kept=3800, numbers=4000, numbers_missing=0, unsettled=0, healthy=True), "held up": 0}
 DOWN, APART = Counter({od.Said(od.OUTAGE, "HTTP 503"): 2}), (3000, 3100)
 REDIRECTS, PLACED, ODD = Counter({od.Said(od.UNDETERMINED, "HTTP 302"): 1}), od.Said(od.PLACE, "x"), Counter(iv=1)
 
@@ -1165,7 +1307,9 @@ REDIRECTS, PLACED, ODD = Counter({od.Said(od.UNDETERMINED, "HTTP 302"): 1}), od.
     ({"confirmed": 0, "trades": 0, "ended": "x"}, od.UNDETERMINED), ({"tried": 0, "opened": 0, "confirmed": 0}, od.UNDETERMINED),
     ({"opened": 0, "confirmed": 0, "failures": DOWN}, od.OUTAGE), ({"opened": 0, "confirmed": 0, "failures": REDIRECTS}, od.UNDETERMINED),
     ({"drops": 1, "opened": 2}, od.OUTAGE), ({"failures": DOWN}, od.OUTAGE), ({"missed": 1, "ended": "x"}, od.SUBSCRIPTION), ({"late": 1}, od.SUBSCRIPTION),
-    ({"bad": ODD, "offset": APART}, od.INCOMPATIBLE), ({"missed": 1, "offset": APART}, od.UNDETERMINED), ({"offset": None}, od.USABLE),
+    ({"bad": ODD, "offset": APART}, od.INCOMPATIBLE), ({"missed": 1, "offset": APART}, od.UNDETERMINED), ({"offset": None}, od.UNDETERMINED),
+    ({"missed": 1, "offset": None}, od.UNDETERMINED), ({"offset": None, "answers": 0, "expected": 0}, od.UNDETERMINED), ({"offset": None, "drops": 1, "ended": "x"}, od.OUTAGE),
+    ({"expected": 0}, od.UNDETERMINED), ({"compared": T0 + 14 * MIN - 1}, od.UNDETERMINED), ({"expected": 0, "drops": 1}, od.OUTAGE),
     ({"refusal": PLACED, "bad": ODD}, od.PLACE), ({"future": 1}, od.INCOMPATIBLE), ({"future": 1, "offset": None}, od.UNDETERMINED)])
 def test_the_stream_s_outcome_is_the_first_its_facts_show(change, outcome):
     assert od.stream_outcome({**STREAM, **change}).outcome == outcome
@@ -1179,8 +1323,14 @@ def test_the_stream_s_outcome_is_the_first_its_facts_show(change, outcome):
     ({"full": 1}, od.UNDETERMINED), ({"spent": 1, "ended": "x"}, od.HISTORY), ({"open_faults": 1}, od.HISTORY), ({"failures": DOWN}, od.OUTAGE),
     ({"failures": DOWN, "late": 1}, od.OUTAGE), ({"failures": DOWN, "pages": 0}, od.OUTAGE), ({"failures": REDIRECTS, "pages": 0}, od.UNDETERMINED),
     ({"asked": 0, "pages": 0, "loaded": False, "subscribed": False}, od.UNDETERMINED), ({"bad": ODD, "late": 1}, od.INCOMPATIBLE),
-    ({"offset": APART, "late": 1}, od.UNDETERMINED), ({"iv": Counter(zero=10)}, od.UNDETERMINED), ({"iv": Counter({"1 to 5": 6, "5 or more": 5})}, od.UNDETERMINED),
-    ({"iv": Counter({"1 to 5": 4, "5 or more": 5})}, od.USABLE), ({"refusal": PLACED, "bad": ODD}, od.PLACE)])
+    ({"offset": APART, "late": 1}, od.UNDETERMINED), ({"iv": Counter({"zero or less": 10})}, od.UNDETERMINED),
+    ({"iv": Counter({"1 to 5": 6, "5 to 500": 5})}, od.UNDETERMINED), ({"iv": Counter({"1 to 5": 4, "5 to 500": 5})}, od.USABLE),
+    ({"iv": Counter({"5 to 500": 5, "above 500": 6})}, od.INCOMPATIBLE), ({"iv": Counter({"5 to 500": 6, "above 500": 5})}, od.USABLE),
+    ({"iv": Counter({"above 500": 6}), "failures": DOWN}, od.INCOMPATIBLE), ({"iv": Counter({"above 500": 6}), "loaded": False, "ended": "x"}, od.UNDETERMINED),
+    ({"kept": 1950}, od.INCOMPATIBLE), ({"kept": 1951}, od.USABLE), ({"kept": 0, "on_screen": 0}, od.INCOMPATIBLE), ({"kept": 0, "loaded": False}, od.HISTORY),
+    ({"numbers_missing": 1}, od.UNDETERMINED), ({"numbers_missing": 1, "late": 1}, od.HISTORY), ({"healthy": False}, od.UNDETERMINED),
+    ({"unsettled": 1, "healthy": False}, od.HISTORY), ({"unsettled": 1, "due": 0}, od.HISTORY), ({"offset": None}, od.UNDETERMINED),
+    ({"offset": None, "failures": DOWN, "pages": 0, "answers": 0}, od.OUTAGE), ({"refusal": PLACED, "bad": ODD}, od.PLACE)])
 def test_the_history_s_outcome_is_the_first_its_facts_show(change, outcome):
     assert od.history_outcome({**HIST, **change}).outcome == outcome
 

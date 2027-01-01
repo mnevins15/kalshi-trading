@@ -21,7 +21,12 @@ read-only). It shows counts, durations, outcomes and error numbers: no price, vo
 and none of the venue's text (a word for a place is named in this engine's own word). Nothing reads its result.
 
 ONE OUTCOME FOR EACH ROUTE, each from what was seen (`stream_outcome`, `history_outcome`):
-  usable for diagnosis only                     whole, in time, and enough of it, for the whole time asked
+  usable for diagnosis only                     for the whole time asked, in time and enough of it. The stream: it brought
+                                                every on-screen trade that the history holds for its time, compared up to
+                                                60 s before the end (one last read of the history, 30 s before it, asks for
+                                                the trades since the last update). The history: no trade number missing,
+                                                most trades with the values the frozen screen keeps, and the adapter ready
+                                                and healthy at the end
   refused for the place it was asked from       the server SAID so: ONE sentence with a word of refusal, one place, and a
                                                 word to or of the asker ("you", "your", "from ..."), which the venue's own
                                                 error, a closing message and a text on the stream do not need: they are said
@@ -36,11 +41,16 @@ ONE OUTCOME FOR EACH ROUTE, each from what was seen (`stream_outcome`, `history_
   outage or no answer                           no connection, a timeout, TLS, an answer cut off on its way, HTTP 5xx, "try
                                                 again" codes, a drop
   incomplete subscription                       never confirmed, confirmed without the channel, trades missed or late
-  incompatible data                             an answer not in the shape, or a field not in the form, the adapter reads
-                                                (which), or a request of ours that the venue did not understand
-  incomplete history                            the start, an hour, an update or a trade missing, or in hand too late
-  undetermined                                  too little was seen: silence, only empty answers, an early end
+  incompatible data                             an answer not in the shape, or a field not in the form or the unit, the
+                                                adapter reads (which), or a request of ours that the venue did not understand
+  incomplete history                            the start, an hour, an update or a trade missing, or in hand too late, or an
+                                                expiry that what may be read cannot settle
+  undetermined                                  too little was seen: silence, only empty answers, nothing to compare the
+                                                stream with, a trade number missing, no venue time to hold the clock
+                                                against, an early end
 Silence, an empty page and a failed connection are never a refusal for a place; an answer is never proof of a right.
+A trade number missing (trade_seq, within one instrument) can be a trade the history lacks or a block trade that is
+published later; no page found documents that the numbers run without a gap, so neither is concluded from one.
 
 ONE JUDGE for every form in which a server says no (`said`): an HTTP answer, a refused opening of the stream, a closing
 message, a message in the data's place. A dropped connection that says none of it is opened again, as a feed's is.
@@ -51,10 +61,12 @@ permission, with its reason), and at `MAX_REQUESTS` requests in all. The other r
 and is never called usable. Nothing is run again by itself.
 
 PROVISIONAL: the words of a refusal and of a place (no page found says how this venue words one), `CLOCK_MS`,
-`IV_LOW_PERCENT`, and the five trades a stream must bring (`feed_check.ENOUGH`).
+`IV_LOW_PERCENT`, `IV_HIGH_PERCENT`, and the five trades a stream must bring (`feed_check.ENOUGH`). The units of the
+index price and of the size are not checked.
 """
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import functools
 import html
@@ -84,8 +96,11 @@ FINAL = (PLACE, REFUSED, RATE, INCOMPATIBLE)     # said by an answer: asking aga
 TIME_UP = "its time was up"
 
 MAX_REQUESTS = deribit.MAX_REQUESTS              # the whole check, every split, every read asked again and every update counted
+LAST_READ_S = deribit.POLL_LEAD_MS // 1000       # the last read is asked this long before the end, as an update is before its grid time
 CLOCK_MS = 1_000                                 # PROVISIONAL: with the two clocks further apart than this, no timing is judged
 IV_LOW_PERCENT = 5.0                             # PROVISIONAL: volatilities that are mostly below this could be either unit
+IV_HIGH_PERCENT = 500.0                          # PROVISIONAL: volatilities that are mostly above this are not percent
+ZERO, LOW, LIKELY, HIGH = "zero or less", f"1 to {IV_LOW_PERCENT:g}", f"{IV_LOW_PERCENT:g} to {IV_HIGH_PERCENT:g}", f"above {IV_HIGH_PERCENT:g}"
 # The venue's own error codes (its error list, read in search excerpts on 1 January 2027), and JSON-RPC's.
 OUTAGE_CODES = (10040, 11051, 11094, 13028, -32603)      # retry, system_maintenance, internal_server_error, temporarily_unavailable
 REQUEST_CODES = (-32700, -32600, -32601, -32602, 11050)  # not parsed, unknown method, invalid parameters, bad_request
@@ -94,6 +109,7 @@ REFUSING_CLOSES = (1008, 3000, 3003)                     # closing codes that re
 CUT_OFF_TIMES = 3                                        # answers cut off on their way: with this many, it is the form and no accident
 NOT_SHOWN = ("the right to use the data: an answer is not a permission",
              "that the history is complete, or equal to research's record: only that it held what the stream brought",
+             "the units of the index price and of the size",
              "the next hour, another day, or a longer run", "anything about the strategy: no value was computed")
 
 
@@ -292,13 +308,16 @@ class Watch:
     """Everything the check counts. `connect` and `get` stand around the transports (the reader's and the poller's
     threads), `observe` is a `pump.Pump` observer and `second` runs once a second (the pump's thread)."""
 
-    def __init__(self, clock, *, ceiling: int):
-        self.clock, self.ceiling, self.lock = clock, ceiling, threading.RLock()
+    def __init__(self, clock, *, ceiling: int, until_s: int):
+        self.clock, self.ceiling, self.until_s, self.lock = clock, ceiling, until_s, threading.RLock()     # until_s: when its time is up
         self.feed, self.over = None, None                    # the adapter; why nothing more is asked
         self.gate: str | None = None                         # why a gate of this engine's own refused to open or to ask, once one did
         self.stream, self.history, self.n = Route(), Route(), Counter()
         self.up: list[list] = []                             # [subscribed, ended or None] (ms): when the stream was delivering
         self.lags: list[tuple] = []                          # (receipt - stamp in ms, a block trade?) of each trade of the stream
+        self.last_trade_ms: int | None = None                # when the stream's last trade came
+        self.still_open: Counter = Counter()                 # "openings" and "requests" under way now
+        self.healthy = False                                 # would the adapter's input be relied on, when the time was up?
         self.requests: Counter = Counter()
         self.took: list[int] = []
         self.delays: list[int] = []                          # block_delayed - stamp: how late a Block RFQ trade is published
@@ -332,11 +351,23 @@ class Watch:
                 route.failures[s] += 1
 
     # ---- the transports
+    @contextlib.contextmanager
+    def _under_way(self, what: str):
+        """Counts one of `what` while it lasts: the run can return while one is still open (`pump.Pump.stop` waits a few seconds)."""
+        with self.lock:
+            self.still_open[what] += 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.still_open[what] -= 1
+
     def connect(self, real):
         def open_(host, path, headers=None):
             self.n["tried"] += 1
             try:
-                ws = real(host, path, headers=headers or {})
+                with self._under_way("openings"):
+                    ws = real(host, path, headers=headers or {})
             except (OSError, WsClosed) as e:
                 known = isinstance(e, WsRefused) and e.status is not None     # after an HTTP 4xx the pump opens it no more, whatever it says
                 self._said("stream", said(e.status, e.body, opening=True) if known else Said(OUTAGE, f"no connection ({type(e).__name__})"),
@@ -369,7 +400,8 @@ class Watch:
                 if method == deribit.HISTORY_METHOD and self.first_ask_ms is None:
                     self.first_ask_ms = sent
             try:
-                status, body = real(host, path, timeout)
+                with self._under_way("requests"):
+                    status, body = real(host, path, timeout)
             except Exception as e:                           # the adapter fails the window; what the venue did is unknown
                 self._said("history", Said(OUTAGE, f"no whole answer ({type(e).__name__})"))
                 raise
@@ -388,6 +420,7 @@ class Watch:
 
     def _answer(self, method: str, params: dict, status: int, body, sent: int, got: int) -> None:
         d, bad = json.loads(body), self.history.bad
+        self.n["answers"] += 1
         came, left = d.get("usIn"), d.get("usOut")           # the venue's own stamps of the request and its answer (microseconds)
         if all(_int(x) and 0 <= x < 10 ** 18 for x in (came, left)):
             self.n["clock"] += 1
@@ -416,11 +449,12 @@ class Watch:
             k = self.history.add(row)
             if k is None:
                 continue
-            iv = row["iv"]
-            self.iv["zero" if iv == 0 else f"1 to {IV_LOW_PERCENT:g}" if iv < IV_LOW_PERCENT else f"{IV_LOW_PERCENT:g} or more"] += 1
+            iv, block = row["iv"], deribit.option_record.is_block(row)
+            self.iv[ZERO if iv <= 0 else LOW if iv < IV_LOW_PERCENT else HIGH if iv > IV_HIGH_PERCENT else LIKELY] += 1
             if not a <= row["timestamp"] <= b:
                 self.history.bad["timestamp (outside the window asked)"] += 1
-            self.n["block"] += deribit.option_record.is_block(row)
+            self.n["block"] += block
+            self.n["kept"] += not block and deribit.usable_screen(row) is not None
             for name in deribit.option_record.BLOCK_IDS:
                 self.n[name] += row.get(name) is not None
             if _int(row.get("block_delayed")):
@@ -472,6 +506,7 @@ class Watch:
             for row in params["data"]:
                 k = self.stream.add(row)
                 if k is not None:
+                    self.last_trade_ms = now
                     self.n["future"] += row["timestamp"] > now + CLOCK_MS
                     self.lags.append((now - row["timestamp"], deribit.option_record.is_block(row)))
                     self._number(self.stream, row, k)
@@ -509,20 +544,39 @@ class Watch:
                 self.spare.append(g - self.ready[g])
             else:
                 self.n["held up" if self.held_up_s is not None and self.held_up_s >= g - lead else "late"] += 1
+        if s >= self.until_s - LAST_READ_S and not self.n["last read"]:
+            self._last_read(s * 1000)
+        if s >= self.until_s:                                # before the sources stop: without its stream the adapter is never healthy
+            self.healthy = feed.health(s * 1000).ok
+
+    def _last_read(self, now: int) -> None:
+        """Once, shortly before the end: the trades since the last update, up to `_last_ms()`, so that the stream is compared up to
+        there. Asked as the adapter asks an update: with nothing else under way, and never before a wait of its own is over."""
+        feed = self.feed
+        first = feed._unconfirmed()
+        if first > self._last_ms():
+            self.n["last read"] = 1                          # the last update reached as far
+        elif feed.want is None and feed.subscribed_ms is not None and now >= feed.retry_ms and not feed._held((first, first), now):
+            self.n["last read"] = feed._ask("read", ((first, self._last_ms()),))
+
+    def _last_ms(self) -> int:
+        """The last stamp the two routes are compared up to: a trade after it may still be on its way when the time is up."""
+        return self.until_s * 1000 - deribit.STREAM_LAG_MS
 
     # ---- the facts of the two routes
     def facts(self) -> tuple[dict, dict]:
         """(the stream's facts, the history's): what the outcomes are judged on, once the sources have stopped."""
         with self.lock:
-            rec, edge, now = self.feed.record, self.feed.record.edge(), self.clock()
+            rec, edge, now = self.feed.record, self.feed.record.edge(), min(self.clock(), self.until_s * 1000)
             up = [(a + CLOCK_MS, (now if b is None else b) - deribit.STREAM_LAG_MS) for a, b in self.up]
             due = {k for k, (_c, ts, block) in self.history.copies.items() if not block and any(a <= ts <= b for a, b in up)}
             both = self.stream.copies.keys() & self.history.copies.keys()
             differ = Counter(name for k in both for name in differing(self.stream.copies[k][0], self.history.copies[k][0]))
             fences = [] if edge is None else [rec.start_ms, *sorted(ts for _c, ts, _b in self.history.copies.values() if rec.start_ms <= ts <= edge), edge]
-            common = dict(ended=self.over, offset=self.offset)
+            common = dict(ended=self.over, offset=self.offset, answers=self.n["answers"], last=self._last_ms())
+            numbers = self.numbers.values()
             return (dict(common, refusal=self.stream.refusal, failures=self.stream.failures, bad=self.stream.bad, trades=len(self.stream.copies),
-                         expected=len(due), missed=len(due - self.stream.copies.keys()),
+                         expected=len(due), missed=len(due - self.stream.copies.keys()), compared=min(rec.start_ms if edge is None else edge, self._last_ms()),
                          late=sum(1 for ms, block in self.lags if ms > deribit.STREAM_LAG_MS and not block),
                          **{k: self.n[k] for k in ("tried", "opened", "confirmed", "drops", "future")}),
                     dict(common, refusal=self.history.refusal, failures=self.history.failures, bad=self.history.bad + differ, trades=len(self.history.copies),
@@ -531,7 +585,9 @@ class Watch:
                          + int(rec.counts.get("screen trades added after their window was confirmed (late)") or 0),
                          quiet_minutes=max((y - x for x, y in zip(fences, fences[1:])), default=0) // 60_000,
                          open_faults=0 if self.stream.bad else len(rec.open_faults()), iv=self.iv, subscribed=self.n["confirmed"] > 0,
-                         **{k: self.n[k] for k in ("pages", "splits", "full", "spent", "due", "late", "held up")}))
+                         on_screen=len(self.history.copies) - self.n["block"], numbers=sum(map(len, numbers)),
+                         numbers_missing=sum(max(x) - min(x) + 1 - len(x) for x in numbers), unsettled=len(self.feed.in_doubt), healthy=self.healthy,
+                         **{k: self.n[k] for k in ("pages", "splits", "full", "spent", "due", "late", "held up", "kept")}))
 
 
 # ------------------------------------------------------------------------------------------------ the outcomes
@@ -539,9 +595,13 @@ def _times(c: Counter) -> str:
     return ", ".join(f"{x.why if isinstance(x, Said) else x} x{n}" for x, n in c.most_common(5))
 
 
+def _at(ms: int) -> str:
+    return datetime.fromtimestamp(ms // 1000, tz=timezone.utc).strftime("%H:%M:%S UTC")
+
+
 def _before_all(f: dict, answered: int) -> Said | None:
     """What decides either route before its own facts: the answer that ended it, data it cannot read, no answer at all,
-    and clocks that disagree."""
+    and clocks that disagree, or that nothing in the answers lets it compare."""
     if f["refusal"] is not None:
         return f["refusal"]
     if f["bad"]:
@@ -550,6 +610,8 @@ def _before_all(f: dict, answered: int) -> Said | None:
         return Said(UNDETERMINED if all(s.outcome == UNDETERMINED for s in f["failures"]) else OUTAGE, f"it never answered: {_times(f['failures'])}")
     if f["offset"] is not None and (f["offset"][0] > CLOCK_MS or f["offset"][1] < -CLOCK_MS):
         return Said(UNDETERMINED, f"this machine's clock and the venue's are more than {CLOCK_MS} ms apart: put the clock right before any timing is judged")
+    if f["offset"] is None and f["answers"] and f["ended"] == TIME_UP:
+        return Said(UNDETERMINED, "no answer carried the venue's own time, so this machine's clock is held against nothing and no timing is judged")
     return None
 
 
@@ -577,7 +639,14 @@ def stream_outcome(f: dict) -> Said:
     if f["trades"] < need:
         return Said(UNDETERMINED, f"confirmed, and {f['trades'] or 'no'} trade(s) came, fewer than the {need} needed; the history, as far as it was "
                                   f"read, holds {f['expected'] or 'none'} for its time: silence shows neither a quiet market nor a refusal")
-    return Said(USABLE, "confirmed, whole and in time for the whole check")
+    if not f["expected"]:
+        return Said(UNDETERMINED, f"confirmed, and {f['trades']} trades came; the history, as far as it was read, holds no on-screen trade for its time, so "
+                                  "there is nothing to compare it with")
+    if f["compared"] < f["last"]:
+        return Said(UNDETERMINED, f"confirmed, and it missed none of the {f['expected']} on-screen trades that the history holds for its time up to {_at(f['compared'])}; "
+                                  f"the history's last read, up to {_at(f['last'])}, was not in hand, so what it missed since is not known")
+    return Said(USABLE, f"confirmed, and the {f['expected']} on-screen trades that the history holds for its time up to {_at(f['last'])}, "
+                        f"{deribit.STREAM_LAG_MS // 1000} s before the end, all came on it, none later than {deribit.STREAM_LAG_MS // 1000} s")
 
 
 def history_outcome(f: dict) -> Said:
@@ -589,6 +658,11 @@ def history_outcome(f: dict) -> Said:
         return Said(HISTORY, f"{f['absent']} on-screen trade(s) were not in the answer that covered their stamp")
     if f["pages"] > f["splits"] and not f["trades"]:
         return Said(UNDETERMINED, "only empty answers: they show neither an empty market nor a refusal")
+    if f["loaded"] and f["iv"][HIGH] * 2 > sum(n for k, n in f["iv"].items() if k != ZERO):
+        return Said(INCOMPATIBLE, f"iv: most volatilities are above {IV_HIGH_PERCENT:g}, so they are not the percent the adapter reads")
+    if f["loaded"] and f["kept"] * 2 <= f["on_screen"]:
+        return Said(INCOMPATIBLE, f"only {f['kept']} of the {f['on_screen']} on-screen trades have the values the frozen screen keeps (a volatility, an index "
+                                  "price and a size above zero, before the expiry)")
     if f["failures"]:
         return Said(OUTAGE, f"{_times(f['failures'])}, and another request worked")
     if f["late"]:
@@ -605,13 +679,21 @@ def history_outcome(f: dict) -> Said:
         return Said(HISTORY, f"{f['quiet_minutes']} minutes in a row hold no trade, which the adapter reads as missing, never as quiet")
     if f["open_faults"]:
         return Said(HISTORY, f"{f['open_faults']} fault(s) of the adapter's record were still open at the end")
+    if f["unsettled"]:
+        return Said(HISTORY, f"{f['unsettled']} expiry(ies) listed before the record began cannot be settled from what may be read, so the adapter stays blocked")
     if f["full"]:
         return Said(UNDETERMINED, f"{f['full']} page(s) came full and said that nothing more was left: whether they were cut is not shown")
     if f["due"] == f["held up"]:
         return Said(UNDETERMINED, "the start was complete, and no five-minute update could be judged in the time (a check of 900 s holds at least one)")
-    if f["iv"][f"{IV_LOW_PERCENT:g} or more"] * 2 <= sum(n for k, n in f["iv"].items() if k != "zero"):
+    if f["numbers_missing"]:
+        return Said(UNDETERMINED, f"{f['numbers_missing']} of {f['numbers'] + f['numbers_missing']} trade numbers came on neither route by the end: trades that the history "
+                                  "lacks, or block trades not published yet; the numbers do not say which")
+    if not f["healthy"]:
+        return Said(UNDETERMINED, "the adapter would not rely on its input at the end: an interval was not read again in time, or an old expiry was still being read back")
+    if f["iv"][LIKELY] * 2 <= sum(n for k, n in f["iv"].items() if k != ZERO):
         return Said(UNDETERMINED, f"iv: not most volatilities are {IV_LOW_PERCENT:g} or more, so the unit is not shown")
-    return Said(USABLE, "the start and every update due were whole and in hand in time")
+    return Said(USABLE, f"the start and every update judged ({f['due'] - f['held up']} of {f['due']} due) were in hand in time, no trade number is missing, and the "
+                        "adapter was ready and healthy at the end")
 
 
 # ------------------------------------------------------------------------------------------------ the run
@@ -667,8 +749,8 @@ def run(*, state_dir: str, stop_files, options_route, permission: str, seconds: 
             connect = functools.partial(wsclient.WsClient, refusal_wait_s=wsclient.REFUSED_WAIT_S)
         clock, halt = clock or pump.SteadyClock(), halt or threading.Event()
         start_ms = clock()
-        last = [start_ms // 1000]
-        watch, route_holds = Watch(clock, ceiling=MAX_REQUESTS), series.options_route_check(control_path, options_route, guards.HEALTH_USE)
+        last, until_s = [start_ms // 1000], start_ms // 1000 + seconds
+        watch, route_holds = Watch(clock, ceiling=MAX_REQUESTS, until_s=until_s), series.options_route_check(control_path, options_route, guards.HEALTH_USE)
 
         def each(second: int) -> None:
             last[0] = second
@@ -682,7 +764,7 @@ def run(*, state_dir: str, stop_files, options_route, permission: str, seconds: 
                 watch.end(f"its permission stopped holding while it ran ({fc.redact(e)})")
             if watch.gate is not None:
                 watch.end(f"a gate of this engine's own refused ({fc.redact(watch.gate)})")
-            if second >= start_ms // 1000 + seconds:
+            if second >= until_s:
                 watch.end(TIME_UP)
             if watch.over is not None:
                 halt.set()
@@ -711,8 +793,9 @@ def run(*, state_dir: str, stop_files, options_route, permission: str, seconds: 
         return dict(what_this_is=WHAT, can_send_orders=False, qualifies_nothing=True,
                     started_utc=datetime.fromtimestamp(start_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     seconds_asked=seconds, seconds_run=last[0] - start_ms // 1000, ended=watch.over, ran_its_whole_time=watch.over == TIME_UP,
+                    still_open_at_the_end={k: watch.still_open[k] for k in ("openings", "requests")},
                     server_region=str(options_route.get("server_region") or ""), data_permission_stated_by_the_owner=" ".join(permission.split()),
-                    stop_switches=stops, **results(watch, start_ms))
+                    stop_switches=stops, **results(watch, start_ms, last[0] * 1000))
 
 
 def _span(values) -> dict:
@@ -720,18 +803,19 @@ def _span(values) -> dict:
     return dict(values=len(v), middle_ms=v[len(v) // 2] if v else None, longest_ms=v[-1] if v else None)
 
 
-def results(w: Watch, start_ms: int) -> dict:
+def results(w: Watch, start_ms: int, end_ms: int) -> dict:
     """The two outcomes and what they rest on: counts and durations."""
     s, h = w.facts()
     stream, history = stream_outcome(s), history_outcome(h)
     rec, edge, n = w.feed.record, w.feed.record.edge(), w.n
-    missing = sum(max(x) - min(x) + 1 - len(x) for x in w.numbers.values())
     filled = sum(len([1 for x in w.numbers[i] if lo < x < hi and x not in was]) for i, was in w.at_load.items() for lo, hi in ((min(was), max(was)),))
     good = stream.outcome == history.outcome == USABLE
     return dict(
         stream=dict(outcome=stream.outcome, why=stream.why, connections_tried=n["tried"], connections=n["opened"], dropped=n["drops"],
                     failures={x.why: k for x, k in w.stream.failures.items()}, subscriptions_confirmed=n["confirmed"], notices=n["notices"],
-                    trades=s["trades"], repeated_copies=w.stream.repeated, on_screen_trades_missed=s["missed"], on_screen_trades_late=s["late"],
+                    trades=s["trades"], last_trade_came_seconds_before_the_end=None if w.last_trade_ms is None else round((end_ms - w.last_trade_ms) / 1000, 1),
+                    compared_with_the_history=dict(on_screen_trades=s["expected"], up_to=None if edge is None else _at(s["compared"])),
+                    repeated_copies=w.stream.repeated, on_screen_trades_missed=s["missed"], on_screen_trades_late=s["late"],
                     block_trades_published_late=sum(1 for ms, block in w.lags if block and ms > deribit.STREAM_LAG_MS),
                     receipt_after_the_trade=_span(ms for ms, block in w.lags if not block), test_requests_answered=w.feed.counts["heartbeats answered"]),
         history=dict(outcome=history.outcome, why=history.why, requests=dict(w.requests), requests_allowed=w.ceiling, pages=n["pages"], pages_split=n["splits"],
@@ -741,13 +825,15 @@ def results(w: Watch, start_ms: int) -> dict:
                      hours_held=0.0 if edge is None else round((edge - rec.start_ms + 1) / 3_600_000, 1),
                      longest_minutes_without_a_trade=h["quiet_minutes"],
                      updates=dict(due=n["due"], in_hand_in_time=len(w.spare), late=n["late"], not_judged=n["held up"], least_seconds_to_spare=min(w.spare, default=None)),
-                     trades=h["trades"], repeated_copies=w.history.repeated, on_screen_trades_absent_or_added_late=h["absent"], block_trades=n["block"],
+                     trades=h["trades"], on_screen_trades=h["on_screen"], on_screen_trades_the_frozen_screen_keeps=h["kept"],
+                     repeated_copies=w.history.repeated, on_screen_trades_absent_or_added_late=h["absent"], block_trades=n["block"],
                      rows_with_block_trade_id=n["block_trade_id"], rows_with_block_rfq_id=n["block_rfq_id"],
                      published_late=dict(rows=len(w.delays), longest_minutes=max(w.delays, default=0) // 60_000),
-                     trade_numbers_missing=missing, missing_at_the_start_and_filled_since=filled, iv_values_by_size=dict(w.iv), open_faults=len(rec.open_faults()),
-                     instruments_listed=n["instruments"], expiries_listed=n["expiries"], expiries_the_adapter_could_not_settle=len(w.feed.in_doubt)),
+                     trade_numbers_missing=h["numbers_missing"], missing_at_the_start_and_filled_since=filled, iv_values_by_size=dict(w.iv),
+                     open_faults=len(rec.open_faults()), instruments_listed=n["instruments"], expiries_listed=n["expiries"],
+                     expiries_the_adapter_could_not_settle=h["unsettled"], adapter_healthy_when_the_time_was_up=h["healthy"]),
         clock=dict(answers_with_the_venue_s_time=n["clock"],
                    venue_ahead_of_this_machine_ms=None if w.offset is None else dict(at_least=round(w.offset[0], 1), at_most=round(w.offset[1], 1))),
         does_not_show=list(NOT_SHOWN),
-        diagnostic_result=dict(success=good, meaning="both routes answered this server whole and in time, for diagnosis only: no right, no "
-                                                     "eligibility, no value" if good else "not both routes were usable: see each route's outcome"))
+        diagnostic_result=dict(success=good, meaning="both routes answered this server, in time and as far as the two could be compared, for diagnosis only: "
+                                                     "no right, no eligibility, no value" if good else "not both routes were usable: see each route's outcome"))
