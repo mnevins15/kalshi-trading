@@ -309,15 +309,19 @@ GRANT_BASIS_MIN = 12
 #
 # THE OPTIONS ROUTE (Prompt 24). The options venue's host is blocked in this build for its geography (www.deribit.com:
 # "does not serve US persons"), so a grant of its data must always say WHERE it holds as well as for what. While its
-# host is blocked (as in this build) the one use it can be granted for is the feed check's diagnostic, on the feed
-# check's own default-off route (`series.options_route_check`), and that grant must end within `ROUTE_GRANT_MAX_MS`;
-# the observe, paper and pilot uses need a reviewed change of the adapter first (`deribit.ENABLED`, the host's block),
-# and then grants of their own, with regions. A region is an ISO 3166 code: a country ("US") or one of its
-# subdivisions ("US-OH"). A grant's region covers the server's declared region when it is the same code, or the
-# country that region is in.
+# host is blocked (as in this build) there are two uses it can be granted for, each on a default-off route of its own
+# (`series.options_route_check`): the feed check's diagnostic, where the trades pass through the whole feed check, and
+# `health`, `kt feed-check --options-health`: the venue's two public routes looked at alone, counts and times, no key,
+# no model, nothing kept (31T). Neither use opens the other's route, and `health` is no use of any other source. Such a
+# grant must end within `ROUTE_GRANT_MAX_MS`; the observe, paper and pilot uses need a reviewed change of the adapter
+# first (`deribit.ENABLED`, the host's block), and then grants of their own, with regions. A region is an ISO 3166
+# code: a country ("US") or one of its subdivisions ("US-OH"). A grant's region covers the server's declared region
+# when it is the same code, or the country that region is in.
 ROUTE_SUBJECTS = ("deribit",)
+HEALTH_USE = "health"
+ROUTE_USES = {"diagnostic": "options_diagnostic", HEALTH_USE: "options_health"}      # while the host is blocked -> its table in the configuration
 REGION_CODE = re.compile(r"[A-Z]{2}(-[A-Z0-9]{1,3})?")
-ROUTE_GRANT_MAX_MS = 7 * 86_400_000          # PROVISIONAL: a route's diagnostic grant lasts seven days at most
+ROUTE_GRANT_MAX_MS = 7 * 86_400_000          # PROVISIONAL: a route's grant for either use lasts seven days at most
 
 
 class DataNotGranted(IsolationError):
@@ -365,11 +369,11 @@ def grant_problem(raw, use: str, now_ms: int | None = None) -> str | None:
         if not isinstance(regions, list) or not regions or not all(isinstance(r, str) and REGION_CODE.fullmatch(r) for r in regions):
             return "the grant on record names no region it holds in (a route's grant needs one)"
         if _route_blocked(rec["subject"]):
-            if use != "diagnostic":
-                return "its host is blocked in this build: the feed check's diagnostic is the one use its route can hold"
+            if use not in ROUTE_USES:
+                return f"its host is blocked in this build: {' and '.join(ROUTE_USES)} are the uses its routes can hold"
             if "expires_ts" not in rec or not _is_ms(rec.get("ts")) or rec["expires_ts"] - rec["ts"] > ROUTE_GRANT_MAX_MS:
                 return (f"the grant on record has no expiry, or one more than {ROUTE_GRANT_MAX_MS // 86_400_000} days after it was made "
-                        "(a route's diagnostic grant needs one while its host is blocked)")
+                        "(a route's grant needs one while its host is blocked)")
     if "expires_ts" in rec and (_wall_ms() if now_ms is None else int(now_ms)) >= rec["expires_ts"]:
         return "the grant expired"
     return None
@@ -392,7 +396,8 @@ def route_problem(raw, use: str, server_region: str, now_ms: int | None = None) 
     if why is not None:
         return why
     if not REGION_CODE.fullmatch(server_region or ""):
-        return "this server declares no region it runs in (options_diagnostic.server_region), so no regional grant can cover it"
+        return (f"this server declares no region it runs in ({ROUTE_USES.get(use, 'options_diagnostic')}.server_region), so no regional grant "
+                "can cover it")
     regions = json.loads(raw)["regions"]
     if not any(region_covers(r, server_region) for r in regions):
         return f"the grant on record holds in {', '.join(regions)}, not in this server's declared region {server_region}"
@@ -402,23 +407,24 @@ def route_problem(raw, use: str, server_region: str, now_ms: int | None = None) 
 def grant_data(control_ledger, subject: str, uses, *, basis: str, by: str, regions=None, expires_ts: int | None = None) -> dict:
     """Record the owner's grant for one source and the uses they name, with the basis they checked, and, if they give
     one, the millisecond it ends (`expires_ts`). Replaces any earlier grant of that source. A source whose host is
-    blocked in this build cannot be granted for any use but a route's diagnostic: a grant never lifts a block.
+    blocked in this build cannot be granted for any use but a route's (`ROUTE_USES`): a grant never lifts a block.
 
     A route's source (`ROUTE_SUBJECTS`) is granted with the regions the basis covers (`regions`, ISO 3166 codes) and
-    an expiry no more than `ROUTE_GRANT_MAX_MS` away; while its host is blocked, for diagnostic use alone. Any other
-    source takes no region."""
+    an expiry no more than `ROUTE_GRANT_MAX_MS` away; while its host is blocked, for the uses of `ROUTE_USES` alone.
+    Any other source takes no region, and no `health` use."""
     if subject not in DATA_SUBJECTS:
         raise DataNotGranted(f"unknown source {subject!r}: one of {', '.join(DATA_SUBJECTS)}")
     uses = [uses] if isinstance(uses, str) else list(uses or ())
-    if not uses or any(u not in DATA_USES for u in uses):
-        raise DataNotGranted(f"name each use, one or more of {', '.join(DATA_USES)} (there is no wildcard)")
+    route = subject in ROUTE_SUBJECTS
+    known = (*DATA_USES, HEALTH_USE) if route else DATA_USES
+    if not uses or any(u not in known for u in uses):
+        raise DataNotGranted(f"{subject}: name each use, one or more of {', '.join(known)} (there is no wildcard)")
     from .strategy_a import sources
     host = sources.SOURCES[subject]["host"] if subject in sources.SOURCES else None
-    route = subject in ROUTE_SUBJECTS
-    if host in sources.BLOCKED_HOSTS and not (route and set(uses) == {"diagnostic"}):
+    if host in sources.BLOCKED_HOSTS and not (route and set(uses) <= set(ROUTE_USES)):
         raise DataNotGranted(f"{subject}: its host is blocked in this build ({sources.BLOCKED_HOSTS[host][:80]}...); a grant "
                              "cannot lift it, and a permitted route needs a reviewed change"
-                             + (" (the feed check's diagnostic is the one use its route can be granted for now)" if route else ""))
+                             + (f" ({' and '.join(ROUTE_USES)} are the uses its routes can be granted for now)" if route else ""))
     regions = [regions] if isinstance(regions, str) else list(regions or ())
     now = control_ledger.now()
     if route and (not regions or not all(isinstance(r, str) and REGION_CODE.fullmatch(r) for r in regions)):
@@ -426,7 +432,7 @@ def grant_data(control_ledger, subject: str, uses, *, basis: str, by: str, regio
     if not route and regions:
         raise DataNotGranted(f"{subject}: only a route's grant names regions ({', '.join(ROUTE_SUBJECTS)})")
     if route and host in sources.BLOCKED_HOSTS and (not _is_ms(expires_ts) or expires_ts > now + ROUTE_GRANT_MAX_MS):
-        raise DataNotGranted(f"{subject}: a route's diagnostic grant needs an expiry no more than {ROUTE_GRANT_MAX_MS // 86_400_000} "
+        raise DataNotGranted(f"{subject}: a route's grant needs an expiry no more than {ROUTE_GRANT_MAX_MS // 86_400_000} "
                              "days away (--expires 2027-01-05T00:00Z)")
     if expires_ts is not None and (not _is_ms(expires_ts) or expires_ts <= now):
         raise DataNotGranted(f"{subject}: an expiry must be in the future")
@@ -435,7 +441,7 @@ def grant_data(control_ledger, subject: str, uses, *, basis: str, by: str, regio
         raise DataNotGranted("state the basis you checked: which agreement or written answer, its date and what it covers (--basis \"...\")")
     if not str(by or "").strip():
         raise DataNotGranted("a grant needs the owner's name")
-    rec = dict(form=GRANT_FORM, subject=subject, uses=sorted(set(uses), key=DATA_USES.index), basis=said, by=by.strip(), ts=now)
+    rec = dict(form=GRANT_FORM, subject=subject, uses=sorted(set(uses), key=known.index), basis=said, by=by.strip(), ts=now)
     if regions:
         rec["regions"] = sorted(set(regions))
     if expires_ts is not None:

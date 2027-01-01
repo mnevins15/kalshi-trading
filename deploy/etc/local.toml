@@ -28,6 +28,11 @@ enabled = false                             # the feed check's options route: di
 server_region = ""                          # grant naming this server's region holds (kt data-grant deribit --use diagnostic
                                             # --region US-OH --expires ...). Observe, paper and the pilot never use it.
 
+[options_health]
+enabled = false                             # kt feed-check --options-health: that venue's two public routes alone, counted. A switch and a
+server_region = ""                          # grant of its own (kt data-grant deribit --use health --region US-OH --expires ...), and your
+                                            # permission for diagnostics. Neither this nor the table above opens the other.
+
 # [blind]
 # seal_public_key = "..."                   # a BLIND observation is sealed to this PUBLIC key. Its private half never comes to this
 #                                           # server: docs/RUNBOOK.md, "Blind observation"

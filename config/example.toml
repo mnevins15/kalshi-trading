@@ -42,10 +42,17 @@ enabled = false                # `kt timing-diagnostic`: READ-ONLY, data key onl
                                # apply`; docs/EXECUTION_KEY.md section 9).
 
 [options_diagnostic]
-enabled = false                # the feed check's options route (`kt feed-check`): DIAGNOSIS ONLY, after release, and only while
-server_region = ""             # the owner's grant naming this server's region (an ISO 3166 code: "US-OH") holds
-                               # (`kt data-grant deribit --use diagnostic --region US-OH --expires ...`, at most 7 days).
-                               # The adapter's lock is untouched: observe, paper and the pilot never use this route.
+enabled = false                # the feed check's options route (`kt feed-check`): DIAGNOSIS ONLY, and only while the owner's
+server_region = ""             # permission for diagnostics is open (`kt permit give diagnostic`) and the owner's grant naming
+                               # this server's region (an ISO 3166 code: "US-OH") holds (`kt data-grant deribit --use
+                               # diagnostic --region US-OH --expires ...`, at most 7 days). The adapter's lock is untouched:
+                               # observe, paper and the pilot never use this route.
+
+[options_health]
+enabled = false                # `kt feed-check --options-health`: that venue's two public routes ALONE, counted; no key, no model,
+server_region = ""             # nothing kept. A switch and a grant of its own (`kt data-grant deribit --use health --region US-OH
+                               # --expires ...`, at most 7 days), beside the same permission for diagnostics. Neither this table
+                               # nor the one above opens the other's command.
 
 [backfill]
 enabled = false                # the spot-minute history (`kt backfill preview` / `arm` / `run`): ONE public host, no key, no orders.

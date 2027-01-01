@@ -5,10 +5,12 @@ service or startup path of this engine opens the venue.
 
 ITS GATE, all of it before anything is opened, and nothing else opens it:
 * every STOP switch set, a stated basis for the use, not KT_OFFLINE, no shadow run;
-* `series.options_route_check`: `[options_diagnostic] enabled = true` with the server's region, the owner's permission for
-  feed diagnostics, and the owner's own `deribit` grant for `diagnostic` naming a region that covers the server's and an expiry at most
-  seven days on. Read afresh at every connection, every request and every second, as the STOPs are every second. Any
-  part missing REFUSES the whole check: nothing else is attached here that could run without it.
+* `series.options_route_check(use="health")`: a switch of its own, `[options_health] enabled = true` with the server's
+  region, the owner's permission for diagnostics, and the owner's `deribit` grant for `health` use, naming a region that
+  covers the server's and an expiry at most seven days on. Read afresh at every connection, every request and every
+  second, as the STOPs are every second. Any part missing REFUSES the whole check: nothing else is attached here that
+  could run without it. The feed check's options route has its own switch and use (`[options_diagnostic]`,
+  `diagnostic`): neither opens the other.
 The adapter's own lock is untouched (`deribit.ENABLED`, `sources.BLOCKED_HOSTS`): observe, paper and pilot runs still
 refuse the options input.
 
@@ -559,7 +561,7 @@ def refusal(*, control_path: str, seconds: int, permission: str, stop_files, rou
     if guards.offline():
         return "offline (KT_OFFLINE=1): the venue would be refused; nothing was opened"
     try:
-        series.options_route_check(control_path, route)()
+        series.options_route_check(control_path, route, guards.HEALTH_USE)()
     except guards.IsolationError as e:
         return ("release: " if isinstance(e, guards.NotReleased) else "data rights: " if isinstance(e, guards.DataNotGranted) else "") + str(e)
     return None
@@ -585,7 +587,7 @@ def run(*, state_dir: str, stop_files, options_route, permission: str, seconds: 
         clock, halt = clock or pump.SteadyClock(), halt or threading.Event()
         start_ms = clock()
         last = [start_ms // 1000]
-        watch, route_holds = Watch(clock, ceiling=MAX_REQUESTS), series.options_route_check(control_path, options_route)
+        watch, route_holds = Watch(clock, ceiling=MAX_REQUESTS), series.options_route_check(control_path, options_route, guards.HEALTH_USE)
 
         def each(second: int) -> None:
             last[0] = second
@@ -604,7 +606,7 @@ def run(*, state_dir: str, stop_files, options_route, permission: str, seconds: 
         r = _Run(each)
         p = pump.Pump(r, clock)
         watch.feed = deribit.attach(p, r.hub, **series.options_inputs(control_path, check=watch.check, now_ms=start_ms, connect=watch.connect(connect),
-                                                                     get=watch.get(get), route=options_route, permits=fc.PERMITS), **timing)
+                                                                     get=watch.get(get), route=options_route, use=guards.HEALTH_USE, permits=fc.PERMITS), **timing)
         p.observers.append(watch.observe)
 
         def on_signal(*_):

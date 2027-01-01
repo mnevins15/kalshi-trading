@@ -1175,31 +1175,35 @@ def options_record_start(now_ms: int) -> int:
 
 OPTIONS_ROUTE_OFF = ("the options route is off (options_diagnostic.enabled is false in config): the feed check opens nothing of "
                      "the options venue")
+OPTIONS_HEALTH_OFF = ("the options health check is off (options_health.enabled is false in config; the feed check's own options "
+                      "route does not open it): nothing of the options venue is opened")
 
 
-def options_route_check(control_path: str, route):
-    """The feed check's own route to the options venue (Prompt 24), DEFAULT OFF, for its diagnostic alone: a callable
-    that raises (`deribit.AdapterDisabled`, `guards.DataNotGranted`, `guards.NotReleased`) unless, read afresh at that
-    moment, the route is switched on in the configuration (`route["enabled"]` is True: `[options_diagnostic] enabled =
-    true`), the server declares the region it runs in there (`server_region`), and the owner's grant of the venue's
-    data for diagnostic use is on record, unexpired, naming a region that covers the server's (`guards.route_holds`,
-    after the diagnostic permission). It stands in for the adapter's lock in the feed check ONLY: the lock itself
-    (`deribit.ENABLED`, the host's block) is untouched, and an observe, paper or pilot run still refuses the options
-    input. Nothing moves a diagnostic on to observing or trading."""
+def options_route_check(control_path: str, route, use: str = "diagnostic"):
+    """One of this engine's two routes to the options venue (`guards.ROUTE_USES`), each DEFAULT OFF and for its own use:
+    the feed check's diagnostic (Prompt 24, `[options_diagnostic]`) and the venue's own health check (31T,
+    `[options_health]`, `use="health"`). A callable that raises (`deribit.AdapterDisabled`, `guards.DataNotGranted`,
+    `guards.NotReleased`) unless, read afresh at that moment, the route is switched on in the configuration
+    (`route["enabled"]` is True), the server declares the region it runs in there (`server_region`), and the owner's
+    grant of the venue's data for THAT use is on record, unexpired, naming a region that covers the server's
+    (`guards.route_holds`, after the diagnostic permission). It stands in for the adapter's lock in that check ONLY: the
+    lock itself (`deribit.ENABLED`, the host's block) is untouched, and an observe, paper or pilot run still refuses
+    the options input. Nothing moves a diagnostic on to observing or trading."""
     def check():
         if not isinstance(route, dict) or route.get("enabled") is not True:
-            raise deribit.AdapterDisabled(OPTIONS_ROUTE_OFF)
-        guards.route_holds(control_path, "deribit", "diagnostic", str(route.get("server_region") or ""), ("diagnostic",))
+            raise deribit.AdapterDisabled(OPTIONS_HEALTH_OFF if use == guards.HEALTH_USE else OPTIONS_ROUTE_OFF)
+        guards.route_holds(control_path, "deribit", use, str(route.get("server_region") or ""), ("diagnostic",))
     return check
 
 
-def options_inputs(control_path: str, *, check, now_ms: int, connect=None, get=live.https_get, timeout: float = 10.0, route=None, permits=()) -> dict:
+def options_inputs(control_path: str, *, check, now_ms: int, connect=None, get=live.https_get, timeout: float = 10.0, route=None, use: str = "diagnostic",
+                   permits=()) -> dict:
     """The keyword arguments of `deribit.attach` for a live run, on this engine's own guarded transports.
 
-    `route` (the `[options_diagnostic]` settings) is the feed check's diagnostic route: its check
-    (`options_route_check`) stands where the adapter's lock stands below, before anything is built and at every
-    connection and request, and it is handed to `deribit.attach` as its refusal. Only the two diagnostics pass it:
-    `live_run` with `data_use="diagnostic"`, and `modes/options_diagnostic.py`, which attaches this venue alone.
+    `route` (the settings of `use`'s table) is a diagnostic's own route: its check (`options_route_check`) stands where
+    the adapter's lock stands below, before anything is built and at every connection and request, and it is handed to
+    `deribit.attach` as its refusal. Only the two diagnostics pass it: `live_run` with `data_use="diagnostic"`, and
+    `modes/options_diagnostic.py` (`use="health"`), which attaches this venue alone.
 
     REFUSED (`deribit.AdapterDisabled`) while the adapter is disabled or its host blocked: here, before anything is
     built, and again at every connection and every request, each of which also passes the gates of every guarded read
@@ -1219,8 +1223,8 @@ def options_inputs(control_path: str, *, check, now_ms: int, connect=None, get=l
     if route is None:
         deribit.refuse_unless_enabled()
         refuse = deribit.refuse_unless_enabled
-    else:                                                        # the feed check's route: its own check, in the lock's place
-        refuse = options_route_check(control_path, route)
+    else:                                                        # a diagnostic's route: its own check, in the lock's place
+        refuse = options_route_check(control_path, route, use)
         refuse()
 
     def gate():

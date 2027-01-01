@@ -176,11 +176,13 @@ def test_default_off_the_venue_is_disabled_and_never_opened_whatever_is_granted(
     assert st["coinbase"]["reachability"] == "reached" and st["coinbase"]["data_quality"] == "incomplete or stale"
 
 
-@pytest.mark.parametrize("case", ["no grant", "withdrawn", "expired", "other region", "no server region", "route switched off"])
+@pytest.mark.parametrize("case", ["no grant", "the health check's grant", "withdrawn", "expired", "other region", "no server region", "route switched off"])
 def test_without_a_grant_that_holds_here_the_route_opens_nothing_of_the_venue_and_the_rest_runs(tmp_path, gates, case):
     w = RouteWorld(tmp_path)
     route = dict(ROUTE)
-    if case == "withdrawn":
+    if case == "the health check's grant":
+        grant(w, uses=("health",))
+    elif case == "withdrawn":
         grant(w)
         withdraw(w)
     elif case == "expired":                                                       # made three days ago, ended a second ago
@@ -196,7 +198,7 @@ def test_without_a_grant_that_holds_here_the_route_opens_nothing_of_the_venue_an
         route["enabled"] = False
     rep = start(w, seconds=3, options_route=route)
     assert nothing_of_the_venue(w)
-    why = {"no grant": "no grant on record", "withdrawn": "the grant was withdrawn", "expired": "the grant expired",
+    why = {"no grant": "no grant on record", "the health check's grant": "does not cover diagnostic use", "withdrawn": "the grant was withdrawn", "expired": "the grant expired",
            "other region": "holds in US-NY, not in this server's declared region US-OH",
            "no server region": "this server declares no region it runs in", "route switched off": "the options route is off"}[case]
     st = rep["source_states"]["deribit"]
@@ -366,7 +368,7 @@ def test_observe_and_paper_still_refuse_the_options_input_with_a_route_grant_on_
 
 
 # ------------------------------------------------------------------------------------------------ the grant itself
-def test_a_route_grant_must_name_its_region_and_a_near_expiry_and_only_the_diagnostic(tmp_path):
+def test_a_route_grant_must_name_its_region_and_a_near_expiry_and_only_the_two_uses_of_its_routes(tmp_path):
     w = RouteWorld(tmp_path)
     now = int(time.time() * 1000)
     led = L.Ledger(w.control, clock=Clock(now))                                 # one fixed instant: the 7-day bound is exact
@@ -380,18 +382,29 @@ def test_a_route_grant_must_name_its_region_and_a_near_expiry_and_only_the_diagn
         refused("blocked in this build", uses=["observe"])
         refused("blocked in this build", uses=["diagnostic", "paper"])
         refused("blocked in this build", uses=["pilot"])
-        refused("name each region", regions=None)
-        refused("name each region", regions=["Ohio"])
-        refused("name each region", regions=["us-oh"])
-        refused("expiry no more than 7 days", expires_ts=None)
-        refused("expiry no more than 7 days", expires_ts=now + 7 * DAY + 1)
-        refused("must be in the future", expires_ts=now)
+        refused("blocked in this build", uses=["health", "observe"])
+        refused("name each use", uses=["healthy"])
+        for uses in (["diagnostic"], ["health"], ["diagnostic", "health"]):     # the same terms for the health check's own use
+            refused("name each region", uses=uses, regions=None)
+            refused("name each region", uses=uses, regions=["Ohio"])
+            refused("name each region", uses=uses, regions=["us-oh"])
+            refused("expiry no more than 7 days", uses=uses, expires_ts=None)
+            refused("expiry no more than 7 days", uses=uses, expires_ts=now + 7 * DAY + 1)
+            refused("must be in the future", uses=uses, expires_ts=now)
         assert led.get_meta("data_grant:deribit") is None                       # nothing recorded by a refusal
         rec = guards.grant_data(led, "deribit", ["diagnostic"], basis=BASIS, by="owner", regions=["US-OH", "US"], expires_ts=now + 7 * DAY)
         assert rec["regions"] == ["US", "US-OH"] and rec["expires_ts"] == now + 7 * DAY and rec["uses"] == ["diagnostic"]
         with pytest.raises(guards.DataNotGranted, match="only a route's grant names regions"):
             guards.grant_data(led, "coinbase", ["diagnostic"], basis=BASIS, by="owner", regions=["US"])
         assert guards.grants_state(led)["deribit"] == ["diagnostic"]
+        for subject in guards.DATA_SUBJECTS:                                    # `health` is a use of this venue's data alone
+            if subject != "deribit":
+                with pytest.raises(guards.DataNotGranted, match="name each use, one or more of diagnostic, observe, paper, pilot, history "):
+                    guards.grant_data(led, subject, ["health"], basis=BASIS, by="owner")
+        rec = guards.grant_data(led, "deribit", ["health"], basis=BASIS, by="owner", regions=["US-OH"], expires_ts=now + 7 * DAY)
+        assert rec["uses"] == ["health"] == guards.grants_state(led)["deribit"]  # one record a source: this one replaced the other
+        with pytest.raises(guards.DataNotGranted, match="does not cover diagnostic use"):
+            guards.require_route(led, "deribit", "diagnostic", "US-OH")
     finally:
         led.close()
 
@@ -412,11 +425,13 @@ def test_a_hand_edited_route_grant_beyond_its_limits_holds_nothing(tmp_path):
                          (dict(base, regions=["US-OH"], expires_ts=now + 8 * DAY), "no expiry, or one more than 7 days"),
                          (dict(base, expires_ts=now + DAY), "names no region"),
                          (dict(base, regions=["US-OH"], expires_ts=now + DAY, uses=["diagnostic", "observe"]), None)):
-            led.set_meta("data_grant:deribit", json.dumps(rec))
-            got = guards.route_problem(led.get_meta("data_grant:deribit"), "diagnostic", "US-OH", now)
-            assert (got is None) if why is None else (why in got), (rec, got)
-            if "observe" in rec["uses"]:                                          # observe can never hold while the host is blocked
-                assert "blocked in this build" in guards.grant_problem(json.dumps(rec), "observe", now)
+            for use in ("diagnostic", "health"):
+                rec = dict(rec, uses=[use if u in ("diagnostic", "health") else u for u in rec["uses"]])
+                led.set_meta("data_grant:deribit", json.dumps(rec))
+                got = guards.route_problem(led.get_meta("data_grant:deribit"), use, "US-OH", now)
+                assert (got is None) if why is None else (why in got), (rec, got)
+                if "observe" in rec["uses"]:                                      # observe can never hold while the host is blocked
+                    assert "blocked in this build" in guards.grant_problem(json.dumps(rec), "observe", now)
     finally:
         led.close()
 
@@ -432,6 +447,11 @@ def test_the_grant_command_takes_regions_and_an_expiry(tmp_path, monkeypatch, ca
                    "--region", "US-OH", "--expires", soon])
     out = capsys.readouterr().out
     assert rc == 0 and "deribit for diagnostic use in US-OH until" in out and "opens nothing by itself" in out
+    rc = cli.main(["--config", str(cfg), "data-grant", "deribit", "--use", "health", "--basis", BASIS, "--by", "owner",
+                   "--region", "US-OH", "--expires", soon])
+    assert rc == 0 and "deribit for health use in US-OH until" in capsys.readouterr().out
+    rc = cli.main(["--config", str(cfg), "data-grant", "kraken", "--use", "health", "--basis", BASIS, "--by", "owner"])
+    assert rc != 0 and "kraken: name each use" in capsys.readouterr().err
     rc = cli.main(["--config", str(cfg), "data-grant", "deribit", "--use", "observe", "--basis", BASIS, "--by", "owner",
                    "--region", "US-OH", "--expires", soon])
     assert rc != 0 and "blocked in this build" in capsys.readouterr().err
@@ -439,21 +459,23 @@ def test_the_grant_command_takes_regions_and_an_expiry(tmp_path, monkeypatch, ca
     assert rc != 0 and "name each region" in capsys.readouterr().err
 
 
-def test_the_configuration_switch_is_off_by_default_and_must_be_a_true_boolean(tmp_path):
-    assert cli._read_cfg(None)["options_diagnostic"] == {"enabled": False, "server_region": ""}
-    assert cli._options_route(cli._read_cfg(None)) is None
+@pytest.mark.parametrize("table, other", [("options_diagnostic", "options_health"), ("options_health", "options_diagnostic")])
+def test_each_configuration_switch_is_off_by_default_and_must_be_a_true_boolean(tmp_path, table, other):
+    assert cli._read_cfg(None)[table] == {"enabled": False, "server_region": ""}
+    assert cli._options_route(cli._read_cfg(None), table) is None
     p = tmp_path / "kt.toml"
-    p.write_text('[options_diagnostic]\nenabled = "true"\nserver_region = "US-OH"\n')
+    p.write_text(f'[{table}]\nenabled = "true"\nserver_region = "US-OH"\n')
     with pytest.raises(ValueError, match="must be true or false"):
         cli._read_cfg(str(p))
-    p.write_text('[options_diagnostic]\nenabled = true\nserver_region = "US-OH"\n')
-    assert cli._options_route(cli._read_cfg(str(p))) == {"enabled": True, "server_region": "US-OH"}
+    p.write_text(f'[{table}]\nenabled = true\nserver_region = "US-OH"\n')
+    assert cli._options_route(cli._read_cfg(str(p)), table) == {"enabled": True, "server_region": "US-OH"}
+    assert cli._options_route(cli._read_cfg(str(p)), other) is None               # a file written before this table existed has it off
 
 
-def test_both_configuration_templates_ship_the_route_off_and_name_no_region():
+def test_both_configuration_templates_ship_both_routes_off_and_name_no_region():
     import tomllib
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     for rel in ("deploy/etc/local.toml", "config/example.toml"):
         with open(os.path.join(root, rel), "rb") as fh:
             conf = tomllib.load(fh)
-        assert conf["options_diagnostic"] == {"enabled": False, "server_region": ""}, rel
+        assert conf["options_diagnostic"] == conf["options_health"] == {"enabled": False, "server_region": ""}, rel

@@ -35,6 +35,7 @@ from kalshi_trading.modes import series
 from kalshi_trading.strategy_a import deribit, sources
 from kalshi_trading.strategy_a.wsclient import WsClient, WsClosed, WsRefused
 
+health = functools.partial(grant, uses=("health",))        # the owner's grant for this check's own use (made up)
 S, HOUR = 1_000_000_000, 60 * MIN
 T0 = G + 100_000                                    # 2 February 2027, 12:01:40 UTC: the record starts a day before 12:00
 START = G - 24 * HOUR + 1
@@ -237,11 +238,11 @@ class Venue:
 
 @pytest.fixture
 def world(tmp_path, monkeypatch):
-    """A state folder with the release and the owner's grant on record (made up) and both STOPs set; the venue's lock
-    is never touched."""
+    """A state folder with the release and the owner's grant for health use on record (made up) and both STOPs set; the
+    venue's lock is never touched."""
     monkeypatch.delenv("KT_OFFLINE")                            # sockets stay forbidden by conftest; the transports are fakes
     w = World(tmp_path)
-    grant(w)
+    health(w)
     yield w
     assert deribit.ENABLED is False and deribit.HOST in sources.BLOCKED_HOSTS and all(os.path.exists(s) for s in w.stops)
 
@@ -737,8 +738,8 @@ def nothing_opened(v):
     return v.sockets == [] and v.asked == [] and v.commands == []
 
 
-@pytest.mark.parametrize("case", ["route off", "no region", "no grant", "other region", "withdrawn", "expired", "no release", "no control ledger",
-                                  "a STOP not set", "offline", "no basis", "seconds", "a shadow run"])
+@pytest.mark.parametrize("case", ["route off", "no region", "no grant", "the feed check's grant", "other region", "withdrawn", "expired", "no release",
+                                  "no control ledger", "a STOP not set", "offline", "no basis", "seconds", "a shadow run"])
 def test_every_part_of_the_gate_refuses_before_anything_is_opened(world, monkeypatch, case):
     v, kw, lock = Venue(Sim()), {}, None
     if case == "route off":
@@ -756,14 +757,16 @@ def test_every_part_of_the_gate_refuses_before_anything_is_opened(world, monkeyp
                         guards.grant_data(led, s, list(guards.DATA_USES), basis=BASIS, by="owner")
             led.close()
             if case == "no release":
-                grant(world)
+                health(world)
+    elif case == "the feed check's grant":
+        grant(world)
     elif case == "other region":
-        grant(world, regions=("US-NY",))
+        health(world, regions=("US-NY",))
     elif case == "withdrawn":
         withdraw(world)
     elif case == "expired":
         now = int(time.time() * 1000)
-        grant(world, clock=lambda: now - 3 * 24 * HOUR, expires_ms=now - 1_000)
+        health(world, clock=lambda: now - 3 * 24 * HOUR, expires_ms=now - 1_000)
     elif case == "a STOP not set":
         os.remove(world.stops[1])
     elif case == "offline":
@@ -771,8 +774,8 @@ def test_every_part_of_the_gate_refuses_before_anything_is_opened(world, monkeyp
     elif case == "a shadow run":
         lock = open(os.path.join(world.state_dir, "shadow.lock"), "a+")
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    why = {"route off": "the options route is off", "no region": "declares no region", "no grant": "data rights: .*no grant on record",
-           "other region": "holds in US-NY", "withdrawn": "the grant was withdrawn", "expired": "the grant expired", "no release": "^release: .*sealed",
+    why = {"route off": "the options health check is off", "no region": "declares no region it runs in .options_health.server_region",
+           "no grant": "data rights: .*no grant on record", "the feed check's grant": "data rights: .*does not cover health use", "other region": "holds in US-NY", "withdrawn": "the grant was withdrawn", "expired": "the grant expired", "no release": "^release: .*sealed",
            "no control ledger": "^release: .*no control ledger", "a STOP not set": "^STOP: the order sender's STOP switch is not set",
            "offline": "KT_OFFLINE=1", "no basis": "state the basis", "seconds": "--seconds must be", "a shadow run": "a shadow run holds the feeds"}[case]
     with pytest.raises(fc.FeedCheckBlocked, match=why):
@@ -824,18 +827,22 @@ def test_no_other_permission_opens_it_and_it_opens_nothing_else(world):
 
 
 # ------------------------------------------------------------------------------------------------ the command
-def command(w, v, monkeypatch, *, seconds="900", read=True, route=True):
+def conf(w, on=("options_health",), read=True):
+    """The settings the commands read; `on`: the tables of the venue's two routes that are switched on."""
+    return {"production": {"read_enabled": read}, "state_dir": w.state_dir, "artifacts_dir": "/nonexistent",
+            "pilot": {"sender_state_dir": os.path.dirname(w.stops[1])},
+            **{t: {"enabled": t in on, "server_region": "US-OH"} for t in ("options_diagnostic", "options_health")}}
+
+
+def command(w, v, monkeypatch, *, seconds="900", **kw):
     """`kt feed-check --options-health` with the fake venue and its time stood in for the transports."""
     monkeypatch.setattr(cli, "_connect", lambda *a, **kw: pytest.fail("no key may be loaded"))
     monkeypatch.setattr(fc, "run", lambda **kw: pytest.fail("the feed check proper may not run"))
     monkeypatch.setattr(od, "run", functools.partial(od.run, signals=False, clock=v.sim, connect=v.connect, get=v.get, drive=v.sim.drive,
                                                      sleep=v.sim.sleep, now=v.sim.mono))
-    cfg = {"production": {"read_enabled": read}, "state_dir": w.state_dir, "artifacts_dir": "/nonexistent",
-           "pilot": {"sender_state_dir": os.path.dirname(w.stops[1])},
-           "options_diagnostic": {"enabled": route, "server_region": "US-OH"}}
     a = cli.parser().parse_args(["--config", "kt.toml", "feed-check", "--options-health", "--seconds", seconds, "--permission", PERMISSION])
     assert cli.needs_execution_settings(a) is False
-    return cli.cmd_feed_check(a, cfg)
+    return cli.cmd_feed_check(a, conf(w, **kw))
 
 
 def test_the_command_loads_no_key_and_its_exit_code_says_which(world, monkeypatch, capsys):
@@ -852,12 +859,39 @@ def test_the_command_loads_no_key_and_its_exit_code_says_which(world, monkeypatc
     assert "no five-minute update could be judged" in capsys.readouterr().err
     monkeypatch.undo()
     monkeypatch.delenv("KT_OFFLINE")
-    for kw in (dict(read=False), dict(route=False)):
+    for kw in (dict(read=False), dict(on=())):
         v = Venue(Sim())
         assert command(world, v, monkeypatch, **kw) == 2 and nothing_opened(v)
         assert capsys.readouterr().out.startswith("REFUSED: ")
         monkeypatch.undo()
         monkeypatch.delenv("KT_OFFLINE")
+
+
+@pytest.mark.parametrize("uses", [("diagnostic",), ("health",), ("diagnostic", "health")], ids="+".join)
+@pytest.mark.parametrize("on", [("options_diagnostic",), ("options_health",), ("options_diagnostic", "options_health")], ids="+".join)
+def test_neither_switch_and_neither_grant_opens_the_other_command(world, monkeypatch, capsys, on, uses):
+    """Two commands open this venue, each on its own switch and the owner's grant for its own use. With the older switch and grant
+    the health check ran too, so that a yes to the one was a yes to the other."""
+    grant(world, uses=uses)
+    v = Venue(Sim())
+    opens = "options_health" in on and "health" in uses
+    assert command(world, v, monkeypatch, seconds="60", on=on) == (3 if opens else 2)
+    assert nothing_opened(v) is not opens
+    said = capsys.readouterr()
+    assert opens or said.out.startswith("REFUSED: the options health check is off" if "options_health" not in on else
+                                        "REFUSED: data rights: no data right on record (kt data-grant): deribit for health use: the grant on record")
+    # the plain feed check, asked with the same settings and the same record: its own switch and its own use, whatever this one holds
+    given = {}
+    monkeypatch.undo()
+    monkeypatch.setattr(fc, "run", lambda **kw: given.update(kw) or {"diagnostic_result": {"success": False}})
+    monkeypatch.setattr(od, "run", lambda **kw: pytest.fail("the health check may not run"))
+    assert cli.cmd_feed_check(cli.parser().parse_args(["feed-check", "--permission", PERMISSION]), conf(world, on)) == 3
+    assert given["options_route"] == (ROUTE if "options_diagnostic" in on else None)
+    if "options_diagnostic" in on and "diagnostic" in uses:
+        series.options_route_check(world.control, given["options_route"])()
+    else:
+        with pytest.raises((deribit.AdapterDisabled, guards.DataNotGranted), match="the options route is off|does not cover diagnostic use"):
+            series.options_route_check(world.control, given["options_route"])()
 
 
 def test_with_its_real_threads_and_waits_it_runs_for_its_time_and_stops_clean(world, monkeypatch):

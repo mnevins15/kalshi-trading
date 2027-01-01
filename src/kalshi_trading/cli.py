@@ -31,7 +31,8 @@ DEFAULT_FIXTURE = os.path.join(os.path.dirname(__file__), "..", "..", "fixtures"
 
 
 _SWITCHES = (("prodcheck", "enabled"), ("production", "read_enabled"), ("pilot", "enabled"), ("pilot", "evaluator"), ("backfill", "enabled"),
-             ("fee_schedule", "membership_confirmed"), ("timing_diagnostic", "enabled"), ("options_diagnostic", "enabled"))
+             ("fee_schedule", "membership_confirmed"), ("timing_diagnostic", "enabled"), ("options_diagnostic", "enabled"),
+             ("options_health", "enabled"))
 PILOT_SOCKET = "/run/kt-pilot/pilot.sock"        # the isolated sender listens here (made by `sudo kt-pilot-start`, mode 2750 kt-exec:kt)
 PILOT_PUBLISHED = "/var/lib/kt/state/published"  # the feed owner's evidence for the sender (2750 kt:kt, made by the migration; kt-exec is in group kt)
 
@@ -53,7 +54,8 @@ def _read_cfg(path) -> dict:
     because code that asked only whether the value was "truthy" would have read each of them as on."""
     cfg = {"state_dir": "state", "artifacts_dir": "artifacts", "fees": [], "fee_schedule": {}, "account": {},
            "prodcheck": {"enabled": False}, "production": {"read_enabled": False}, "pilot": {"enabled": False}, "backfill": {"enabled": False},
-           "timing_diagnostic": {"enabled": False}, "options_diagnostic": {"enabled": False, "server_region": ""}, "blind": {}}
+           "timing_diagnostic": {"enabled": False}, "options_diagnostic": {"enabled": False, "server_region": ""},
+           "options_health": {"enabled": False, "server_region": ""}, "blind": {}}
     loaded = None
     if path:
         # One open: the settings parsed and the file instance Stage B's switch is bound to (`stage_b_switch`) are the same.
@@ -855,9 +857,10 @@ def cmd_data_grant(a, cfg):
     return 0
 
 
-def _options_route(cfg) -> dict | None:
-    """The feed check's options route (`[options_diagnostic]`), or None while it is off (the default)."""
-    o = cfg.get("options_diagnostic") or {}
+def _options_route(cfg, table: str = "options_diagnostic") -> dict | None:
+    """A diagnostic's route to the options venue, or None while it is off (the default): the feed check's own
+    (`[options_diagnostic]`), or that of `--options-health` (`[options_health]`). Neither switch opens the other."""
+    o = cfg.get(table) or {}
     if o.get("enabled") is not True:
         return None
     return {"enabled": True, "server_region": str(o.get("server_region") or "")}
@@ -1071,8 +1074,9 @@ def cmd_feed_check(a, cfg):
     attached sent enough whole data and the frozen reader read Kalshi's book as received), which is NOT eligibility
     and qualifies nothing; 3: it did not (`diagnostic_result.why_not`); 2: refused, or the run failed (redacted).
 
-    `--options-health` (modes/options_diagnostic.py) is the options venue's two public routes ALONE, under the options
-    route's own gate: no key, strategy or model, counts and one outcome for each route; the same exit codes."""
+    `--options-health` (modes/options_diagnostic.py) is the options venue's two public routes ALONE, under a switch and a
+    grant of its own (`[options_health]`, `--use health`): no key, strategy or model, counts and one outcome for each
+    route; the same exit codes."""
     from .modes import feed_check as fc
     from .modes import options_diagnostic, shadow
     if not cfg["production"].get("read_enabled"):
@@ -1081,7 +1085,7 @@ def cmd_feed_check(a, cfg):
     try:
         if a.options_health:
             rep = options_diagnostic.run(state_dir=cfg["state_dir"], stop_files=_stop_files(cfg), seconds=a.seconds, permission=a.permission,
-                                         options_route=_options_route(cfg))
+                                         options_route=_options_route(cfg, "options_health"))
         else:
             rep = fc.run(state_dir=cfg["state_dir"], artifacts_dir=cfg["artifacts_dir"], connect_api=lambda: _connect(cfg, "prod"),
                          stop_files=_stop_files(cfg), seconds=a.seconds, permission=a.permission, options_route=_options_route(cfg))
@@ -2493,7 +2497,8 @@ def parser() -> argparse.ArgumentParser:
     s.set_defaults(fn=cmd_permit)
     s = sub.add_parser("data-grant", help="owner record that one source's data may be used for the named uses, with the basis checked")
     s.add_argument("source", choices=list(guards.DATA_SUBJECTS))
-    s.add_argument("--use", action="append", required=True, choices=list(guards.DATA_USES), help="one use; repeat for more (no wildcard)")
+    s.add_argument("--use", action="append", required=True, choices=[*guards.DATA_USES, guards.HEALTH_USE],
+                   help="one use; repeat for more (no wildcard). health: deribit alone, for feed-check --options-health and nothing else")
     s.add_argument("--basis", required=True, help="the agreement or written answer you checked: which, its date and what it covers")
     s.add_argument("--by", required=True)
     s.add_argument("--region", action="append", help="a route's grant only (deribit): an ISO 3166 code the basis covers, as US-OH or US; "
@@ -2531,9 +2536,9 @@ def parser() -> argparse.ArgumentParser:
                                                             "so, and a longer run is the remedy")
     s.add_argument("--permission", required=True, help="your statement of the basis on which this use of the sources' data is permitted "
                                                        "(shown in the report, never stored)")
-    s.add_argument("--options-health", action="store_true", help="the options venue's two public routes ALONE, and only while the options "
-                                                                 "route's own switch, your permission and your grant hold: counts and one outcome "
-                                                                 "for each route; no key, strategy or model (give --seconds 900)")
+    s.add_argument("--options-health", action="store_true", help="the options venue's two public routes ALONE, and only while its own switch "
+                                                                 "([options_health]), your permission and your grant for health use hold: counts "
+                                                                 "and one outcome for each route; no key, strategy or model (give --seconds 900)")
     s.set_defaults(fn=cmd_feed_check)
     s = sub.add_parser("timing-diagnostic", help="OPT-IN, READ-ONLY, data key only: time the pilot's six pre-order reads on its connection "
                                                  "pool, on one unrelated market (no order, no record; off in config by default)")
