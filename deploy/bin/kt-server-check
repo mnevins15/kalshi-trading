@@ -143,6 +143,26 @@ clock_check() {
     esac
 }
 
+watcher_check() {   # the independent watcher (docs/RUNBOOK.md): off until the owner turns it on, which is not a failure
+    local is rc
+    [ -e /etc/systemd/system/kt-watch.service ] || return 0                 # the layout section says it is not installed
+    is=$(systemctl is-active kt-watch.service 2>/dev/null)
+    if [ "$is" != active ]; then
+        if systemctl is-enabled --quiet kt-watch.service 2>/dev/null; then
+            fail "the watcher is turned on but not running (${is:-unknown}): journalctl -u kt-watch -n 20 --no-pager"
+        else
+            skip "the watcher is installed and not turned on (docs/RUNBOOK.md, \"The watcher\")"
+        fi
+        return 0
+    fi
+    (cd / && sudo -u kt -H "$KT" watch status) >/dev/null 2>&1; rc=$?
+    case "$rc" in
+        0) pass "the watcher is running and has nothing open" ;;
+        1) warn "the watcher is running and something is open: kt watch status" ;;
+        *) fail "the watcher is running but its status is missing or old (exit $rc): journalctl -u kt-watch -n 20 --no-pager" ;;
+    esac
+}
+
 echo "== machine =="
 . /etc/os-release
 [ "$ID $VERSION_ID" = "ubuntu 24.04" ] && pass "Ubuntu 24.04" || fail "expected Ubuntu 24.04, found $ID $VERSION_ID"
@@ -240,6 +260,7 @@ fi
 check "journal is kept across reboots" test -d /var/log/journal
 beat=$(journalctl -u kt.service -o cat -n 40 --no-pager 2>/dev/null | grep '"heartbeat"' | tail -1)
 [ -n "$beat" ] && pass "last heartbeat: ${beat:0:200}" || warn "no heartbeat in the journal yet (the first comes within 30 s of a start)"
+watcher_check
 statuses
 
 echo "== strategy sandbox =="

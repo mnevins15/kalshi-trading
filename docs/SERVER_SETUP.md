@@ -6,8 +6,9 @@ here was done for you: no account, no instance, no key, no contact with Kalshi.
 
 What the finished server is:
 
-* three users that cannot log in and have no `sudo`: `kt` runs the engine, `kt-deploy` owns the code and the
-  read-only GitHub key, `kt-strategy` runs the frozen strategy code with no network and no sight of the key;
+* four users that cannot log in and have no `sudo`: `kt` runs the engine, `kt-deploy` owns the code and the
+  read-only GitHub key, `kt-strategy` runs the frozen strategy code with no network and no sight of the key, and
+  `kt-watch` is for the independent watcher, which stays off until you turn it on (`RUNBOOK.md`, "The watcher");
 * a service that **starts disarmed every time** (boot, crash, hang, update), with the STOP switch set on a new
   server and production switched off in the configuration;
 * no credentials until you install them yourself, on the server, with one command.

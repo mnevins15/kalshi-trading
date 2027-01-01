@@ -68,6 +68,17 @@ SENDER_GROUPS = {"kt-exec", "kt", "kt-strategy"}     # kt-exec-migrate: useradd 
 # kt-exec-migrate apply makes it, and the update's set-up on a server migrated before it existed (Prompt 22).
 KEY_HOLDERS = "kt-sender"
 LAYOUTS = ("original", "migrated", "rolled-back")
+# The independent watcher (docs/RUNBOOK.md), the same in every layout: its user and unit files, which deploy/bootstrap.sh
+# puts there, and the folders that exist once the owner has turned it on.
+WATCHER = "kt-watch"
+WATCHER_FILES = tuple((f"/etc/systemd/system/{n}", f"deploy/systemd/{n}") for n in
+                      ("kt-watch.service", "kt-watch-facts@.service", "kt-watch-stop@.path", "kt-watch-stop@.service"))
+WATCHER_FOLDERS = [
+    ("/var/lib/kt-watch", "700 kt-watch:kt-watch", "its own record"),
+    ("/run/kt-watch-stop", "1730 root:kt-watch", "where it asks for a STOP"),
+    ("/run/kt-watch-facts/kt", "2750 kt:kt-watch", "the facts of the engine's user, which it can only read"),
+    ("/run/kt-watch-facts/kt-exec", "2750 kt-exec:kt-watch", "the facts of the sender's user, which it can only read"),
+]
 
 # (path, mode, owner, group, must exist, what it is for), by layout. Each row is what the script named last wrote:
 # a test compares these tables with deploy/bootstrap.sh, deploy/admin/kt-exec-migrate and kt_exec_key.owners().
@@ -525,6 +536,47 @@ def boundaries(world: World, rep: Report, layout: str) -> None:
             cannot("kt-exec", "-x", STATE, "the user kt-exec (left by the rollback) cannot open the engine's folder")
 
 
+def watcher(world: World, rep: Report) -> None:
+    """The independent watcher: there whole, or not at all (an earlier build). On or off is a line of kt-server-check's.
+    It can ask for a STOP switch and can clear none, read no ledger and no key, because of what is checked here."""
+    u = world.user(WATCHER)
+    have = [path for path, _ in WATCHER_FILES if _exists(world, path)]
+    if u is None and not have:
+        rep.skip("the watcher is not installed (this server's build comes before it)")
+        return
+    if not rep.check(u is not None and len(have) == len(WATCHER_FILES), "the watcher's user and its four unit files are there",
+                     f"the watcher is half installed (its user {'exists' if u else 'is missing'}; {len(have)} of {len(WATCHER_FILES)} unit "
+                     "files): the update's set-up completes it (sudo bash /opt/kalshi-trading/deploy/bootstrap.sh)"):
+        return
+    m = world.members(WATCHER) or set()
+    rep.check(u["shell"] == "/usr/sbin/nologin" and 0 < u["uid"] < 1000 and u["groups"] == {WATCHER} and m == {WATCHER},
+              "user kt-watch cannot log in, is in no group but its own, and nobody else is in that one",
+              f"user kt-watch is not as the set-up makes it (shell {u['shell']}, groups {sorted(u['groups'])}, its group's members {sorted(m)})")
+    for path, rel in WATCHER_FILES:
+        try:
+            same = world.read(regular(world, path)) == world.read(regular(world, f"{REPO}/{rel}"))
+        except Unreadable as e:
+            rep.bad(f"{path} could not be compared with the checkout's {rel}: {e}")
+            continue
+        st = world.lstat(path)
+        rep.check(same and f"{_mode(st)} {':'.join(world.names(st))}" == "644 root:root", f"{path} is root's and the checkout's own",
+                  f"{path} is not root's copy (644 root:root) of the checkout's {rel}: the update's set-up puts it right "
+                  "(sudo bash /opt/kalshi-trading/deploy/bootstrap.sh)")
+    for path, want, what in WATCHER_FOLDERS:
+        st = world.lstat(path)
+        if st is not None:
+            got = f"{_mode(st)} {':'.join(world.names(st))}"
+            rep.check(got == want and stat.S_ISDIR(st.st_mode), f"{path} {got} (the watcher: {what})", f"{path} is {got}; it must be a folder, {want} ({what})")
+    for flag, path, what in (("-x", STATE, "cannot open the engine's folder: its STOP switch and its ledgers"),
+                             ("-x", SENDER, "cannot open the sender's folder: its STOP switch and its ledgers"),
+                             ("-x", "/etc/kt", "cannot open the settings' and the keys' folder"),
+                             ("-w", f"{REPO}/src/kalshi_trading/watch.py", "cannot change the code")):
+        if _exists(world, path):
+            got = world.access(WATCHER, flag, path)
+            rep.check(got == "no", f"the watcher's user {what}",
+                      f"the watcher's user {what}: NOT SO (the test as {WATCHER} {'did not run' if got == 'error' else 'said yes'})")
+
+
 def run(world: World, rep: Report) -> str:
     layout, _ = decide(world, rep)
     if layout not in LAYOUTS:
@@ -538,6 +590,7 @@ def run(world: World, rep: Report) -> str:
             sender_user(world, rep)
             key_holders(world, rep, layout)
         boundaries(world, rep, layout)
+        watcher(world, rep)
     except Unreadable as e:
         rep.bad(f"layout: {e}")
     return layout

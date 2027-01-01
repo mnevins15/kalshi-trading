@@ -25,6 +25,8 @@ DEPLOY = os.path.join(REPO, "deploy")
 SCRIPTS = ["bootstrap.sh", "bin/kt", "bin/kt-offline", "bin/kt-emergency-stop", "bin/kt-update", "bin/kt-set-key", "bin/kt-exec-key", "bin/kt-server-check",
            "bin/kt-scan-keys"]
 UNITS = ["kt.service", "kt-strategy.socket", "kt-strategy@.service", "kt-shadow.service"]
+WATCHER_UNITS = ["kt-watch.service", "kt-watch-facts@.service", "kt-watch-stop@.path", "kt-watch-stop@.service"]
+UNITS += WATCHER_UNITS
 
 
 def unit(name: str) -> dict:
@@ -285,6 +287,90 @@ def test_the_shadow_unit_runs_the_read_only_command_is_never_started_for_the_own
         code = open(os.path.join(DEPLOY, "bin", name)).read()
         uses = [line.strip() for line in code.splitlines() if "kt-shadow" in line and not line.lstrip().startswith("#")]
         assert uses and all("systemctl stop kt-shadow.service" in x or "is-active kt-shadow.service" in x for x in uses), (name, uses)
+
+
+def test_the_watcher_is_installed_off_and_one_that_is_on_goes_on_with_the_new_code(tmp_path):
+    """docs/RUNBOOK.md, "The watcher". Its files are put in place and its user is made; nothing enables or starts it. The one
+    command that names it restarts it only if it runs already."""
+    cmds = bootstrap(tmp_path / "root")
+    assert [c for c in cmds if "kt-watch" in c] == [
+        "useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin kt-watch",
+        *(f"chown root:root /etc/systemd/system/{name}" for name in WATCHER_UNITS), "systemctl try-restart kt-watch.service"]
+    assert bootstrap(tmp_path / "root")[-1:] == cmds[-1:] == ["systemctl try-restart kt-watch.service"]
+    for name in WATCHER_UNITS:                                              # one switch: the rest starts and stops with it
+        assert ("Install" in unit(name)) is (name == "kt-watch.service"), name
+        assert name == "kt-watch.service" or "/var/lib/%i/state" in unit(name).get("Unit", {}).get("ConditionPathExists", []) + [
+            w.strip("\"'").removesuffix("/STOP") for w in unit(name).get("Service", {}).get("ExecStart", [""])[0].split()], name
+    u = unit("kt-watch.service")
+    assert sorted(u["Unit"]["Wants"][0].split()) == ["kt-watch-facts@kt-exec.service", "kt-watch-facts@kt.service", "kt-watch-stop@kt-exec.path", "kt-watch-stop@kt.path"]
+    for name in ("kt-watch-facts@.service", "kt-watch-stop@.path"):
+        assert unit(name)["Unit"]["PartOf"] == ["kt-watch.service"]
+    for rel in ("kt-update", "kt-emergency-stop", "kt-offline", "kt-set-key", "kt-exec-run", "kt-pilot-start"):
+        assert "kt-watch" not in open(os.path.join(DEPLOY, "bin", rel)).read(), rel
+
+
+def test_the_watchers_units_can_set_a_stop_and_do_nothing_else(capsys):
+    """What each of them runs, as whom, and what is closed to it (the modes of the folders: tests/test_watch.py, and the layout
+    check's own tests)."""
+    main, facts, path, stop = (unit(name) for name in WATCHER_UNITS)
+    kt = "/opt/kalshi-trading/.venv/bin/kt"
+    assert main["Service"]["ExecStart"] == [f"{kt} watch run"] and facts["Service"]["ExecStart"] == [f"{kt} watch facts --side %i"]
+    for words in (["watch", "run"], ["watch", "facts"], ["watch", "status"]):
+        with pytest.raises(SystemExit) as e:
+            cli.main([*words, "--help"])
+        assert e.value.code == 0 and "usage: kt " + " ".join(words) in capsys.readouterr().out
+    with pytest.raises(SystemExit):                                         # and there is no other: none that clears, arms or sends
+        cli.main(["watch", "--help"])
+    assert "{status,run,facts}" in capsys.readouterr().out
+    # the only program that touches a switch creates it, as the folder's owner; root only takes the request away, afterwards
+    assert stop["Service"]["User"] == ["%i"] and stop["Service"]["Type"] == ["oneshot"]
+    assert stop["Service"]["ExecStart"] == ["""/bin/sh -c ': >> "/var/lib/%i/state/STOP"'"""]
+    assert stop["Service"]["ExecStartPost"] == ["+/bin/rm -f /run/kt-watch-stop/%i"] and path["Path"] == {"PathExists": ["/run/kt-watch-stop/%i"]}
+    root = [v for u in (main, facts, stop) for k, vs in u["Service"].items() if k.startswith("Exec") for v in vs if v.startswith("+")]
+    assert sorted(root) == sorted(["+/usr/bin/install -d -m 1730 -o root -g kt-watch /run/kt-watch-stop",
+                                   "+/usr/bin/install -d -m 2750 -o %i -g kt-watch /run/kt-watch-facts/%i", "+/bin/rm -f /run/kt-watch-stop/%i"])
+    # the watcher: its own user, no network, no key, no ledger; it may write its own two folders and the requests
+    svc = main["Service"]
+    assert svc["User"] == svc["Group"] == ["kt-watch"] and "SupplementaryGroups" not in svc
+    assert {"-/etc/kt", "-/var/lib/kt/state", "-/var/lib/kt-exec/state", "-/run/credentials"} <= set(svc["InaccessiblePaths"][0].split())
+    assert svc["ReadWritePaths"] == ["-/run/kt-watch-stop"] and svc["StateDirectory"] == svc["RuntimeDirectory"] == ["kt-watch"]
+    assert facts["Service"]["User"] == ["%i"] and facts["Service"]["ReadWritePaths"] == ["/var/lib/%i/state -/run/kt-watch-facts/%i"]
+    for name in ("kt-watch.service", "kt-watch-facts@.service", "kt-watch-stop@.service"):
+        svc = unit(name)["Service"]
+        for key, want in dict(PrivateNetwork="yes", IPAddressDeny="any", RestrictAddressFamilies="AF_UNIX", ProtectSystem="strict", NoNewPrivileges="yes",
+                              CapabilityBoundingSet="", AmbientCapabilities="", UMask="0077", PrivateTmp="yes", ProtectHome="yes").items():
+            assert svc[key] == [want], (name, key)
+        assert not {"EnvironmentFile", "LoadCredential"} & set(svc) and not any("KT_" in v or "KALSHI" in v for v in svc.get("Environment", [])), name
+
+
+def test_the_server_check_reads_the_watcher_as_off_running_or_broken(tmp_path):
+    """The function of kt-server-check itself, with systemctl and sudo stood in for. Off is a SKIP: only a watcher that is
+    turned on and does not watch fails a server."""
+    text = open(os.path.join(DEPLOY, "bin", "kt-server-check")).read()
+    fn = re.search(r"^watcher_check\(\) \{.*?^\}$", text, re.S | re.M).group(0)
+    unit_file = "/etc/systemd/system/kt-watch.service"
+    assert text.count("\nwatcher_check\n") == 1 and fn.count(unit_file) == 1
+    (tmp_path / "there").write_text("")
+    bins = tmp_path / "bin"
+    bins.mkdir()
+    for name, body in (("systemctl", 'case "$1" in is-active) echo "$IS"; [ "$IS" = active ];; is-enabled) [ "$ENABLED" = yes ];; *) exit 9;; esac'),
+                       ("sudo", '[ "$*" = "-u kt -H /x/kt watch status" ] || exit 9\necho "a line the check does not repeat"; exit "$WATCH"')):
+        (bins / name).write_text(f"#!/bin/sh\n{body}\n")
+        (bins / name).chmod(0o755)
+
+    def says(there="there", IS="inactive", ENABLED="no", WATCH="9"):
+        prog = ('pass() { echo "PASS $*"; }; fail() { echo "FAIL $*"; }; warn() { echo "WARN $*"; }; skip() { echo "SKIP $*"; }\nKT=/x/kt\n'
+                + fn.replace(unit_file, str(tmp_path / there)) + "\nwatcher_check")
+        r = subprocess.run(["bash", "-c", prog], capture_output=True, text=True, env=dict(PATH=f"{bins}:/usr/bin:/bin", IS=IS, ENABLED=ENABLED, WATCH=WATCH))
+        assert r.returncode == 0 and r.stderr == ""
+        return r.stdout
+    assert says(there="absent") == ""                                    # an earlier build: the layout section has said so
+    assert says().startswith("SKIP the watcher is installed and not turned on")
+    assert says(IS="failed").startswith("SKIP") and says(IS="activating", ENABLED="yes").startswith("FAIL the watcher is turned on but not running (activating)")
+    assert says(ENABLED="yes").startswith("FAIL the watcher is turned on but not running (inactive)")
+    assert says(IS="active", ENABLED="yes", WATCH="0") == "PASS the watcher is running and has nothing open\n"
+    assert says(IS="active", WATCH="1") == "WARN the watcher is running and something is open: kt watch status\n"
+    assert says(IS="active", WATCH="2").startswith("FAIL the watcher is running but its status is missing or old (exit 2)")
 
 
 def test_the_strategy_unit_has_no_network_no_credentials_and_runs_the_approved_folder_only():
@@ -636,7 +722,8 @@ def test_systemd_accepts_the_unit_files(tmp_path):
     for name in UNITS:
         shutil.copy(os.path.join(DEPLOY, "systemd", name), tmp_path / name)
     run = subprocess.run(["systemd-analyze", "verify", str(tmp_path / "kt.service"), str(tmp_path / "kt-strategy.socket"), str(tmp_path / "kt-strategy@x.service"),
-                          str(tmp_path / "kt-shadow.service")],
+                          str(tmp_path / "kt-shadow.service"), str(tmp_path / "kt-watch.service"), str(tmp_path / "kt-watch-facts@kt.service"),
+                          str(tmp_path / "kt-watch-stop@kt.path"), str(tmp_path / "kt-watch-stop@kt-exec.service")],
                          capture_output=True, text=True, env=dict(os.environ, SYSTEMD_UNIT_PATH=f"{tmp_path}:"))
     complaints = [line for line in (run.stderr + run.stdout).splitlines() if line.strip()
                   and "is not executable: No such file or directory" not in line]       # the server's own paths do not exist here

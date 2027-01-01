@@ -33,7 +33,7 @@ def load(path, name):
 
 
 kl = load(MODULE, "kt_layout_under_test")
-UIDS = {"root": 0, "kt": 999, "kt-deploy": 998, "kt-strategy": 997, "kt-exec": 996}
+UIDS = {"root": 0, "kt": 999, "kt-deploy": 998, "kt-strategy": 997, "kt-exec": 996, "kt-watch": 995}
 OWNER_DIGEST = "d" * 64
 
 
@@ -579,6 +579,103 @@ def test_the_access_boundaries_of_each_layout_are_tried_as_each_user(tmp_path):
     assert ("kt-exec", "-x", kl.STATE) in tried["rolled-back"] and ("kt-exec", "-r", kl.KEY) in tried["rolled-back"]
     for layout in tried:
         assert {("kt-strategy", "-r", kl.KEY), ("kt-deploy", "-r", kl.KEY)} <= tried[layout]
+
+
+# ---------------------------------------------------------------------------------------------------- the watcher
+def with_watcher(w, *, on=False) -> FakeWorld:
+    """The watcher as deploy/bootstrap.sh installs it; ON: and the folders its units make."""
+    w.add_user(kl.WATCHER)
+    for path, rel in kl.WATCHER_FILES:
+        w.put(path, 0o644, "root", "root", (ROOT / rel).read_bytes())
+        w.put(f"{kl.REPO}/{rel}", 0o644, "kt-deploy", "kt-deploy", (ROOT / rel).read_bytes())
+    w.put(f"{kl.REPO}/src/kalshi_trading/watch.py", 0o644, "kt-deploy", "kt-deploy")
+    if on:
+        for path, want, _ in kl.WATCHER_FOLDERS:
+            mode, owner = want.split()
+            owner, group = owner.split(":")
+            if owner in w.users or owner == "root":
+                w.mkdir(path, int(mode, 8), owner, group)
+    return w
+
+
+@pytest.mark.parametrize("layout", ["original", "migrated", "rolled-back"])
+def test_the_watcher_passes_in_every_layout_on_or_off_and_a_server_without_it_passes_too(tmp_path, layout):
+    w = server(tmp_path, layout)
+    rc, out, _ = check(w)
+    assert rc == 0 and "SKIP  the watcher is not installed" in out, out
+    for on in (False, True):
+        rc, out, found = check(with_watcher(server(tmp_path / f"watcher-{on}", layout), on=on))
+        assert (rc, fails(out), found) == (0, [], layout), out
+        assert "PASS  the watcher's user cannot open the engine's folder: its STOP switch and its ledgers" in out
+        assert ("PASS  the watcher's user cannot open the sender's folder" in out) is (layout != "original")
+        assert ("PASS  /run/kt-watch-stop 1730 root:kt-watch" in out) is on
+
+
+@pytest.mark.parametrize("case, says", [
+    ("no-user", "the watcher is half installed (its user is missing; 4 of 4 unit files)"),
+    ("one-file-missing", "the watcher is half installed (its user exists; 3 of 4 unit files)"),
+    ("only-the-user", "the watcher is half installed (its user exists; 0 of 4 unit files)"),
+    ("login-shell", "user kt-watch is not as the set-up makes it (shell /bin/bash"),
+    ("in-the-engines-group", "user kt-watch is not as the set-up makes it"),
+    ("someone-in-its-group", "its group's members ['kt', 'kt-watch']"),
+    ("an-edited-unit", "/etc/systemd/system/kt-watch-stop@.service is not root's copy (644 root:root) of the checkout's"),
+    ("a-unit-others-may-write", "/etc/systemd/system/kt-watch.service is not root's copy (644 root:root) of the checkout's"),
+    ("its-record-open-to-all", "/var/lib/kt-watch is 755 kt-watch:kt-watch; it must be a folder, 700 kt-watch:kt-watch"),
+    ("requests-it-owns", "/run/kt-watch-stop is 1730 kt-watch:kt-watch; it must be a folder, 1730 root:kt-watch"),
+    ("facts-it-could-write", "/run/kt-watch-facts/kt is 2770 kt:kt-watch; it must be a folder, 2750 kt:kt-watch"),
+    ("the-code", "the watcher's user cannot change the code: NOT SO (the test as kt-watch said yes)"),
+    ("test-did-not-run", "the watcher's user cannot open the sender's folder: its STOP switch and its ledgers: NOT SO (the test as kt-watch did not run)"),
+])
+def test_a_watcher_that_is_not_as_installed_fails(tmp_path, case, says):
+    w = with_watcher(server(tmp_path, "migrated"), on=True)
+    unit, stop = (f"/etc/systemd/system/{n}" for n in ("kt-watch.service", "kt-watch-stop@.service"))
+    if case == "no-user":
+        del w.users["kt-watch"]
+    elif case == "one-file-missing":
+        w.remove(unit)
+    elif case == "only-the-user":
+        for path, _ in kl.WATCHER_FILES:
+            w.remove(path)
+    elif case == "login-shell":
+        w.users["kt-watch"]["shell"] = "/bin/bash"
+    elif case == "in-the-engines-group":
+        w.users["kt-watch"]["groups"].add("kt")
+    elif case == "someone-in-its-group":
+        w.users["kt"]["groups"].add("kt-watch")
+    elif case == "an-edited-unit":
+        w.put(stop, 0o644, data=w.nodes[stop][4] + b"\nExecStart=/bin/rm -f /var/lib/kt/state/STOP\n")
+    elif case == "a-unit-others-may-write":
+        w.chmod(unit, 0o666)
+    elif case == "its-record-open-to-all":
+        w.chmod("/var/lib/kt-watch", 0o755)
+    elif case == "requests-it-owns":
+        w.chown("/run/kt-watch-stop", "kt-watch", "kt-watch")
+    elif case == "facts-it-could-write":
+        w.chmod("/run/kt-watch-facts/kt", 0o2770)
+    elif case == "the-code":
+        w.chmod(f"{kl.REPO}/src/kalshi_trading/watch.py", 0o666)
+    else:
+        w.access_error.add(("kt-watch", kl.SENDER))
+    rc, out, found = check(w)
+    assert (rc, found) == (1, "migrated") and any(says in f for f in fails(out)), out
+    if case == "in-the-engines-group":                    # and the access test sees what that would give it
+        assert any("the watcher's user cannot open the engine's folder" in f and "said yes" in f for f in fails(out)), out
+
+
+def test_the_watchers_files_and_folders_are_the_ones_its_units_and_the_set_up_make():
+    setup = (DEPLOY / "bootstrap.sh").read_text()
+    units = {path: (ROOT / rel).read_text() for path, rel in kl.WATCHER_FILES}
+    assert sorted(p.rsplit("/", 1)[1] for p in units) == sorted(n.name for n in (DEPLOY / "systemd").glob("kt-watch*"))
+    for path in units:
+        assert path.rsplit("/", 1)[1] in setup
+    main, facts = units["/etc/systemd/system/kt-watch.service"], units["/etc/systemd/system/kt-watch-facts@.service"]
+    want = {path: w for path, w, _ in kl.WATCHER_FOLDERS}
+    assert "StateDirectory=kt-watch\nStateDirectoryMode=0700\n" in main and "User=kt-watch\nGroup=kt-watch\n" in main
+    assert want["/var/lib/kt-watch"] == "700 kt-watch:kt-watch"
+    assert "install -d -m 1730 -o root -g kt-watch /run/kt-watch-stop\n" in main and want["/run/kt-watch-stop"] == "1730 root:kt-watch"
+    assert "install -d -m 2750 -o %i -g kt-watch /run/kt-watch-facts/%i\n" in facts
+    for user in ("kt", "kt-exec"):
+        assert want[f"/run/kt-watch-facts/{user}"] == f"2750 {user}:kt-watch"
 
 
 # ---------------------------------------------------------------------------------------------------- read-only

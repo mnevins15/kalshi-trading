@@ -182,9 +182,9 @@ packages() {
 }
 
 users() {
-    step "users: kt (engine), kt-deploy (code), kt-strategy (strategy sandbox); none can log in or use sudo"
+    step "users: kt (engine), kt-deploy (code), kt-strategy (strategy sandbox), kt-watch (the watcher); none can log in or use sudo"
     local name home group
-    for name in kt:/var/lib/kt kt-deploy:/var/lib/kt-deploy kt-strategy:/nonexistent; do
+    for name in kt:/var/lib/kt kt-deploy:/var/lib/kt-deploy kt-strategy:/nonexistent kt-watch:/nonexistent; do
         home=${name#*:}
         name=${name%%:*}
         if [ -n "$ROOT" ] || ! id -u "$name" >/dev/null 2>&1; then
@@ -371,8 +371,10 @@ services() {
     step "services: engine (starts disarmed) and the strategy sandbox"
     local name
     # kt-shadow.service (the read-only shadow run) is installed here and never enabled or started here: the owner
-    # starts it after arming a shadow run.
-    for name in kt.service kt-strategy.socket kt-strategy@.service kt-shadow.service; do
+    # starts it after arming a shadow run. The same holds for the watcher, kt-watch.service and its three helpers
+    # (docs/RUNBOOK.md, "The watcher").
+    for name in kt.service kt-strategy.socket kt-strategy@.service kt-shadow.service \
+                kt-watch.service kt-watch-facts@.service kt-watch-stop@.path kt-watch-stop@.service; do
         put 0644 root:root "$SRC/deploy/systemd/$name" "/etc/systemd/system/$name"
     done
     if changed /etc/systemd/system/; then sys systemctl daemon-reload; fi
@@ -380,6 +382,8 @@ services() {
     sys systemctl enable kt.service
     # every start runs recovery first: nothing is left armed
     sys systemctl restart kt.service || say "WARNING: the engine service did not start. Look at: journalctl -u kt -n 50"
+    # a watcher that the owner has turned on goes on with the new code; one that is off stays off
+    sys systemctl try-restart kt-watch.service || say "WARNING: the watcher did not start again. Look at: journalctl -u kt-watch -n 50"
 }
 
 summary() {

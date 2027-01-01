@@ -67,6 +67,10 @@ iPad ── Lightsail browser terminal (user ubuntu, sudo) ──▶  Lightsail 
      kt-strategy.socket  ->  kt-strategy@.service   one sandboxed process per connection:
                               no network at all, read-only system, cannot see /etc/kt or the ledgers
 
+  user kt-watch    runs the independent watcher, once you turn it on        no login, no sudo
+     kt-watch.service                     looks, tells, can ask for the STOP switches; cannot open a ledger or a key;
+                                          no network. Installed, never enabled or started for you (RUNBOOK.md)
+
 outbound, by stage:  external-api-read.kalshi.com  (every read)              Stage A, Stage B
                      external-api.kalshi.com       (an order alone)          Stage B's one order; later the pilot's
 after release only:  + external-api-ws.kalshi.com, ws-feed.exchange.coinbase.com, ws.kraken.com,
@@ -77,7 +81,7 @@ set-up and updates:  github.com (deploy key), Ubuntu's package mirrors, PyPI, th
 
 * **Three users, three jobs.** The process that holds the API key cannot change the code it runs; the user
   that can fetch code cannot read the key or the ledgers; the frozen research code runs as a third user with
-  no network and no sight of either. None of them can log in or use `sudo`.
+  no network and no sight of either. None of them can log in or use `sudo`. (A fourth, `kt-watch`, only looks.)
 * **One process, one writer.** A second service instance is refused by a lock; a second writer on a ledger is
   refused by the ledger. No queue, no database server.
 * **Starts disarmed, every time.** The service's first act at every start (boot, crash, hang, update) is
@@ -113,7 +117,7 @@ set-up and updates:  github.com (deploy key), Ubuntu's package mirrors, PyPI, th
 | SSH | keys only (`PasswordAuthentication no`), no root login; checked with `sshd -t` before it is applied |
 | OS | unattended security upgrades on; `chrony` with the Amazon time source (request signatures must be within 30 s; drift is monitored) |
 | Outbound | **allowed by default.** The engine enforces its own host allowlist per mode, and the strategy process has no network at all. Filtering outgoing traffic by port is available (`bootstrap.sh --restrict-outbound`: DNS, DHCP, NTP, 80, 443, 22) but is off by default; see below |
-| Users | `kt`, `kt-deploy`, `kt-strategy`: no login shell, no `sudo`, no privileged group. Only your login user (`ubuntu`) has `sudo` |
+| Users | `kt`, `kt-deploy`, `kt-strategy`, `kt-watch`: no login shell, no `sudo`, no privileged group. Only your login user (`ubuntu`) has `sudo` |
 | Repository access | a deploy key made on the server, added on GitHub **without** write access; GitHub's host key is pinned. `kt-server-check` proves the key cannot push |
 | Supply chain | every package is installed with `--require-hashes` from the lock files in the repo, as `kt-deploy`; Python itself comes from a pinned, hash-locked installer |
 | Key file | `/etc/kt/kalshi.key`, mode 0600, owner `kt`, installed with `sudo kt-set-key` (nothing is echoed; only the public fingerprint is shown); never in the repo, shell history or a chat |
