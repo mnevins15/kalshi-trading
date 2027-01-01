@@ -863,9 +863,11 @@ the record settled left `stage_b_passed` true (`tests/test_stage_b_proof.py`, it
 
 Every row it reads is kept whole in the record before it is judged (`stage_b_evidence.py`): the exchange serves some of it
 for a limited time only, and a settlement has no archive (`docs/KALSHI_API_NOTES.md`, "How long the records of a settled
-market stay readable"). **Run `kt prodcheck recheck` on the day Stage B's market settles.** It prints what is kept and a
-12-character code to write down with the date; a record restored from an older copy shows another code. A settlement that is
-listed no more leaves every later check `incomplete`, whatever the archive says, until you separately decide otherwise.
+market stay readable"). **Run `kt prodcheck recheck` on the day Stage B's market settles.** It asks for the settlement
+whatever the order's own lists gave, prints what is kept, and shows a 12-character code of it. The code changes with every
+record that is kept: write down each new one with its date; a record restored from an older copy shows an older one. A
+settlement that is listed no more leaves every later check `incomplete`, whatever the archive says, until you separately
+decide otherwise.
 
 | when it reads the exchange | what follows |
 |---|---|
@@ -877,8 +879,10 @@ listed no more leaves every later check `incomplete`, whatever the archive says,
 
 A contradiction invalidates the proof (meta `stage_b_proof_invalid`) and halts the record, in one transaction: a fill
 the record lacks or one that reads differently, the order's filled count, cost or fees (beyond rounding), the settlement's payout or its
-count of contracts against the record's fills, a result of the market that differs from the settlement kept, the position, a second order
-with its client id. A settlement that leaves out a count or its fee, or whose fee differs from the fills', is `incomplete`. The invalidation survives restarts, and clearing
+count of contracts against the record's fills, a result of the market that differs from its settlement, the position, a second order
+with its client id. A settlement that leaves out a count, its fee or its cost, or whose fee or cost differs from the fills', is
+`incomplete`. So is an order or a fill whose fee one of the two lists shows and the other does not, or not alike, while the
+other agrees with the record. The invalidation survives restarts, and clearing
 the halt does not touch it: `stage_b_passed` stays false, and with it every pilot gate that needs Stage B. Whatever
 could not be read, or reads as an earlier state (a 404, an order or fill listed late, a 429, a position of 0 while the
 settlement is not yet listed), is `incomplete`: nothing is concluded or invalidated, and the pilot refuses until a later
@@ -892,7 +896,8 @@ changed) and the settlement or the position matches them. `kt prodcheck reinstat
 writes exactly that in one transaction, if a new read still shows the same records; the halt stays for you to clear.
 Activity from outside the record (an order made on the website in that market), a fill beyond the order's size or
 reservation, and a changed fill are never reinstated: Stage B stays failed, the pilot blocked, and no second attempt is
-authorized. A market settled other than yes or no is invalid and this code cannot reinstate it.
+authorized. A market settled other than yes or no is invalid and this code cannot reinstate it. The reinstatement and
+`recover --apply` also keep the rows that their own read was given, in the same transaction.
 
 **The operator path under a real systemd** (CI job `stage-b-operator`, `tests/systemd/stage_b_operator.sh`, two
 runs: `complete` and `crash`). On a disposable GitHub ubuntu-24.04 machine, after `key_isolation.sh` has made the users

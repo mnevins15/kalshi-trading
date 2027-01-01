@@ -521,7 +521,7 @@ def run(*, state_dir: str, feed_state_dir: str, published_dir: str, artifacts_di
         # ---- ARMED HERE, once
         try:
             stage_b_checked(api, state_dir, "arm", clock)        # its own read: the preview's is never relied on here
-            pilot_live._refuse_late_arm(stored, led.now())
+            pilot_live._refuse_late_arm(stored, led.now(), pilot_live.ENDED)
             ro.close()
             ev, ro = evidence_and_control(state_dir, published_dir, clock(), kw)   # fresh, at the arm
             pilot_live._refuse(evaluator_blockers(ev, close_ms, holding=ticker))

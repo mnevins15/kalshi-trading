@@ -257,7 +257,7 @@ def entries(folder: str) -> list[dict]:
     for row in rows:
         try:
             rec = json.loads(row)
-            out.append(rec if isinstance(rec, dict) and rec.get("v") == 1 else {"unreadable": True})
+            out.append(rec if isinstance(rec, dict) and rec.get("v") == 1 and isinstance(rec.get("client_order_id"), str) else {"unreadable": True})
         except (ValueError, RecursionError):
             out.append({"unreadable": True})
     return out

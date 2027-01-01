@@ -945,17 +945,7 @@ class KalshiClient:
     def historical_cutoff(self) -> dict:
         """`GET /historical/cutoff`: where the archive begins for each kind of record, its four documented times as the
         exchange states them (None for one it leaves out). Reported, never relied on: both tiers are always read."""
-        try:
-            status, data = self._call("GET", API_PREFIX + "/historical/cutoff")
-        except (OSError, http.client.HTTPException) as e:
-            raise ExchangeError(f"read failed: {type(e).__name__}") from e
-        if status == 429:
-            raise RateLimited("rate limited on read")
-        if status != 200:
-            raise ExchangeError(f"read /historical/cutoff returned HTTP {status}")
-        d = json.loads(data, parse_float=Decimal)
-        if not isinstance(d, dict):
-            raise ExchangeError("read /historical/cutoff: not an object")
+        d = self._object("/historical/cutoff")
         return {k: d.get(k) for k in CUTOFFS}
 
     def order_records(self, ticker: str, *, historical: bool = False, pages: int = 100) -> list[dict]:

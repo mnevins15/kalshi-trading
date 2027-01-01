@@ -340,10 +340,15 @@ What Kalshi states, per kind of record, and what it does not. Only the first col
   settled position, settlement or archived record has been read by this engine yet.
 
 **What Stage B's record keeps** (`stage_b_evidence.py`; tests: `tests/test_stage_b_evidence.py`, with records made by the
-exact build 6db626c). Each row a proof check, the order command or the follow-up reads of this market is stored whole, as it
-came and before anything judged it, with its path, tier, time and SHA-256: the order, each fill, the open position, the
-settlement, and after the settlement the settled position and the market's own record (two more reads, on demand only; the
-pilot's own check does without them). `prodcheck recheck` lists what is kept and shows a 12-character code of all of it.
+exact build 6db626c). Five things keep what they read of this market: a check of the proof (`prodcheck recheck`, and the
+pilot's own), the order command, the follow-up where it uses this record, and the two steps in which the owner changes the
+record (`recover --apply`, `reinstate-proof`, in the same transaction). Each row is stored whole, as it came and before
+anything judged it, with its path, tier, time and SHA-256: the order, each fill, the open position, the settlement, and
+after the settlement the settled position and the market's own record (two more reads at each check of the owner's; the
+pilot's own does without them). A record that reads as it did before something else is stored again, so that the last one
+stored is the last one read. Nothing is kept by what only shows: `recover` and `review-proof` without their second step, and
+`prodcheck status` with Stage B off. `prodcheck recheck` asks for the settlement whatever the order's own lists gave, lists
+what is kept, and shows a 12-character code of all of it. Only the attempt's own records count as kept there.
 
 **What the archive is compared with once the settlement is gone.** The settlement kept is held against the record's fills
 again. Then, each on its own line: where the position's record is now; its fees and its profit or loss before fees beside
@@ -598,7 +603,10 @@ not on the pages themselves. No API host was called. What `kt pilot recover` rel
   gross and netted, and nothing between. Whether every fill was in it when it was made is not said either: that a
   settlement leaves no room for a missing fill is this build's reading of "owned at the time of settlement".
 * **`fee_cost`** is "the sum of trade fees paid on the settled position". A fill's own `fee_cost` may include its
-  rounding fee, so the settlement's figure can be the smaller one: that is shown and blocks nothing. It can be the larger
+  rounding fee, so the settlement's figure can be the smaller one: that is shown and blocks nothing in the pilot's own
+  recovery, which asks only whether a fill is missing. Stage B's proof is stricter: there a fee, or a cost, that is not the
+  fills' by less than $0.0001 for each fill, smaller or larger, leaves the check `incomplete` (it concludes nothing, and the
+  pilot is refused), because why it differs is not known. For the pilot's recovery the figure can be the larger
   one only if the fills show their fees before that rounding and the settlement after it, and then by less than $0.0001
   for each fill of the market: that is shown and blocks nothing either. A figure larger by more means that a fill, or the
   fee of one, may be missing from the lists, and nothing is settled.
@@ -662,7 +670,10 @@ every preview refuses it (`fees.FeeBook.rule_for_market`).
 An order's own fee total (`taker_fees_dollars`, "Fees paid on filled taker contracts, in dollars", with
 `maker_fees_dollars`) is held against its fills' `fee_cost`. Kalshi does not say which of its records show the fee before
 its rounding and which after: one contract at $0.15 costs 0.008925 before, 0.0090 after. The two count as one fee when they
-differ, either way, by less than $0.0001 (a direct member's unit) for each fill (`finality.fees_apart`). Beyond that, a
+differ, either way, by less than $0.0001 (a direct member's unit) for each fill (`finality.fees_apart`). For about two weeks
+an order can be in the live list and in the archive at once, and a fill as well: each copy's total is then held against the
+fills in this way, never the two copies against each other, and a fill's own two figures count as one within the same
+measure (the larger is charged). Where one copy agrees with the fills and the other does not, nothing is concluded. Beyond that, a
 larger total waits as above, since one fill may not show its fee yet, and a smaller one is a contradiction. The market's
 settlement ends neither, for the reason above. The budget is charged with the larger of the two figures as the order
 closes. A total that shows the other rounding later changes nothing, so the charge can then be too low by less than $0.0001

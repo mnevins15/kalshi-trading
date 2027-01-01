@@ -60,6 +60,7 @@ kt --config config/local.toml prodcheck on                                      
 kt --config config/local.toml prodcheck preview --ticker <T> --side <yes|no> --count <N> --limit <0.xx>   # read-only
 kt --config config/local.toml prodcheck execute                                                           # REAL MONEY: asks for the phrase
 kt --config config/local.toml prodcheck status --order-id <ORDER_ID>                                      # read-only
+kt --config config/local.toml prodcheck recheck                                                           # read-only; on the day the market settles
 ```
 
 Unchanged controls: you choose ticker, side, quantity and limit; one IOC, no retry, no repricing,
@@ -152,6 +153,8 @@ The exact commands, ready to paste into the server's browser terminal from an iP
 11. Save the order id. Compare fill, fee and position with the Kalshi app.
 12. `kt stop`, `kt prodcheck off`, switch the order stage off again in the file, and delete the execution key at Kalshi and on the server
     (`sudo kt-exec-key revoke`). The read-only key was never removed.
-13. After the market settles: `kt prodcheck status --order-id <ORDER_ID>`
+13. **On the day the market settles**: `kt prodcheck recheck`. It only reads Kalshi, and it is what keeps the settlement: its
+    `settlement` line must say `kept`. If not, run it again the same day. Kalshi has no archive of settlements, and without it
+    Stage B's proof cannot be checked later. `kt prodcheck status --order-id <ORDER_ID>` shows it too, and keeps nothing.
 
 Stop at any time: `sudo kt-emergency-stop` (or `kt stop` for the switch alone).

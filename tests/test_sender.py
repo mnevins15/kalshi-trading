@@ -338,6 +338,28 @@ def test_the_sender_s_preview_and_arm_prove_the_binding_and_the_hand_over_needs_
         w.run(p)
 
 
+def test_an_arm_that_became_too_late_in_the_hand_over_says_that_its_authorization_is_ended_and_ends_it(tmp_path, gates, monkeypatch):
+    """In time when the sender starts, too late once the evaluator has accepted: the owner is not told that it stays unused."""
+    w, real, asked = World(tmp_path), pilot_live._refuse_late_arm, []
+    p = w.preview()
+
+    def at_the_arm(stored, now_ms, *then):
+        asked.append(then)
+        return real(stored, stored["end_ts"] - pilot.MARKET_LIFE_MS - 1 if len(asked) == 2 else now_ms, *then)
+    monkeypatch.setattr(pilot_live, "_refuse_late_arm", at_the_arm)
+    peer = Peer(w)
+    t, box = start(w, p, peer)
+    box = finish(w, t, box, peer)
+    said = str(box.get("error"))
+    assert said.startswith("arm refused: too late to arm: the market opens in 1 ms") and said.endswith(pilot_live.ENDED) and asked == [(), (pilot_live.ENDED,)]
+    led = L.Ledger(os.path.join(w.state, "pilot.db"), readonly=True)
+    try:
+        row = led.db.execute("SELECT * FROM authorizations WHERE run_id=?", (p["run_id"],)).fetchone()
+        assert row["revoked_ts"] is not None and row["consumed_ts"] is None and led.get_meta("pilot_armed") is None and w.ex.create_calls == 0
+    finally:
+        led.close()
+
+
 def test_a_fee_change_listed_after_the_preview_refuses_the_arm_and_nothing_is_armed(tmp_path, gates):
     """The market's scheduled fee changes are read at the preview and again at the arm, with the data key
     (`pilot.fee_terms`; tests/test_fee_evidence.py from the documented JSON). One after the close is shown and allowed;

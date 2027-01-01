@@ -1182,13 +1182,41 @@ def _show_kept(r: dict) -> None:
     """Which of the exchange's own records Stage B's record keeps (`stage_b_evidence`), and the code the owner writes down."""
     if "kept" not in r:
         return
+    from .stage_b_evidence import SETTLED_POSITION
     print("\nThe exchange's own records, as Stage B's record keeps them:")
     for x in r["kept"]:
         seen = f"read {x['first_read']}" + (f", last change {x['last_change_read']}" if x.get("versions", 1) > 1 else "") + f", {x['tier']}" if "first_read" in x else x.get("note", "")
-        print(f"  {x['item']:<17}" + ("kept      " + seen if x["kept"] else "NOT KEPT"))
+        lacks = f"; it does not state {', '.join(x['lacks'])}" if x.get("lacks") else ""
+        print(f"  {x['item']:<17}" + ("kept      " + seen + lacks + ("; kept as it came, compared with nothing" if x["item"] == SETTLED_POSITION else "")
+                                      if x["kept"] else "NOT KEPT" + (f" WHOLE: {seen}{lacks}" if lacks else "")))
+    if r.get("kept_unreadable"):
+        print(f"  {r['kept_unreadable']} row(s) that do not say which market they are of are kept as they came too: no record above is one of them")
     for x in r.get("could_not_be_kept", ()):
-        print("  could not be read now: " + x)
-    print(f"Code of everything kept: {r['kept_fingerprint']}. Write it down with today's date: a record restored from an older copy shows another one.")
+        print("  NOT READ NOW: " + x)
+    print(f"Code of everything kept: {r['kept_fingerprint']}. It changes with every record that is kept. Write down each new one with its date: a record "
+          "restored from an older copy shows an older one.")
+
+
+def _nothing_kept(cfg, r: dict) -> dict:
+    """A follow-up that read the exchange alone, with its last words: that nothing of it is kept and, where Stage B's proof is on
+    this machine, which command keeps the settlement, and when it is to be run. Only the exchange lists it, and not for ever.
+    (After the migration the record is the sender's, which the engine's user cannot read: then it is said without having looked.)"""
+    from .modes import stage_b_recovery
+    last = dict(KEPT="NOTHING of this: it read the exchange alone, and this machine's own record was neither used nor written")
+    led = _check_ledger(cfg)
+    try:
+        here = led is not None and stage_b_recovery.proof(led) is not None
+    finally:
+        if led is not None:
+            led.close()
+    sender = cfg["pilot"].get("sender_state_dir")
+    if here or sender:
+        last["TO_DO"] = (("" if here else "If this is Stage B's order: ") +
+                         ("the market has settled. Run this TODAY: " if r["settled"] else "on the day the market settles, run this: ") +
+                         ("sudo kt-exec-run prodcheck recheck" if sender else "kt prodcheck recheck")
+                         + " . It keeps the market's settlement in Stage B's record. Kalshi has no archive of settlements: once it lists this one no "
+                           "more, nothing can stand in for it")
+    return dict(r, **last)
 
 
 def _prodcheck_proof(a, cfg) -> int:
@@ -1233,14 +1261,15 @@ def _prodcheck_proof(a, cfg) -> int:
                 r = stage_b_recovery.reinstate(api, led, typed, by="owner: kt prodcheck reinstate-proof")
             typed = None
         except stage_b_recovery.Refused as e:
-            print(f"REFUSED: {e}")
+            print(f"REFUSED: {e}" + (". Nothing of the exchange's records was read or kept by this. If the market has settled, this check is still to be "
+                                     "made today" if a.pc_cmd == "recheck" else ""))
             return 2
         r["stage_b_passed"] = prodcheck.stage_b_passed(led)
         r["halted"] = led.halted()
         _p({k: v for k, v in r.items() if k != "approval_phrase"})       # a phrase: on the owner's terminal only
         if a.pc_cmd == "recheck":
             _show_kept(r)
-            print({"valid": "\nVALID: every record the exchange shows agrees with Stage B's record.",
+            print({"valid": "\nVALID: the order, its fills and the market's settlement or position, as the exchange shows them now, agree with Stage B's record.",
                    "incomplete": "\nINCOMPLETE: something could not be read, reads as an earlier state, or is not shown any more (`incomplete` "
                                  "says which). Nothing was concluded and the proof is as it was; the pilot refuses until a check reads VALID.",
                    "invalid": "\nINVALID: Stage B's proof is invalidated and the record is halted. Clearing the halt does not restore "
@@ -1761,7 +1790,7 @@ def _prodcheck(a, cfg, attempt: dict | None = None):
         if not cfg["production"].get("read_enabled") and not cfg["prodcheck"].get("enabled"):
             print("REFUSED: production access is disabled in config.")
             return 2
-        _p(prodcheck.follow_up_exchange_only(_connect(cfg, "prod"), a.order_id))     # read-only, on the data key
+        _p(_nothing_kept(cfg, prodcheck.follow_up_exchange_only(_connect(cfg, "prod"), a.order_id)))     # read-only, on the data key
         return 0
     if not cfg["prodcheck"].get("enabled"):
         print("REFUSED: the Stage B production order test is disabled (prodcheck.enabled is false in config).")
@@ -1860,7 +1889,7 @@ def _prodcheck(a, cfg, attempt: dict | None = None):
         try:
             _p(prodcheck.follow_up(api, led, a.order_id))
         except prodcheck.CheckRefused:
-            _p(prodcheck.follow_up_exchange_only(api, a.order_id))
+            _p(_nothing_kept(cfg, prodcheck.follow_up_exchange_only(api, a.order_id)))
     return 0
 
 

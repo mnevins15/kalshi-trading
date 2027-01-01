@@ -196,8 +196,11 @@ def test_a_too_late_arm_is_refused_before_any_request(tmp_path, gates_open, monk
     # The boundary: exactly the lead is enough; a millisecond less is not.
     stored = {"end_ts": 10_000_000}
     pilot_live._refuse_late_arm(stored, 10_000_000 - pilot.MARKET_LIFE_MS - 60_000)
-    with pytest.raises(pilot.PilotBlocked, match="too late to arm"):
-        pilot_live._refuse_late_arm(stored, 10_000_000 - pilot.MARKET_LIFE_MS - 60_000 + 1)
+    for then, ends in (((), "Nothing was asked; this authorization stays unused until it expires"),
+                       ((pilot_live.ENDED,), "Nothing was armed or sent; this authorization is ended, and a new preview is needed")):
+        with pytest.raises(pilot.PilotBlocked, match="too late to arm") as e:
+            pilot_live._refuse_late_arm(stored, 10_000_000 - pilot.MARKET_LIFE_MS - 60_000 + 1, *then)
+        assert str(e.value).endswith(ends)
 
 
 def test_an_arm_that_became_too_late_while_the_process_started_asks_nothing_and_spends_its_authorization(tmp_path, gates_open, monkeypatch):
@@ -207,11 +210,12 @@ def test_an_arm_that_became_too_late_while_the_process_started_asks_nothing_and_
     seen = {"n": 0}
     real = pilot_live._refuse_late_arm
 
-    def late_at_the_arm(stored, now_ms):                                          # in time at the start, too late at the arm
+    def late_at_the_arm(stored, now_ms, *then):                                   # in time at the start, too late at the arm
         seen["n"] += 1
         if seen["n"] == 2:
+            assert then == (pilot_live.ENDED,)                                    # its words say what happens to the authorization here
             raise pilot.PilotBlocked("too late to arm: made up by the test")
-        return real(stored, now_ms)
+        return real(stored, now_ms, *then)
     monkeypatch.setattr(pilot_live, "_refuse_late_arm", late_at_the_arm)
     with pytest.raises(pilot.PilotBlocked, match="too late to arm"):
         w.start(p, lambda a: True)

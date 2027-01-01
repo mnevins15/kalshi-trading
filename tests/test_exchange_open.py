@@ -81,7 +81,7 @@ def test_a_false_flag_refuses_and_is_not_called_a_pause_for_certain(shard, answe
     with pytest.raises(shards.NotReady) as e:
         shards.takes_orders(Says(answer), shard)
     said = str(e.value)
-    assert f"shard {shard}, where this market trades, takes no orders now: {which}" in said
+    assert f"does not show that shard {shard}, where this market trades, takes orders now: {which}" in said
     assert "every Thursday from 3:00 to 5:00 AM New York time" in said and "could not read its status" in said and "run the same command again later" in said
 
 
@@ -109,7 +109,7 @@ def test_an_answer_that_does_not_tell_it_is_not_open(shard, answer):
 def test_a_status_that_cannot_be_read_says_nothing_about_a_pause_and_refuses(fault):
     with pytest.raises(shards.NotReady) as e:
         shards.takes_orders(Says(fault), 0)
-    assert "could not be read" in str(e.value) and "says nothing about a pause" in str(e.value) and "takes no orders now" not in str(e.value)
+    assert "could not be read" in str(e.value) and "says nothing about a pause" in str(e.value) and "takes orders now" not in str(e.value)
 
 
 def test_while_the_exchange_takes_no_orders_the_money_is_not_asked_for():
@@ -117,7 +117,7 @@ def test_while_the_exchange_takes_no_orders_the_money_is_not_asked_for():
     class Api(Says):
         def get_balance(self, exchange_index=None):
             raise AssertionError("asked")
-    with pytest.raises(shards.NotReady, match="takes no orders now"):
+    with pytest.raises(shards.NotReady, match="takes orders now"):
         shards.ready(Api(TRADING_PAUSED), 0, D("1"), "this")
 
 
@@ -185,8 +185,8 @@ def closes(host, in_s):
 
 
 WRONG = [
-    ("trading is paused on the market's shard", lambda h: h.k.paused.update({0: "trading"}), "takes no orders now: trading is paused"),
-    ("the whole exchange is paused", lambda h: h.k.paused.update({i: "exchange" for i in range(4)}), "takes no orders now: the exchange is not active"),
+    ("trading is paused on the market's shard", lambda h: h.k.paused.update({0: "trading"}), "takes orders now: trading is paused"),
+    ("the whole exchange is paused", lambda h: h.k.paused.update({i: "exchange" for i in range(4)}), "takes orders now: the exchange is not active"),
     ("the status cannot be read", lambda h: h.k.faults.update({(DATA, "GET", STATUS): 503}), "could not be read"),
     ("the status is not one that is documented", lambda h: h.k.raw.update({("GET", STATUS): lambda q: (200, b'{"status": "ok"}')}), "could not be told from the exchange's own status"),
     ("the market closes within the minute", lambda h: closes(h, 59), "has passed, or comes within a minute"),
@@ -279,7 +279,7 @@ def paused(w):
 
 
 PILOT_WRONG = [
-    ("trading is paused", paused, "takes no orders now: trading is paused"),
+    ("trading is paused", paused, "takes orders now: trading is paused"),
     ("the status cannot be read", lambda w: w.status["data"].update(exchange_status=503), "could not be read"),
     ("the limit refuses the read", lambda w: w.status["data"].update(exchange_status=429), "says nothing about a pause"),
 ]

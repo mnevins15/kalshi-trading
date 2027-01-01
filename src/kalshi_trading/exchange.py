@@ -301,13 +301,15 @@ class MockExchange:
         self._net(ticker)
 
     def settle(self, ticker, result):
-        """The settlement record counts what was held as it settled (netted) and the fees of every fill in the market."""
+        """The settlement record counts what was held as it settled (netted), and what every fill in the market cost and its fees."""
         p = self.pos[ticker]
         payout = p[result]
+        cost = {side: str(sum((f.count * f.price for f in self._fills if (f.ticker, f.side) == (ticker, side)), ZERO)) for side in p}
         self.cash += payout
         self.settled[ticker] = {"ticker": ticker, "result": result, "payout": payout, "ts": self._clock(),
                                 "raw": {"ticker": ticker, "market_result": result, "revenue_dollars": str(payout),
                                         "yes_count_fp": str(p["yes"]), "no_count_fp": str(p["no"]),
+                                        "yes_total_cost_dollars": cost["yes"], "no_total_cost_dollars": cost["no"],
                                         "fee_cost": str(sum((f.fee for f in self._fills if f.ticker == ticker), ZERO))}}
         self.pos[ticker] = {"yes": ZERO, "no": ZERO}
         self.markets[ticker] = replace(self.markets[ticker], status="settled", result=result)

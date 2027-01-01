@@ -239,6 +239,15 @@ def test_the_keeper_never_raises_and_counts_what_it_could_not_write(tmp_path):
     assert broken_clock.failed == ["ZeroDivisionError"]
 
 
+def test_a_line_whose_order_is_no_text_is_unreadable_and_no_other_line_is_lost(tmp_path):
+    """Nothing of ours writes one: a damaged or edited file must not end a command that lists the answers of one order."""
+    folder = str(tmp_path)
+    for odd in (["kt-1"], {"kt-1": 1}, None, 7):
+        oa.append(folder, dict(oa.line(at_ms=1, mode="prodcheck", client_order_id="kt-1", ticker="T", status=400, body=b""), client_order_id=odd))
+    oa.append(folder, oa.line(at_ms=2, mode="prodcheck", client_order_id="kt-1", ticker="T", status=404, body=j(TOP)))
+    assert [e == {"unreadable": True} for e in oa.entries(folder)] == [True] * 4 + [False]
+
+
 def test_reading_the_file_never_fails_and_the_owners_lines_hold_no_id_and_no_body(tmp_path):
     folder = str(tmp_path)
     assert oa.entries(folder) == [] and oa.lines_for(folder, ["kt-1"]) == []

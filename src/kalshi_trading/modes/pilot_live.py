@@ -555,14 +555,19 @@ def _refuse(blockers: list[str]) -> None:
         raise pilot.PilotBlocked("pilot blocked:\n  - " + "\n  - ".join(blockers))
 
 
-def _refuse_late_arm(stored: dict, now_ms: int) -> None:
-    """Too late to arm: less than `pilot.ARM_LEAD_MIN_MS` before the market opens. Asks nothing of the exchange."""
+# What a late arm means: before the first request, and at the arm itself, where requests were made and the caller ends the authorization.
+UNUSED = "Nothing was asked; this authorization stays unused until it expires"
+ENDED = "Nothing was armed or sent; this authorization is ended, and a new preview is needed"
+
+
+def _refuse_late_arm(stored: dict, now_ms: int, then: str = UNUSED) -> None:
+    """Too late to arm: less than `pilot.ARM_LEAD_MIN_MS` before the market opens. Asks nothing of the exchange. `then`: what
+    it means where it is called."""
     lead = stored["end_ts"] - pilot.MARKET_LIFE_MS - now_ms
     if lead < pilot.ARM_LEAD_MIN_MS:
         raise pilot.PilotBlocked(f"too late to arm: the market opens in {max(lead, 0)} ms, and the arm must begin at least "
                                  f"{pilot.ARM_LEAD_MIN_MS} ms before it (its proof and the first order's each ask the balance, one "
-                                 "request a second; the arm's requests and the sources' openings follow). Nothing was asked; this "
-                                 "authorization stays unused until it expires")
+                                 f"request a second; the arm's requests and the sources' openings follow). {then}")
 
 
 def _offline_gates(control, artifacts_dir: str, ev: dict) -> None:
@@ -798,7 +803,7 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
             # the sources are about to be attached. Every gate is checked again; the two keys' binding is proven again,
             # from the exchange; then the authorization is consumed. A binding that cannot be proven revokes it.
             try:
-                _refuse_late_arm(stored, led.now())              # the strategy process and the assembly took their time
+                _refuse_late_arm(stored, led.now(), ENDED)       # the strategy process and the assembly took their time
                 _refuse(coverage_blockers(stored["end_ts"], led.now()))       # and so did the coverage it can still have
             except pilot.PilotBlocked:
                 led.revoke_authorizations()                      # nothing was asked of the exchange; a new preview is needed

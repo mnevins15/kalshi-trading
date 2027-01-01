@@ -284,8 +284,9 @@ REVIEW_CHECKS = (
 )
 REVIEW_NOT_DONE = (
     "no approval, phrase, run id or hash was made: nothing here can be executed, and execute refuses anything else",
-    "execute's own checks were not run (the approval and its expiry, Stage A, the binding and the terms read again, "
-    "both STOP switches, the engine's reservation and its last look): only a real order runs them",
+    "execute's own checks were not run (the approval and its expiry, Stage A, the binding and the terms read again, whose "
+    "account its own orders name, which each Stage A also read, both STOP switches, the engine's reservation and its last "
+    "look): only a real order runs them",
     "the price is not locked: a preview and an execute read the market again, and either can refuse",
     "Stage B is not qualified and the attempt is not used: no order was sent and nothing was reserved",
 )
@@ -585,17 +586,20 @@ def recheck_before_pilot(api, state_dir: str, *, moment: str, clock=None) -> dic
 
 def follow_up(api, ledger: L.Ledger, order_id: str) -> dict:
     """Read-only on the exchange: the market's settlement for a previously submitted check order, shown beside the record
-    and not written into it (that is `prodcheck recover --apply`, with its plan and the owner's name). When the record
-    holds Stage B's proof and this is the data key, the proof is checked again (`stage_b_recovery.recheck`): a fill or a
-    settlement that contradicts the record invalidates it here, and that check keeps the settlement it read."""
+    and not written into its table of settlements (that is `prodcheck recover --apply`, with its plan and the owner's name).
+    When the record holds Stage B's proof and this is the data key, the proof is checked again (`stage_b_recovery.recheck`):
+    a fill or a settlement that contradicts the record invalidates it here, and what was read is kept as it came, as evidence
+    (`stage_b_evidence`), once the key is shown to read the attempt's account."""
     rows = ledger.intents("order_id=?", (order_id,))
     if not rows:
         raise CheckRefused("order id not found in the check ledger")
-    listed, more = api.get_settlement(rows[0]["ticker"]), {}
+    more, seen = {}, stage_b_evidence.Seen(ledger.now)
+    with seen.reading(api):
+        listed = api.get_settlement(rows[0]["ticker"])
     if stage_b_recovery.proof(ledger) and getattr(api, "key_role", None) == keyscope.DATA:
         try:
-            r = stage_b_recovery.recheck(api, ledger, by="follow-up")
-            more["proof_recheck"] = {k: r.get(k) for k in ("verdict", "material", "incomplete", "why", "note")}
+            r = stage_b_recovery.recheck(api, ledger, by="follow-up", seen=seen)
+            more["proof_recheck"] = {k: r.get(k) for k in ("verdict", "material", "incomplete", "why", "note", "could_not_be_kept")}
         except stage_b_recovery.Refused as e:
             more["proof_recheck"] = dict(verdict="refused", why=[str(e)])
         more["stage_b_passed"] = stage_b_passed(ledger)

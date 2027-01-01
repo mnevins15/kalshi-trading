@@ -75,10 +75,10 @@ def takes_orders(api, shard: int) -> None:
         raise NotReady(f"{what} could not be told from the exchange's own status: {why}. That is not the same as open, so this is refused") from e
     if not all(active and trading for active, trading in said):
         which = "the exchange is not active" if any(not active for active, _ in said) else "trading is paused"
-        raise NotReady(f"the exchange's own status says that shard {shard}, where this market trades, takes no orders now: {which}. An order "
-                       "sent now would be refused. Kalshi documents a pause every Thursday from 3:00 to 5:00 AM New York time, and "
-                       "can pause at any other time; for a shard other than 0 the same answer can also mean that Kalshi could not "
-                       "read its status. Look at Kalshi's website, and run the same command again later")
+        raise NotReady(f"the exchange's own status does not show that shard {shard}, where this market trades, takes orders now: {which}. So this is "
+                       "refused. Kalshi documents a pause every Thursday from 3:00 to 5:00 AM New York time, and can pause at any other "
+                       "time; for a shard other than 0 the same answer can also mean that Kalshi could not read its status. Look at "
+                       "Kalshi's website, and run the same command again later")
 
 
 def covers(api, shard: int, need: Decimal, what: str) -> None:
@@ -94,7 +94,7 @@ def covers(api, shard: int, need: Decimal, what: str) -> None:
         raise NotReady(f"{there} could not be read ({type(e).__name__}: {e}). That is not the same as enough, so this is refused") from e
     if not isinstance(available, Decimal) or available < need:
         raise NotReady(f"{there} does not cover {what} of ${need}. An order sent through the API is not funded from the account's "
-                        "other shards, so the exchange would refuse it. Kalshi's website shows each shard's balance and moves "
+                        "other shards, so this is refused. Kalshi's website shows each shard's balance and moves "
                         "money between them (the account's exchange indexes page); this engine never moves money. Money that was "
                         "moved or paid in a moment ago can take a while to show: then run the same command again later")
 
