@@ -425,6 +425,84 @@ def proof_reads(host, since):
     return sum(1 for x in log[sent + 1:] if x[1] == "GET" and x[2] == POSITIONS)
 
 
+# ---- whose account this is: read while the approval is still unused (and again as the engine starts)
+IDENTITY_UNREADABLE = [
+    ("404", (404, b'{"error": {"code": "not_found"}}')),
+    ("a page without its cursor", (200, b'{"orders": []}')),
+    ("a first order that is no record", (200, b'{"orders": ["x"], "cursor": ""}')),
+    ("503", (503, b"upstream")),
+    ("429", (429, b'{"error": {"code": "too_many_requests"}}'))]
+
+
+def identity_answers(host, answer, *, from_read=1):
+    """The account's identity read (its newest order, no market named) answers so, from the `from_read`-th on."""
+    seen = {"n": 0}
+
+    def hook(query):
+        if query.get("ticker") or query.get("limit") != "1":
+            return None
+        seen["n"] += 1
+        return answer if seen["n"] >= from_read else None
+    host.k.raw[("GET", ORDERS)] = hook
+    return seen
+
+
+@pytest.mark.parametrize("name,answer", IDENTITY_UNREADABLE, ids=[n for n, _a in IDENTITY_UNREADABLE])
+def test_an_identity_that_cannot_be_read_refuses_the_execute_and_leaves_its_approval_unused(host, name, answer):
+    armed_host(host)
+    rc, p = host.preview_now("0.15")
+    assert rc == 0, p
+    identity_answers(host, answer)
+    n = len(host.k.log)
+    rc, out, err = host.execute("kt-exec", p["approval_phrase"])
+    assert rc == 2 and "whose account this is could not be read" in err and UNUSED in err, out + err
+    assert "The approval you typed was not used." in out and "used up" not in out + err
+    assert not writes(host, n) and record(host) == dict(NOTHING, armed=1, approvals=1)
+    host.k.raw.clear()                                            # readable again: the same approval is good, once
+    rc, out, err = host.execute("kt-exec", p["approval_phrase"])
+    assert rc == 0, out + err
+    assert [x[1] for x in writes(host, n)] == ["POST"] and record(host)["intents"] == ["FILLED"]
+
+
+def test_an_identity_that_cannot_be_read_as_the_engine_starts_says_that_the_approval_is_used_up(host):
+    """Readable before the approval was used, and not a moment later: nothing is on record, the attempt is unused, and
+    the command says that this approval is gone."""
+    armed_host(host)
+    rc, p = host.preview_now("0.15")
+    assert rc == 0, p
+    seen = identity_answers(host, (503, b"upstream"), from_read=2)
+    n = len(host.k.log)
+    rc, out, err = host.execute("kt-exec", p["approval_phrase"])
+    assert rc == 2 and seen["n"] == 2 and "HTTP 503" in err, out + err
+    assert "The approval you typed is used up" in out and "was not used" not in out
+    assert not writes(host, n) and record(host) == dict(NOTHING, approvals=1)
+    host.k.raw.clear()
+    rc, out, err = host.execute("kt-exec", p["approval_phrase"])
+    assert rc == 2 and not writes(host, n) and record(host) == dict(NOTHING, approvals=1)     # never good again
+    rc, p = host.preview_now("0.15")                              # a new preview is, and the one attempt is still there
+    assert rc == 0, p
+
+
+def test_another_accounts_identity_still_halts_the_record_at_the_engines_start(host):
+    armed_host(host)
+    rc, p = host.preview_now("0.15")
+    assert rc == 0, p
+    identity_answers(host, (200, json.dumps({"orders": [dict(user_id="somebody-else")], "cursor": ""}).encode()))
+    n = len(host.k.log)
+    led = L.Ledger(str(host.new_db), readonly=True)
+    pinned = led.get_meta("exchange_user_id")
+    led.close()
+    if pinned is None:                                            # this rig's account has no order yet: pin one first, as a Stage A would
+        led = L.Ledger(str(host.new_db), writer=True)
+        led.set_meta("exchange_user_id", "this-account")
+        led.close()
+    rc, out, err = host.execute("kt-exec", p["approval_phrase"])
+    now = record(host)
+    assert rc == 2 and "identity does not match" in err and not writes(host, n)
+    assert "identity does not match" in (now["halted"] or "") and now["intents"] == [] and now["witness"] == 0
+    assert "The approval you typed is used up" in out
+
+
 @pytest.fixture
 def waits(monkeypatch):
     from kalshi_trading.modes import stage_b_recovery

@@ -1549,6 +1549,20 @@ def _attempt_since(led, before: int) -> str | None:
     return rows[-1]["client_order_id"] if len(rows) > before else None
 
 
+def _approval_after(led, run_id: str) -> str:
+    """For an execute that put no order on record: what became of the approval typed for it. "" where the record cannot say."""
+    try:
+        row = led.db.execute("SELECT consumed_ts, revoked_ts FROM authorizations WHERE run_id=?", (run_id,)).fetchone()
+    except Exception:  # noqa: BLE001 - it cannot say: nothing is claimed of it
+        return ""
+    if row is None:
+        return ""
+    if row["consumed_ts"] is not None:
+        return "The approval you typed is used up: nothing can be sent with it any more."
+    return ("The approval you typed is revoked: nothing can be sent with it any more." if row["revoked_ts"] is not None else
+            "The approval you typed was not used.")
+
+
 def _witnessed(led) -> bool:
     """Whether Stage B's witness holds an attempt that this record does not: one that stopped between the two."""
     try:
@@ -1614,8 +1628,11 @@ def _prodcheck_execute(a, cfg) -> int:
                 _say(f"\nStopped ({e}) before any order was put on record: no order was sent.")
             else:                                  # as `main` says it, but here, where a signal can still end a terminal that takes no text
                 _say(f"REFUSED/ERROR: {type(e).__name__}: {e}", "stderr")
-            if "led" in attempt and _witnessed(attempt["led"]):
-                _say("\nThe one attempt is spent all the same: its line in the witness file, which is written first, stays.")
+            if "led" in attempt:
+                if (became := _approval_after(attempt["led"], attempt["run_id"])):
+                    _say("\n" + became)
+                if _witnessed(attempt["led"]):
+                    _say("\nThe one attempt is spent all the same: its line in the witness file, which is written first, stays.")
             _say()
             return 2
         _say(f"\nTHIS COMMAND STOPPED AFTER ITS ORDER WAS PUT ON RECORD ({type(e).__name__}: {e}). It may have been sent, and nothing shown here "
@@ -1720,7 +1737,7 @@ def _prodcheck(a, cfg, attempt: dict | None = None):
                 raise prodcheck.CheckRefused("its approval phrase could not be shown on your terminal, so the approval was "
                                              "revoked at once: nothing can be sent with it; run a new preview") from None
     elif a.pc_cmd == "execute":
-        attempt.update(led=led, before=len(led.intents()))
+        attempt.update(led=led, before=len(led.intents()), run_id=run_id)
         with term:
             r = prodcheck.execute(api, led, fees, run_id=run_id, approval=typed, account=api.account, stop_file=_stop_file(cfg),
                                   stop_files=_stop_files(cfg), interrupted=lambda: bool(attempt["seen"]))

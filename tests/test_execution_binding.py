@@ -45,7 +45,8 @@ STAGE_A_EXECUTION = BINDING + [
     ("data", "GET", "/portfolio/fills", {"ticker": "{T}", "limit": "200", "subaccount": "0"})] + [("data", "GET", "/markets/{T}", {})] * 5
 PREVIEW = BINDING + TERMS
 EXECUTE = BINDING + TERMS + [
-    ("data", "GET", "/portfolio/orders", {"limit": "1"}),                                   # engine start: identity, account-wide
+    ("data", "GET", "/portfolio/orders", {"limit": "1"}),                                   # identity, account-wide: readable before the approval is used
+    ("data", "GET", "/portfolio/orders", {"limit": "1"}),                                   # engine start: identity, pinned or halted on
     ("data", "GET", "/markets/{T}", {}), ("data", "GET", "/events/KXHIGHNY-27JAN01", {}), ("data", "GET", "/series/KXHIGHNY", {}),  # engine
     ("data", "GET", "/portfolio/positions", {"ticker": "{T}", "subaccount": "0", "limit": "200"}),                                                     # drift
     ("data", "GET", "/portfolio/orders", {"ticker": "{T}", "status": "resting", "limit": "200", "subaccount": "0"}),

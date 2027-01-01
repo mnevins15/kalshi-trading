@@ -167,6 +167,22 @@ def _key(api) -> dict:
         raise CheckRefused(f"execution key refused: {e}") from e
 
 
+def _identity_readable(api) -> None:
+    """The account as the exchange names it on its own orders, asked while the approval is still unused. The order engine
+    asks it again as it starts, when the approval is used up, and there pins it, or halts on another account's, as before:
+    nothing is decided here on what the answer says. But an answer that cannot be read (a 404, a page that is not the
+    documented one: never "no order yet", `KalshiClient.account_identity`) refuses, and must not cost the approval."""
+    read = getattr(api, "account_identity", None)
+    if read is None:
+        return
+    try:
+        read()
+    except (ExchangeError, NotYet) as e:
+        raise CheckRefused("whose account this is could not be read from the exchange, which names it on the account's own "
+                           f"orders ({type(e).__name__}: {e}). Nothing was put on record or reserved, and the one attempt "
+                           "is not used") from e
+
+
 def _same_binding(a: dict, b: dict) -> bool:
     return all(a.get(k) == b.get(k) for k in BINDING) and a.get("key_fingerprint") is not None
 
@@ -349,6 +365,7 @@ def execute(api, ledger: L.Ledger, fees: FeeBook, *, run_id: str, approval: str,
     fresh = _terms(api, fees, stored["ticker"], stored["side"], stored["count"], stored["economic_limit"])
     if any(fresh[k] != stored[k] for k in fresh):
         raise CheckRefused("market terms changed since the preview; run a new preview")
+    _identity_readable(api)                             # the last read before the approval is used up
     try:
         ledger.consume_authorization(run_id=run_id, kind=KIND, preview_hash=row["preview_hash"], account=account,
                                      env=api.env, check=lambda db: _switched_on(ledger, gen, db, then=": nothing was used"))
