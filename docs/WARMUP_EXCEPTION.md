@@ -665,6 +665,16 @@ steps are assumptions. New York is UTC−5.
 * The options input: not attached. The paper phase refuses for both reasons.
 * Not one candle request touched 7 to 29 December.
 
+Since 1 January 2027 (31T) both private runs below are made under the owner's separate permissions, given at 13:00 on
+30 December, in place of the release. No opening in the tables changes. Two things do:
+
+* **The permissions come an hour before the downloads**, not 45 minutes before the observe run. `kt backfill` asks for
+  no minute that ended less than an hour ago, and a run asks for none from before its own permission began. Here that is
+  21:04 at the latest. Given later, the minutes between are asked for by nobody, and the rule has no value until seven
+  days after them.
+* **A restart of the machine ends the permissions as well**: a run that may resume is refused before anything is asked,
+  until the owner permits it again.
+
 **The hypothetical.** Two things that nobody has granted are lifted in the test's process only: an options route
 permitted for observing, paper and the pilot, and this exception adopted with its runtime folder. Then the chain runs
 through the real gates to one capped pilot market at 05:30 UTC on 31 December (00:30 in New York):
@@ -712,7 +722,7 @@ while its clock stands still. All three can be made earlier that day (next table
 | paper run restarted at 02:20, before its first report | none: let in, look-backs again | 05:45 |
 | paper run restarted at 02:33; 04:10; 05:15 | the paper gate: refused, observation starts again (10 minutes assumed) | 09:15; 11:00; 12:00 |
 | paper run restarted at 05:18, its own eight on record | none: let in, look-backs and the eight again | 08:45 |
-| reboot at 22:50 | the history: the approval is gone for good | 05:45 if by 23:05 the exception is approved again and its 33,120 minutes are downloaded again (111 requests, about 4 minutes); otherwise no market counts |
+| reboot at 22:50 | the owner's permissions, until they are given again; then the history: the approval is gone for good | 05:45 if by 23:05 the exception is approved again and its 33,120 minutes are downloaded again (111 requests, about 4 minutes); otherwise no market counts |
 | a candle published late | none | one more request, up to a minute |
 | a candle never published | the history of every market whose 63 days hold it | 64 days after that day |
 

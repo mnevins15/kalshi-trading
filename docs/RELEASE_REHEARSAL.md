@@ -273,6 +273,12 @@ Prompt 23's single run stopped before observing (§1). This one goes on: one tes
 the model check to one reconciled pilot market. It runs about 17 minutes (17 min 13 s on 27 December). It is private:
 it needs the approved model's records, so CI skips it.
 
+Since 1 January 2027 (31T) it runs **under the owner's separate permissions**, as the server would: the test's own process
+accepts the old release acknowledgment as little as the server does, and every gate from the feed check to the sender's
+arm opens under `diagnostic`, `history`, `paper` and `pilot` alone, each given once with `kt permit give` on a terminal
+of its own. A run now asks for no minute from before its own permission began, so the 63 days before it are downloaded
+first, by `kt backfill`. The rows below show that order; the times from 18:58 on are those of the run of 27 December.
+
 Since 27 December (Prompt 26) the test also asserts **what counted and why**: it reads the two shadow runs' own market
 reports, judges each market with the gates' own functions and checks the evidence behind every counted market (the
 table "What counted" below). Until then it asserted only that the gates opened.
@@ -317,15 +323,16 @@ listed in §1.
 
 | UTC | New York | Step | Result, and why it passed |
 |---|---|---|---|
-| 30 Dec 00:30 | 29 Dec 19:30 | `kt model-check` | PASS, `outer=43df7dbed5b592de`: the pinned digest and its parity record |
-| same | same | `kt ack-release`, completion stated 00:29 | refused: `scheduled for 2026-12-30 00:40 UTC` |
-| same | same | `kt shadow check --phase observe` | 1: `release: BTC modes are sealed` |
-| 30 Dec 00:50 | 29 Dec 19:50 | `kt ack-release`, completion 00:48, with statement and evidence | recorded: after the scheduled start and before now |
+| 14 Jun 17:10 | 13:10 | `kt model-check` | PASS, `outer=43df7dbed5b592de`: the pinned digest and its parity record |
+| same | same | `kt ack-release`, with a completion, the statement and evidence | refused: `the release acknowledgment is closed in this build` |
+| same | same | `kt shadow check --phase observe` | 1: `no permission is in force for it (kt permit status): visible paper: none is on record` |
+| 14 Jun 17:20 | 13:20 | `kt permit give` for `diagnostic`, `history`, `paper` and `pilot`, each on its own terminal | in force until 20 June, each for its own activity; `blind` stays closed |
 | 14 Jun 18:30 | 14:30 | `kt data-grant` for kalshi, brti, coinbase, coinbase_candles, kraken, bitstamp | recorded (made-up basis) |
 | same | same | `kt data-grant deribit --use observe` | refused by the build: the host is blocked |
 | same | same | feed check, 120 s, both STOPs set | every source `usable for diagnosis only` but two: options `disabled`, and the hourly markets' published candles `untested` (none was due, so none was asked; before Prompt 27 the check called them usable); `can_send_orders: false`, `qualifies_nothing: true` |
 | same | same | `kt shadow check --phase paper` | 1: the diagnostic earned nothing, and no observe record exists |
 | 18:32 | 14:32 | HYPOTHETICAL options route and its grant | recorded for observe, paper and pilot, region US-OH |
+| 18:35 | 14:35 | `kt resume`, `kt backfill preview / arm`, the download, `kt disarm` | 312 requests for 63 days and the minute before them, 2 s apart (716 s of made-up time at 0.3 s an answer); then the STOP is set again |
 | 18:58 | 14:58 | `kt shadow preview / arm --phase observe` | armed, `can_send_orders: false` |
 | same | same | `kt shadow run` | 2: the STOP switch is set |
 | same | same | `kt resume --confirm REMOVE-STOP` | the engine's STOP lifted. The sender's stays set: the feed owner's configuration names no sender folder |
@@ -359,9 +366,10 @@ Only files. Nothing passes in memory from one phase to the next, except inside t
 
 | File | Written by | Read later by |
 |---|---|---|
-| `state/control.db` | the release acknowledgment, the grants, the safety record, the approvals | every gate after them |
+| `state/control.db` | the permissions, the grants, the safety record, the approvals | every gate after them |
+| `/run/kt-permit` (a folder of the test's own) | `kt permit give` | every gate after it: the ledger's record alone opens nothing |
 | `state/shadow.db` and `shadow-<run>.markets.jsonl` | the observe run, then the paper run (each with its own run id) | `shadow check --phase paper`, the pilot's gates |
-| `state/spot-minutes.db`, `state/ladder.db` | the feed owner (the history and the published candles) | the paper run, the pilot's gates |
+| `state/spot-minutes.db`, `state/ladder.db` | `kt backfill` and the feed owner (the history), the feed owner (the published candles) | the paper run, the pilot's gates |
 | the published folder | the feed owner (evaluator coverage, shadow evidence, history, control snapshot) | the sender's preview and arm |
 | `sender/prodcheck.db`, `sender/stage-b.witness` | Stage A for both keys; Stage B | the pilot's preview, arm and first order |
 | `sender/pilot.db`, `sender/pilot-run.record` | the sender | the report; any later start (refused) |

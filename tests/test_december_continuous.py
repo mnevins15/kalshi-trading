@@ -7,9 +7,9 @@ skipped where the approved handoff is absent (CI has none). Nothing is a measure
 forecast; no socket leaves the machine.
 
 NOTHING IS GIVEN TO A GATE. The 63 whole days and the minute before them are downloaded from the stand-in venue by the
-candle backfill under its own authorizations, at its own pace; every report the gates count is made by the run that
-is reported; every approval is typed by the step an owner would type it in. No history is shortened, no gap waived,
-no report written in advance.
+candle backfill under its own permission and authorizations, at its own pace; every report the gates count is made by the
+run that is reported; every permission and approval is typed by the step an owner would type it in. No history is
+shortened, no gap waived, no report written in advance.
 
 HYPOTHETICAL, IN THIS TEST'S PROCESS ONLY, AND LABELLED WHERE IT HAPPENS
 - `warmup.ADOPTED` is False in the build. `hypothetical_exception` sets it for the test and gives it a private folder
@@ -27,9 +27,9 @@ from datetime import datetime
 
 import pytest
 from btc_world import Q, btc15
-from test_btc_continuous import ART, HAVE, NS, UTC, Scenario, judge_the_pilot, real_tree, utc, what_counted
+from test_btc_continuous import ART, BASIS, HAVE, SAID, UTC, Scenario, judge_the_pilot, real_tree, utc, what_counted
 
-from kalshi_trading import guards, qualify
+from kalshi_trading import guards, permissions, qualify
 from kalshi_trading import ledger as L
 from kalshi_trading.modes import backfill, pilot_live, shadow_run, warmup
 from kalshi_trading.strategy_a import deribit, lookback, store
@@ -38,15 +38,13 @@ pytestmark = pytest.mark.skipif(not HAVE, reason="the private handoff or its par
 
 ARCHIVED = "MADE UP FOR A TEST: the official evaluation is complete and archived by research"
 SCOPE = "MADE UP FOR A TEST: the venue's answer covers fresh BTC-USD one-minute candles of these dates for this use"
-SAID = "MADE UP FOR A TEST: no agreement was read; the candles are a stand-in's"
 WINDOW = (utc(2026, 12, 7), utc(2026, 12, 30))         # 7 December 00:00 to 30 December 00:00 UTC: the protected minutes
-ANSWER_MS = 300                                        # made up: how long the stand-in venue takes to answer one candle request
 hms = lambda s: datetime.fromtimestamp(s, UTC).strftime("%d %H:%M:%S")  # noqa: E731
 
 
 class December(Scenario):
     """The same steps on 30 and 31 December 2026. The owner's own times are examples; the gates' are the code's."""
-    EARLY, ACK, READ_DONE = utc(2026, 12, 30, 0, 30), utc(2026, 12, 30, 13, 0), "2026-12-30T02:10:00Z"
+    EARLY, PERMIT, PERMITTED_UNTIL = utc(2026, 12, 30, 0, 30), utc(2026, 12, 30, 13, 0), "2027-01-05T00:00Z"
     CHECK = utc(2026, 12, 30, 13, 15)
     APPROVE = utc(2026, 12, 30, 22, 0)                 # the exception's approval; then the downloads
     OBSERVE = utc(2026, 12, 30, 22, 40)                # F, the approved forward start
@@ -55,16 +53,10 @@ class December(Scenario):
     LIVE_FROM = PILOT_OPEN - 120
     OBSERVE_UNTIL, PAPER_UNTIL = "2026-12-31T04:00", "2026-12-31T07:00"
     LOOK_FROM_S, LOOK_EVERY_S = 3 * 3600 + 20 * 60, 1  # every second from 02:00:00, the eighth observed market's close
-    BACKFILL, FEES_READ_ON = True, "2026-12-30"
+    FEES_READ_ON = "2026-12-30"
     OWNER_STEP_S = 120                                 # made up: two minutes for each of the owner's steps before a run
     HAND_OVER_S = (120, 120, 120, 120, 120)            # and for each of the five from the observe run to the paper run: ten minutes in all
     STOP_LIFTED_EARLIER = True                         # the candle downloads already needed it
-
-    def json_of(self, out: str) -> dict:
-        return json.JSONDecoder().raw_decode(out[out.index("{"):])[0]
-
-    def now_s(self) -> int:
-        return self.vt.now_ns() // NS
 
     # ---- the hypothetical exception, in this process only
     def hypothetical_exception(self) -> None:
@@ -98,30 +90,6 @@ class December(Scenario):
         assert lines[2] == "  - account: not reconciled   (judged from the exchange at `kt pilot preview`)", lines
         assert backfill.history_evidence(self.state, self.PILOT_OPEN)["blockers"] == []
 
-    # ---- one round of the candle download, as `kt backfill` makes it, on the timeline
-    def download(self, *under: str) -> dict:
-        """Preview, arm and run. The run is `backfill.run` with the arguments the command gives it; its transport,
-        clock and sleep are the test's, and an answer takes `ANSWER_MS`."""
-        code, out = self.kt("backfill", "preview", "--permission", SAID, *under)
-        assert code == 0, out
-        p = self.json_of(out)
-        code, out = self.kt("backfill", "arm", "--run-id", p["run_id"], "--approve", p["approval_phrase"])
-        assert code == 0, out
-
-        def sleep(s: float) -> None:
-            self.vt.set(self.vt.now_ns() + round(s * NS))
-
-        def get(host, path, timeout):
-            self.vt.set(self.vt.now_ns() + ANSWER_MS * 1_000_000)
-            return self.world.get(host, path, timeout)
-        from kalshi_trading import cli
-        began = self.vt.now_ns()
-        rep = backfill.run(state_dir=self.state, enabled=lambda: cli._switch(self.cfg, "backfill", "enabled"), stop_file=cli._stop_file(self.conf()),
-                           get=get, clock=self.vt, sleep=sleep)
-        took = (self.vt.now_ns() - began) / NS
-        self.note(f"candle download {' '.join(under) or '(the permitted dates)'}: {rep['ended']}, {rep['requests_sent']} requests, {took:.0f} s of made-up time")
-        return dict(preview=p, report=rep, took_s=took, ended_at=self.now_s())
-
     def held(self) -> dict:
         """Which minutes the two records hold, by a read of the files."""
         out = {}
@@ -141,6 +109,18 @@ class December(Scenario):
             with open(f) as fh:
                 rows += [json.loads(line) for line in fh]
         return sorted(rows, key=lambda m: (m["open_ts"], m["reported_ts"] if "reported_ts" in m else 0))
+
+    def permit_on_the_new_boot(self, use: str) -> None:
+        """`kt permit give` again. In this process: the made-up boot is this process's alone, and another would read the
+        machine's own. The command on a terminal is `permit`."""
+        led = L.Ledger(os.path.join(self.state, "control.db"), clock=self.vt)
+        try:
+            rec = permissions.terms(led, use, basis=BASIS, by="owner", until_ts=guards.parse_utc_ms(self.PERMITTED_UNTIL),
+                                    research={"name": "a made-up statement, in a test.pdf", "sha256": "5e" * 32})
+            permissions.give(led, rec, permissions.phrase(rec))
+        finally:
+            led.close()
+        self.note(f"the permission for {permissions.NAMES[use]} given again")
 
     def start_observing(self, *, resume: bool = False) -> str:
         """The observe run's preview and arm, with the engine's STOP lifted (for the downloads, or here)."""
@@ -162,9 +142,9 @@ def verdict(m: dict) -> dict:
 
 
 def asked_of_coinbase(s: December) -> dict:
-    """Every candle request the stand-in served: none before the acknowledgment; how many touched the window, and when."""
+    """Every candle request the stand-in served: none before the permissions; how many touched the window, and when."""
     asked = s.world.coinbase_gets
-    assert all(at >= s.ACK for _, _, at in asked), [a for a in asked if a[2] < s.ACK][:3]
+    assert all(at >= s.PERMIT for _, _, at in asked), [a for a in asked if a[2] < s.PERMIT][:3]
     inside = [(a, b, at) for a, b, at in asked if a < WINDOW[1] and b >= WINDOW[0]]
     return dict(requests=len(asked), touching_the_window=len(inside), first_of_them=hms(inside[0][2]) if inside else None)
 
@@ -176,7 +156,7 @@ def test_the_build_as_it_is_may_observe_on_30_december_and_no_market_counts_and_
     s = December(tmp_path, monkeypatch)
     try:
         assert warmup.ADOPTED is False and deribit.ENABLED is False
-        s.model_and_release()
+        s.model_and_permissions()
         refused = s.grants()
         code, out = s.kt("warmup", "preview", "--forward-start", "2026-12-30T22:40:00Z", "--evaluation-archived", ARCHIVED, "--permission-scope", SCOPE)
         assert code == 2 and "not adopted in this build" in out, out
@@ -235,13 +215,13 @@ def test_the_build_as_it_is_may_observe_on_30_december_and_no_market_counts_and_
 
 # ======================================================================================= the hypothetical, start to end
 def test_hypothetically_with_an_options_route_and_the_exception_the_first_pilot_market_opens_at_05_30_utc_on_31_december(tmp_path, monkeypatch):
-    """HYPOTHETICAL (the module's docstring). From the acknowledgment to one capped pilot on the stand-in exchange, in
+    """HYPOTHETICAL (the module's docstring). From the permissions to one capped pilot on the stand-in exchange, in
     the order the code imposes, with two minutes for each of the owner's steps. The five between the observe run and the
     paper run take ten: at none of them is the paper phase's gate still met (the newest spot minutes are missing), each
     is let in to wait for them, and the run begins its first market once they are there (Prompt 28, item 3)."""
     s = December(tmp_path, monkeypatch)
     try:
-        s.model_and_release()
+        s.model_and_permissions()
         s.grants()
         diag = s.feed_check()
         assert diag["can_send_orders"] is False and diag["qualifies_nothing"] is True, diag
@@ -380,7 +360,7 @@ def warmup_in_force(s: December) -> str | None:
 
 def hypothetical_start(s: December) -> str:
     """HYPOTHETICAL: everything up to the observe run's start, as in the test above, without the feed check."""
-    s.model_and_release()
+    s.model_and_permissions()
     s.grants()
     s.hypothetical_options_route()
     s.hypothetical_exception()
@@ -457,22 +437,32 @@ def test_hypothetically_a_restart_of_the_service_keeps_the_history_and_starts_th
 
 
 def test_hypothetically_after_a_reboot_the_exception_is_gone_and_the_first_failed_gate_is_the_history(tmp_path, monkeypatch):
-    """HYPOTHETICAL. The machine reboots at 22:50: the runtime folder is emptied and the boot has another id. The
-    approval is revoked for good by the restart's recovery, the observe run (resuming was allowed) starts without the
-    window's minutes, and its markets fail on the history alone."""
+    """HYPOTHETICAL. The machine reboots at 22:50: the runtime folders are emptied and the boot has another id. The
+    exception's approval is revoked for good by the restart's recovery, and every permission is over. The observe run
+    (resuming was allowed) is refused before anything is asked until the owner permits it again; then it starts without
+    the window's minutes, and its markets fail on the history alone."""
     s = December(tmp_path, monkeypatch)
     try:
         hypothetical_start(s)
         s.start_observing(resume=True)
         s.owner("observe run starts")
         s.run_feed_owner(until_s=s.OBSERVE + 600)
-        for f in os.listdir(s.run_dir):
-            os.unlink(os.path.join(s.run_dir, f))
-        s.mp.setattr(warmup, "boot_id", lambda: "99999999-8888-4777-8666-555555555555")
+        for folder in (s.run_dir, s.permit_dir):
+            for f in os.listdir(folder):
+                os.unlink(os.path.join(folder, f))
+        with open(os.path.join(s.tmp, "another-boot"), "w") as fh:
+            fh.write("99999999-8888-4777-8666-555555555555\n")
+        for m in (guards, warmup):
+            s.mp.setattr(m, "BOOT_ID_PATH", os.path.join(s.tmp, "another-boot"))
         code, out = s.kt("recover")
         assert code == 0 and "revoked for good" in out and "another boot" in out, out
         s.at(s.OBSERVE + 780, "the machine is up again (22:53)")
         assert warmup_in_force(s) is None
+        sockets, gets = len(s.world.sockets), len(s.world.coinbase_gets)
+        with pytest.raises(guards.IsolationError, match="a restart ends a permission"):
+            s.run_feed_owner(until_s=s.now_s() + 60)
+        assert (len(s.world.sockets), len(s.world.coinbase_gets)) == (sockets, gets)
+        s.permit_on_the_new_boot("paper")
         st = s.run_feed_owner(until_s=utc(2026, 12, 31, 0, 17, 30))
         assert st["_a"].warm_up_exception_at_start is None
         m = [m for m in s.market_rows() if m["open_ts"] == utc(2026, 12, 31) * 1000][-1]

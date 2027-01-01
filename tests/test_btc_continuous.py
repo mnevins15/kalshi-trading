@@ -6,10 +6,16 @@ fails if anything under the real folder changes) and is skipped where the handof
 about twenty minutes of this machine's time for some thirty hours of made-up time.
 
 WHAT RUNS AS IT RUNS ON A HOST
-- Every command the owner types, through `cli.main` with this test's configuration: model-check, ack-release,
-  data-grant, resume, shadow check / preview / arm / report, safety-check (the real safety tests, in a process of
-  their own), approve-model --real-money, pilot gates. `kt pilot preview` (on a terminal of its own) and `kt pilot
-  run` (the isolated sender, given both keys' settings) are processes of their own, as on the host.
+- Every command the owner types, through `cli.main` with this test's configuration: model-check, data-grant, resume,
+  backfill preview / arm, shadow check / preview / arm / report, safety-check (the real safety tests, in a process of
+  their own), approve-model --real-money, pilot gates. `kt permit give` and `kt pilot preview` (each on a terminal of
+  its own, where the line shown is typed back) and `kt pilot run` (the isolated sender, given both keys' settings) are
+  processes of their own, as on the host.
+- The owner's permissions (`permissions.py`, 31T): this process accepts the release acknowledgment as little as the
+  server does, and every gate from the feed check to the sender's arm opens under `diagnostic`, `history`, `paper` and
+  `pilot` alone, each given once. `blind` is never given.
+- The 63 days of minutes before the run: `backfill.run`, with the arguments `kt backfill run` gives it, under the
+  permission for history. A run itself asks for no minute from before its own permission began.
 - The feed check (`feed_check.run`), the observe run and the paper run with the pilot's evaluator
   (`shadow_run.start`, called with the arguments `kt shadow run` gives it from the same configuration), each with the
   real frozen strategy process. The paper run is a new process after the observe run, as on the host: no input it
@@ -26,16 +32,15 @@ WHAT IS MADE UP, AT ITS BOUNDARY ONLY
   measures no durations); flowing at the machine's rate from two minutes before the pilot's market opens until the
   sender has ended, so that the preview and the sender, separate processes, read the same clock as the feed owner
   (`KT_TEST_CLOCK_OFFSET_MS`).
-- The calendar: the release is acknowledged at a made-up 30 December 2026 00:50 UTC (after the scheduled read); the
-  markets are 14-15 June 2027, after the 5 pm block ends (10 March 2027), so that every look-back, the 63 days of spot
-  minutes and the option windows are met from dates nothing protects.
+- The calendar: 14-15 June 2027, after the 5 pm block ends (10 March 2027), so that every look-back, the 63 days of
+  spot minutes and the option windows are met from dates nothing protects.
 
 HYPOTHETICAL, TEST-ONLY, LABELLED WHERE IT HAPPENS
 - The options input. This build disables the adapter and blocks its host; no grant can open it (the stock refusals
   are shown first). The scenario then assumes an expressly permitted route with the same payloads (Prompt 24: none is
   known today) by enabling the adapter and unblocking its host for this test's process only.
-- The owner's decisions: the release acknowledgment and every grant with made-up bases; lifting the engine's STOP
-  switch for the observe and paper runs (Prompt 23 decision 4) while the sender's stays set; the real-money approval;
+- The owner's decisions: the four permissions and every grant with made-up bases; lifting the engine's STOP switch for
+  the downloads and the observe and paper runs (Prompt 23 decision 4) while the sender's stays set; the real-money approval;
   Stage B's switch; the pilot's settings, the lifting of the sender's STOP and its arm.
 - One market priced low (the pilot's), so that the frozen rule decides orders in it.
 
@@ -66,9 +71,9 @@ from conftest import stage_b_on
 from local_venue import host_of
 from vtime import NS, Halt, VTime, attach
 
-from kalshi_trading import cli, guards, importer, qualify
+from kalshi_trading import cli, guards, importer, permissions, qualify
 from kalshi_trading import ledger as L
-from kalshi_trading.modes import feed_check, pilot_live, prodcheck, prodread, shadow, shadow_run
+from kalshi_trading.modes import backfill, feed_check, pilot_live, prodcheck, prodread, shadow, shadow_run
 from kalshi_trading.strategy_a import deribit, sources
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -78,10 +83,13 @@ pytestmark = pytest.mark.skipif(not HAVE, reason="the private handoff or its par
 
 DATA, EXEC = "continuous-data-key", "continuous-exec-key"
 BASIS = "made up for an offline test: no agreement was read"
+SAID = "MADE UP FOR A TEST: no agreement was read; the candles are a stand-in's"
 GRANTED = ("kalshi", "brti", "coinbase", "coinbase_candles", "kraken", "bitstamp")
 USES = ("diagnostic", "observe", "paper", "pilot", "history")
 UTC = timezone.utc
 CTTY = "import fcntl, os, sys, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); os.execv(sys.executable, [sys.executable] + sys.argv[1:])"
+RESEARCH_SAID = ("--research-file", "a made-up statement, in a test.pdf", "--research-sha256", "5e" * 32)
+ANSWER_MS = 300                             # made up: how long the stand-in venue takes to answer one candle request
 
 
 def utc(*a) -> int:
@@ -89,9 +97,10 @@ def utc(*a) -> int:
 
 
 # ------------------------------------------------------------------------------------------- the calendar (made up)
-EARLY = utc(2026, 12, 30, 0, 30)            # before the scheduled read (00:40 UTC): nothing BTC may begin
-ACK = utc(2026, 12, 30, 0, 50)              # the owner acknowledges a read completed at 00:48
+EARLY = utc(2027, 6, 14, 17, 10)            # no permission is on record: nothing BTC may begin
+PERMIT = utc(2027, 6, 14, 17, 20)           # the owner's permissions: more than an hour before the run, so that the downloads reach them
 CHECK = utc(2027, 6, 14, 18, 30)            # the grants and the feed check (14:30 New York, a Monday)
+DOWNLOAD = utc(2027, 6, 14, 18, 35)         # the 63 days of minutes before the run, up to an hour before this
 OBSERVE = utc(2027, 6, 14, 18, 58)          # the observe run starts; its first whole hour of input ends at 19:58
 PILOT_OPEN = utc(2027, 6, 15, 1, 30)        # the pilot's market: 01:30 to 01:45 UTC (21:30 to 21:45 New York, 14 June)
 PILOT = btc15(PILOT_OPEN + Q)
@@ -131,11 +140,11 @@ def account_of(key_id: str) -> str:
 class Scenario:
     """The state of one rehearsal and the owner's steps on it. The calendar is the scenario's own: these are the June
     dates above; tests/test_december_continuous.py runs the same steps on 30 and 31 December 2026."""
-    EARLY, ACK, READ_DONE = EARLY, ACK, "2026-12-30T00:48:00Z"
-    CHECK, OBSERVE, PILOT_OPEN, PILOT, LIVE_FROM = CHECK, OBSERVE, PILOT_OPEN, PILOT, LIVE_FROM
+    EARLY, PERMIT, PERMITTED_UNTIL = EARLY, PERMIT, "2027-06-20T00:00Z"
+    CHECK, DOWNLOAD, OBSERVE, PILOT_OPEN, PILOT, LIVE_FROM = CHECK, DOWNLOAD, OBSERVE, PILOT_OPEN, PILOT, LIVE_FROM
     OBSERVE_UNTIL, PAPER_UNTIL = "2027-06-15T00:00", "2027-06-15T03:00"      # the windows of the two authorizations
     LOOK_FROM_S, LOOK_EVERY_S, LOOK_TO_S = 3 * 3600, 30, 4 * 3600   # when the observe record is looked at for every input being ready
-    BACKFILL = False                                                # the candle backfill's switch in the configuration
+    BACKFILL = True                                                 # the candle backfill's switch in the configuration
     FEES_READ_ON = "2027-06-01"                                     # the made-up fee rules' `as_of`
     OWNER_STEP_S = 0                                                # made-up time each of the owner's steps before a run takes
     # the same before each of the five steps from the observe run to the paper run: its end (`kt disarm`), the paper preview, its arm,
@@ -154,6 +163,12 @@ class Scenario:
             os.makedirs(d, exist_ok=True)
         disposable_artifacts(self.art)
         self.real_before = real_tree(ART)
+        # As on the server: the release acknowledgment opens nothing in this process, and what the owner permits is recorded in
+        # the ledger and in this boot's own folder. The offline processes this test starts are given that folder by name.
+        self.permit_dir = os.path.join(self.tmp, "run-kt-permit")
+        os.mkdir(self.permit_dir, 0o750)
+        mp.setattr(guards, "STARTED_OFFLINE", False)
+        mp.setattr(permissions, "RUN_DIR", self.permit_dir)
         self.vt = VTime(self.EARLY * NS)
         mp.setattr(time, "time", self.vt.time)
         mp.chdir(ROOT)
@@ -283,14 +298,18 @@ verified = true
             return None
         return status, data, {}
 
-    def env(self) -> dict:
-        """The settings `kt pilot preview` and `kt pilot run` are started with (as `sudo kt-exec-run` gives them)."""
+    def offline_env(self) -> dict:
+        """An offline process of its own, on this timeline and this boot, without a key."""
         e = {k: v for k, v in os.environ.items() if not k.startswith(("KALSHI_", "KT_", "CREDENTIALS_DIRECTORY"))}
         off = (self.vt.now_ns() - time.time_ns()) // 1_000_000                  # the timeline, for a process of its own
-        e.update(KT_OFFLINE="1", KT_TEST_CLOCK_OFFSET_MS=str(off), PYTHONPATH=os.path.join(ROOT, "src"), PYTHONDONTWRITEBYTECODE="1",
-                 KALSHI_PROD_KEY_ID=DATA, KALSHI_PROD_PRIVATE_KEY_FILE=self.key_file[DATA], KALSHI_PROD_EXEC_KEY_ID=EXEC,
-                 KALSHI_PROD_EXEC_PRIVATE_KEY_FILE=self.key_file[EXEC], KT_TEST_VENUE=f"127.0.0.1:{self.server.port}", KT_TEST_VENUE_CA=self.tls["ca"])
+        e.update(KT_OFFLINE="1", KT_TEST_CLOCK_OFFSET_MS=str(off), KT_TEST_PERMIT_DIR=self.permit_dir, PYTHONPATH=os.path.join(ROOT, "src"),
+                 PYTHONDONTWRITEBYTECODE="1")
         return e
+
+    def env(self) -> dict:
+        """The settings `kt pilot preview` and `kt pilot run` are started with (as `sudo kt-exec-run` gives them)."""
+        return dict(self.offline_env(), KALSHI_PROD_KEY_ID=DATA, KALSHI_PROD_PRIVATE_KEY_FILE=self.key_file[DATA], KALSHI_PROD_EXEC_KEY_ID=EXEC,
+                    KALSHI_PROD_EXEC_PRIVATE_KEY_FILE=self.key_file[EXEC], KT_TEST_VENUE=f"127.0.0.1:{self.server.port}", KT_TEST_VENUE_CA=self.tls["ca"])
 
     def close(self) -> None:
         for p in self.procs:
@@ -301,20 +320,31 @@ verified = true
             self.server.close()
 
     # ==================================================================================================== the steps
-    def model_and_release(self) -> None:
-        """30 December 2026: the approved model checked; the release refused before the scheduled read, then recorded."""
+    def model_and_permissions(self) -> None:
+        """The approved model checked; the release acknowledgment refused, whatever is stated; every gate closed; then the
+        owner's four permissions, each given on a terminal of its own."""
         self.note("model check")
         code, out = self.kt("model-check")
         assert code == 0 and "MODEL CHECK: PASS" in out and "outer=43df7dbed5b592de" in out, out
-        code, out = self.kt("ack-release", "--statement", guards.RELEASE_STATEMENT, "--by", "owner", "--read-completed-at", "2026-12-30T00:29:00Z",
+        code, out = self.kt("ack-release", "--statement", guards.RELEASE_STATEMENT, "--by", "owner", "--read-completed-at", "2026-12-30T00:48:00Z",
                             "--evidence", "made up for an offline test: no read was checked")
-        assert code == 2 and "scheduled for 2026-12-30 00:40 UTC" in out, out
+        assert code == 2 and "the release acknowledgment is closed in this build" in out, out
         code, out = self.kt("shadow", "check", "--phase", "observe")
-        assert code == 1 and "release: BTC modes are sealed" in out, out
-        self.at(self.ACK, f"release acknowledged (read completed {self.READ_DONE}, made up)")
-        code, out = self.kt("ack-release", "--statement", guards.RELEASE_STATEMENT, "--by", "owner", "--read-completed-at", self.READ_DONE,
-                            "--evidence", "made up for an offline test: no read was checked")
-        assert code == 0 and "release acknowledgment recorded" in out, out
+        assert code == 1 and "no permission is in force for it (kt permit status): visible paper: none is on record" in out, out
+        self.at(self.PERMIT, "the owner's permissions: diagnostic, history, paper, pilot")
+        for use in ("diagnostic", "history", "paper", "pilot"):
+            self.permit(use)
+        code, out = self.kt("permit", "status")
+        assert code == 0 and {u: v["open"] for u, v in json.loads(out).items()} == {u: u != "blind" for u in permissions.USES}, out
+
+    def permit(self, use: str) -> None:
+        """`kt permit give`: the terms are shown on the owner's terminal, and the line shown there is typed back. Its process
+        has a clock that flows; the timeline moves on past what it took."""
+        began = time.monotonic()
+        text = self.on_a_terminal(self.offline_env(), "permit", "give", use, "--until", self.PERMITTED_UNTIL, "--basis", BASIS, "--by", "owner",
+                                  *(RESEARCH_SAID if use in permissions.NEEDS_RESEARCH else ()), typed=rb"^    (PERMIT [a-z]+ [0-9a-f]{16})\r?$")
+        assert f"given: {permissions.NAMES[use]}" in text, text
+        self.vt.set(self.vt.now_ns() + (10 + int(time.monotonic() - began)) * NS)
 
     def grants(self) -> dict:
         """A grant per source; the options venue's stock refusal; then the HYPOTHETICAL permitted route."""
@@ -342,6 +372,48 @@ verified = true
         self.vt.threads.clear()
         self.vt.busy_checks.clear()
         return rep
+
+    # ---- the days before the run, by `kt backfill`
+    def json_of(self, out: str) -> dict:
+        return json.JSONDecoder().raw_decode(out[out.index("{"):])[0]
+
+    def now_s(self) -> int:
+        return self.vt.now_ns() // NS
+
+    def download(self, *under: str) -> dict:
+        """One round of the candle download, as `kt backfill` makes it, on the timeline: preview, arm and run. The run is
+        `backfill.run` with the arguments the command gives it; its transport, clock and sleep are the test's, and an answer
+        takes `ANSWER_MS`."""
+        code, out = self.kt("backfill", "preview", "--permission", SAID, *under)
+        assert code == 0, out
+        p = self.json_of(out)
+        code, out = self.kt("backfill", "arm", "--run-id", p["run_id"], "--approve", p["approval_phrase"])
+        assert code == 0, out
+
+        def sleep(s: float) -> None:
+            self.vt.set(self.vt.now_ns() + round(s * NS))
+
+        def get(host, path, timeout):
+            self.vt.set(self.vt.now_ns() + ANSWER_MS * 1_000_000)
+            return self.world.get(host, path, timeout)
+        began = self.vt.now_ns()
+        rep = backfill.run(state_dir=self.state, enabled=lambda: cli._switch(self.cfg, "backfill", "enabled"), stop_file=cli._stop_file(self.conf()),
+                           get=get, clock=self.vt, sleep=sleep)
+        took = (self.vt.now_ns() - began) / NS
+        self.note(f"candle download {' '.join(under) or '(the permitted dates)'}: {rep['ended']}, {rep['requests_sent']} requests, {took:.0f} s of made-up time")
+        return dict(preview=p, report=rep, took_s=took, ended_at=self.now_s())
+
+    def history_first(self) -> dict:
+        """The 63 days before the run, under the permission for history, with the engine's STOP lifted for the download and set
+        again after it (`kt disarm`): the observe run meets it set, as on a host where nothing was downloaded."""
+        self.at(self.DOWNLOAD, "the candle history before the run")
+        self.lift_the_engine_s_stop()
+        d = self.download()
+        assert d["report"]["ended"] == "complete" and d["preview"]["minutes_of_the_protected_window_stepped_around"] == 0, d["report"]
+        assert d["ended_at"] < self.OBSERVE, d["ended_at"]
+        code, out = self.kt("disarm")
+        assert code == 0 and os.path.exists(os.path.join(self.state, "STOP")), out
+        return d
 
     def hypothetical_options_route(self) -> None:
         """TEST-ONLY HYPOTHESIS: an expressly permitted options route with the documented payloads (none is known)."""
@@ -556,8 +628,9 @@ verified = true
             out["error"] = e
             halt.set()
 
-    def preview_on_terminal(self, env: dict) -> dict:
-        argv = [sys.executable, "-B", "-c", CTTY, "-B", "-m", "kalshi_trading.cli", "--config", self.cfg, "pilot", "preview", "--ticker", self.PILOT]
+    def on_a_terminal(self, env: dict, *args, typed: bytes | None = None) -> str:
+        """`kt` on a terminal of its own; all that it showed there. `typed`: the line of it the owner types back, and Enter."""
+        argv = [sys.executable, "-B", "-c", CTTY, "-B", "-m", "kalshi_trading.cli", "--config", self.cfg, *args]
         master, slave = os.openpty()
         try:
             p = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=slave, env=env, cwd=ROOT, start_new_session=True, close_fds=True)
@@ -578,6 +651,10 @@ verified = true
                 if not b:
                     break
                 shown.extend(b)
+                line = re.search(typed, bytes(shown), re.M) if typed is not None and shown.endswith(b"): ") else None
+                if line is not None:                                       # the prompt has come, after the line
+                    os.write(master, line.group(1) + b"\r")
+                    typed = None
             else:
                 p.kill()
             code = p.wait(timeout=30)
@@ -585,6 +662,10 @@ verified = true
             os.close(master)
         text = shown.decode("utf-8", "replace").replace("\r\n", "\n")
         assert code == 0, text
+        return text
+
+    def preview_on_terminal(self, env: dict) -> dict:
+        text = self.on_a_terminal(env, "pilot", "preview", "--ticker", self.PILOT)
         doc, _ = json.JSONDecoder().raw_decode(text[text.index("{"):])
         assert "approval_phrase" not in doc and "preview_hash" not in doc
         phrase = re.findall(r"^    (ARM pilot-[0-9a-f]{16} [0-9a-f]{16})$", text, re.M)
@@ -796,7 +877,7 @@ def judge_the_pilot(s: Scenario, paper: dict) -> dict:
 def test_one_continuous_run_from_the_model_check_to_a_capped_pilot_order_reconciled_once(tmp_path, monkeypatch):
     s = Scenario(tmp_path, monkeypatch)
     try:
-        s.model_and_release()
+        s.model_and_permissions()
         refused = s.grants()
         diag = s.feed_check()
         # the diagnostic earns nothing: no observe record, nothing qualifies, the paper phase still refuses
@@ -812,6 +893,7 @@ def test_one_continuous_run_from_the_model_check_to_a_capped_pilot_order_reconci
         code, out = s.kt("shadow", "check", "--phase", "paper")
         assert code == 1, out
         s.hypothetical_options_route()
+        downloaded = s.history_first()
         obs = s.observe()
         ready = s.paper_ready()
         s.safety_and_approval()
@@ -826,7 +908,7 @@ def test_one_continuous_run_from_the_model_check_to_a_capped_pilot_order_reconci
         counted = what_counted(s.state)
         # ---- the real artifacts folder: untouched
         assert real_tree(ART) == s.real_before
-        print("\n" + json.dumps(dict(trace=s.trace, refused=refused, feed_check={k: v["state"] for k, v in diag["source_states"].items()},
+        print("\n" + json.dumps(dict(trace=s.trace, refused=refused, history=dict(requests=downloaded["report"]["requests_sent"], took_s=downloaded["took_s"]), feed_check={k: v["state"] for k, v in diag["source_states"].items()},
                                      observe_ready_at=datetime.fromtimestamp(s.observe_ready_s, UTC).isoformat(), paper_ready=ready.get("ready"),
                                      stage_b=stage_b, counted=counted, **did), default=str, indent=1)[:20000])
     finally:
