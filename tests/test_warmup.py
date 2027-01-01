@@ -876,6 +876,24 @@ def test_a_reboot_ends_an_approval_and_a_machine_whose_boot_cannot_be_read_makes
 
 
 
+def test_a_restart_of_the_machine_ends_the_permission_and_the_approval_and_the_ledger_then_says_so_of_both(tmp_path, adopted, this_boot, monkeypatch):
+    """Found by the December rehearsal once it ran under the owner's permissions (31T): a restart ends the permission for
+    history as well, and only that reason was read, so `kt recover` left the approval on record as it was. (It was never
+    in force again: it names its own boot.)"""
+    w = World(tmp_path, released=False)
+    control = os.path.join(w.state, "control.db")
+    this_boot.give(control, "history", clock=w.clock)
+    lift = w.approve(F)
+    assert w.with_control(warmup.current) == lift and w.with_control(warmup.revoke_ended, "restart") is None
+    this_boot.again()
+    monkeypatch.setattr(warmup, "boot_id", lambda: OTHER_BOOT)
+    assert w.with_control(warmup.why_not) == "no permission for history is in force"
+    gone = w.with_control(warmup.revoke_ended, "restart")
+    assert gone[0] == lift.run_id and "another boot" in gone[1]
+    this_boot.give(control, "history", clock=w.clock)                         # permitted again: the approval stays revoked
+    assert w.with_control(warmup.current) is None and "was revoked" in w.with_control(warmup.why_not)
+
+
 def test_a_ledger_copied_or_restored_onto_the_running_machine_never_brings_an_approval_back(tmp_path, adopted, monkeypatch):
     """The same-boot rollback (owner, 23 December 2026: a restored or copied ledger never authorizes by itself)."""
     w = World(tmp_path / "a")

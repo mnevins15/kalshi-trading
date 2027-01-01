@@ -253,6 +253,12 @@ def why_not(control, *, now_ms: int | None = None) -> str:
         permissions.require(control, PERMITS)
     except guards.NotReleased:
         return "no permission for history is in force"
+    return _why_not_the_approval(control, now_ms)
+
+
+def _why_not_the_approval(control, now_ms: int | None = None) -> str:
+    """The same of the approval on record alone, whatever is permitted. A restart of the machine ends both the permission
+    and the approval, and the approval's own end is then written into the ledger (`revoke_ended`)."""
     rec = on_record(control)
     if rec is None:
         return "no approval is on record"
@@ -440,7 +446,7 @@ def revoke_ended(control, why: str) -> tuple[str, str] | None:
     rec = on_record(control)
     if rec is None or control.get_meta(REVOKED + str(rec.get("run_id"))):
         return None
-    why_now = why_not(control)
+    why_now = _why_not_the_approval(control)
     if any(w in why_now for w in ("another boot", "lapsed unused", "runtime record")):
         revoke(control, f"{why}: {why_now}")
         return rec["run_id"], why_now
