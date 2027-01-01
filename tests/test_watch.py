@@ -377,11 +377,34 @@ def test_a_filled_order_is_quiet(bench):
 
 
 # ---- cutoff, limit, end -----------------------------------------------------------------------------------------------
-def test_the_cutoff_is_told_without_a_figure_and_needs_no_stop(bench):
-    """The ledger has stopped itself, for good and single use: a STOP would add nothing, and would end an observation."""
+def test_the_cutoff_is_told_once_without_a_figure_and_needs_no_stop(bench):
+    """The ledger has stopped itself, for good and single use: a STOP would add nothing, and would end an observation. Nor does it
+    stay open for as long as that ledger is kept: the status would no longer show by its exit that something new has happened."""
     put_run(bench, pilot_stopped="cap")
     bench.go(60)
-    assert bench.told("began") == [("CUTOFF_REACHED", "")] and bench.w.asks == 0
+    assert bench.told() == [("WATCHER_STARTED", ""), ("CUTOFF_REACHED", "")] and bench.told("once") == bench.told() and bench.w.asks == 0
+    assert open_now(bench) == set() and watch.status(str(bench.tmp / "status.json"), bench.w)[1] == 0
+    bench.facts_on = {"kt"}                                       # not repeated when its facts were missing, or unreadable, for a while
+    bench.go(25)
+    bench.facts_on = {"kt", "kt-exec"}
+    bench.go(5)
+    os.rename(path := os.path.join(bench.w.state(), "pilot.db"), path + ".aside")
+    open(path, "w").write("this is not a ledger" * 100)
+    bench.go(25)
+    os.replace(path + ".aside", path)
+    bench.go(5)
+    bench.start()                                                 # nor after a restart of the watcher, or of the machine
+    bench.go(60)
+    machine_restarts(bench)
+    bench.go(60)
+    assert bench.told().count(("CUTOFF_REACHED", "")) == 1
+    os.unlink(path)                                               # a later run has a ledger of its own, and a cutoff of its own
+    put_run(bench)
+    bench.w.states[SENDER] = "active"
+    bench.go(30)
+    say_run(bench, pilot_stopped="cap")
+    bench.go(30)
+    assert bench.told().count(("CUTOFF_REACHED", "")) == 2 and bench.w.asks == 0
 
 
 def test_more_charged_than_the_limit_sets_both_switches(bench):
@@ -1407,6 +1430,12 @@ def test_every_alert_is_a_fixed_sentence_without_a_figure():
             said = kind.text.format(subject=name)
             assert not re.search(r"\d|\$|%", said + subject), (code, subject)
     assert set(watch.SUBJECTS) == {"", *watch.SIDES, *watch.SOURCES}
+
+
+def test_no_sentence_says_more_than_the_watcher_knows():
+    """An order may be known only from its record line, and then nobody knows whether money is reserved for it. A halted record may
+    have been halted by the migration."""
+    assert not re.search(r"reserved|money|halted itself", " ".join(k.text for k in watch.KINDS.values()))
 
 
 def test_what_leaves_the_watcher_has_these_fields_and_no_other(bench):

@@ -69,7 +69,7 @@ class Kind:
 STOPPING = " Both STOP switches are asked for."
 KINDS = {
     # ---- these ask for the STOP switches
-    "ORDER_UNKNOWN": Kind("How an order ended is not known ({subject}). Nothing is sent again and its money stays reserved." + STOPPING, stop=True),
+    "ORDER_UNKNOWN": Kind("How an order ended is not known ({subject}). Nothing is sent again." + STOPPING, stop=True),
     "SENDER_SILENT": Kind("A run is armed and its sender is not running or does not answer." + STOPPING, stop=True, hold_ms=10_000),
     "SENDER_NOT_SEEN": Kind("A run is armed, and whether its sender is running cannot be told: the service manager does not answer." + STOPPING, stop=True, hold_ms=30_000),
     "RUN_PAST_END": Kind("A run is still armed after its end time." + STOPPING, stop=True),
@@ -77,8 +77,7 @@ KINDS = {
     "ORDERS_NOT_SEEN": Kind("The state of orders cannot be seen ({subject}) while something could be sending." + STOPPING, stop=True, hold_ms=30_000),
     "CANNOT_RECORD": Kind("The disk is full or refuses to be written while something could be sending." + STOPPING, stop=True, hold_ms=10_000),
     # ---- these only tell; each has a beginning and an end
-    "RECORD_HALTED": Kind("A record has halted itself ({subject}): nothing new is sent from it until you have looked."),
-    "CUTOFF_REACHED": Kind("A run reached its spending cutoff and has stopped for good."),
+    "RECORD_HALTED": Kind("A record is halted ({subject}): nothing new is sent from it until you have looked."),
     "ENGINE_SILENT": Kind("The engine service is not running or does not answer.", hold_ms=30_000),
     "FEED_OWNER_SILENT": Kind("An observation is open and its feed process is not running or does not answer.", hold_ms=180_000),
     "FEED_STALE": Kind("No new data from {subject}, while another source still delivers.", hold_ms=30_000),
@@ -92,6 +91,7 @@ KINDS = {
     "CLOCK_NOT_SYNCHRONISED": Kind("The machine's clock is not synchronised, or that cannot be told.", hold_ms=1_200_000),
     "STOP_NOT_CONFIRMED": Kind("The STOP switch of {subject} was asked for and is NOT confirmed set. Stop it by hand: sudo kt-emergency-stop"),
     # ---- these happen, once
+    "CUTOFF_REACHED": Kind("A run reached its spending cutoff and has stopped for good."),
     "STOP_SET": Kind("The STOP switch of {subject} is now set."),
     "STOP_REMOVED": Kind("The STOP switch of {subject} was removed."),
     "CLOCK_STEPPED": Kind("The machine's clock was changed."),
@@ -312,8 +312,6 @@ def conditions(look: Look, last: dict, no_sender_since_ms: int | None) -> tuple[
                 unseen |= set(OF_AN_OBSERVATION)
             continue
         out |= {(code, side) for name, code in (("unknown", "ORDER_UNKNOWN"), ("halted", "RECORD_HALTED"), ("over_limit", "OVER_LIMIT")) if f[name]}
-        if f["cutoff"]:
-            out.add(("CUTOFF_REACHED", ""))
         if f["run"]:
             if f["run_until_ms"] is None or look.wall_ms > f["run_until_ms"] + PAST_END_MS:
                 out.add(("RUN_PAST_END", ""))
@@ -384,6 +382,7 @@ class Watcher:
         self.first_seen: dict[tuple[str, str], int] = {}         # holding, and not yet for as long as its kind asks: since when
         self.held: set[tuple[str, str]] = set()                  # ... and those this process has itself seen hold for that long
         self.stops = {s: v for s, v in (rec.get("stops") or {}).items() if s in SIDES and type(v) is bool}
+        self.cutoffs = {s for s in rec.get("cutoffs") or () if s in SIDES}       # the sides whose cutoff has been told
         self.recent = [m for m in rec.get("recent", ()) if isinstance(m, dict)]
         self.courier = None if recipient is None else Courier(recipient, world, alive=self.alive, messages=rec.get("outbox", ()))
         self.last: dict[str, dict | None] = {}
@@ -436,13 +435,20 @@ class Watcher:
                 for s, f in self.last.items()}
 
     def _changes(self, look: Look) -> list[dict]:
-        """What happened since the last look: a STOP switch set or removed (by whomever), the clock changed."""
+        """What happened since the last look: a STOP switch set or removed (by whomever), a run ended at its cutoff, the clock
+        changed. A cutoff stays in the run's ledger for as long as that is there, so it is an event and not a condition: told
+        once, also when it was there before the watcher, and again only after facts without it."""
         news = []
-        for side, (f, _) in look.facts.items():
-            if f is not None and f["stop"] is not None:
+        for side, f in [(s, f) for s, (f, _) in look.facts.items() if f is not None]:
+            if f["stop"] is not None:
                 if self.stops.get(side, f["stop"]) != f["stop"]:
                     news.append(self._message("STOP_SET" if f["stop"] else "STOP_REMOVED", side, look.wall_ms))
                 self.stops[side] = f["stop"]
+            if f["cutoff"] and side not in self.cutoffs:
+                news.append(self._message("CUTOFF_REACHED", "", look.wall_ms))
+                self.cutoffs.add(side)
+            elif f["readable"] and not f["cutoff"]:
+                self.cutoffs.discard(side)
         offset = look.wall_ms - look.mono_ms
         if abs(offset - self.offset_ms) > CLOCK_STEP_MS:
             news.append(self._message("CLOCK_STEPPED", "", look.wall_ms))
@@ -536,7 +542,7 @@ class Watcher:
         if self.courier is not None and news and self.courier.keep_latest(OUTBOX_MOST - len(news) - 1):
             news = news + [self._message("ALERTS_DROPPED", "", self.world.wall_ms())]
         self.recent = (self.recent + news)[-RECENT_MOST:]
-        rec = dict(boot_id=self.boot, started_ms=self.started_ms, stops=dict(self.stops), recent=self.recent,
+        rec = dict(boot_id=self.boot, started_ms=self.started_ms, stops=dict(self.stops), cutoffs=sorted(self.cutoffs), recent=self.recent,
                    outbox=[] if self.courier is None else self.courier.waiting() + news,
                    episodes=[{k: v for k, v in e.items() if k != "gone_ms"} for e in self.episodes.values()])
         if rec != self.saved or now_ms - self.saved_ms >= 60_000:

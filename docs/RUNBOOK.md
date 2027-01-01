@@ -79,8 +79,8 @@ sign of life every minute, and the recipient raises its own alarm after five min
 | `OVER_LIMIT` | a ledger charges more to a limit than the limit allows | yes |
 | `ORDERS_NOT_SEEN` | the state of orders has been unreadable for 30 s while something could be sending | yes |
 | `CANNOT_RECORD` | the disk is full or refuses writes while something could be sending | yes |
-| `RECORD_HALTED` | a ledger has halted itself (it already sends nothing new) | no |
-| `CUTOFF_REACHED` | a run reached its spending cutoff (it has already stopped for good) | no |
+| `RECORD_HALTED` | a ledger is halted (nothing new is sent from it) | no |
+| `CUTOFF_REACHED` | a run reached its spending cutoff (it has already stopped for good). Told once, never listed as open | no |
 | `ENGINE_SILENT` | the engine service is gone or has not answered for 75 s | no |
 | `FEED_OWNER_SILENT` | an observation is open and its feed process is gone or silent | no |
 | `FEED_STALE` | one source has given no data for two minutes while another still does | no |
