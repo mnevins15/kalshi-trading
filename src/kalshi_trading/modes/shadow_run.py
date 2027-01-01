@@ -208,12 +208,13 @@ def _last_status(state_dir: str) -> dict | None:
 
 def status(state_dir: str, now_s: int) -> dict:
     """What is on record, read from files only: the run and its authorization, the last status the process wrote,
-    and how much of the spot record the clock would be given now. No network; nothing is written."""
+    and how much of the spot record the clock would be given now. No network; nothing is written. `now_s` judges all
+    of it, the run's window too (the command hands the machine's clock; only a test hands another)."""
     from ..strategy_a import store
     out: dict = {"shadow_run": None, "can_send_orders": False}
     path = os.path.join(state_dir, "shadow.db")
     if os.path.exists(path):
-        led = L.Ledger(path, readonly=True)
+        led = L.Ledger(path, readonly=True, clock=lambda: int(now_s) * 1000)
         try:
             run, raw = shadow.active(led), led.get_meta("shadow_run")
             out["shadow_run"] = run and dict(run_id=run.run_id, phase=run.phase, env=run.env, end_ts=run.end_ts, resume_after_restart=run.resume_after_restart)

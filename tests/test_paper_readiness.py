@@ -235,7 +235,7 @@ def test_the_paper_runs_own_start_reads_the_record_before_anything_connects(tmp_
 
     def start():
         return shadow_run.start(state_dir=state, artifacts_dir=w.art, connect_api=lambda: calls.append("connect") or pytest.fail("stop here"),
-                                fees=None, stop_file=os.path.join(state, "STOP"), signals=False)
+                                fees=None, stop_file=os.path.join(state, "STOP"), signals=False, clock=w.clock)
     with pytest.raises(shadow.ShadowBlocked, match="input options: no observed record of the options input"):
         start()
     assert calls == []                                                            # refused before any client or connection

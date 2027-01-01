@@ -374,6 +374,23 @@ def test_the_observe_phase_has_its_own_gates_on_the_command_line(tmp_path, capsy
     led.close()
 
 
+@pytest.mark.parametrize("machine_days", (-400, 400), ids=("the-machines-clock-400-days-behind", "the-machines-clock-400-days-ahead"))
+def test_the_status_judges_a_runs_window_by_the_time_it_is_handed_whatever_the_machines_clock_says(tmp_path, monkeypatch, machine_days):
+    """`shadow_run.status(state, now_s)` is handed a time, and the run's window is judged by that one, like the rest of
+    its answer. The command hands the machine's clock, so nothing differs on a server.
+
+    Why this test exists: until 1 January 2027 the window was judged by the machine's clock whatever was handed. A test
+    of a made-up run on 5 January 2027 passed only while the real date was earlier, and the server's own safety check
+    runs one test with the same fault (`PilotWorld.ledger`): it would have begun to fail on that day."""
+    real = time.time
+    monkeypatch.setattr(time, "time", lambda: real() + machine_days * 86_400)
+    w, fw, state = armed(tmp_path)
+    end_s = shadow.active(w.led).end_ts // 1000
+    s = shadow_run.status(state, end_s - 1)
+    assert s["shadow_run"]["phase"] == "observe" and s["can_send_orders"] is False and s["ended"] is None
+    assert shadow_run.status(state, end_s)["shadow_run"] is None               # over at its end, to the second
+
+
 # ------------------------------------------------------------------------------------------ the pilot's evaluator
 def test_the_pilots_evaluator_is_shown_in_the_preview_bound_to_the_authorization_and_refused_when_they_disagree(tmp_path):
     w = World(tmp_path / "w")
@@ -389,7 +406,7 @@ def test_the_pilots_evaluator_is_shown_in_the_preview_bound_to_the_authorization
 
     def start(evaluator):
         return shadow_run.start(state_dir=state, artifacts_dir=w.art, connect_api=lambda: calls.append("connect"), fees=None,
-                                stop_file=os.path.join(state, "STOP"), signals=False, evaluator=evaluator)
+                                stop_file=os.path.join(state, "STOP"), signals=False, evaluator=evaluator, clock=w.clock)
     with pytest.raises(shadow.ShadowBlocked, match="configuration has none"):
         start(None)
     assert calls == []                                            # refused before anything is asked of any host
@@ -399,7 +416,7 @@ def test_the_pilots_evaluator_is_shown_in_the_preview_bound_to_the_authorization
     state = os.path.dirname(w2.art)
     with pytest.raises(shadow.ShadowBlocked, match="did not show one"):
         shadow_run.start(state_dir=state, artifacts_dir=w2.art, connect_api=lambda: calls.append("connect"), fees=None,
-                         stop_file=os.path.join(state, "STOP"), signals=False, evaluator={"socket_path": "s", "publish_dir": "p"})
+                         stop_file=os.path.join(state, "STOP"), signals=False, evaluator={"socket_path": "s", "publish_dir": "p"}, clock=w2.clock)
     assert calls == []
     # An authorization stored before the evaluator existed reads as one without it.
     raw = json.loads(w2.led.get_meta("shadow_run"))

@@ -669,7 +669,12 @@ def test_a_delayed_start_is_handed_only_what_its_own_start_needs(tmp_path, adopt
 
 def test_restart_expiry_and_revocation_never_bring_back_a_stale_approval(tmp_path, adopted, online, capsys, monkeypatch):
     import shutil
+    import time
     w = World(tmp_path)
+    # `kt recover` is the real command and reads the machine's clock. Here the machine's clock is this world's made-up
+    # one, as it would be on a server; left to the real date, the restart would lapse the approval on 4 January 2027.
+    monkeypatch.setattr(time, "time", lambda: w.clock.t)
+    monkeypatch.setattr(time, "time_ns", lambda: int(w.clock.t * 1_000_000_000))
     cfg = tmp_path / "kt.toml"
     cfg.write_text(f'state_dir = "{w.state}"\nartifacts_dir = "{tmp_path / "artifacts"}"\n')
 

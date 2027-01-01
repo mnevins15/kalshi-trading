@@ -464,7 +464,8 @@ class PilotWorld(ts.FakeWorld):
                                 sim=series.InlineSim(self.core.worker), on_ready=on_ready, **self.common(**kw))
 
     def ledger(self):
-        return L.Ledger(os.path.join(self.state, "pilot.db"), readonly=True)
+        # read by this world's clock, as it was written: the machine's clock would end every made-up approval on 5 January 2027
+        return L.Ledger(os.path.join(self.state, "pilot.db"), readonly=True, clock=self.clock)
 
 
 WHOLE_HISTORY = dict(days_on_hand=63, days_the_clock_reads=63, first_day="2026-11-03", last_day="2027-01-04", minutes_the_venue_has_no_candle_for=0, complete=True)
