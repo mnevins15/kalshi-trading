@@ -79,9 +79,9 @@ FACTS = ("Research closed the December read (E-021) with the label \"E-021 compl
          "research eligibility and no result, and it is no evidence of a right to any data.")
 _CONFIRMATION = ("Research has proposed (1 January 2027, a draft) a blind confirmation over 29 December 2026 to 17 February 2027.")
 OPENS = {
-    "diagnostic": ("`kt feed-check` and `kt feed-check --options-health`, for the sources granted for diagnostic use, with both STOP "
-                   "switches set. It counts messages. The rule is handed no history of earlier days, so it has no value in any second. It opens no "
-                   "observation, no history, no paper and no order."),
+    "diagnostic": ("`kt feed-check` and `kt feed-check --options-health`, for the sources you granted to each (data grants for "
+                   "`diagnostic` and for `health`), with both STOP switches set. It counts messages. The rule is handed no history of "
+                   "earlier days, so it has no value in any second. It opens no observation, no history, no paper and no order."),
     "history": ("`kt backfill`: one-minute BTC-USD candles of earlier days from Coinbase, under that command's own authorization. It "
                 "opens no stream, runs no strategy and sends no order."),
     "blind": ("an observe run authorized as blind. What the rule answers goes into a sealed record this machine cannot open. Every "

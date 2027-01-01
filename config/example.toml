@@ -56,7 +56,7 @@ server_region = ""             # nothing kept. A switch and a grant of its own (
 
 [backfill]
 enabled = false                # the spot-minute history (`kt backfill preview` / `arm` / `run`): ONE public host, no key, no orders.
-                               # Leave false. Setting it true asks nothing of anyone: the release acknowledgment, a fresh preview
+                               # Leave false. Setting it true asks nothing of anyone: your permission for history, a fresh preview
                                # that carries your statement of the data permission, and its exact phrase are still required.
                                # See docs/RUNBOOK.md section 4, "The spot history".
 
