@@ -154,6 +154,9 @@ class _Book:
     no_asks: list = field(default_factory=list)    # [(price, size)] to buy NO
 
 
+FAR_MS = 4_102_444_800_000     # 1 January 2100, 00:00 UTC
+
+
 class MockExchange:
     env = "mock"
 
@@ -200,14 +203,16 @@ class MockExchange:
         self.record_hook = None
         self.record_reads: list[tuple] = []
         self.cutoff = {"orders_updated_ts": None, "trades_created_ts": None}
+        self.paused = False                          # trading paused on the whole exchange: a market's own status does not say so
 
     # ---- setup helpers ---------------------------------------------------------
     def add_market(self, ticker, *, category="Synthetic", series=None, title="synthetic test market",
                    ticks=None, close_ts=None, status="active", fee_type="", fee_multiplier=""):
         """`fee_type`, `fee_multiplier`: what the exchange reports for the market's series (GET /series), when the test
-        has it report them; empty, as before, when not."""
+        has it report them; empty, as before, when not. Every market has a close time, as on the exchange: one made
+        without `close_ts` closes in the year 2100."""
         self.markets[ticker] = MarketInfo(ticker, status, category, series or ticker.split("-")[0], title,
-                                          ticks or TickTable.linear_cent(), close_ts, None, fee_type, str(fee_multiplier),
+                                          ticks or TickTable.linear_cent(), FAR_MS if close_ts is None else close_ts, None, fee_type, str(fee_multiplier),
                                           event=ticker.rsplit("-", 1)[0] if "-" in ticker else ticker,
                                           exchange_index=0, shard_note="market 0 (the mock has one shard)")
         self.books[ticker] = _Book()
@@ -232,6 +237,8 @@ class MockExchange:
             raise Rejected("order rejected by exchange")
         if fault == "rate_limit":
             raise RateLimited("429 rate limited")
+        if self.paused:
+            raise AmbiguousSubmit("HTTP 409 on submit (trading_is_paused)", refused="trading_is_paused")    # as the real client takes it
         m = self.markets.get(req.ticker)
         if m is None or m.status != "active":
             raise Rejected("market not open")
@@ -439,6 +446,11 @@ class MockExchange:
         """Net position: positive = YES contracts, negative = NO contracts."""
         p = self.pos.get(ticker, {"yes": ZERO, "no": ZERO})
         return p["yes"] - p["no"]
+
+    def exchange_status(self) -> dict:
+        """The exchange's own status, as documented (`ExchangeStatus`), the same for each of the four shards that are."""
+        flags = {"exchange_active": True, "trading_active": not self.paused, "intra_exchange_transfers_active": True}
+        return {**flags, "exchange_index_statuses": [{"exchange_index": i, "description": f"shard {i}", **flags} for i in range(4)]}
 
     def get_balance(self, exchange_index: int | None = None) -> Decimal:
         """All of the mock's cash is on its one shard, 0; any other shard holds nothing."""

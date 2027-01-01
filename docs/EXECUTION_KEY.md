@@ -87,8 +87,8 @@ are under `/trade-api/v2`. "Sub 0" means the query names `subaccount=0`; "accoun
 | **Provisioning** `sudo kt-exec-key register` | nothing: the helper's **temporary administrative key** (§5) signs every request here | nothing; only its public half travels, inside the one `POST /api_keys` body |
 | **Stage A, data key** `kt prod read-check --key data` | `GET /api_keys` (its own scopes and lock), balance, identity, limits, market, fee rule, account state, latency | nothing |
 | **Stage A, execution key** `kt prod read-check --key execution` | `GET /api_keys` (both keys' scopes and locks); identity `GET /portfolio/orders?limit=1` account-wide; `GET /account/limits`; market, event and series twice; positions sub 0; resting orders sub 0 **and** account-wide; fills sub 0; 5 latency reads of the market | `GET /portfolio/balance?subaccount=0` (its own read, after the list) |
-| **Preview** `kt prodcheck preview` (and **Review** `kt prodcheck review`, the same reads, nothing stored) | `GET /api_keys`; market, event, series; positions sub 0; resting orders sub 0 and account-wide; the balance on the market's exchange shard, `GET /portfolio/balance?subaccount=0&exchange_index=N` | `GET /portfolio/balance?subaccount=0` |
-| **Final checks** `kt prodcheck execute`, before the order | `GET /api_keys` again; the terms again, with the shard's balance; identity account-wide, the last read before the approval is used up, and once more as the order engine starts; market, event, series; positions sub 0; resting orders sub 0 and account-wide | `GET /portfolio/balance?subaccount=0` again |
+| **Preview** `kt prodcheck preview` (and **Review** `kt prodcheck review`, the same reads, nothing stored) | `GET /api_keys`; market, event, series; positions sub 0; resting orders sub 0 and account-wide; whether the exchange takes orders on the market's shard, `GET /exchange/status`; the balance on that shard, `GET /portfolio/balance?subaccount=0&exchange_index=N` | `GET /portfolio/balance?subaccount=0` |
+| **Final checks** `kt prodcheck execute`, before the order | `GET /api_keys` again; the terms again, with the exchange's status and the shard's balance; identity account-wide, the last read before the approval is used up, and once more as the order engine starts; market, event, series; positions sub 0; resting orders sub 0 and account-wide | `GET /portfolio/balance?subaccount=0` again |
 | **The order** | nothing | `POST /portfolio/events/orders`, once: IOC, taker_at_cross, body `subaccount: 0` |
 | **Reconciliation** | `GET /portfolio/orders/{id}`; fills by order id, sub 0; positions sub 0 | nothing |
 | **Follow-up** `kt prodcheck status --order-id`, and **Kalshi's statement about one order** `kt resolve-unknown --key execution` | the order, fills, positions, settlement; for the statement: the market's orders and that order's fills, live and archived | nothing; with `--key execution` its id names the ledger's account and its private half is not even loaded |
@@ -393,11 +393,11 @@ answered 401 or 403: it is rejected (nothing bought), the binding is void and th
 for Basic: Read 200 tokens a second with a bucket of 600, Write 100 a second with a bucket of 100, most requests 10
 tokens, and the balance on its own limit of one request a second with no burst. Assumed, the stricter way: all
 buckets are the account's, shared by both keys, and a candle request costs 50 tokens (research's handoff). The pilot
-makes 15 requests at the preview (the last one the money on the market's exchange shard), 1 in the arming process
-before its hand-over (that money again), 11 at the arm, 1 when its engine starts, 6 before every order (8 before the
+makes 16 requests at the preview (the last two whether the exchange takes orders on the market's shard, and the money
+there), 2 in the arming process before its hand-over (the same two again), 11 at the arm, 1 when its engine starts, 6 before every order (8 before the
 market's first), the POST, 2 after it (more while an order is not final), and 2 at the end; the sender (the production
 path) first checks Stage B's proof again at its preview and at its arm, 6 more data-key reads each (at most 11: two pages
-a list and the key list; `STAGE_B_RECHECK`), so 21 and 17, and none at a decision; plus a listing every
+a list and the key list; `STAGE_B_RECHECK`), so 22 and 17, and none at a decision; plus a listing every
 15 s, a ladder listing every minute and 2 candle requests after the close. On a fake Basic account an order every
 second for a whole market never empties a bucket (Read stays above 400 tokens), and the balance is asked three times:
 the shard's money before the hand-over, the arm's proof 1.25 s later, and the first order's. Any 429 halts; nothing is retried. Not verified: the costs at
@@ -990,18 +990,19 @@ other than `data` or `execution`, before anything runs.
 | The key list, read with the data key: the execution key exactly `read` and `write::trade`, integer lock 0; the data key read-only, account-wide | yes | yes |
 | The execution key's own balance read (its one request), within the machine's one-a-second balance limit | yes | yes |
 | The binding equals the one the execution key's Stage A recorded | yes | yes |
-| The market: not crypto, not a protected 5 pm event, unrelated, open, its ticks; no position and no resting order (this subaccount and account-wide) | yes | yes |
+| The market: not crypto, not a protected 5 pm event, unrelated, open, its close time more than a minute away by this machine's clock (since the second update), its ticks; no position and no resting order (this subaccount and account-wide) | yes | yes |
 | The wire terms (YES perspective, never worse than the limit); the fee rule (verified row, the exchange's fee type and multiplier, membership); the expected fee and, apart from it, the reservation; the $5 ceiling | yes | yes |
+| The exchange's own status, read with the data key: it takes orders on the market's exchange shard now; a pause, and a status that cannot be read, both refuse (since the second update; `docs/KALSHI_API_NOTES.md`, "Market status") | yes | yes |
 | The money on the market's exchange shard, read with the data key: the shard is told by the exchange's own answers (the market's `exchange_index`; its event's must agree), and the balance there, in this subaccount, covers the order's maximum total cost, both as the balance asked for that shard and as that shard's row in the same answer's list of every shard (since 1 January 2027) | yes | yes |
 | The guard above, again, after the last read | yes | no (the preview has its own refusals) |
 | An approval, a phrase, a run id, a hash | **no** | stored |
 | Execute's own checks (the approval and its expiry, the binding and terms read again, both STOP switches, the reservation, the last look) | no | no (execute runs them) |
 
-**Who signs what.** The same nine requests as the preview, every one a GET, refused by the client before it is signed
+**Who signs what.** The same ten requests as the preview, every one a GET, refused by the client before it is signed
 otherwise (`kalshi_client.ReviewClient`, which has no order, permit or write-gate method at all): the data key's key
 list, the execution key's balance read, then the data key's market, event, series, position and two order lists
-(this subaccount, then account-wide), and last the data key's read of the balance on the market's exchange shard
-(the ninth, since 1 January 2027; it is the command's second balance request, asked no sooner than 1.25 seconds after
+(this subaccount, then account-wide), the exchange's own status (since the second update), and last the data key's read
+of the balance on the market's exchange shard (since 1 January 2027; it is the command's second balance request, asked no sooner than 1.25 seconds after
 the first was ANSWERED: Kalshi's balance limit of one request a second, kept with a margin). An order is impossible in a
 review: the client cannot make one, the record is opened read-only, nothing is stored for execute to accept, and the
 review runs only while Stage B is off and both switches are set.

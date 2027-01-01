@@ -59,9 +59,10 @@ BINDING = [("data", "GET", "/api_keys"), ("execution", "GET", "/portfolio/balanc
 IDENTITY = [("data", "GET", "/portfolio/orders")]                                             # the newest order, account-wide
 FEE_CHANGES = [("data", "GET", "/series/fee_changes"), ("data", "GET", "/events/fee_changes")]   # the market's scheduled fee
 # changes (`pilot.fee_terms`): at the preview and the arm only, never at a decision; one page each when they fit one
-SHARD_MONEY = [("data", "GET", "/portfolio/balance")]                # the money on the market's exchange shard (`pilot.funded`): the
-# preview's last request, and the arming process's own before its hand-over; never at a decision. A balance request: one a second
-PREVIEW = TERMS + BINDING + IDENTITY + TERMS + FEE_CHANGES + FLAT + SHARD_MONEY    # 15: `pilot_live.preview`, then `pilot.preview`
+SHARD_READY = [("data", "GET", "/exchange/status"), ("data", "GET", "/portfolio/balance")]   # the market's exchange shard takes orders, and
+# the money on it (`pilot.funded`): the preview's last requests, and the arming process's own before its hand-over; never at a
+# decision. The second is a balance request: one a second
+PREVIEW = TERMS + BINDING + IDENTITY + TERMS + FEE_CHANGES + FLAT + SHARD_READY    # 16: `pilot_live.preview`, then `pilot.preview`
 ARM = BINDING + IDENTITY + TERMS + FEE_CHANGES + FLAT                # 11: the proof at the arm, then `pilot.arm`
 # Stage B's proof checked against the exchange's records, at the sender's preview and again at its arm, never at a
 # decision (`prodcheck.recheck_before_pilot`, `stage_b_recovery.recheck`): the order's lists, live and archived, its
@@ -71,8 +72,8 @@ ARM = BINDING + IDENTITY + TERMS + FEE_CHANGES + FLAT                # 11: the p
 STAGE_B_RECHECK = [("data", "GET", "/portfolio/orders"), ("data", "GET", "/historical/orders"), ("data", "GET", "/portfolio/fills"),
                    ("data", "GET", "/historical/fills"), ("data", "GET", "/portfolio/settlements"), ("data", "GET", "/portfolio/positions")]
 STAGE_B_RECHECK_AT_MOST = 11
-SENDER_PREVIEW = STAGE_B_RECHECK + PREVIEW                           # 21: the production path (`sender.preview`)
-SENDER_START = SHARD_MONEY                                           # 1: `sender.run`, before its hand-over
+SENDER_PREVIEW = STAGE_B_RECHECK + PREVIEW                           # 22: the production path (`sender.preview`)
+SENDER_START = SHARD_READY                                           # 2: `sender.run`, before its hand-over
 SENDER_ARM = STAGE_B_RECHECK + ARM                                   # 17: the production path (`sender.run`, at its arm)
 ENGINE_START = IDENTITY                                              # 1: the order engine pins the identity when made
 BEFORE_EVERY_ORDER = TERMS + FLAT                                    # 6: the terms, the position, the resting orders
@@ -152,7 +153,7 @@ class FakeBasicAccount:
 def simulate_market(order_seconds, *, life_s: int = 900, limits: Limits = BASIC, ladder_pages: int = 1, arm_lead_s: float = 2.0,
                     candles_at_s=(900 + 60, 900 + 600), arm=None, money_before_arm_s: float = 1.25) -> dict:
     """The pilot's requests over one market on the account's buckets (shared by both keys), from the arming process's
-    start to the end: the money on the market's exchange shard `money_before_arm_s` before the arm (what the sender
+    start to the end: the look at the market's exchange shard `money_before_arm_s` before the arm (what the sender
     waits out: `BalanceSpacing.wait_out`), the arm `arm_lead_s` before the open, the engine made at the open, an order
     at each second of `order_seconds` (the first with its proof), the listing polls, and the candle requests after the
     close. Returns the lowest level each bucket reached and every request a bucket would have refused (each one a
@@ -178,7 +179,7 @@ def simulate_market(order_seconds, *, life_s: int = 900, limits: Limits = BASIC,
             t += 0.001
         return t
 
-    events = [(begins, "shard money", SENDER_START), (-arm_lead_s, "arm", SENDER_ARM if arm is None else arm), (0.0, "engine", ENGINE_START)]
+    events = [(begins, "shard", SENDER_START), (-arm_lead_s, "arm", SENDER_ARM if arm is None else arm), (0.0, "engine", ENGINE_START)]
     events += [(float(s), "listing", [("data", "GET", "/markets")]) for s in range(0, life_s, LISTING_EVERY_S)]
     events += [(float(s), "ladder listing", [("data", "GET", "/markets")] * ladder_pages) for s in range(0, life_s, LADDER_LISTING_EVERY_S)]
     first = True

@@ -49,7 +49,7 @@ DISABLED="REFUSED: the Stage B production order test is disabled (prodcheck.enab
 EXPECTED='{"book_side": "bid", "count": "1", "economic_limit": "0.05", "exchange_fee_model": "quadratic x1", "exchange_shard": 0, "expected_fee_at_limit": "0.003400", "fee_bound": "0.03", "max_payout": "1", "max_purchase_cost": "0.0500", "max_total_cost": "0.0800", "order": "IOC bid (YES-perspective) at 0.0500", "possible_loss": "0.0800", "side": "yes", "ticker": "KXHIGHNY-27JAN01-T50", "wire_price": "0.0500"}'
 # What a review and a preview sign, in order: the data key's key list, the execution key's balance read, then the data
 # key's market, event, series, position and two order lists, and last the balance on the market's exchange shard.
-SEQUENCE="[('data', 'GET', '/api_keys'), ('execution', 'GET', '/portfolio/balance'), ('data', 'GET', '/markets/$T'), ('data', 'GET', '/events/KXHIGHNY-27JAN01'), ('data', 'GET', '/series/KXHIGHNY'), ('data', 'GET', '/portfolio/positions'), ('data', 'GET', '/portfolio/orders'), ('data', 'GET', '/portfolio/orders'), ('data', 'GET', '/portfolio/balance')]"   # as the fake exchange logs them (paths after /trade-api/v2): the preview's order, tests/test_execution_binding.py PREVIEW
+SEQUENCE="[('data', 'GET', '/api_keys'), ('execution', 'GET', '/portfolio/balance'), ('data', 'GET', '/markets/$T'), ('data', 'GET', '/events/KXHIGHNY-27JAN01'), ('data', 'GET', '/series/KXHIGHNY'), ('data', 'GET', '/portfolio/positions'), ('data', 'GET', '/portfolio/orders'), ('data', 'GET', '/portfolio/orders'), ('data', 'GET', '/exchange/status'), ('data', 'GET', '/portfolio/balance')]"   # as the fake exchange logs them (paths after /trade-api/v2): the preview's order, tests/test_execution_binding.py PREVIEW
 fail=0
 ok()      { echo "  ok       $*"; }
 bad()     { echo "  FAIL     $*"; fail=1; }
@@ -273,8 +273,8 @@ if [ "$LEG" = review ]; then
     grep -v '^ *"' "$W/r1.out" | grep -v '^[][{}, ]*$' | sed 's/^/           | /'
     check "REVIEW ONLY, nothing stored" is "$(jf "$W/r1.out" '(d["review"], d["stored"])')" "('REVIEW ONLY', 'nothing')"
     check "the terms: YES 1 at 0.05; expected fee 0.0034, reservation 0.03, maximum reserved 0.08 (quadratic x1)" is "$(terms "$W/r1.out")" "$EXPECTED"
-    check "what it signed: the data key's key list, the execution key's balance read, then the data key's seven reads of the market and the account (the last: the balance on the market's exchange shard)" is "$(since "$n0")" "$SEQUENCE"
-    check "  ... as it reports them" is "$(jf "$W/r1.out" 'd["requests_signed"]')" "{'data': 8, 'execution': 1}"
+    check "what it signed: the data key's key list, the execution key's balance read, then the data key's eight reads of the market, the account and the exchange (the last two: the exchange's own status, the balance on the market's exchange shard)" is "$(since "$n0")" "$SEQUENCE"
+    check "  ... as it reports them" is "$(jf "$W/r1.out" 'd["requests_signed"]')" "{'data': 9, 'execution': 1}"
     check "no order sent" is "$(venue 's["posts"]')" 0
     check "the record's rows (every table, its journal too), the folder's files and the configuration unchanged" unchanged "$R0" "$F0" "$C0"
     check "no approval on the record" is "$(armed)" 0
@@ -304,7 +304,7 @@ if [ "$LEG" = review ]; then
     F0=$(settled | sed 's/ [0-9]*$//')   # the switches were made again: compare from here on with the folder as it now is
     hold /portfolio/orders
     review "$W/r-s3.out" & RV=$!
-    check "a review held at its seventh read of nine (the first resting-order list)" held /portfolio/orders
+    check "a review held at its seventh read of ten (the first resting-order list)" held /portfolio/orders
     kt resume --confirm REMOVE-STOP > /dev/null
     release; wait "$RV"; rc=$?
     check "the feed owner's switch removed while it read: refused after the reads (exit $rc)" refused_with "$rc" "after the reads" "$W/r-s3.out"
@@ -331,7 +331,7 @@ led.set_meta("stage_a:execution", json.dumps(rec)); led.close()' "$RECORD")
     wait "$C1"; r1=$?; wait "$C2"; r2=$?
     check "both reviews passed (exit $r1, $r2): the record's lock is shared" test "$r1" = 0 -a "$r2" = 0
     check "  the same terms" test "$(terms "$W/c1.out")" = "$EXPECTED" -a "$(terms "$W/c2.out")" = "$EXPECTED"
-    check "  eighteen reads between them (nine each)" is "$(( $(n_req) - n0 ))" 18
+    check "  twenty reads between them (ten each)" is "$(( $(n_req) - n0 ))" 20
     check "  nothing stored" nothing_stored
     hold /portfolio/balance
     review "$W/c3.out" & RV=$!
@@ -446,7 +446,7 @@ print("user-A")')
     check "Stage B switched off again" switch off
     check "every read of this leg named the READ host; none went to the trading host; nothing misrouted" routed
     check "both STOP switches set at the end" both_stops
-    if [ "$fail" = 0 ]; then echo "PASSED (review, $HEAD_): the review showed the owner's figures, signed nine reads, stored nothing, refused each STOP, a stale or missing Stage A, Stage B on, and every ambiguous wrapper call"; fi
+    if [ "$fail" = 0 ]; then echo "PASSED (review, $HEAD_): the review showed the owner's figures, signed ten reads, stored nothing, refused each STOP, a stale or missing Stage A, Stage B on, and every ambiguous wrapper call"; fi
     exit "$fail"
 fi
 
@@ -459,7 +459,7 @@ needles_init
 preview "$W/p1.out"; rc=$?
 check "the preview, on a terminal (exit $rc)" is "$rc" 0
 check "its terms: the same as the review's (the constant both legs check)" is "$(terms "$W/p1.out")" "$EXPECTED"
-check "what it signed: the same nine reads, in the same order" is "$(since "$n0")" "$SEQUENCE"
+check "what it signed: the same ten reads, in the same order" is "$(since "$n0")" "$SEQUENCE"
 check "an approval stored on the record (one), no intent, no order" test "$(armed)" = 1 -a "$(ledger 'len(led.intents())')" = 0 -a "$(venue 's["posts"]')" = 0
 check "  its JSON holds neither the phrase nor the preview's hash" is "$(jf "$W/p1.out" '("approval_phrase" in d, "preview_hash" in d)')" "(False, False)"
 check "  its terminal showed the phrase once (kept in the capture, never shown here)" phrase_of "$W/p1.out" "$W/phrase-p1"
@@ -515,7 +515,7 @@ check "Stage B switched off" switch off
 n0=$(n_req); review "$W/r-after.out"; rc=$?
 check "the review (exit $rc): zero approvals armed, so the guard lets it read" is "$rc" 0
 check "  its terms equal the preview's" is "$(terms "$W/r-after.out")" "$(terms "$W/p1.out")"
-check "  the same nine reads" is "$(since "$n0")" "$SEQUENCE"
+check "  the same ten reads" is "$(since "$n0")" "$SEQUENCE"
 check "  no new approval, no order" test "$(armed)" = 0 -a "$(venue 's["posts"]')" = 0
 check "every read of this leg named the READ host; none went to the trading host; nothing misrouted" routed
 check "both STOP switches set at the end" both_stops

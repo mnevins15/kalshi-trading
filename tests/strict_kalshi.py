@@ -79,7 +79,7 @@ class Key:
 
 
 class StrictKalshi:
-    QUERY = {"/api_keys": set(), "/account/limits": set(), "/portfolio/balance": {"subaccount", "exchange_index"},
+    QUERY = {"/api_keys": set(), "/account/limits": set(), "/exchange/status": set(), "/portfolio/balance": {"subaccount", "exchange_index"},
              "/portfolio/orders": {"ticker", "status", "cursor", "limit", "subaccount"},
              "/portfolio/fills": {"ticker", "order_id", "cursor", "limit", "subaccount"},
              "/portfolio/positions": {"ticker", "subaccount", "cursor", "limit", "settlement_status"},
@@ -138,6 +138,10 @@ class StrictKalshi:
         # `insufficient_balance` (funded, and short). "An order sent through the API is not funded from your other balances."
         self.shard_money: dict[int, Decimal] | None = None
         self.shard_parameter_ignored = False     # a fault: Get Balance passes over `exchange_index` and says every shard's money together
+        # GET /exchange/status: shard -> which pause it is in, "trading" or "exchange" (none: it takes orders). An order for a
+        # market of such a shard is refused as documented (409), whatever the market's own status says.
+        self.paused: dict[int, str] = {}
+        self.no_breakdown = False                # that answer's list of every shard is absent ("when the per-index breakdown is unavailable")
         self.more: dict[str, dict] = {}          # route -> payload: other markets, their events and series (`add_market`)
         self.series_fee_changes: list[dict] = []     # raw rows of Get Series Fee Changes (none scheduled, by default)
         self.event_fee_changes: list[dict] = []      # raw rows of Get Event Fee Changes, served `fee_change_page` a page
@@ -304,6 +308,8 @@ class StrictKalshi:
             if r == "/api_keys":
                 return 200, {"api_keys": [x.entry() for x in self.keys.values() if x.user == k.user]}
             return 200, {"usage_tier": "basic", "read": {}, "write": {}}
+        if r == "/exchange/status":
+            return 200, self._exchange_status()
         if r == f"/markets/{self.ticker}":
             return (404, {"error": {"code": "not_found"}}) if self._gone(self.ticker) else (200, {"market": self._market_now(self.market)})
         if r.startswith("/historical/markets/"):
@@ -428,6 +434,14 @@ class StrictKalshi:
                 "revenue": int(net[result] * 100), "revenue_dollars": f"{net[result]:.4f}", "settled_time": "2030-01-01T00:20:00Z",
                 "fee_cost": f"{fees:.6f}", "value": 100 if result == "yes" else 0}
 
+    def _exchange_status(self) -> dict:
+        """As documented (`ExchangeStatus`): the flags at the top are shard 0's, the list has every shard's own."""
+        def flags(shard):
+            pause = self.paused.get(shard)
+            return {"exchange_active": pause != "exchange", "trading_active": pause is None, "intra_exchange_transfers_active": pause != "exchange"}
+        rows = [{"exchange_index": i, "description": f"shard {i}", **flags(i)} for i in range(4)]
+        return {**flags(0), **({} if self.no_breakdown else {"exchange_index_statuses": rows})}
+
     def _gone(self, ticker) -> bool:
         """Has the market, with the account's settlement and settled position in it, left the live data set?"""
         return self.handed_off.get(ticker) in ("archive", "neither")
@@ -526,6 +540,9 @@ class StrictKalshi:
         if doc["time_in_force"] != "immediate_or_cancel" or doc["side"] not in ("bid", "ask"):
             return 400, {"error": {"code": "invalid_order"}}
         count, limit = Decimal(doc["count"]), Decimal(doc["price"])
+        pause = self.paused.get(self._shard_of(doc["ticker"]))
+        if pause is not None:
+            return 409, {"error": {"code": {"trading": "trading_is_paused", "exchange": "exchange_is_paused"}[pause]}}
         if self.shard_money is not None:                  # the market's shard pays, and no other (Exchange Sharding, Order Errors)
             shard = self._shard_of(doc["ticker"])
             if shard not in self.shard_money:

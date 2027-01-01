@@ -81,10 +81,12 @@ BALANCE_PATH = API_PREFIX + "/portfolio/balance"
 # Everything the execution key ever signs: its one portfolio read (`keyscope.execution_read`) and the order.
 EXECUTION_REQUESTS = frozenset({("GET", BALANCE_PATH), ("POST", ORDERS_PATH)})
 # `kt prodcheck review` (`ReviewClient`): the reads a Stage B preview makes, and nothing else, GET only. The data key:
-# the account's key list, the market with its event and series, the position and the resting orders. The execution
-# key: its own balance read. A path ending in "/*" is that folder and one name in it.
+# the account's key list, the market with its event and series, the position and the resting orders, whether the
+# exchange takes orders, and the balance on the market's shard. The execution key: its own balance read. A path ending
+# in "/*" is that folder and one name in it.
 REVIEW_READS = {keyscope.DATA: (API_PREFIX + "/api_keys", API_PREFIX + "/markets/*", API_PREFIX + "/events/*",
                                 API_PREFIX + "/series/*", API_PREFIX + "/portfolio/positions", API_PREFIX + "/portfolio/orders",
+                                API_PREFIX + "/exchange/status",
                                 BALANCE_PATH),               # the balance on the market's exchange shard (`get_balance`)
                 keyscope.EXECUTION: (BALANCE_PATH,)}
 # `kt pilot recover` (`RecoveryClient`): the account's own records of the pilot's one market, GET only, the data key
@@ -1066,6 +1068,12 @@ class KalshiClient:
         except (TypeError, ValueError, ArithmeticError):
             raise ExchangeError("read /portfolio/positions: the position in this market does not read as one row with its count") from None
 
+    def exchange_status(self) -> dict:
+        """`GET /exchange/status`, whether the exchange itself takes orders, strictly: HTTP 200 and an object. "Read the
+        flags only from a 200 response": whatever comes with another status is an error, and never a pause. What the
+        flags say of one market's shard is for `shards.takes_orders` to judge."""
+        return self._object("/exchange/status")
+
     def get_balance(self, exchange_index: int | None = None) -> Decimal:
         """The balance, strictly: HTTP 200 with `balance_dollars`, a number. Nothing else is an answer. Without
         `exchange_index` it is every shard together (Get Balance: "It includes all exchange indexes when `exchange_index`
@@ -1255,6 +1263,9 @@ class TwoKeyClient:
     def get_limits(self) -> dict:
         return self.data.get_limits()
 
+    def exchange_status(self) -> dict:
+        return self.data.exchange_status()
+
     def get_balance(self, exchange_index: int | None = None) -> Decimal:
         return self.data.get_balance(exchange_index)
 
@@ -1372,6 +1383,9 @@ class ReviewClient:
 
     def execution_read(self) -> Decimal:
         return self._two.execution_read()
+
+    def exchange_status(self) -> dict:
+        return self._two.exchange_status()
 
     def get_balance(self, exchange_index: int | None = None) -> Decimal:
         return self._two.get_balance(exchange_index)

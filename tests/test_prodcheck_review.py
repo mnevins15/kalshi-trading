@@ -211,8 +211,8 @@ def test_a_review_shows_a_previews_terms_after_a_previews_checks_and_stores_noth
     assert (D(t["max_purchase_cost"]), D(t["expected_fee_at_limit"]), D(t["fee_bound"]), D(t["max_total_cost"])) == \
         (D("0.05"), D("0.0034"), D("0.03"), D("0.08"))
     assert t["exchange_fee_model"] == "quadratic x1" and D(t["possible_loss"]) == D("0.08")
-    assert signed(host.k.log[n:]) == expect(PREVIEW, host.T)          # a preview's nine reads, in its order, no more
-    assert r["requests_signed"] == {"data": 8, "execution": 1}
+    assert signed(host.k.log[n:]) == expect(PREVIEW, host.T)          # a preview's ten reads, in its order, no more
+    assert r["requests_signed"] == {"data": 9, "execution": 1}
     assert t["exchange_shard"] == 0                                   # the shard whose balance was seen to cover $0.08
     assert host.state() == before and host.armed() == (0, 0)          # not a row, not a file: nothing stored
     assert out.rstrip().endswith("Every request it made was a read; nothing was sent to the exchange.")

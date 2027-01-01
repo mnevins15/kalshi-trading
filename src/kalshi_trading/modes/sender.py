@@ -16,9 +16,9 @@ hands a signature, a header, a request or a key to anyone: the evaluator is told
      feed owner's published evidence no older than 90 s: the eight clean markets, the ladder comparison, the spot
      history, the evaluator's own coverage; Stage B on the sender's own record); the arm not too late.
   2. Both keys' local binding (their Stage A records, the keys the preview showed); the account's available balance on
-     the market's own exchange shard covering the pilot's whole cap (the data key, one request: `pilot.funded`), its
-     second waited out; then the listener on the link's socket, for the feed owner's uid alone (and its systemd unit,
-     where configured).
+     the market's own exchange shard covering the pilot's whole cap, and the exchange taking orders there (the data
+     key, two requests: `pilot.funded`), the balance's second waited out; then the listener on the link's socket, for
+     the feed owner's uid alone (and its systemd unit, where configured).
   3. The evaluator connects; the sender says `hello` (the run, the market, its open and close, a fresh session
      token); the evaluator makes its own hand-over checks (the market listed with these times and not open, the 5 pm
      policy, its own coverage of every look-back from the market's first second) and accepts, naming its model.
@@ -477,8 +477,9 @@ def run(*, state_dir: str, feed_state_dir: str, published_dir: str, artifacts_di
         except L.AuthorizationError as e:
             raise pilot.PilotBlocked(str(e)) from e
         pilot_live._refuse([f"account: {why}" for why in pilot_live.account_blockers(api, state_dir, read_balance=False)])
-        # The money on the market's own exchange shard covers the whole cap: read now, and its second waited out here, so
-        # that nothing of the arm below waits for the balance limit. The approval stays good, until it expires, if not.
+        # The exchange takes orders on the market's own shard, and the money there covers the whole cap: read now, and the
+        # balance's second waited out here, so that nothing of the arm below waits for its limit. The approval stays good,
+        # until it expires, if not.
         money = pilot.funded(api, stored.get("exchange_shard"), led.now())
         spacing.wait_out()
 

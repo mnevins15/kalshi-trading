@@ -358,7 +358,7 @@ n0=$(n_req); t0=$(venue 's["reads_at_the_trading_host"]')
 review "$W/r-cand.out"; rc=$?
 check "sudo kt-exec-run prodcheck review through the installed wrapper (exit $rc)" is "$rc" 0
 check "  the owner's figures: expected fee 0.0034, reservation 0.03, maximum reserved 0.08" is "$(terms "$W/r-cand.out")" "$EXPECTED"
-check "  nine reads (the last: the balance on the market's exchange shard), no order" is "$(venue "(len(s['requests']) - $n0, s['posts'])")" "(9, 0)"
+check "  ten reads (the last two: the exchange's own status, the balance on the market's exchange shard), no order" is "$(venue "(len(s['requests']) - $n0, s['posts'])")" "(10, 0)"
 check "  every read of it named the READ host; none went to the trading host; nothing misrouted" \
     is "$(venue "(sorted({r['host'] for r in s['routes'][$n0:]}), s['reads_at_the_trading_host'] - $t0, len(s['misrouted']))")" "(['external-api-read.kalshi.com'], 0, 0)"
 check "  no approval, the records unchanged" test "$(armed)" = 0 -a "$(records)" = "$R1"

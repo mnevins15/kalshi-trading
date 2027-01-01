@@ -358,7 +358,7 @@ def test_why_the_check_exists_without_it_the_exchanges_refusal_spends_the_one_at
     """The stand-in refuses an order its market's shard cannot pay, as the documentation has it. With this check taken
     out (as every build before it), the order is put on record and sent, the exchange refuses it, and Stage B's one
     attempt is spent on an order that could never have been paid. No money moves either way."""
-    monkeypatch.setattr(prodcheck, "_funded_shard", lambda api, m, need: m.exchange_index)
+    monkeypatch.setattr(prodcheck, "_ready_shard", lambda api, m, need: m.exchange_index)
     armed_host(host)
     host.k.shard_money = money
     rc, p = host.preview_now("0.15")

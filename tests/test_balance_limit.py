@@ -122,7 +122,7 @@ def test_buckets_counted_for_each_key_alone_pass_as_well(host, monkeypatch, spac
     assert [x[1] for x in writes(host, n)] == (["POST"] if spaced else [])
 
 
-@pytest.mark.parametrize("latency_ms", [20, 60, 100, 140])
+@pytest.mark.parametrize("latency_ms", [20, 60, 100, 120])       # at 140 the seven requests between the two reads take longer than the second
 def test_unspaced_the_same_preview_is_refused_by_the_limit_and_says_to_wait_and_run_again(host, monkeypatch, latency_ms):
     """What the commands did before: the two balance reads as fast as the link allows. The exchange's limit refuses
     the second. Nothing is stored; and the refusal says that this is the limit and not the money."""

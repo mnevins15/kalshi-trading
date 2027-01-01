@@ -213,7 +213,7 @@ def test_the_outcomes_were_made_by_the_base_commit_s_own_code(made):
 # A state BASE left has none of them; each must read as "nothing shown": no scheduled change, no event override, no
 # waiver, no fee total, no shard. The test computes the additions from BASE's own lists (recorded by the BASE process)
 # and requires them to be exactly these, so a later addition is looked at, not let by.
-ADDED_MOCK_ATTRS = {"series_fee_changes", "event_fee_changes"}
+ADDED_MOCK_ATTRS = {"series_fee_changes", "event_fee_changes", "paused"}
 ADDED_MARKET_FIELDS = {"event", "fee_type_override", "fee_multiplier_override", "fee_waiver_expiration",
                        "exchange_index", "shard_note"}
 ADDED_ORDER_FIELDS = {"fees"}
@@ -240,7 +240,8 @@ def test_the_mock_exchange_left_by_the_base_commit_answers_every_read_the_same_a
     """The mock exchange is pickled across the two commits. Its file may change: since 3588cc0 a test can have it report
     a series' fee figures (`add_market(fee_type=, fee_multiplier=)`, kept by `set_status` and `settle`; `MarketInfo`
     had both fields already), since Prompt 24 its scheduled fee changes and a market's event fee terms
-    (`ADDED_MOCK_ATTRS`, `ADDED_MARKET_FIELDS`), and since Prompt 28 an order's fees in all (`ADDED_ORDER_FIELDS`).
+    (`ADDED_MOCK_ATTRS`, `ADDED_MARKET_FIELDS`), since Prompt 28 an order's fees in all (`ADDED_ORDER_FIELDS`), and since
+    31T whether the exchange is paused (`exchange_status`, which no recovery and no recheck asks).
     What may not change is what the state BASE left answers:
     - every attribute BASE's mock is made with is in it, and what this commit's mock is made with besides is exactly
       `ADDED_MOCK_ATTRS` (absent from the old state: no read the cases make uses them, as the read comparison shows);
@@ -380,14 +381,20 @@ def test_a_stop_set_before_the_reservation_on_the_base_spent_nothing_and_a_fresh
     led = _ledger(made["stop_before_reserve"], ex, writer=True)
     try:
         assert prodcheck.stage_b_passed(led) is False
-        # The market record in BASE's pickled mock predates the exchange-shard field, so it shows no shard. That is
-        # "not known", and a preview refuses on it before anything is stored; the attempt stays unused.
+        # BASE's mock made a market without a close time. That is "not known", and a preview refuses on it before anything
+        # is stored; the attempt stays unused.
+        with pytest.raises(prodcheck.CheckRefused, match="close time could not be read from the exchange's answer"):
+            _preview(ex, led)
+        ex.markets[R.PC] = dataclasses.replace(ex.markets[R.PC], close_ts=4_102_444_800_000)
+        # The market record in BASE's pickled mock predates the exchange-shard field too, so it shows no shard: the same.
         with pytest.raises(prodcheck.CheckRefused, match="exchange shard this market trades on could not be told"):
             _preview(ex, led)
         assert len(led.armed()) == 0 and ex.create_calls == 0 and list(led.intents()) == []
-        # The real exchange shows the shard on every market it serves (this commit's mock does too, `add_market`). The
-        # old mock's record is given it here, as this commit's mock would have made it, and nothing else is changed.
+        # The real exchange shows both on every market it serves (this commit's mock does too, `add_market`), and says
+        # whether it takes orders. The old mock is given the rest here, as this commit's would have made it, and nothing
+        # else is changed.
         ex.markets[R.PC] = dataclasses.replace(ex.markets[R.PC], exchange_index=0, shard_note="market 0 (given by this test)")
+        ex.paused = False
         p = _preview(ex, led)                                           # a fresh preview, a fresh phrase
         assert p["run_id"] and len(led.armed()) == 1 and ex.create_calls == 0 and p["exchange_shard"] == 0
     finally:

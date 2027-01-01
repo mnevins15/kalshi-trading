@@ -762,7 +762,7 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
         except L.AuthorizationError as e:
             raise pilot.PilotBlocked(str(e)) from e
         _refuse([f"account: {why}" for why in account_blockers(api, state_dir, read_balance=False)])   # the arm's proof reads it
-        money = pilot.funded(api, stored.get("exchange_shard"), led.now())     # the whole cap, on the market's own exchange shard
+        money = pilot.funded(api, stored.get("exchange_shard"), led.now())     # the market's own shard: it takes orders, the whole cap is on it
         ticker = stored["ticker"]
         window = PilotWindow(run_id, api.env, api.account, ticker, led.now(), stored["end_ts"] + READ_ON_S * 1000,
                              five_pm_policy=(stored.get("five_pm_exclusion") or {}).get("policy"))

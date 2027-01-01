@@ -421,8 +421,9 @@ reads anyway, and makes no new request for it: the market's own value is the aut
 both show one, and stands in where the market shows none; the series' value decides nothing, because it says where NEW
 events are created (changelog, 30 July 2026: "identifying the target exchange instance for new events"), which an
 older event need not share. A value that is shown and is not a whole number, a market and an event that differ, or
-neither showing one, is "not known". Then it reads the account's available balance on that shard, with the data key
-(one more read: `GET /portfolio/balance?subaccount=0&exchange_index=N`, the last of a preview's nine). It is the
+neither showing one, is "not known". Then it asks whether the exchange takes orders on that shard at all ("Market
+status", below) and reads the account's available balance there, with the data key
+(`GET /portfolio/balance?subaccount=0&exchange_index=N`, the last of a preview's ten requests). It is the
 command's second balance request after the execution key's own read, so it is asked no sooner than 1.25 seconds after
 that one was answered (`kalshi_client.owner_balance_spacing`; Stage A, the review, the preview and the execute all keep
 it, in one file of the machine). As first written on 1 January the preview and the execute asked both inside one second,
@@ -472,7 +473,8 @@ on the order would spare the routing's latency and is not done here, because no 
   fill", above).
 * **The fee schedule page and its PDF answered a bot checkpoint again** and were not read ("Not verified", below).
 * The weekly maintenance pause (Thursday 03:00 to 05:00 Eastern) and the 30-second limit on a request's timestamp
-  apply to a first order as to any other.
+  apply to a first order as to any other. Since the second update (31T) the exchange's own status is asked before Stage B
+  or the pilot uses anything up ("Market status", below).
 
 **Confirmed unchanged** (each against the page named): the Create Order V2 body this build sends, field by field
 (`ticker`, `side` bid/ask, `price` as the YES price, `count`, `time_in_force` `immediate_or_cancel`,
@@ -486,7 +488,7 @@ separate "external feeds" host is documented, with no date for any move). Not st
 IOC order stays retrievable by its id; any restriction on automated trading by an individual direct member (the member
 agreement and rulebook were not read).
 
-## Market status: cached reads, scheduled opens and pauses (read 28 December 2026)
+## Market status: cached reads, scheduled opens and pauses (read 28 December 2026 and 1 January 2027)
 
 Read through a separate read-only helper session (the documentation pages, no API host): Get Market, Get Markets, Market
 Lifecycle, the lifecycle WebSocket page, Create Order V2, Order Errors, Get Order, Get Orders, Get Fills, the changelog.
@@ -502,15 +504,19 @@ Nothing below has been seen on the exchange.
 | An order in a market that is not open | 409 `market_inactive`: "The market is not open for trading: it has not opened, it is inactive, or it has closed." |
 | An order in a pause of trading | 409 `trading_is_paused` ("New orders and amends are rejected") or 409 `exchange_is_paused` ("All order requests are rejected, cancels included.") |
 | The lifecycle channel | `market_lifecycle_v2`: every market of the exchange ("`market_ticker` filters are not supported") |
+| The exchange's own status | `GET /exchange/status`: `exchange_active` and `trading_active` at the top are those of exchange index 0; `exchange_index_statuses` has the same two for each index, and is "Absent when the per-index breakdown is unavailable." "Read the flags only from a 200 response": a 500, 503 or 504 does not "mean the exchange is paused". "an index other than 0 whose status request failed or timed out is reported with all of its flags `false`. Read the status again before treating a single `false` reading for one index as a pause." |
+| The weekly pause | "Every Thursday from 3:00 AM to 5:00 AM ET" trading is paused (rarely the whole exchange) |
 
 **Not stated:** how long the cache lasts, or a way past it; whether "the moment of the read" is the request or the moment
 the cached copy was made; how soon after `open_time` orders are accepted; which status the exchange's own order check
-uses; whether the lifecycle channel gives a market's state when one subscribes.
+uses; whether the lifecycle channel gives a market's state when one subscribes; whether, or for how long, the answer of
+`GET /exchange/status` is itself a cached one.
 
 **What the engine does with it.** It reads the market before EVERY order and goes on only at `active` (`engine.py`,
-`market_not_active`). It has no other source for the status: no lifecycle channel is subscribed and `GET
-/exchange/status` is not read. The scheduled time is never taken as proof that the market trades, and no event is waited
-for. So the lag cuts both ways (`tests/test_status_lag.py`; through the actual sender: `tests/test_sender_e2e.py`):
+`market_not_active`). At that moment it has no other source for the status: no lifecycle channel is subscribed, and the
+exchange's own status is asked earlier, not at a decision (next paragraph). The scheduled time is never taken as proof
+that the market trades, and no event is waited for. So the lag cuts both ways (`tests/test_status_lag.py`; through the
+actual sender: `tests/test_sender_e2e.py`):
 
 | The answer | What happens | What it costs |
 |---|---|---|
@@ -519,6 +525,34 @@ for. So the lag cuts both ways (`tests/test_status_lag.py`; through the actual s
 | **a stale `active`** in a pause or after an early close | **no check before the send can see it: one order leaves.** By the documentation the exchange refuses it with a 409. The engine does not act on that: the order stays UNKNOWN, its whole reservation charged, the ledger halts, nothing is sent again. The documented code is kept beside the order, and with it, once no list shows the order, the owner's `kt pilot recover --apply` closes it as REJECTED | at most one submission; its reservation is held until that step; no contract, if the exchange refuses as documented |
 | the book's stream breaks while the answer still says `active` | the feed's own check comes first: the ledger halts and the market is not even read | the rest of the pilot |
 | the read fails | the ledger halts (`market_unavailable`); the read is not repeated | the rest of the pilot |
+
+**What is asked before anything is used up** (since the second update, 31T; `shards.takes_orders`, tests:
+`tests/test_exchange_open.py`). A market's copy can say `active` through a pause of the whole exchange, and every pause is
+answered with a 409, which this engine never takes for an answer. For Stage B that would be the one attempt spent, for the
+pilot its one run. So the exchange is asked about itself first, for the market's own shard, with the data key: one read,
+right before the money on that shard is asked for.
+
+* **Where:** Stage B's review, preview and execute (before the approval is used); the pilot's preview; and the pilot's
+  arming process before it hands over to the evaluator, so that the answer is at most a minute old at the arm
+  (`pilot.FUNDED_WITHIN_MS`).
+* **What counts as open:** both flags `true`. For shard 0 they are the ones at the top of the answer, and its record in the
+  list as well where the list is there; for any other shard only its own record in the list, exactly one. A list that is
+  absent, or lacks the shard, or cannot be read, a flag that is missing or is not `true` or `false`, and any answer but a
+  200 are "not known", and not known is refused as a pause is. The message says which of the two it was.
+* **A refusal uses nothing up.** No approval is stored or used, nothing is on record, nothing is sent, nothing halts. A
+  single `false` for a shard other than 0 can be a status request that failed at Kalshi: the message says so, and the
+  command can be run again. It is not read twice by itself.
+* **Stage B also holds the market's close time against this machine's clock**, as the engine does for every order: a market
+  whose close time cannot be read, has passed, or comes within a minute is refused before anything is stored. An early
+  close shows first as a changed `close_time`.
+* **Not at a decision.** The engine does not ask it before an order: that is one more round trip inside the 300 ms, and a
+  `false` that only means "could not be read" would end a healthy pilot. Nothing is polled.
+* **The lifecycle channel is not used.** It cannot be limited to one market, so it would bring every market's events into
+  memory, the protected 5 pm Bitcoin event's strikes and results among them; and no first message with a market's present
+  state is documented, so silence would prove nothing.
+* **What stays unseen:** a pause that begins after the look, and a pause or an early close of this one market within the
+  last few seconds. They are the row "a stale `active`" above, met exactly as before: one order at most, held as UNKNOWN
+  with its whole reservation, everything halted, nothing sent again.
 
 **The halt stays (the owner, 27 December 2026).** The other rule that was looked at would forgive ONE `initialized`
 answer: only before any `active` was read in the run and before any order existed; the signal is lost, recorded as

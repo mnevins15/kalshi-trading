@@ -33,6 +33,7 @@ TERMS = [("data", "GET", "/markets/{T}", {}), ("data", "GET", "/events/KXHIGHNY-
          ("data", "GET", "/portfolio/positions", {"ticker": "{T}", "subaccount": "0", "limit": "200"}),
          ("data", "GET", "/portfolio/orders", {"ticker": "{T}", "status": "resting", "limit": "200", "subaccount": "0"}),
          ("data", "GET", "/portfolio/orders", {"ticker": "{T}", "status": "resting", "limit": "200"}),   # every subaccount
+         ("data", "GET", "/exchange/status", {}),                                                        # the exchange takes orders
          ("data", "GET", "/portfolio/balance", {"subaccount": "0", "exchange_index": "0"})]              # the market's shard
 STAGE_A_EXECUTION = BINDING + [
     ("data", "GET", "/portfolio/orders", {"limit": "1"}),                                   # identity, account-wide

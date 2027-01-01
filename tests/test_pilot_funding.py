@@ -27,7 +27,7 @@ from test_sender import gates, undumpable_calls  # noqa: F401 - the sender's own
 
 from kalshi_trading import ledger as L
 from kalshi_trading.engine import NotYet
-from kalshi_trading.exchange import MarketInfo, RateLimited
+from kalshi_trading.exchange import MarketInfo, MockExchange, RateLimited
 from kalshi_trading.kalshi_client import OWNER_BALANCE_SPACING_MS, BalanceSpacing, BalanceStampUnusable
 from kalshi_trading.modes import link, pilot, pilot_run, sender
 from kalshi_trading.strategy_a import lookback
@@ -44,7 +44,8 @@ def test_the_data_key_alone_reads_the_markets_own_shard_and_exactly_the_whole_ca
     w.k.shard_money = {0: D("1000"), 2: D("5.0000"), 3: D("1000")}
     n = len(w.k.log)
     assert pilot.funded(w.api, 2, 77) == (2, CAP, 77) and CAP == D("5.00")
-    assert [(kid, m, p, q) for kid, m, p, q, _b, _s in w.k.log[n:]] == [(tpk.DATA, "GET", BALANCE, {"subaccount": "0", "exchange_index": "2"})]
+    assert [(kid, m, p, q) for kid, m, p, q, _b, _s in w.k.log[n:]] == [(tpk.DATA, "GET", "/exchange/status", {}),
+                                                                        (tpk.DATA, "GET", BALANCE, {"subaccount": "0", "exchange_index": "2"})]
     w.k.shard_money[2] = D("4.9999")                                 # a hundredth of a cent short: one order would pass, the pilot would not
     with pytest.raises(pilot.PilotBlocked) as e:
         pilot.funded(w.api, 2, 77)
@@ -84,7 +85,7 @@ def test_a_preview_that_names_no_shard_asks_nothing_and_refuses(tmp_path, shard)
                                          (RateLimited("429"), "was not read: the balance limit of one request a second"),
                                          (BalanceStampUnusable("the stamp file cannot be used"), "could not be read")])
 def test_a_request_this_machine_did_not_make_is_no_reading_either(fault, words):
-    class Api:
+    class Api(MockExchange):
         def get_balance(self, exchange_index=None):
             raise fault
     with pytest.raises(pilot.PilotBlocked) as e:
@@ -94,7 +95,7 @@ def test_a_request_this_machine_did_not_make_is_no_reading_either(fault, words):
 
 # ------------------------------------------------------------------------------------------------- what counts at the arm
 def test_at_the_arm_only_a_fresh_reading_of_the_same_shard_for_the_whole_cap_counts():
-    class Api:
+    class Api(MockExchange):
         asked = 0
 
         def get_balance(self, exchange_index=None):
@@ -152,7 +153,7 @@ def test_the_preview_names_the_shard_says_it_covers_the_cap_and_asks_for_it_last
     w = on_shard(tsd.World(tmp_path))
     n = len(w.calls)
     p = w.preview()
-    assert p["exchange_shard"] == 2 and p["money_on_that_shard"] == "covers the whole cap of $5.00 now; read again before the arm"
+    assert p["exchange_shard"] == 2 and p["that_shard_now"] == "takes orders, and the money there covers the whole cap of $5.00; read again before the arm"
     assert w.calls[-1] == ("data", "get_balance") and w.calls[n:].count(("data", "get_balance")) == 1
     assert w.calls[n:].count(("execution", "get_balance")) == 1          # its own proof, as before: nothing else of the execution key's
     assert "1000" not in json.dumps(p) and authorizations(w) == ["open"]
@@ -231,7 +232,7 @@ def test_a_preview_made_by_a_build_without_the_check_is_refused_before_the_hand_
     p = w.preview()
     led = L.Ledger(os.path.join(w.state, "pilot.db"), writer=True, clock=w.clock)
     row = led.db.execute("SELECT preview FROM authorizations WHERE run_id=?", (p["run_id"],)).fetchone()
-    older = {k: v for k, v in json.loads(row["preview"]).items() if k not in ("exchange_shard", "money_on_that_shard")}
+    older = {k: v for k, v in json.loads(row["preview"]).items() if k not in ("exchange_shard", "that_shard_now")}
     with led.tx() as db:
         db.execute("UPDATE authorizations SET preview=? WHERE run_id=?", (json.dumps(older), p["run_id"]))
     led.close()

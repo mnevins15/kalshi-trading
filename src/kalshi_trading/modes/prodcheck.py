@@ -54,7 +54,12 @@ class _Held(NamedTuple):
     fee: Decimal
 
 
-def _terms(api, fees: FeeBook, ticker: str, side: str, count, limit) -> dict:  # noqa: C901
+# A market that closes within this long, by this machine's clock, is refused here: an order on its way as its market closes
+# is refused by the exchange, and that would spend the one attempt.
+CLOSING_WITHIN_MS = 60_000
+
+
+def _terms(api, fees: FeeBook, ticker: str, side: str, count, limit, now_ms: int) -> dict:  # noqa: C901
     # Refuse crypto-looking tickers before any request is made about them.
     if guards.is_crypto_ticker(ticker):
         raise CheckRefused(f"{ticker} looks crypto-related; the connectivity check only runs on unrelated markets")
@@ -69,6 +74,12 @@ def _terms(api, fees: FeeBook, ticker: str, side: str, count, limit) -> dict:  #
         raise CheckRefused(str(e)) from e
     if m.status != "active":
         raise CheckRefused(f"market is not open for trading (status {m.status})")
+    # The status comes from a copy that can be some seconds old (docs/KALSHI_API_NOTES.md, "Market status"); the close time in
+    # the same answer does not age, so it is held against the clock as well.
+    if m.close_ts is None or now_ms + CLOSING_WITHIN_MS >= m.close_ts:
+        raise CheckRefused("this market's close time " + ("could not be read from the exchange's answer" if m.close_ts is None else
+                           "has passed, or comes within a minute, by this machine's clock")
+                           + ". Nothing was put on record or reserved, and the one attempt is not used")
     # What the account already has in this market, read strictly (`KalshiClient.get_position`, `_orders`): an answer that
     # cannot be read is not "nothing". Refused here, which is before an approval is stored or used and before anything
     # is put on record or reserved: the one attempt is not spent by it.
@@ -89,7 +100,7 @@ def _terms(api, fees: FeeBook, ticker: str, side: str, count, limit) -> dict:  #
     total = max_cost + fee_bound
     if total > HARD_CEILING:
         raise CheckRefused(f"maximum total cost {total} exceeds the hard ${HARD_CEILING} ceiling")
-    shard = _funded_shard(api, m, total)
+    shard = _ready_shard(api, m, total)
     return dict(ticker=ticker, market_title=m.title.strip(), category=m.category, side=side, exchange_shard=shard,
                 payout=f"pays $1.00 per contract only if the market resolves {side.upper()}",
                 order=f"IOC {wire.book_side} (YES-perspective) at {wire.wire}", wire_price=wire.wire,
@@ -100,17 +111,18 @@ def _terms(api, fees: FeeBook, ticker: str, side: str, count, limit) -> dict:  #
                 exchange_fee_model=f"{m.fee_type or 'not reported'} x{m.fee_multiplier or '?'}")
 
 
-def _funded_shard(api, m, need: Decimal) -> int:
-    """The exchange shard the market trades on, once the account's available balance THERE is seen to cover `need`, the
-    order's maximum total cost (its cost at the limit and the fee reserve): `shards.py`, the pilot's rule as well.
+def _ready_shard(api, m, need: Decimal) -> int:
+    """The exchange shard the market trades on, once the exchange's own status says that it takes orders there and the
+    account's available balance THERE is seen to cover `need`, the order's maximum total cost (its cost at the limit and
+    the fee reserve): `shards.py`, the pilot's rule as well.
 
     The exchange's own refusal would come after the order is on record, and so spend Stage B's one attempt on an order that
-    could never have been paid. So it is looked at here, where a review, a preview and an execute all pass, before an
-    approval is stored or used and before anything is reserved."""
+    could never have been taken or paid. So both are looked at here, where a review, a preview and an execute all pass,
+    before an approval is stored or used and before anything is reserved."""
     try:
         shard = shards.of(m)
-        shards.covers(api, shard, need, "this order's maximum total cost")
-    except shards.NotFunded as e:
+        shards.ready(api, shard, need, "this order's maximum total cost")
+    except shards.NotReady as e:
         raise CheckRefused(f"{e}. Nothing was put on record or reserved, and the one attempt is not used") from e
     return shard
 
@@ -208,7 +220,7 @@ def _checks(api, ledger: L.Ledger, fees: FeeBook, *, ticker, side, count, limit,
     if not _same_binding(key, stage_a):
         raise CheckRefused("the Stage A on record checked another execution key, data key, scope set or lock; run "
                            "`kt prod read-check --key execution` again")
-    return stage_a, key, _terms(api, fees, ticker, side, count, limit)
+    return stage_a, key, _terms(api, fees, ticker, side, count, limit, ledger.now())
 
 
 def _switched_on(ledger: L.Ledger, generation=None, db=None, *, then: str = "") -> dict:
@@ -256,12 +268,15 @@ REVIEW_CHECKS = (
     "the execution key's own balance read (the one request it signs here), within this machine's balance limit of one "
     "a second",
     "the binding equals the one the execution key's Stage A recorded",
-    "the market (data key): not crypto, not a protected 5 pm event, unrelated, active, its tick grid",
+    "the market (data key): not crypto, not a protected 5 pm event, unrelated, active, its close time more than a minute "
+    "away by this machine's clock, its tick grid",
     "the account on this market (data key): no position, no resting order in this subaccount or any other",
     "the wire terms: the YES-perspective limit on the market's tick grid, never worse than the limit",
     "the fee rule: in the configured schedule, marked verified, the exchange's fee type and multiplier agree, membership "
     "confirmed; the expected fee and, apart from it, the fee reservation",
     "the $5 ceiling: the maximum purchase cost plus the fee reservation",
+    "the exchange's own status (data key): it takes orders on the market's own exchange shard now, which the market's "
+    "status does not say; a pause after this reading is not seen",
     "the money on the market's own exchange shard (data key, at least 1.25 seconds after the execution key's read): the "
     "shard as the market and its event show it, and the balance there, by both of the exchange's statements, covering "
     "the maximum total cost",
@@ -360,7 +375,7 @@ def _execute(api, ledger: L.Ledger, fees: FeeBook, *, run_id: str, approval: str
             or getattr(api, "subaccount", 0) != stored.get("subaccount")):
         raise CheckRefused("the execution key, the data key, their scopes or lock, or the subaccount differ from the "
                            "preview or the Stage A; run a new preview")
-    fresh = _terms(api, fees, stored["ticker"], stored["side"], stored["count"], stored["economic_limit"])
+    fresh = _terms(api, fees, stored["ticker"], stored["side"], stored["count"], stored["economic_limit"], ledger.now())
     if any(fresh[k] != stored[k] for k in fresh):
         raise CheckRefused("market terms changed since the preview; run a new preview")
     _identity_readable(api)                             # the last read before the approval is used up

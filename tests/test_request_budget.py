@@ -74,9 +74,9 @@ def test_the_pilots_requests_from_its_preview_to_its_end_are_the_listed_ones(tmp
              ("data", "account_identity"): ("data", "GET", "/portfolio/orders"), ("data", "get_position"): ("data", "GET", "/portfolio/positions"),
              ("data", "resting_orders"): ("data", "GET", "/portfolio/orders"), ("execution", "create_order"): ("execution", "POST", "/portfolio/events/orders"),
              ("data", "get_order"): ("data", "GET", "/portfolio/orders/{id}"), ("data", "get_fills"): ("data", "GET", "/portfolio/fills"),
-             ("data", "get_balance"): ("data", "GET", "/portfolio/balance")}
+             ("data", "exchange_status"): ("data", "GET", "/exchange/status"), ("data", "get_balance"): ("data", "GET", "/portfolio/balance")}
     as_routes = lambda seq: [x if len(x) == 3 else named[x] for x in seq]   # noqa: E731
-    assert as_routes(preview) == rb.PREVIEW and len(rb.PREVIEW) == 15
+    assert as_routes(preview) == rb.PREVIEW and len(rb.PREVIEW) == 16
     first = rb.BEFORE_EVERY_ORDER + rb.FIRST_ORDER_PROOF + rb.ORDER + rb.AFTER_EVERY_ORDER
     later = rb.BEFORE_EVERY_ORDER + rb.ORDER + rb.AFTER_EVERY_ORDER
     assert out["orders_sent"] == 2
@@ -84,8 +84,8 @@ def test_the_pilots_requests_from_its_preview_to_its_end_are_the_listed_ones(tmp
     assert (len(rb.ARM), len(rb.BEFORE_EVERY_ORDER), len(rb.FIRST_ORDER_PROOF), len(rb.AFTER_EVERY_ORDER)) == (11, 6, 2, 2)
     # The sender's (the production path): Stage B's proof checked again first, at its preview and at its arm, never at
     # a decision (tests/test_stage_b_proof.py, request by request)
-    assert (len(rb.STAGE_B_RECHECK), len(rb.SENDER_PREVIEW), len(rb.SENDER_ARM), rb.STAGE_B_RECHECK_AT_MOST) == (6, 21, 17, 11)
-    assert rb.SENDER_START == rb.SHARD_MONEY == [("data", "GET", "/portfolio/balance")] and rb.PREVIEW[-1:] == rb.SHARD_MONEY
+    assert (len(rb.STAGE_B_RECHECK), len(rb.SENDER_PREVIEW), len(rb.SENDER_ARM), rb.STAGE_B_RECHECK_AT_MOST) == (6, 22, 17, 11)
+    assert rb.SENDER_START == rb.SHARD_READY == [("data", "GET", "/exchange/status"), ("data", "GET", "/portfolio/balance")] and rb.PREVIEW[-2:] == rb.SHARD_READY
     assert all(k == "data" and m == "GET" for k, m, _r in rb.STAGE_B_RECHECK)
     # The two listings asked once each at the start (every 15 s and 60 s after): the market data, signed by the data key.
     assert [c for c in w.calls[mark:] if c[1] == "markets_text"] == [("data", "markets_text")] * 2
