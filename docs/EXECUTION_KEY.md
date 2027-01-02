@@ -868,10 +868,11 @@ market stay readable"). **Run `kt prodcheck recheck` on the day Stage B's market
 whatever the order's own lists gave, prints what is kept, and shows a 12-character code of it. (After a refusal for the rate
 limit it asks for nothing more, says so, and is run again in a minute.) What it read then is also judged then, against the
 record's fills and the market's own result, and every later check holds the settlement against what was kept: a contradiction
-is not lost with the day. Ctrl-C, a stop or a page that goes away ends it, and keeps what it had read. The code changes with every record that is kept: write
-down each new one with its date; a record restored from an older copy shows an older one. The settlement counts as kept once it
-was read with a result and a payout that can be used: a damaged reading after that takes nothing from it, and where the list
-shows two of this market that do not say the same, neither counts. A settlement that is listed no more leaves every later check
+is not lost with the day. Ctrl-C, a stop or a page that goes away ends it: run it again. The code changes with every record that is kept: write
+down each new one with its date; a record restored from an older copy shows an older one. The settlement counts as kept once one
+reading of it gave all that the proof needs (its result, payout, counts, fee and cost): a damaged reading after that takes
+nothing from it. Where the list shows two of this market that do not say the same, neither counts, and where it could not be read
+to its end, nothing of it does. A settlement that is listed no more leaves every later check
 `incomplete`, whatever the archive says, until you separately decide otherwise. While the attempt is not proven (its answer was
 lost, say) the same command keeps the settlement too and judges nothing (`no_proof`): `prodcheck recover` does, and is run the
 same day.
@@ -879,14 +880,15 @@ same day.
 | when it reads the exchange | what follows |
 |---|---|
 | `kt prodcheck recheck` (yours, any time; with STOP set and Stage B off) | valid: kept as the last check; incomplete: nothing; invalid: below |
-| `kt prodcheck status --order-id`, when Stage B is on and its record is here | the same, after the settlement is read |
+| `kt prodcheck status --order-id`, when Stage B is on, proven and its record is here | the same, after the settlement is read |
 | the BTC pilot's preview, and again at its arm (the sender, before anything else there) | only `valid` lets either go on; a preview made while it was valid never stands in for the arm's own read |
 | no request: the sender's own check of the two keys' records, before every order and every 5 s | it reads the record's file: an invalidation written there by any of the above stops a running pilot before its next order, latched (`pilot_keys.records`) |
 | never: a decision, an order, a feed, `kt status` | `kt status` shows what the record holds |
 
 A contradiction invalidates the proof (meta `stage_b_proof_invalid`) and halts the record, in one transaction: a fill
 the record lacks or one that reads differently, the order's filled count, cost or fees (beyond rounding), the settlement's payout or its
-count of contracts against the record's fills, a result of the market that differs from its settlement, the position, a second order
+count of contracts against the record's fills, a result that the market's own record shows now and that differs from its settlement (one that
+was only kept earlier concludes nothing until the owner's check reads that record again), the position, a second order
 with its client id, a fill or an order that names another subaccount or market, or one that is listed twice with unlike terms that
 never change (price, side, size, client id). A settlement that leaves out its result, a count, its fee or its cost, or whose fee or cost
 differs from the fills', or whose payout in cents is not the one in dollars, is `incomplete`; so is an order whose filled and
@@ -906,7 +908,9 @@ Reinstating is yours alone. `kt prodcheck review-proof` (read-only) shows what a
 and why it cannot be. It can be only when the order's own records agree with each other (its fills add up to its
 filled count, fees and cost, each within its terms and limit, the total within its reservation, no fill the record holds
 changed), the settlement or the position matches them, and the market's own record shows no other result than its settlement (now, or
-when this record last kept it). `kt prodcheck reinstate-proof` (no argument: it asks for the phrase review-proof showed on your terminal, echo off) then
+when this record last kept it; where it was read neither now nor before, no settlement is replaced). **Do it the day the
+invalidation is found:** once the market has settled it can be only while Kalshi lists the settlement, and Kalshi does not say for
+how long. `kt prodcheck reinstate-proof` (no argument: it asks for the phrase review-proof showed on your terminal, echo off) then
 writes exactly that in one transaction, if a new read still shows the same records; the halt stays for you to clear.
 Activity from outside the record (an order made on the website in that market), a fill beyond the order's size or
 reservation, and a changed fill are never reinstated: Stage B stays failed, the pilot blocked, and no second attempt is

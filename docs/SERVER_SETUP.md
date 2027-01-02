@@ -367,9 +367,12 @@ wrapper with sudo, with the same words after it in place of `kt`.
    ```
 6. **On the day the market settles**: `kt prodcheck recheck` (after the migration: `sudo kt-exec-run prodcheck recheck`).
    It only reads Kalshi, with the read-only key, and works with both STOP switches set and Stage B off. Its `settlement` line
-   must say `kept`; if not, run it again the same day and save the screen. Kalshi lists a settlement for a time it does not
-   state and has no archive of it: without it Stage B's proof cannot be checked later, and the pilot stays refused.
-   `kt prodcheck status --order-id PUT-THE-ORDER-ID-HERE` shows the settlement too, and keeps nothing of it.
+   must say `kept`, and its last line `VALID`; if not, run it again the same day and save the screen. Kalshi lists a settlement
+   for a time it does not state and has no archive of it: without it Stage B's proof cannot be checked later, and the pilot
+   stays refused. `kt prodcheck status --order-id PUT-THE-ORDER-ID-HERE` shows the settlement too, and keeps nothing of it.
+   **If it says `INVALID`**, run `kt prodcheck review-proof` the same day (after the migration:
+   `sudo kt-exec-run prodcheck review-proof`), and send the screen to your engineer that day. An invalidated proof can be
+   reinstated only while Kalshi lists the settlement. If the review shows no phrase that day, run both again the next.
 
 `PRODUCTION_SETUP.md` explains what each stage checks and refuses.
 

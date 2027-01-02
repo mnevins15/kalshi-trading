@@ -93,6 +93,20 @@ LENIENT_BEFORE = {POSITIONS: {"404", "an object without its list", "a list that 
 CASES = [(route, name) for route in (POSITIONS, ORDERS) for name in unreadable(route)]
 
 
+@pytest.mark.parametrize("cursor, more", [(dict(cursor="next"), (True, True)), (dict(cursor=""), (False, False)), ({}, (True, False)), (dict(cursor=None), (False, False))],
+                         ids=["another page", "the last page", "no cursor", "a cursor that is null"])
+def test_each_page_is_handed_over_with_whether_the_list_goes_on_after_it(cursor, more):
+    """A page of orders without the cursor that is required there is no last page, so nobody can say what would have come."""
+    for path, key, goes_on in ((ORDERS, "orders", more[0]), ("/portfolio/settlements", "settlements", more[1])):
+        seen, (api, _) = [], client({path: answers(200, {key: [], **cursor})})
+        api.keep_rows(lambda path, query, rows, more: seen.append((path, rows, more)))
+        try:
+            api._page(path, {}, key)
+        except ExchangeError:
+            pass                                                     # what it is handed is the same whether the client can use it or not
+        assert seen == [(path, [], goes_on)], (path, cursor)
+
+
 def as_84cf7f3_read(route, answer) -> str:
     """What the older client made of one answer, by its own rules, written out here from its source (84cf7f3
     `kalshi_client.py`, `_get`, `get_position`, `_orders`): "nothing", "something" or "error"."""

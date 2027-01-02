@@ -934,7 +934,7 @@ def test_every_server_command_and_unit_the_setup_guide_names_is_installed_by_the
     # the one that this guide's set-up does not install: the migration does, and wherever a command of it stands the guide says so
     text = " ".join(open(GUIDE).read().split())
     assert "kt-exec-run" not in installed and "`kt-exec-run`, which the migration installs (not the set-up in this guide)" in text
-    assert text.count("`sudo kt-exec-run ") == text.count("(after the migration: `sudo kt-exec-run ") == 1
+    assert text.count("`sudo kt-exec-run ") == text.count("(after the migration: `sudo kt-exec-run ") == 2     # the settlement day's check, and its review
 
 
 def test_the_setup_guide_makes_the_deploy_user_exactly_as_the_bootstrap_would(tmp_path):

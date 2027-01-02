@@ -23,6 +23,7 @@ from contextlib import contextmanager
 
 from . import guards, importer, owner_terminal, permissions, qualify, reconcile, stage_b_record, stage_b_switch, stopping
 from .engine import PermitError
+from .exchange import ExchangeError
 from .fees import FeeBook
 from .ledger import NON_TERMINAL, REJECTED, TERMINAL, UNSENT, Ledger, LedgerError, SingleWriterError, is_ledger
 from .money import dec
@@ -1246,31 +1247,50 @@ def _show_kept(r: dict) -> None:
           "restored from an older copy shows an older one.")
 
 
+def _reads_as_the_record(cfg) -> bool:
+    """For a follow-up alone: whether this user's ledger is Stage B's record. One that is damaged inside is none to it, which then
+    shows what the exchange says and names the damage (`_nothing_kept`)."""
+    try:
+        return _record(cfg)["is_the_record"]
+    except Exception:  # noqa: BLE001 - every other command refuses over it
+        return False
+
+
+def _unusable(e: Exception) -> str:
+    return f"this machine's own record of Stage B cannot be read ({type(e).__name__}). Do not edit, move or delete it"
+
+
 def _nothing_kept(cfg, r: dict) -> dict:
-    """A follow-up that read the exchange alone, with its last words: that nothing of it is kept and, where it may be of Stage
-    B's order, which command keeps the settlement, and when it is to be run, or that it is kept already. Only the exchange lists
-    it, and not for ever. This machine's record is looked at for these words alone: one that cannot be read changes nothing of
-    what the exchange showed. (After the migration it is the sender's, which the engine's user cannot read: then the words are
-    said without having looked.)"""
+    """A follow-up whose answer is kept nowhere, with its last words: that nothing of it is kept and, where it may be of Stage
+    B's order, which command keeps the settlement, and when it is to be run, or that the very settlement it was shown is on record
+    already, whole. Only the exchange lists it, and not for ever. This machine's record is looked at for these words alone: one
+    that cannot be read changes nothing of what the exchange showed. (After the migration it is the sender's, which the engine's
+    user cannot read: then the words are said without having looked.)"""
+    from . import stage_b_evidence
     from .modes import stage_b_recovery
-    last = dict(KEPT="NOTHING of this: it read the exchange alone, and this machine's own record was neither used nor written")
+    alone = "source" in r and "RECORD" not in r              # (a record that turned out damaged was used first, and may have been written to)
+    last = dict(KEPT="NOTHING of this" + (": it read the exchange alone, and this machine's own record was neither used nor written" if alone else ""))
     sender = cfg["pilot"].get("sender_state_dir")
     run = "sudo kt-exec-run prodcheck" if sender else "kt prodcheck"
-    attempt, proven, kept, look, led = None, False, (), bool(sender), None
+    attempt, proven, kept, invalid, look, led = None, False, False, False, bool(sender), None
     try:
         led = _check_ledger(cfg)
         attempt = None if led is None else stage_b_recovery._attempt(led)
         if attempt is not None:
-            proven, kept = stage_b_recovery._proven(led)[1] is not None, stage_b_recovery.proof_state(led)["evidence"]["kept"]
+            proven, invalid = stage_b_recovery._proven(led)[1] is not None, stage_b_recovery.current_invalidation(led) is not None
+            kept = stage_b_evidence.settlement_is(led, attempt["ticker"], r.get("result"), r.get("payout"))
     except Exception as e:  # noqa: BLE001 - what the exchange showed is the owner's answer, whatever this record is like
-        last["RECORD"] = f"this machine's own record of Stage B cannot be read ({type(e).__name__}). Do not edit, move or delete it"
+        last["RECORD"] = _unusable(e)
         attempt, look = None, True
     finally:
         if led is not None:
             led.close()
     here = attempt is not None and attempt["order_id"] == r["order_id"]
-    if here and proven and "settlement" in kept:
-        last["TO_DO"] = "nothing: the settlement of this market is kept in Stage B's record already"
+    if here and invalid:
+        last["TO_DO"] = ("Stage B's proof is invalidated. " + ("Run these TODAY: " if r["settled"] else "Run these: ") + f"{run} recheck , and then {run} review-proof . "
+                         + stage_b_recovery.ONLY_WHILE_LISTED)
+    elif here and proven and kept and "RECORD" not in r:
+        last["TO_DO"] = "nothing: this settlement is kept whole in Stage B's record already"
     elif here or (attempt is None and look) or (attempt is not None and not attempt["order_id"]):
         last["TO_DO"] = (("" if here else "If this is Stage B's order: ") +
                          ("the market has settled. Run this TODAY: " if r["settled"] else "on the day the market settles, run this: ") +
@@ -1321,7 +1341,7 @@ def _prodcheck_proof(a, cfg) -> int:
                     try:
                         r = stage_b_recovery.recheck(api, led, by="owner: kt prodcheck recheck")
                     except KeyboardInterrupt as e:
-                        _say(f"\nSTOPPED ({e or 'SIGINT'}): nothing was concluded. What it had read until then is kept. Run this again; if the market has settled, today.")
+                        _say(f"\nSTOPPED ({e or 'SIGINT'}) before it could say what it found. Run this again; if the market has settled, today.")
                         return 1
             elif a.pc_cmd == "review-proof":
                 r = stage_b_recovery.review(api, led)
@@ -1341,7 +1361,7 @@ def _prodcheck_proof(a, cfg) -> int:
                    "incomplete": "\nINCOMPLETE: something could not be read, reads as an earlier state, or is not shown any more (`incomplete` "
                                  "says which). Nothing was concluded and the proof is as it was; the pilot refuses until a check reads VALID.",
                    "invalid": "\nINVALID: Stage B's proof is invalidated and the record is halted. Clearing the halt does not restore "
-                              "it. Read `kt prodcheck review-proof`; only your reviewed reinstatement can.",
+                              "it. Read `kt prodcheck review-proof`; only your reviewed reinstatement can. " + stage_b_recovery.ONLY_WHILE_LISTED + ".",
                    "no_proof": "\nThere is no Stage B proof on this record to check." + ("" if "kept" not in r else
                                " The market's settlement was asked for all the same, because Kalshi has no archive of settlements; what is kept of it is shown "
                                "above. It closes nothing by itself. `prodcheck recover` shows what became of the attempt: once the market has settled, run it "
@@ -1360,7 +1380,8 @@ def _prodcheck_proof(a, cfg) -> int:
                     print("Its phrase is shown on an interactive terminal only, and this command has none: run it again by "
                           "hand in an interactive session to see it.")
                 return 0
-            print("\nIt cannot be reinstated: " + "; ".join(r["cannot_reinstate"]) + ". Stage B stays failed and the pilot blocked.")
+            print("\nIt cannot be reinstated now: " + "; ".join(r["cannot_reinstate"]) + ". Until it is, Stage B stays failed and the pilot blocked. "
+                  + stage_b_recovery.ONLY_WHILE_LISTED + ".")
             return 1
         print(f"\nREINSTATED. {r['note']}")
         return 0
@@ -1858,7 +1879,7 @@ def _prodcheck(a, cfg, attempt: dict | None = None):
     if a.pc_cmd in ("recheck", "review-proof", "reinstate-proof"):
         return _prodcheck_proof(a, cfg)
     if a.pc_cmd == "status" and (not os.path.exists(os.path.join(_check_state(cfg), stage_b_record.NAME)) or not cfg["prodcheck"].get("enabled")
-                                 or not _record(cfg)["is_the_record"]):
+                                 or not _reads_as_the_record(cfg)):
         if not cfg["production"].get("read_enabled") and not cfg["prodcheck"].get("enabled"):
             print("REFUSED: production access is disabled in config.")
             return 2
@@ -1955,13 +1976,17 @@ def _prodcheck(a, cfg, attempt: dict | None = None):
     else:
         try:
             led = _db(cfg, "prodcheck.db", writer=True)      # its check of the proof may record an invalidation
+            r = prodcheck.follow_up(api, led, a.order_id)
         except SingleWriterError:
             print("REFUSED: another kt command holds Stage B's record (its writer lock): run this again once it has ended")
             return 2
-        try:
-            _p(prodcheck.follow_up(api, led, a.order_id))
-        except prodcheck.CheckRefused:
-            _p(_nothing_kept(cfg, prodcheck.follow_up_exchange_only(api, a.order_id)))
+        except ExchangeError:
+            raise                                            # nothing more is asked after a read that failed or was refused
+        except prodcheck.CheckRefused:                       # another order of the account: the exchange alone knows of it
+            r = prodcheck.follow_up_exchange_only(api, a.order_id)
+        except Exception as e:  # noqa: BLE001 - a record that is damaged inside: what the exchange shows is the answer all the same
+            r = dict(prodcheck.follow_up_exchange_only(api, a.order_id), RECORD=_unusable(e))
+        _p(r if "proof_recheck" in r else _nothing_kept(cfg, r))      # not proven: nothing was held against the record, and nothing was kept
     return 0
 
 

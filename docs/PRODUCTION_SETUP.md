@@ -155,7 +155,10 @@ The exact commands, ready to paste into the server's browser terminal from an iP
     (`sudo kt-exec-key revoke`). Keep this same read-only key until the BTC pilot is over: once the execution key is deleted,
     Stage B's proof can be checked with this read-only key and with no other.
 13. **On the day the market settles**: `kt prodcheck recheck`. It only reads Kalshi, and it is what keeps the settlement: its
-    `settlement` line must say `kept`. If not, run it again the same day. Kalshi has no archive of settlements, and without it
-    Stage B's proof cannot be checked later. `kt prodcheck status --order-id <ORDER_ID>` shows it too, and keeps nothing.
+    `settlement` line must say `kept`, and the last line `VALID`. If not, run it again the same day. Kalshi has no archive of
+    settlements, and without it Stage B's proof cannot be checked later. `kt prodcheck status --order-id <ORDER_ID>` shows it
+    too, and keeps nothing.
+    If it says `INVALID`, run `kt prodcheck review-proof` the same day. An invalidated proof can be reinstated only while Kalshi
+    lists the settlement, and Kalshi does not say for how long. If the review shows no phrase that day, run both again the next.
 
 Stop at any time: `sudo kt-emergency-stop` (or `kt stop` for the switch alone).

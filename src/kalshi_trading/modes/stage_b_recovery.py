@@ -724,9 +724,20 @@ def _kept(ledger: L.Ledger, ticker: str):
     return next((s for s in ledger.settlements() if s["ticker"] == ticker), None)
 
 
+def _held_against(ledger: L.Ledger, ticker: str) -> dict | None:
+    """What a settlement that is read now is held against: the one in the record's table or, where there is none, the one that
+    only its evidence holds (the client could not take its list as an answer, for example), as far as that says how the market
+    ended."""
+    if (kept := _kept(ledger, ticker)) is not None:
+        return dict(result=kept["result"], payout=kept["payout"])
+    s = stage_b_evidence.settlement_row(ledger, ticker)
+    said = None if s is None else stage_b_evidence.words(s)
+    return None if said is None else dict(result=said[0], payout=str(said[1]))
+
+
 def _settled_once(ledger: L.Ledger, ticker: str) -> bool:
     """Whether the record holds that the exchange listed a settlement of this market, in its table or as evidence."""
-    return _kept(ledger, ticker) is not None or stage_b_evidence.settlement_kept(ledger, ticker) != (None, False)
+    return _kept(ledger, ticker) is not None or stage_b_evidence.settlement_seen(ledger, ticker)
 
 
 def _unpaid(rec: dict, odd: str) -> tuple[str, bool]:
@@ -879,6 +890,10 @@ def report(ledger: L.Ledger, look: Look | None, applied: Look | None = None) -> 
         out["proof"] = dict(proven=False, reason=look.unproven)
     if look.unpaid:
         out["settlement_not_recorded"] = look.unpaid
+    listed = isinstance(look.records, dict) and look.records["settlement"]
+    if not listed and _kept(ledger, row["ticker"]) is None and (have := _held_against(ledger, row["ticker"])):
+        out["settlement_kept"] = (f"this record keeps the market's settlement as the exchange listed it earlier ({have['result']}, {have['payout']}), and this read "
+                                  "was not shown one. No plan is made from it: what is listed now alone makes one. If it stays so, show this to your engineer")
     out.update(intents=[x], account=look.account, settlements=[row["ticker"]] if applied and applied.settlement else [], plan=look.code)
     if look.after:
         a = dict(row, **look.after)
@@ -913,6 +928,9 @@ def current_invalidation(ledger: L.Ledger) -> dict | None:
 
 
 RECHECKED = "stage_b_proof_recheck"        # journal: a check that concluded nothing, or found the invalidation still standing
+# What every place says that tells the owner of an invalidation.
+ONLY_WHILE_LISTED = ("Once the market has settled, a reinstatement is possible only while Kalshi lists the settlement, and for how long that is it does not say: "
+                     "do it the same day. If the review shows no phrase then, run `recheck` and `review-proof` again the next day")
 
 
 def proof_state(ledger: L.Ledger) -> dict:
@@ -1054,6 +1072,7 @@ def _settled_before(api, ledger: L.Ledger, r: dict, recorded: list, left: dict, 
         r["incomplete"].append(gone + "; what the archive says of the market is not accepted in its place")
         return
     a = r["archive"] = stage_b_evidence.archive(api, ledger, ticker, len(recorded))
+    r["limited"] = a["limited"]
     r["material"] += a["contradiction"]
     if not accepted:
         other = [f"{x['what']}: {x['say']}" for x in a["lines"] if x["state"] != stage_b_evidence.AGREES]
@@ -1071,15 +1090,15 @@ def _settled_before(api, ledger: L.Ledger, r: dict, recorded: list, left: dict, 
 def _nothing_read() -> dict:
     """What `_compare` fills in."""
     return dict(material=[], incomplete=[], order=None, fills=None, new=[], changed=[], missing=[], settlement=None,
-                payout=None, position=None, asked=False, unread=None, limited=False, elsewhere=False)
+                payout=None, position=None, asked=False, answered=False, unread=None, limited=False, elsewhere=False)
 
 
 def _compare(api, ledger: L.Ledger, row, pinned, *, pages: int, extra: bool = True) -> dict:
     """The exchange's records of the proven order now, beside the record. `material`: contradictions. `incomplete`:
     what could not be read or reads as an earlier state. Every read failure is incomplete; nothing is retried. `extra`:
-    the market's other records are read too, where its settlement is listed no more. `asked`: the settlement list was, and
-    `unread`: why that failed; `limited`: a read was refused for the exchange's rate limit; `elsewhere`: the order's own
-    record names another account."""
+    the market's other records are read too, where its settlement is listed no more. `asked`: the settlement list was,
+    `answered`: and it was read, and `unread`: why that failed; `limited`: a read was refused for the exchange's rate limit;
+    `elsewhere`: the order's own record names another account."""
     ticker, oid = row["ticker"], row["order_id"]
     r = _nothing_read()
     try:
@@ -1161,7 +1180,8 @@ def _compare(api, ledger: L.Ledger, row, pinned, *, pages: int, extra: bool = Tr
         r["unread"] = None if r["limited"] else e
         r["incomplete"].append(f"the settlement of {ticker} could not be read ({type(e).__name__}: {e})")
         return r
-    recorded, kept = ledger.fills("ticker=?", (ticker,)), _kept(ledger, ticker)
+    r["answered"] = True
+    recorded, kept = ledger.fills("ticker=?", (ticker,)), _held_against(ledger, ticker)
     if st:
         _settlement(r, st, recorded, kept, ticker)
         return r
@@ -1179,37 +1199,43 @@ def _compare(api, ledger: L.Ledger, row, pinned, *, pages: int, extra: bool = Tr
     try:
         pos = r["position"] = api.get_position(ticker)
     except (RateLimited, ExchangeError) as e:
+        r["limited"] = isinstance(e, RateLimited)
         r["incomplete"].append(f"the position on {ticker} could not be read ({type(e).__name__}: {e})")
         return r
     want = expected_position(ledger, ticker)
     if pos != want:
         if pos == ZERO:
             r["incomplete"].append(f"the position on {ticker} reads 0 and the record's fills make {want}: the market may be settling, "
-                                   "and its settlement decides; check again later" + _result_now(api, ticker, extra))
+                                   "and its settlement decides; check again later" + _result_now(api, ticker, extra, r))
         else:
             r["material"].append(f"the position on {ticker} is {pos}; the record's fills make {want}")
     return r
 
 
-def _result_now(api, ticker: str, extra: bool) -> str:
+def _result_now(api, ticker: str, extra: bool, r: dict) -> str:
     """Where no settlement was ever listed to this record and the position reads zero: whether the market has its result."""
     if not extra or not hasattr(api, "market_record"):
         return ""
     try:
         result = (api.market_record(ticker) or {}).get("result")
-    except (RateLimited, ExchangeError):
+    except (RateLimited, ExchangeError) as e:
+        r["limited"] = isinstance(e, RateLimited)
         return ""
     return "" if not result else (f". The market's own record says it settled {result}: its settlement is not listed yet, or it has left the list "
                                   "before this record could keep it, and then nothing the exchange still serves can stand in for it")
 
 
 def _own_record(c: dict, ledger: L.Ledger, ticker: str, now: str | None) -> None:
-    """The market's settlement beside the result of the market's own record: as that reads `now` or, where it was not read,
-    as this record last kept it. What the field means is documented, so a difference is a contradiction."""
+    """The market's settlement beside the result of the market's own record. What that field means is documented, so a
+    difference to what it says `now` is a contradiction. Where it was not read now, what this record kept of it earlier may not be
+    its last word: then a difference concludes nothing, and the owner's check reads it again."""
     said, result = (c["settlement"] or {}).get("result"), now or stage_b_evidence.market_result(ledger, ticker)
     if said and result and said != result:
-        c["material"].append(f"{ticker} settled {said} in its settlement, and the exchange's own record of the market " + (
-            f"says {result}" if now else f"said {result} when this record last kept it"))
+        if now:
+            c["material"].append(f"{ticker} settled {said} in its settlement, and the exchange's own record of the market says {result}")
+        else:
+            c["incomplete"].append(f"{ticker} settled {said} in its settlement, and the exchange's own record of the market said {result} when this record last "
+                                   "kept it. It was not read now: run `prodcheck recheck`, which reads it again")
 
 
 def _while_listed(api, ledger: L.Ledger, ticker: str, seen, c: dict, *, proven: bool = True) -> list[str]:
@@ -1224,13 +1250,13 @@ def _while_listed(api, ledger: L.Ledger, ticker: str, seen, c: dict, *, proven: 
         try:
             st = api.get_settlement(ticker)
             if st and proven:
-                _settlement(c, st, ledger.fills("ticker=?", (ticker,)), _kept(ledger, ticker), ticker)
+                _settlement(c, st, ledger.fills("ticker=?", (ticker,)), _held_against(ledger, ticker), ticker)
         except RateLimited:
             c["limited"] = True
         except ExchangeError as e:
             c["unread"] = e
     lacks, e = [], c["unread"]
-    if e is not None or (c["limited"] and not seen.settled(ticker)):
+    if e is not None or (c["limited"] and not c["answered"] and not seen.settled(ticker, whole=True)):
         refused = getattr(e, "http_status", None) in (401, 403)
         lacks.append("the settlement: " + (stage_b_evidence.LIMITED if e is None else f"{type(e).__name__}: {e}") + (
             ". The exchange refuses this key there: find out today why (your API keys page), then run this again" if refused else ". Run this again in a minute")
@@ -1329,11 +1355,12 @@ def recheck(api, ledger: L.Ledger, *, by: str, pages: int = RECHECK_PAGES, extra
         out["archive"] = c["archive"]
     standing = current_invalidation(ledger)
     if c["material"]:
-        out.update(verdict="invalid", invalidation=invalidate(ledger, c["material"], ev, by=by))
+        out.update(verdict="invalid", invalidation=invalidate(ledger, c["material"], ev, by=by),
+                   note="only your reviewed reinstatement (`kt prodcheck review-proof`) restores the proof. " + ONLY_WHILE_LISTED)
     elif standing is not None:
         out.update(verdict="invalid", invalidation=standing,
                    note=("not everything could be read now, so nothing new is concluded: " if c["incomplete"] else "the records agree now, but ")
-                   + "the invalidation stands until your reviewed reinstatement (`kt prodcheck review-proof`)")
+                   + "the invalidation stands until your reviewed reinstatement (`kt prodcheck review-proof`). " + ONLY_WHILE_LISTED)
     elif c["incomplete"]:
         out.update(verdict="incomplete")
     else:
@@ -1388,7 +1415,7 @@ def _plan(ledger: L.Ledger, row, c: dict) -> tuple[dict | None, list[str]]:
             _settlement(left, c["settlement"], [*others, *(dict(side=f.side, count=str(f.count), price=str(f.paid), fee=str(f.fee)) for f in fills)],
                         None, row["ticker"])
             why += left["material"]
-            was = next((s for s in ledger.settlements() if s["ticker"] == row["ticker"]), None)
+            was = _held_against(ledger, row["ticker"])
             if was is not None and (was["result"], dec(was["payout"])) != (result, payout):
                 settled = dict(settlement=dict(now=[result, str(payout)], on_record=[was["result"], was["payout"]]))
     elif c["position"] is not None:
@@ -1414,12 +1441,15 @@ def _review(api, ledger: L.Ledger, pages: int, seen):
     with seen.reading(api):
         c = _compare(api, ledger, row, ledger.get_meta("exchange_user_id"), pages=pages)
         before = len(c["material"])
-        _while_listed(api, ledger, row["ticker"], seen, c)
+        lacks = _while_listed(api, ledger, row["ticker"], seen, c)
     ev = _evidence(c)
     plan, why = _plan(ledger, row, c)
     why += c["material"][before:]                            # the market's own record against its settlement: the next check would say it again
-    out = dict(invalidation=inv, account=acct, now=dict(material=c["material"], incomplete=c["incomplete"]), plan=plan,
-               cannot_reinstate=why, evidence_digest=digest(ev))
+    if plan and "settlement" in plan and not (seen.result(row["ticker"]) or stage_b_evidence.market_result(ledger, row["ticker"])):
+        why.append("the settlement listed now is not the one this record kept, and the market's own record, which says which result is right, was read neither now "
+                   "nor before: run this again in a minute")
+    out = dict(invalidation=inv, account=acct, now=dict(material=c["material"], incomplete=c["incomplete"], **(dict(could_not_be_read=lacks) if lacks else {})),
+               plan=plan, cannot_reinstate=why, evidence_digest=digest(ev))
     if not why:
         out["approval_phrase"] = f"REINSTATE {inv['id']} {digest(dict(ev, plan=plan, invalidation=inv['id']))[:16]}"
     return out, c, row, pr
@@ -1461,8 +1491,8 @@ def reinstate(api, ledger: L.Ledger, approval: str, *, by: str = "owner", pages:
         if cur.rowcount != 1:
             raise L.LedgerError(f"intent {row['intent_id']} changed while it was being reinstated")
         st, was = c["settlement"], None
-        if "settlement" in plan:
-            was = dict(db.execute("SELECT * FROM settlements WHERE ticker=?", (row["ticker"],)).fetchone())
+        if "settlement" in plan:                             # (none in the table where only the evidence held the other one)
+            was = next((dict(s) for s in db.execute("SELECT * FROM settlements WHERE ticker=?", (row["ticker"],))), None)
             db.execute("DELETE FROM settlements WHERE ticker=?", (row["ticker"],))
         if st is not None:
             db.execute("INSERT OR IGNORE INTO settlements(ticker,result,payout,ts,raw) VALUES(?,?,?,?,?)",

@@ -1116,14 +1116,18 @@ kt --config $CFG prodcheck recover                         # read-only, data key
                                                            # nothing until you run it again with --apply and the code it showed
                                                            # (NOT on a build up to 7b656aa: that one writes at once, and can
                                                            # book a record that is behind as a final zero fill)
-kt --config $CFG prodcheck status --order-id <ORDER_ID>    # read-only; shows the settlement when it happens. With Stage B switched off it keeps
-                                                           # nothing of it, and says so: on that day run `recheck`, below
+kt --config $CFG prodcheck status --order-id <ORDER_ID>    # read-only; shows the settlement when it happens. With Stage B switched off, or
+                                                           # while it is not proven, it keeps nothing of it, and says so: on that day
+                                                           # run `recheck`, below
 kt --config $CFG prodcheck recheck                         # read-only, data key: the stored proof against the exchange's records now; keeps
                                                            # those records, and shows which are kept. Run it on the day the market settles:
                                                            # Kalshi has no archive of settlements and states no number of days for them.
                                                            # Whatever else it finds, look at its `settlement` line: it must say `kept`. If not,
                                                            # do what it says under `NOT READ NOW`, and run it again the same day
-kt --config $CFG prodcheck review-proof                    # read-only: after an invalidation, what a reinstatement would write
+kt --config $CFG prodcheck review-proof                    # read-only: after an invalidation, what a reinstatement would write. Run it the
+                                                           # day `recheck` says `INVALID`: once the market has settled, a proof can be
+                                                           # reinstated only while Kalshi lists the settlement. No phrase that day: run
+                                                           # both again the next
 kt --config $CFG reconcile --db state/prodcheck.db         # ledger-only report
 kt --config $CFG disarm
 ```

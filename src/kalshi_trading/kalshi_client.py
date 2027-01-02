@@ -582,16 +582,16 @@ class KalshiClient:
 
     def keep_rows(self, keep) -> None:
         """Until it is called with None, every record this client reads (the rows of each page of an account's list, one order
-        by its id, one market's record) is handed to `keep(path, query, rows)` as the exchange sent it, one call an answer,
-        before anything here judges it (`stage_b_evidence`). It changes no read, asks for nothing more and cannot refuse
-        one: a `keep` that raises is passed over."""
+        by its id, one market's record) is handed to `keep(path, query, rows, more)` as the exchange sent it, one call an answer,
+        before anything here judges it (`stage_b_evidence`). `more`: the list does not end with this page. It changes no read,
+        asks for nothing more and cannot refuse one: a `keep` that raises is passed over."""
         self._keep_rows = keep
 
-    def _hand_over(self, path: str, query: dict | None, rows) -> None:
+    def _hand_over(self, path: str, query: dict | None, rows, more: bool = False) -> None:
         if self._keep_rows is None:
             return
         try:
-            self._keep_rows(path, dict(query or {}), list(rows))
+            self._keep_rows(path, dict(query or {}), list(rows), more)
         except Exception:  # noqa: BLE001 - evidence only: it never changes what a read says
             pass
 
@@ -925,9 +925,9 @@ class KalshiClient:
         matters here could hide behind it (one page holds up to 200 rows of one market, and a single resting order
         refuses already), and to refuse it could leave the records of an order that was sent unread."""
         d = self._object(path, query)
-        if isinstance(d.get(key), list):
-            self._hand_over(path, query, d[key])
         cursor = d.get("cursor")
+        if isinstance(d.get(key), list):
+            self._hand_over(path, query, d[key], cursor not in (None, "") or ("cursor" not in d and path not in CURSOR_OPTIONAL))
         if (not isinstance(d.get(key), list) or not isinstance(cursor, (str, type(None)))
                 or ("cursor" not in d and path not in CURSOR_OPTIONAL)):
             raise ExchangeError(f"read {path}: the page holds no {key} list or no cursor (it holds: {_field_names(d)})")

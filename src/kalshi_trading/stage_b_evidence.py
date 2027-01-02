@@ -10,7 +10,8 @@ What is kept. While a command that checks the proof reads (`Seen`), each row it 
 exchange sent it, before anything judged it, whatever it holds: one journal line (KIND) for a row that is not what the
 last reading of the same record was, with its path, its query, which tier it came from, when it was read, for which
 command, and its SHA-256. (Where one reading shows a record in several rows, they are compared and stored together, each
-with its number among them: `nth`, `of`.) (A JSON number with a decimal point is stored as text; Kalshi's fixed-point fields are text
+with its number among them: `nth`, `of`. A row of a list that could not be read to its end carries `part`: it is stored, and
+no settlement counts by it.) (A JSON number with a decimal point is stored as text; Kalshi's fixed-point fields are text
 already.) Lines are only ever added. Nothing is filled in: what nobody read says "not kept", and what an earlier version
 stored in its own tables (the fills' and the settlement's rows) is shown as that, without the time it was read, which that
 version did not note. Only the attempt's own records count as kept (`held`): another order of the market, a settlement that
@@ -68,10 +69,13 @@ class Seen:
     def __init__(self, now):
         self.rows: list[tuple] = []                     # path, query, the row, when it was read, in which reading
         self._now, self._readings = now, 0
+        self._unfinished: set[int] = set()              # the readings whose last page so far said that another one follows
 
-    def __call__(self, path: str, query: dict, rows: list) -> None:
-        """One answer's rows. A page that was asked for with a cursor goes on with the reading before it."""
+    def __call__(self, path: str, query: dict, rows: list, more: bool = False) -> None:
+        """One answer's rows. A page that was asked for with a cursor goes on with the reading before it. `more`: another page
+        follows it."""
         self._readings += not query.get("cursor")
+        (self._unfinished.add if more else self._unfinished.discard)(self._readings)
         at = self._now()
         self.rows += [(path, query, row, at, self._readings) for row in rows]
 
@@ -87,12 +91,14 @@ class Seen:
             if hook is not None:
                 hook(None)
 
-    def _of(self, what: str, ticker: str) -> list[dict]:
-        return [row for path, _, row, _, _ in self.rows if SOURCES.get(path, ("",))[0] == what and isinstance(row, dict) and row.get("ticker") == ticker]
+    def _of(self, what: str, ticker: str, whole: bool = False) -> list[dict]:
+        return [row for path, _, row, _, reading in self.rows if SOURCES.get(path, ("",))[0] == what and isinstance(row, dict) and row.get("ticker") == ticker
+                and not (whole and reading in self._unfinished)]
 
-    def settled(self, ticker: str) -> bool:
-        """Whether the settlement list showed this market, readable to this engine or not."""
-        return bool(self._of(SETTLEMENT, ticker))
+    def settled(self, ticker: str, *, whole: bool = False) -> bool:
+        """Whether the settlement list showed this market, readable to this engine or not. `whole`: a list that was read to its
+        end did."""
+        return bool(self._of(SETTLEMENT, ticker, whole))
 
     def result(self, ticker: str) -> str | None:
         """The result that the market's own record showed in these reads, or None."""
@@ -104,7 +110,7 @@ class Seen:
         them: it could be this one's. Another market's row, and a market's record before it has a result, are not."""
         last: dict = {}                                 # which record -> the rows of its last reading on record
         for e in entries(ledger):
-            which = _which(e["what"], e["tier"], e["record"])
+            which = (*_which(e["what"], e["tier"], e["record"]), bool(e.get("part")))
             last[which] = (last[which] if e.get("nth", 1) > 1 else set()) | {e["sha256"]}
         readings: dict = {}                             # which reading of which record -> its rows, each once
         for path, query, row, at, reading in self.rows:
@@ -116,8 +122,9 @@ class Seen:
             if what == MARKET and not (isinstance(row, dict) and row.get("result")):
                 continue
             asked = {k: v for k, v in query.items() if v is not None and k not in ("limit", "cursor")}
-            readings.setdefault((reading, _which(what, tier, row)), {}).setdefault(sha := _sha(row), dict(
-                v=1, what=what, tier=tier, path="GET " + path, query=asked, read_ms=at, by=by, sha256=sha, record=row))
+            part = reading in self._unfinished
+            readings.setdefault((reading, (*_which(what, tier, row), part)), {}).setdefault(sha := _sha(row), dict(
+                v=1, what=what, tier=tier, path="GET " + path, query=asked, read_ms=at, by=by, sha256=sha, record=row, **(dict(part=True) if part else {})))
         new = []
         for (_, which), rows in readings.items():
             if last.get(which) != set(rows):
@@ -158,14 +165,25 @@ def _states(row: dict, k: str) -> bool:
     return _n(row, k) is not None
 
 
+def words(row: dict) -> tuple[str, Decimal] | None:
+    """How a settlement says that the market ended: its result and what it paid, or None where either cannot be used."""
+    return (row["market_result"], _n(row, "revenue_dollars")) if _states(row, "market_result") and _states(row, "revenue_dollars") else None
+
+
+def settlement_seen(ledger: L.Ledger, ticker: str) -> bool:
+    """Whether the evidence holds any row of a settlement of this market, also one of a list that was not read to its end."""
+    return any(isinstance(e["record"], dict) and e["record"].get("ticker") == ticker for e in entries(ledger, SETTLEMENT))
+
+
 def _settlements(ledger: L.Ledger, ticker: str) -> list[list[dict]]:
-    """What each reading of the settlement list showed of this market, oldest first, whichever version of this engine kept it."""
+    """What each reading of the settlement list showed of this market, oldest first, whichever version of this engine kept it.
+    A list that was not read to its end is none: the page that failed could have shown another."""
     kept = next((s for s in ledger.settlements() if s["ticker"] == ticker), None)
     raw = json.loads(kept["raw"] or "null") or {} if kept is not None else {}
     raw = raw.get("raw") or raw                                     # an early version kept the client's answer around it
     out = [[raw]] if raw.get("ticker") == ticker else []
     for e in entries(ledger, SETTLEMENT):
-        if isinstance(e["record"], dict) and e["record"].get("ticker") == ticker:
+        if isinstance(e["record"], dict) and e["record"].get("ticker") == ticker and not e.get("part"):
             if e.get("nth", 1) > 1:
                 out[-1].append(e["record"])
             else:
@@ -180,12 +198,12 @@ def settlement_kept(ledger: L.Ledger, ticker: str) -> tuple[dict | None, bool]:
     settlement must, of equals the last. Where no reading gives both, the fullest row there is, for what it lacks."""
     said, last, split = [], None, False
     for rows in _settlements(ledger, ticker):
-        words = [(r["market_result"], _n(r, "revenue_dollars")) if _states(r, "market_result") and _states(r, "revenue_dollars") else None for r in rows]
-        said += zip(rows, words)
-        if len(set(words)) > 1:
+        each = [words(r) for r in rows]
+        said += zip(rows, each)
+        if len(set(each)) > 1:
             last, split = None, True
-        elif words[0] is not None:
-            last, split = words[0], False
+        elif each[0] is not None:
+            last, split = each[0], False
     rows = [] if split else [r for r, w in said if w == last]
     return max(reversed(rows), key=lambda r: sum(_states(r, k) for k in SETTLEMENT_STATES), default=None), split
 
@@ -193,6 +211,16 @@ def settlement_kept(ledger: L.Ledger, ticker: str) -> tuple[dict | None, bool]:
 def settlement_row(ledger: L.Ledger, ticker: str) -> dict | None:
     """`settlement_kept`, for where only the row matters."""
     return settlement_kept(ledger, ticker)[0]
+
+
+def _lacks(row: dict) -> list[str]:
+    return [k for k in SETTLEMENT_STATES if not _states(row, k)]
+
+
+def settlement_is(ledger: L.Ledger, ticker: str, result, payout) -> bool:
+    """Whether the settlement that this record keeps is the one that says this, with everything that the proof needs of it."""
+    s = settlement_row(ledger, ticker)
+    return s is not None and not _lacks(s) and words(s) == (result, _n(dict(payout=payout), "payout"))
 
 
 def market_result(ledger: L.Ledger, ticker: str) -> str | None:
@@ -215,9 +243,9 @@ def unreadable(ledger: L.Ledger) -> int:
 
 def held(ledger: L.Ledger, row) -> list[dict]:
     """What the record holds of the attempt `row`, item by item, for the owner: kept or not, when it was read, from which
-    tier, and the start of its fingerprint. No id and no figure is in it. A settlement is kept once one reading of it says its
-    result and what it paid, so that both can be used; what else the proof needs of it and that reading does not give is
-    named (`lacks`). Where the list last showed several that do not say the same, none is (`why`)."""
+    tier, and the start of its fingerprint. No id and no figure is in it. A settlement is kept once one reading of it says all
+    that the proof needs of it, so that it can be used; what it does not give is named (`lacks`), and then the line does not say
+    "kept". Where the list last showed several that do not say the same, or could not be read to its end, none is (`why`)."""
     out, by = [], {}
     fills = ledger.fills("intent_id=?", (row["intent_id"],))
     for e in entries(ledger):
@@ -226,6 +254,8 @@ def held(ledger: L.Ledger, row) -> list[dict]:
     earlier = "stored by a version that did not note when it read it"
     for what in (ORDER, FILL, POSITION, *AFTER_SETTLEMENT):
         got = by.get(what, [])
+        if what == SETTLEMENT:
+            got = [e for e in got if not e.get("part")] or got
         d = dict(item=what, kept=bool(got))
         if what == FILL:
             whole = {str(e["record"].get("fill_id")) for e in got}
@@ -242,8 +272,10 @@ def held(ledger: L.Ledger, row) -> list[dict]:
             if split:
                 d.update(kept=False, why="its list showed more than one settlement of this market, and they do not say the same")
             elif s is not None:
-                lacks = [k for k in SETTLEMENT_STATES if not _states(s, k)]
-                d.update(kept=not {"market_result", "revenue_dollars"} & set(lacks), **(dict(lacks=lacks) if lacks else {}))
+                lacks = _lacks(s)
+                d.update(kept=not lacks, **(dict(lacks=lacks) if lacks else {}))
+            elif got:
+                d.update(kept=False, why="its list could not be read to its end, so that what it showed does not count")
         out.append(d)
     return out
 
@@ -302,8 +334,8 @@ def archive(api, ledger: L.Ledger, ticker: str, fills: int) -> dict:
     compared, how it came out and both values; `contradiction`: only what a documented meaning makes one; `agrees`: the
     position's record is in the archive and every line agrees; `cutoff`: the archive's own dates, shown and not relied on.
     GET only, the live settled position before the archive's (documented: records move that way). A read that fails is a
-    missing figure, and after a refusal for the rate limit so is every one that is left: nothing more is asked. `fills`: how
-    many the order has; its fees may differ by what rounding explains (`finality`)."""
+    missing figure, and after a refusal for the rate limit so is every one that is left: nothing more is asked (`limited`).
+    `fills`: how many the order has; its fees may differ by what rounding explains (`finality`)."""
     kept, lines, contradiction, read, limited = settlement_row(ledger, ticker), [], [], {}, False
     for what, ask in (("the position's record while it is live", lambda: api.position_rows(ticker, settled=True)),
                       ("the position's record in the archive", lambda: api.position_rows(ticker, historical=True)),
@@ -339,5 +371,5 @@ def archive(api, ledger: L.Ledger, ticker: str, fills: int) -> dict:
     lines.append(dict(what="the market's result", state=state, say=f"{result or 'none'} now, {want or 'none'} in the settlement kept"))
     if state == DIFFERS:
         contradiction.append(f"{ticker} settled {want} in the settlement this record kept, and the exchange's record of the market now says {result}")
-    return dict(lines=lines, contradiction=contradiction, cutoff=cutoff, result=result,
+    return dict(lines=lines, contradiction=contradiction, cutoff=cutoff, result=result, limited=limited,
                 agrees=kept is not None and where == "archive" and all(x["state"] == AGREES for x in lines))
