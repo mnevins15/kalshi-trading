@@ -72,8 +72,11 @@ def test_the_last_words_give_what_is_left_its_time_and_end_what_it_can_do_withou
         for sig in handlers:
             last.take(sig)
         signal.raise_signal(signal.SIGHUP)                       # the report is being made: nothing is raised into it
+        time.sleep(0.05)
+        rest = signal.getitimer(signal.ITIMER_REAL)[0]
         for sig in handlers:
             signal.raise_signal(sig)
+        assert 0 < signal.getitimer(signal.ITIMER_REAL)[0] <= rest < 0.3
         with pytest.raises(stopping.Enough), last:
             raise AssertionError("asked all the same")
         last.code = 3

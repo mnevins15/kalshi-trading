@@ -141,7 +141,7 @@ class LocalServer:
     """`handle(method, path, headers, body, conn_no) -> (status, body_bytes, extra_headers)` or None (close the
     connection without answering). Counts connections and requests. Knobs: `close_after_answer` (close every
     connection right after this many answers on it, WITHOUT a `Connection: close` header), `delay_s`, `cut_short` (every
-    body ends one byte before the length its answer named, and the connection closes).
+    body ends one byte before the length its answer named, and the connection closes; "held": it stays open).
 
     WHICH HOST A REQUEST WAS FOR: `asked` holds, per request, (connection number, method, path without its query,
     the request's `Host` header, the name the connection's TLS handshake asked for). Under TLS the two must agree;
@@ -195,8 +195,8 @@ class LocalServer:
                 status, data, extra = out
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data) + outer.cut_short))
-                self.close_connection |= outer.cut_short
+                self.send_header("Content-Length", str(len(data) + bool(outer.cut_short)))
+                self.close_connection |= outer.cut_short is True
                 for k, v in (extra or {}).items():
                     self.send_header(k, v)
                 self.end_headers()

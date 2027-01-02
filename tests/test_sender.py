@@ -702,12 +702,17 @@ def test_a_signal_stops_the_order_that_was_read_in_the_same_turn(tmp_path, gates
     milliseconds later or, where none can be started, never: the order of that very turn is not sent all the same."""
     w = World(tmp_path)
     p = w.preview()
-    peer, real, sent = Peer(w, hold=True), link.Endpoint.wait, []
+    peer, real, sent, turns = Peer(w, hold=True), link.Endpoint.wait, [], []
     monkeypatch.setattr(stopping._thread, "start_new_thread", (lambda *a: None) if thread == "started" else (lambda *a: (_ for _ in ()).throw(RuntimeError("can't start new thread"))))
 
     def wait(self, timeout_s):
         got = real(self, timeout_s)
-        if threading.current_thread() is threading.main_thread() and any(m.get("type") == "order" for m in got) and not sent:
+        if threading.current_thread() is not threading.main_thread():
+            return got
+        if sent:
+            turns.append(timeout_s)
+            assert len(turns) < 100, "the sender goes on after the signal"
+        elif any(m.get("type") == "order" for m in got):
             sent.append(w.ex.create_calls)
             signal.raise_signal(signal.SIGTERM)
         return got

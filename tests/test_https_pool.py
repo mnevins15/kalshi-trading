@@ -168,6 +168,15 @@ def test_a_read_refused_for_the_rate_limit_is_known_by_its_status_even_when_its_
     assert get(p)[0] == 200 and server.connections == 4 and (p.counts["reused"], p.counts["read_retried"]) == (0, 0)
 
 
+def test_a_connection_that_still_owes_part_of_such_an_answer_carries_no_other_request(server):
+    """The rest of it would be taken for the beginning of the next answer."""
+    server.cut_short, server.handle = "held", lambda m, path, h, b, n: (429, b'{"error":{"code":"too_many_requests"}}', {})
+    p = pool(server)
+    assert p("GET", HOST, "/trade-api/v2/markets/X", {}, None, 0.3) == (429, b"") and not p._idle
+    server.cut_short, server.handle = False, ok
+    assert get(p)[0] == 200 and server.connections == 2 and (p.counts["reused"], p.counts["read_retried"]) == (0, 0)
+
+
 # ------------------------------------------------------------------------------------------- orders
 def post(p, handoff, headers=None, body=b"{}"):
     return p("POST", HOST, kc.ORDERS_PATH, headers if headers is not None else {}, body, handoff=handoff)
