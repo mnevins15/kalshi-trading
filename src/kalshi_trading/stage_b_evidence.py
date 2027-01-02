@@ -10,12 +10,13 @@ What is kept. While a command that checks the proof reads (`Seen`), each row it 
 exchange sent it, before anything judged it, whatever it holds: one journal line (KIND) for a row that is not what the
 last reading of the same record was, with its path, its query, which tier it came from, when it was read, for which
 command, and its SHA-256. (Where one reading shows a record in several rows, they are compared and stored together, each
-with its number among them: `nth`, `of`. A row of a list that could not be read to its end carries `part`: it is stored, and
-no settlement counts by it.) (A JSON number with a decimal point is stored as text; Kalshi's fixed-point fields are text
-already.) Lines are only ever added. Nothing is filled in: what nobody read says "not kept", and what an earlier version
-stored in its own tables (the fills' and the settlement's rows) is shown as that, without the time it was read, which that
-version did not note. Only the attempt's own records count as kept (`held`): another order of the market, a settlement that
-does not say what it paid, and a row nobody can read are stored too, and are named as what they are.
+with its number among them: `nth`, `of`. The very same row listed more than once is one line that says how often:
+`times`. A row of a list that could not be read to its end carries `part`: it is stored, and no settlement counts by
+it.) (A JSON number with a decimal point is stored as text; Kalshi's fixed-point fields are text already.) Lines are
+only ever added. Nothing is filled in: what nobody read says "not kept", and what an earlier version stored in its own
+tables (the fills' and the settlement's rows) is shown as that, without the time it was read, which that version did not
+note. Only the attempt's own records count as kept (`held`): another order of the market, a settlement that does not say
+what it paid, and a row nobody can read are stored too, and are named as what they are.
 
 What the archive is held against (`archive`), once the settlement is listed no more: the settlement this record kept and,
 where it was kept too, the position's own record from after the settlement. It shows, figure by figure, whether the
@@ -108,10 +109,10 @@ class Seen:
         """The rows of this market that are not what the record holds as the last reading of the same record, oldest first: a
         record that reads as it did before something else is its last reading again. A row whose market cannot be read is among
         them: it could be this one's. Another market's row, and a market's record before it has a result, are not."""
-        last: dict = {}                                 # which record -> the rows of its last reading on record
+        last: dict = {}                                 # which record -> the rows of its last reading on record, and how often it listed each
         for e in entries(ledger):
             which = (*_which(e["what"], e["tier"], e["record"]), bool(e.get("part")))
-            last[which] = (last[which] if e.get("nth", 1) > 1 else set()) | {e["sha256"]}
+            last[which] = (last[which] if e.get("nth", 1) > 1 else set()) | {(e["sha256"], e.get("times", 1))}
         readings: dict = {}                             # which reading of which record -> its rows, each once
         for path, query, row, at, reading in self.rows:
             if path not in SOURCES or (isinstance(row, dict) and isinstance(row.get("ticker"), str) and row["ticker"] != ticker):
@@ -123,13 +124,18 @@ class Seen:
                 continue
             asked = {k: v for k, v in query.items() if v is not None and k not in ("limit", "cursor")}
             part = reading in self._unfinished
-            readings.setdefault((reading, (*_which(what, tier, row), part)), {}).setdefault(sha := _sha(row), dict(
+            seen = readings.setdefault((reading, (*_which(what, tier, row), part)), {}).setdefault(sha := _sha(row), dict(
                 v=1, what=what, tier=tier, path="GET " + path, query=asked, read_ms=at, by=by, sha256=sha, record=row, **(dict(part=True) if part else {})))
+            seen["times"] = seen.get("times", 0) + 1
         new = []
         for (_, which), rows in readings.items():
-            if last.get(which) != set(rows):
-                last[which] = set(rows)
-                new += [e if len(rows) == 1 else dict(e, nth=i, of=len(rows)) for i, e in enumerate(rows.values(), 1)]
+            listed = {(sha, e["times"]) for sha, e in rows.items()}
+            if last.get(which) != listed:
+                last[which] = listed
+                for i, e in enumerate(rows.values(), 1):
+                    if e["times"] == 1:                 # as it is nearly always: then nothing is said of it
+                        del e["times"]
+                    new.append(e if len(rows) == 1 else dict(e, nth=i, of=len(rows)))
         return new
 
     def store(self, ledger: L.Ledger, *, ticker: str, by: str) -> int:
@@ -176,31 +182,32 @@ def settlement_seen(ledger: L.Ledger, ticker: str) -> bool:
 
 
 def _settlements(ledger: L.Ledger, ticker: str) -> list[list[dict]]:
-    """What each reading of the settlement list showed of this market, oldest first, whichever version of this engine kept it.
-    A list that was not read to its end is none: the page that failed could have shown another."""
+    """What each reading of the settlement list showed of this market, oldest first, whichever version of this engine kept it: a
+    row that it listed twice is there twice. A list that was not read to its end is none: the page that failed could have shown
+    another."""
     kept = next((s for s in ledger.settlements() if s["ticker"] == ticker), None)
     raw = json.loads(kept["raw"] or "null") or {} if kept is not None else {}
     raw = raw.get("raw") or raw                                     # an early version kept the client's answer around it
     out = [[raw]] if raw.get("ticker") == ticker else []
     for e in entries(ledger, SETTLEMENT):
         if isinstance(e["record"], dict) and e["record"].get("ticker") == ticker and not e.get("part"):
-            if e.get("nth", 1) > 1:
-                out[-1].append(e["record"])
-            else:
-                out.append([e["record"]])
+            if e.get("nth", 1) == 1:
+                out.append([])
+            out[-1] += [e["record"]] * e.get("times", 1)
     return out
 
 
 def settlement_kept(ledger: L.Ledger, ticker: str) -> tuple[dict | None, bool]:
     """The market's settlement as this record keeps it, and whether it can name none because the last reading that said anything
-    showed several that do not say the same. Of the readings that give the result and the payout the last one counts (what is
-    shown first may not be the last word), and of the rows that say the same as it the one that gives the most of what a
-    settlement must, of equals the last. Where no reading gives both, the fullest row there is, for what it lacks."""
+    showed several that do not say the same, or not what the record held before (several of one market are no answer, so they
+    replace none). Of the readings that give the result and the payout the last one counts (what is shown first may not be the
+    last word), and of the rows that say the same as it the one that gives the most of what a settlement must, of equals the
+    last. Where no reading gives both, the fullest row there is, for what it lacks."""
     said, last, split = [], None, False
     for rows in _settlements(ledger, ticker):
         each = [words(r) for r in rows]
         said += zip(rows, each)
-        if len(set(each)) > 1:
+        if len(set(each)) > 1 or (len(each) > 1 and None not in (last, each[0]) and each[0] != last):
             last, split = None, True
         elif each[0] is not None:
             last, split = each[0], False
@@ -217,10 +224,23 @@ def _lacks(row: dict) -> list[str]:
     return [k for k in SETTLEMENT_STATES if not _states(row, k)]
 
 
-def settlement_is(ledger: L.Ledger, ticker: str, result, payout) -> bool:
-    """Whether the settlement that this record keeps is the one that says this, with everything that the proof needs of it."""
+def settlement_whole(ledger: L.Ledger, ticker: str) -> dict | None:
+    """`settlement_row`, where it says everything that the proof needs of it."""
     s = settlement_row(ledger, ticker)
-    return s is not None and not _lacks(s) and words(s) == (result, _n(dict(payout=payout), "payout"))
+    return None if s is None or _lacks(s) else s
+
+
+def settlement_is(ledger: L.Ledger, ticker: str, row) -> bool:
+    """Whether the settlement that this record keeps whole is the very row that the exchange lists now."""
+    s = settlement_whole(ledger, ticker)
+    return s is not None and isinstance(row, dict) and _sha(s) == _sha(row)
+
+
+def said_otherwise(ledger: L.Ledger, ticker: str, result, payout: Decimal) -> bool:
+    """Whether any row on record, also one of a list that was not read to its end, says that the market ended in another way."""
+    rows = [r for reading in _settlements(ledger, ticker) for r in reading] + [
+        e["record"] for e in entries(ledger, SETTLEMENT) if e.get("part") and isinstance(e["record"], dict) and e["record"].get("ticker") == ticker]
+    return any(w is not None and w != (result, payout) for w in map(words, rows))
 
 
 def market_result(ledger: L.Ledger, ticker: str) -> str | None:
@@ -245,7 +265,8 @@ def held(ledger: L.Ledger, row) -> list[dict]:
     """What the record holds of the attempt `row`, item by item, for the owner: kept or not, when it was read, from which
     tier, and the start of its fingerprint. No id and no figure is in it. A settlement is kept once one reading of it says all
     that the proof needs of it, so that it can be used; what it does not give is named (`lacks`), and then the line does not say
-    "kept". Where the list last showed several that do not say the same, or could not be read to its end, none is (`why`)."""
+    "kept". Where the list last showed several that do not say the same, or not what it showed before, or could not be read to
+    its end, none is (`why`)."""
     out, by = [], {}
     fills = ledger.fills("intent_id=?", (row["intent_id"],))
     for e in entries(ledger):
@@ -270,7 +291,7 @@ def held(ledger: L.Ledger, row) -> list[dict]:
             if s is not None and not got:
                 d.update(note=earlier, sha256=_sha(s)[:12])
             if split:
-                d.update(kept=False, why="its list showed more than one settlement of this market, and they do not say the same")
+                d.update(kept=False, why="its list showed more than one settlement of this market, and they do not say the same, or not what it showed before")
             elif s is not None:
                 lacks = _lacks(s)
                 d.update(kept=not lacks, **(dict(lacks=lacks) if lacks else {}))

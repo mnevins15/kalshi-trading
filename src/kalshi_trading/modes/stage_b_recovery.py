@@ -87,7 +87,7 @@ from .. import finality, keyscope
 from .. import ledger as L
 from .. import stage_b_evidence
 from ..exchange import ExchangeError, RateLimited
-from ..money import ONE, ZERO, dec
+from ..money import ONE, ZERO, MoneyError, dec
 
 PROOF = "stage_b_proof"
 JOURNAL = "stage_b_recover"
@@ -740,6 +740,12 @@ def _settled_once(ledger: L.Ledger, ticker: str) -> bool:
     return _kept(ledger, ticker) is not None or stage_b_evidence.settlement_seen(ledger, ticker)
 
 
+def has_settled(ledger: L.Ledger, ticker: str) -> bool:
+    """Whether the record holds that this market has settled: its settlement was listed once (`_settled_once`), or its own record
+    gave its result, which is asked for only once its settlement is listed or its position reads zero."""
+    return _settled_once(ledger, ticker) or stage_b_evidence.market_result(ledger, ticker) is not None
+
+
 def _unpaid(rec: dict, odd: str) -> tuple[str, bool]:
     """Why the market's settlement is not the attempt's alone, so that no P&L of the attempt can be read from it ("" when it
     is), and whether the account's other listed orders explain that whole."""
@@ -1052,6 +1058,20 @@ def _settlement(r: dict, st: dict, recorded: list, kept, ticker: str) -> None:
                                f"{cost[0].normalize():f} and {cost[1].normalize():f}. Why they differ is not known")
 
 
+def kept_settlement_fits(ledger: L.Ledger, ticker: str) -> bool:
+    """Whether the settlement that the record keeps whole says what the record's fills in this market make, in every figure. A
+    fill whose figures cannot be read makes none."""
+    s = stage_b_evidence.settlement_whole(ledger, ticker)
+    if s is None:
+        return False
+    r = dict(material=[], incomplete=[])
+    try:
+        _settlement(r, dict(result=s["market_result"], payout=stage_b_evidence.words(s)[1], raw=s), ledger.fills("ticker=?", (ticker,)), None, ticker)
+    except MoneyError:
+        return False
+    return not r["material"] and not r["incomplete"]
+
+
 def _settled_before(api, ledger: L.Ledger, r: dict, recorded: list, left: dict, ticker: str, extra: bool) -> None:
     """The exchange lists no settlement, and this record kept the one it listed before (`left`): that one is held against
     the record's fills again, and against what the exchange's other records, its archive's included, say of the market now.
@@ -1188,13 +1208,14 @@ def _compare(api, ledger: L.Ledger, row, pinned, *, pages: int, extra: bool = Tr
     left, split = stage_b_evidence.settlement_kept(ledger, ticker)
     if split:
         r["incomplete"].append(f"the settlement of {ticker} is not in the settlement list now, and when this record last read that list it showed more than "
-                               "one of this market that do not say the same: none of them counts")
+                               "one of this market, and they did not say the same, or not what it showed before: none of them counts")
         return r
     if left is not None:
         _settled_before(api, ledger, r, recorded, left, ticker, extra)
         return r
-    if kept is not None:                                     # without the exchange's own row: nothing to hold the archive against
-        r["incomplete"].append(f"the settlement of {ticker}, which the record holds, is not in the settlement list now: check again later")
+    if has_settled(ledger, ticker):                          # with no row of it that counts: there is nothing to hold the archive against
+        r["incomplete"].append(f"this record saw before that {ticker} has settled, and its settlement is not in the settlement list now: a position that "
+                               "still shows would be an earlier state; check again later" + _result_now(api, ticker, extra, r))
         return r
     try:
         pos = r["position"] = api.get_position(ticker)
@@ -1213,7 +1234,8 @@ def _compare(api, ledger: L.Ledger, row, pinned, *, pages: int, extra: bool = Tr
 
 
 def _result_now(api, ticker: str, extra: bool, r: dict) -> str:
-    """Where no settlement was ever listed to this record and the position reads zero: whether the market has its result."""
+    """Where no settlement is listed now and none on record counts, and the position reads zero or the market was seen settled:
+    whether the market has its result."""
     if not extra or not hasattr(api, "market_record"):
         return ""
     try:
@@ -1445,9 +1467,10 @@ def _review(api, ledger: L.Ledger, pages: int, seen):
     ev = _evidence(c)
     plan, why = _plan(ledger, row, c)
     why += c["material"][before:]                            # the market's own record against its settlement: the next check would say it again
-    if plan and "settlement" in plan and not (seen.result(row["ticker"]) or stage_b_evidence.market_result(ledger, row["ticker"])):
-        why.append("the settlement listed now is not the one this record kept, and the market's own record, which says which result is right, was read neither now "
-                   "nor before: run this again in a minute")
+    if c["settlement"] and not (seen.result(row["ticker"]) or stage_b_evidence.market_result(ledger, row["ticker"])) and (
+            stage_b_evidence.said_otherwise(ledger, row["ticker"], c["settlement"].get("result"), c["payout"])):
+        why.append("this record was shown another settlement of this market than the one listed now, and the market's own record, which says which result is "
+                   "right, was read neither now nor before: run this again in a minute")
     out = dict(invalidation=inv, account=acct, now=dict(material=c["material"], incomplete=c["incomplete"], **(dict(could_not_be_read=lacks) if lacks else {})),
                plan=plan, cannot_reinstate=why, evidence_digest=digest(ev))
     if not why:

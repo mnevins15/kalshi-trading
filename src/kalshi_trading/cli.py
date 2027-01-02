@@ -1263,22 +1263,27 @@ def _unusable(e: Exception) -> str:
 def _nothing_kept(cfg, r: dict) -> dict:
     """A follow-up whose answer is kept nowhere, with its last words: that nothing of it is kept and, where it may be of Stage
     B's order, which command keeps the settlement, and when it is to be run, or that the very settlement it was shown is on record
-    already, whole. Only the exchange lists it, and not for ever. This machine's record is looked at for these words alone: one
-    that cannot be read changes nothing of what the exchange showed. (After the migration it is the sender's, which the engine's
-    user cannot read: then the words are said without having looked.)"""
+    already, whole and in every figure as the order's fills make it (or that a whole one is, where the exchange lists none now).
+    Only the exchange lists it, and not for ever. This machine's record is looked at for these words alone: one that cannot be
+    read changes nothing of what the exchange showed. (After the migration it is the sender's, which the engine's user cannot
+    read: then the words are said without having looked.)"""
     from . import stage_b_evidence
     from .modes import stage_b_recovery
     alone = "source" in r and "RECORD" not in r              # (a record that turned out damaged was used first, and may have been written to)
+    r = dict(r)
+    row = r.pop("settlement_row", None)                      # for the comparison alone
     last = dict(KEPT="NOTHING of this" + (": it read the exchange alone, and this machine's own record was neither used nor written" if alone else ""))
     sender = cfg["pilot"].get("sender_state_dir")
     run = "sudo kt-exec-run prodcheck" if sender else "kt prodcheck"
-    attempt, proven, kept, invalid, look, led = None, False, False, False, bool(sender), None
+    attempt, proven, same, whole, before, invalid, look, led = None, False, False, False, False, False, bool(sender), None
     try:
         led = _check_ledger(cfg)
         attempt = None if led is None else stage_b_recovery._attempt(led)
         if attempt is not None:
             proven, invalid = stage_b_recovery._proven(led)[1] is not None, stage_b_recovery.current_invalidation(led) is not None
-            kept = stage_b_evidence.settlement_is(led, attempt["ticker"], r.get("result"), r.get("payout"))
+            same = stage_b_evidence.settlement_is(led, attempt["ticker"], row) and stage_b_recovery.kept_settlement_fits(led, attempt["ticker"])
+            whole = stage_b_evidence.settlement_whole(led, attempt["ticker"]) is not None
+            before = stage_b_recovery.has_settled(led, attempt["ticker"])
     except Exception as e:  # noqa: BLE001 - what the exchange showed is the owner's answer, whatever this record is like
         last["RECORD"] = _unusable(e)
         attempt, look = None, True
@@ -1289,11 +1294,14 @@ def _nothing_kept(cfg, r: dict) -> dict:
     if here and invalid:
         last["TO_DO"] = ("Stage B's proof is invalidated. " + ("Run these TODAY: " if r["settled"] else "Run these: ") + f"{run} recheck , and then {run} review-proof . "
                          + stage_b_recovery.ONLY_WHILE_LISTED)
-    elif here and proven and kept and "RECORD" not in r:
+    elif here and proven and same and "RECORD" not in r:
         last["TO_DO"] = "nothing: this settlement is kept whole in Stage B's record already"
+    elif here and proven and whole and not r["settled"] and "RECORD" not in r:
+        last["TO_DO"] = ("nothing can be captured now: Stage B's record keeps this market's settlement whole already, and the exchange does not list it now. "
+                         "While it does not, the pilot's own check refuses")
     elif here or (attempt is None and look) or (attempt is not None and not attempt["order_id"]):
         last["TO_DO"] = (("" if here else "If this is Stage B's order: ") +
-                         ("the market has settled. Run this TODAY: " if r["settled"] else "on the day the market settles, run this: ") +
+                         ("the market has settled. Run this TODAY: " if r["settled"] or (here and before) else "on the day the market settles, run this: ") +
                          f"{run} recheck . It keeps the market's settlement in Stage B's record. Kalshi has no archive of settlements: once it lists this one "
                          "no more, nothing can stand in for it" + ("" if proven else
                          f". Where Stage B is not proven yet, run `{run} recover` the same day as well: with the settlement it may show how the order ended, "

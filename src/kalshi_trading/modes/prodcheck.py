@@ -498,7 +498,8 @@ def follow_up_exchange_only(api, order_id: str) -> dict:
     Stage B is off here. The exchange's own answer to the order is in that record alone, and its lists can be behind. So
     what they show is given as that (`listed_now`), and `filled`, `cost` and `fee` only where the lists prove the outcome
     by themselves (`finality`): the whole order, or fills that the market's settlement counts and pays exactly, and each
-    of them with its fee (this has no fee rule to show that one owes none)."""
+    of them with its fee (this has no fee rule to show that one owes none). `settlement_row`: the settlement as the exchange
+    lists it, for the caller, who holds it against the one on record and shows it to nobody."""
     o = api.get_order(order_id)
     if o is None:
         raise CheckRefused("order not found on the exchange")
@@ -528,7 +529,7 @@ def follow_up_exchange_only(api, order_id: str) -> dict:
                 filled=known(filled), cost=known(cost), fee=known(fee), listed_now=dict(filled=str(filled), cost=str(cost), fee=str(fee)), settled=bool(st),
                 result=st["result"] if st else None, payout=str(st["payout"]) if st else None,
                 net_pnl=str(dec(st["payout"]) - cost - fee) if exact and not why else None,
-                settlement_reconciled=False, excluded_from_strategy_metrics=True,
+                settlement_reconciled=False, excluded_from_strategy_metrics=True, settlement_row=st.get("raw") if st else None,
                 note="settlement_reconciled needs this machine's record. " + ("What is listed now is the whole outcome" if not why else
                      f"The outcome is not stated: {why}. `listed_now` is only what the exchange's lists show at this moment") + (
                     "" if exact or not st else ". The P&L is not stated: the market's settlement does not count and pay exactly these fills, so one may "

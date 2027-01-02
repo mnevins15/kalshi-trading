@@ -862,20 +862,22 @@ archived), its fills (live and archived), the settlement, and while there is non
 list, nothing retried, and compares them with the record. Reproduced before the change on 7633eb1: a fill shown after
 the record settled left `stage_b_passed` true (`tests/test_stage_b_proof.py`, its first test).
 
-Every row it reads is kept whole in the record before it is judged (`stage_b_evidence.py`): the exchange serves some of it
-for a limited time only, and a settlement has no archive (`docs/KALSHI_API_NOTES.md`, "How long the records of a settled
-market stay readable"). **Run `kt prodcheck recheck` on the day Stage B's market settles.** It asks for the settlement
-whatever the order's own lists gave, prints what is kept, and shows a 12-character code of it. (After a refusal for the rate
-limit it asks for nothing more, says so, and is run again in a minute.) What it read then is also judged then, against the
-record's fills and the market's own result, and every later check holds the settlement against what was kept: a contradiction
-is not lost with the day. Ctrl-C, a stop or a page that goes away ends it: run it again. The code changes with every record that is kept: write
-down each new one with its date; a record restored from an older copy shows an older one. The settlement counts as kept once one
-reading of it gave all that the proof needs (its result, payout, counts, fee and cost): a damaged reading after that takes
-nothing from it. Where the list shows two of this market that do not say the same, neither counts, and where it could not be read
-to its end, nothing of it does. A settlement that is listed no more leaves every later check
-`incomplete`, whatever the archive says, until you separately decide otherwise. While the attempt is not proven (its answer was
-lost, say) the same command keeps the settlement too and judges nothing (`no_proof`): `prodcheck recover` does, and is run the
-same day.
+Every row it reads is kept whole in the record before it is judged (`stage_b_evidence.py`): the exchange serves some
+of it for a limited time only, and a settlement has no archive (`docs/KALSHI_API_NOTES.md`, "How long the records of a
+settled market stay readable"). **Run `kt prodcheck recheck` on the day Stage B's market settles.** It asks for the
+settlement whatever the order's own lists gave, prints what is kept, and shows a 12-character code of it. (After a
+refusal for the rate limit it asks for nothing more, says so, and is run again in a minute.) What it read then is also
+judged then, against the record's fills and the market's own result, and every later check holds the settlement
+against what was kept: a contradiction is not lost with the day. Ctrl-C, a stop or a page that goes away ends it: run
+it again. The code changes with every record that is kept: write down each new one with its date; a record restored
+from an older copy shows an older one. The settlement counts as kept once one reading of it gave all that the proof
+needs (its result, payout, counts, fee and cost): a damaged reading after that takes nothing from it. Where the list
+shows two of this market that do not say the same, neither counts, nor do two that say the same, but not what it
+showed before; and where it could not be read to its end, nothing of it does. A settlement that is listed no more
+leaves every later check `incomplete`, whatever the archive says, until you separately decide otherwise. That holds as
+well where nothing of it could be kept: once this record saw the market settled, a position that still shows is an
+earlier state and counts no more. While the attempt is not proven (its answer was lost, say) the same command keeps
+the settlement too and judges nothing (`no_proof`): `prodcheck recover` does, and is run the same day.
 
 | when it reads the exchange | what follows |
 |---|---|
@@ -908,7 +910,8 @@ Reinstating is yours alone. `kt prodcheck review-proof` (read-only) shows what a
 and why it cannot be. It can be only when the order's own records agree with each other (its fills add up to its
 filled count, fees and cost, each within its terms and limit, the total within its reservation, no fill the record holds
 changed), the settlement or the position matches them, and the market's own record shows no other result than its settlement (now, or
-when this record last kept it; where it was read neither now nor before, no settlement is replaced). **Do it the day the
+when this record last kept it; where it was read neither now nor before, nothing is reinstated on a settlement that this record
+was ever shown differently). **Do it the day the
 invalidation is found:** once the market has settled it can be only while Kalshi lists the settlement, and Kalshi does not say for
 how long. `kt prodcheck reinstate-proof` (no argument: it asks for the phrase review-proof showed on your terminal, echo off) then
 writes exactly that in one transaction, if a new read still shows the same records; the halt stays for you to clear.
