@@ -80,7 +80,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from urllib.parse import parse_qsl
 
-from .. import guards, stopping
+from .. import guards, permissions, stopping
 from ..strategy_a import deribit, live, pump, wsclient
 from ..strategy_a.wsclient import WsClosed, WsRefused
 from . import feed_check as fc
@@ -587,6 +587,7 @@ class Watch:
                          open_faults=0 if self.stream.bad else len(rec.open_faults()), iv=self.iv, subscribed=self.n["confirmed"] > 0,
                          on_screen=len(self.history.copies) - self.n["block"], numbers=sum(map(len, numbers)),
                          numbers_missing=sum(max(x) - min(x) + 1 - len(x) for x in numbers), unsettled=len(self.feed.in_doubt), healthy=self.healthy,
+                         unread=self.feed.failed_reads.get(deribit.GATE_UNREAD, 0),
                          **{k: self.n[k] for k in ("pages", "splits", "full", "spent", "due", "late", "held up", "kept")}))
 
 
@@ -665,6 +666,9 @@ def history_outcome(f: dict) -> Said:
                                   "price and a size above zero, before the expiry)")
     if f["failures"]:
         return Said(OUTAGE, f"{_times(f['failures'])}, and another request worked")
+    if f["unread"]:                                          # what came late, or not at all, is not the venue's doing
+        return Said(UNDETERMINED, f"{f['unread']} request(s) were not made, because this engine could not read its own permission at that moment: "
+                                  "what it lacks shows nothing of the venue")
     if f["late"]:
         return Said(HISTORY, f"{f['late']} of the {f['due']} five-minute update(s) due were not in hand at their grid time")
     if f["spent"]:
@@ -762,7 +766,8 @@ def run(*, state_dir: str, stop_files, options_route, permission: str, seconds: 
             try:
                 route_holds()
             except guards.IsolationError as e:
-                watch.end(f"its permission stopped holding while it ran ({fc.redact(e)})")
+                unread = isinstance(e, permissions.CannotTell)
+                watch.end(f"{'whether its permission still stands could not be read' if unread else 'its permission stopped holding'} while it ran ({fc.redact(e)})")
             if watch.gate is not None:
                 watch.end(f"a gate of this engine's own refused ({fc.redact(watch.gate)})")
             if second >= until_s:

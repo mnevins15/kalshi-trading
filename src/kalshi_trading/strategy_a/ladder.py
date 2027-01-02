@@ -617,7 +617,14 @@ class Backcheck:
     def closed(self, market: str, close_s: int, result: str | None) -> None:
         self.store.put_market(market, close_s, result)
 
+    def _shut(self, first: int, last: int) -> bool:
+        """Whether the request for these minutes, as its own check reads its range, touches what is never to be asked for."""
+        return self.withheld is not None and self.withheld(first - 120, last + 60)
+
     def plan(self, now_s: int) -> None:
+        if self.want is not None and self._shut(self.want["first"], self.want["last"]):
+            self._closed_interval(self.want["market"])           # named since it was planned: the request would be refused
+            self.want = None
         if self.want is not None or now_s % 5:                   # one request at a time; looked at every five seconds: nothing here is urgent
             return
         for m in [dict(r) for r in self.store.db.execute("SELECT * FROM markets WHERE answered < 2 ORDER BY close_s")]:
@@ -643,9 +650,8 @@ class Backcheck:
                 self.store.settle(market, "the protected window: never asked")
                 self.counts["markets_never_asked_as_protected"] += 1
                 continue
-            if self.withheld is not None and self.withheld(first - 120, last + 60):          # the range as the request's own check reads it
-                self.store.settle(market, "a closed interval: never asked")
-                self.counts["markets_never_asked_as_a_closed_interval"] += 1
+            if self._shut(first, last):
+                self._closed_interval(market)
                 continue
             if self.earliest_s is not None and first - 120 < self.earliest_s:
                 self.store.settle(market, "from before this run's permission: never asked")
@@ -659,6 +665,10 @@ class Backcheck:
             self.counts["requests_planned"] += 1
             self.want = {"market": market, "tickers": tickers, "start_ts": first - 60, "end_ts": last + 60, "first": first, "last": last, "round": m["answered"] + 1}
             return
+
+    def _closed_interval(self, market: str) -> None:
+        self.store.settle(market, "a closed interval: never asked")
+        self.counts["markets_never_asked_as_a_closed_interval"] += 1
 
     def request(self) -> dict | None:
         return self.want

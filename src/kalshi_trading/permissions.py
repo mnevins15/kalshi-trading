@@ -374,13 +374,16 @@ def _look(control, use: str, around: tuple) -> tuple[dict | None, str, str]:
     if revoked:
         return rec, "shut", "it was revoked on this boot"
     if _unreadable(files):
-        return rec, "unread", f"a file of this boot's own record cannot be read ({RUN_DIR}): `kt permit revoke {use}` closes it, and so does a restart"
+        return rec, "unread", (f"a file of this boot's own record cannot be read ({RUN_DIR}): `kt permit revoke` closes it, together with the "
+                               "permission you name, so name one that nothing needs. A restart closes it too")
     if given is None or (given["digest"], given["use"]) != (rec["digest"], use):
         return rec, "shut", "this boot has no record of it being given here: a restored or copied ledger opens nothing"
     if now >= rec["until_ts"]:
         return rec, "shut", f"it ended at {_utc(rec['until_ts'])}"
     if closed is None:
         return rec, "unread", "the list of closed intervals on record cannot be read, so nothing is open"
+    if now < rec["ts"]:                                        # and nothing else is judged by such a clock
+        return rec, "later", f"it was given at {_utc(rec['ts'])}, and this machine's clock is behind that"
     other = _beside(use, files, now)
     if other is not None:
         return rec, "shut", f"{NAMES[other]} was given on this boot too, and each excludes the other: revoke one of them"
@@ -688,6 +691,11 @@ def revoke(control, use: str, *, by: str, why: str) -> dict:
     except sqlite3.Error:
         wrote = False
     return {"this_boot": here, "ledger": wrote}
+
+
+def taken_back(control) -> set:
+    """Every permission that was revoked, by its id, from the ledger's journal: it stays there when another is given."""
+    return {i for (body,) in control.db.execute("SELECT body FROM journal WHERE kind = 'permission_revoked'") for i in json.loads(body)["ids"]}
 
 
 def _opens_at(rec: dict, closed: tuple, now: int) -> int | None:

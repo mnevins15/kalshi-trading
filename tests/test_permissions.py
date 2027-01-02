@@ -378,7 +378,8 @@ def test_one_that_was_never_finished_is_revoked_and_given_again(control, this_bo
     with open(os.path.join(this_boot.run, "given-permit-" + "9" * 16), "w") as fh:          # another that cannot be read: it may be any of them
         fh.write("{}")
     assert open_now(control) == [] and "a file of this boot's own record cannot be read" in permissions.problem(control, "paper")
-    assert "`kt permit revoke paper` closes it, and so does a restart" in permissions.problem(control, "paper")
+    assert ("`kt permit revoke` closes it, together with the permission you name, so name one that nothing needs. A restart closes it too"
+            in permissions.problem(control, "paper"))
     with pytest.raises(permissions.NotPermitted, match="cannot be read .*so nothing is given. `kt permit revoke diagnostic` closes a file of it"):
         this_boot.terms(control, "diagnostic")
     this_boot.revoke(control, "paper")
@@ -387,6 +388,34 @@ def test_one_that_was_never_finished_is_revoked_and_given_again(control, this_bo
     for name in ("given-permit-" + "9" * 15, "given-permit-XYZ", "revoked-", "given-permit-" + "8" * 16 + ".new", "STOP"):   # other files are nothing to it
         open(os.path.join(this_boot.run, name), "w").close()
     assert open_now(control) == ["paper"]
+
+
+def test_a_clock_behind_the_giving_of_a_permission_says_later_and_nothing_else_is_judged_by_it(control, this_boot, clock):
+    """Visible paper stood for an hour and ended by itself, and then the blind observation was given on the same boot. A clock that
+    falls back into that hour finds both: it is the clock that is wrong, and whoever asks is told that nobody can tell."""
+    this_boot.give(control, "paper", hours=1)
+    clock.t += HOUR + 60_000
+    given = clock.t
+    this_boot.give(control, "blind")
+    assert opens(control, "blind")
+    for behind in (1, 30 * 60_000, HOUR):
+        clock.t = given - behind
+        with pytest.raises(permissions.CannotTell, match="blind observation: it was given at .* UTC, and this machine's clock is behind that"):
+            permissions.require(control, "blind")
+        assert permissions.state(control)["blind"]["open"] is False
+    clock.t = given + 1_000
+    assert opens(control, "blind")
+
+
+def test_what_was_taken_back_stays_on_record_when_another_is_given(control, this_boot, clock):
+    ids = []
+    for _ in range(2):
+        ids.append(this_boot.give(control, "paper")["id"])
+        assert permissions.taken_back(control) == set(ids[:-1])
+        this_boot.revoke(control, "paper")
+        clock.t += 1_000
+    this_boot.give(control, "paper")
+    assert permissions.taken_back(control) == set(ids) and len(set(ids)) == 2
 
 
 def test_a_restart_of_the_machine_ends_every_permission_and_a_restart_of_a_service_ends_none(tmp_path, clock, this_boot):
@@ -749,7 +778,7 @@ CANNOT_BE_READ = {
     "the folder, for an error of the disk": "this boot's own record of it cannot be read (FOLDER)",
     "its own file, for want of a descriptor": "a file of this boot's own record cannot be read (FOLDER)",
     "which boot this is": "this boot of the machine cannot be identified",
-    "the time, which stands before its beginning": "it begins at 2027-01-05 15:01:00 UTC",
+    "the time, which stands before its beginning": "it was given at 2027-01-05 15:01:00 UTC, and this machine's clock is behind that",
     "the list of closed intervals": "the list of closed intervals on record cannot be read, so nothing is open",
     "the ledger": "no control ledger to read an acknowledgment or a permission from",
 }
@@ -2121,7 +2150,10 @@ GIVE = ("permit", "give", "diagnostic", "--until", "2027-01-06T00:00:00Z", "--ba
 def test_the_command_shows_the_terms_on_the_terminal_and_records_only_the_line_typed_back(kt, monkeypatch, clock):
     rc, out = kt("permit", "status")
     st = json.loads(out)
-    assert rc == 0 and st.pop("closed_intervals_every_permission_keeps") == [] and {u: x["open"] for u, x in st.items()} == {u: False for u in USES}
+    assert rc == 0 and st.pop("closed_intervals_every_permission_keeps") == [] and st.pop("control_ledger") == (
+        f"NOT THERE ({os.path.join(kt.state, 'control.db')}): no permission and no closed interval can be read. If anything was ever given on this machine, look at "
+        "the disk first")
+    assert {u: x["open"] for u, x in st.items()} == {u: False for u in USES}
     assert not os.path.exists(os.path.join(kt.state, "control.db"))               # looking makes nothing
     rc, out = kt(*GIVE)                                                            # nothing typed
     assert rc == 2 and "nothing was typed" in out
@@ -2156,10 +2188,20 @@ def test_the_command_shows_the_terms_on_the_terminal_and_records_only_the_line_t
     full = json.loads(kt("status")[1])
     assert full["permissions"] == st and BASIS not in json.dumps(full) and full["release_acknowledged"] is False
     rc, out = kt("permit", "revoke", "diagnostic", "--by", "owner", "--why", BASIS)
-    assert rc == 0 and out.startswith("revoked: feed diagnostics. Every new connection and request it stood behind is refused from now on. A run under it ends at its next "
-                                      "second, for good, and so does an armed pilot. A run whose process is down cannot go on either: given again, "
-                                      "the permission is another one, and the run needs a new preview.")
+    assert rc == 0 and out == ("revoked: feed diagnostics. Every new connection and request it stood behind is refused from now on. A feed check that is going ends at "
+                               "its next second.\n")
     assert json.loads(kt("permit", "status")[1])["diagnostic"]["why"] == "it was revoked"
+
+
+@pytest.mark.parametrize("use", USES)
+def test_what_the_revoke_command_says_of_a_run_is_true_of_that_permission(kt, this_boot, clock, use):
+    this_boot.give(os.path.join(kt.state, "control.db"), use, clock=clock)
+    rc, out = kt("permit", "revoke", use, "--by", "owner", "--why", BASIS)
+    assert rc == 0 and out.startswith(f"revoked: {permissions.NAMES[use]}. ")
+    a_run = ("A run under it ends at its next second, for good, and so does an armed pilot. A run whose process is down cannot go on either: given again, the "
+             "permission is another one, and the run needs a new preview." in out)
+    assert a_run is (use in ("blind", "paper", "pilot"))
+    assert ("with this permission given again, `kt backfill run` goes on where it stopped. `kt disarm` ends it." in out) is (use == "history")
 
 
 def test_the_revoke_command_says_what_it_closed_and_ends_0_only_when_that_is_everything(kt, this_boot, clock, monkeypatch):

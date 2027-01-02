@@ -3,6 +3,7 @@ what the venue's history returns (`store.read_answer`, `revise`, `history`). Eve
 script (`backfill_demo.Venue`); nothing is fetched (conftest forbids every socket)."""
 import json
 import os
+import types
 from datetime import datetime, timezone
 
 import pytest
@@ -943,6 +944,26 @@ def test_status_shows_an_armed_backfill(tmp_path, online, capsys):
 def test_a_time_typed_with_an_offset_keeps_its_offset():
     assert cli._utc_ms("2027-01-01T00:00:00") == cli._utc_ms("2027-01-01T00:00:00+00:00") == cli._utc_ms("2027-01-01T00:00:00Z") == at(2027, 1, 1) * 1000
     assert cli._utc_ms("2026-12-31T19:00:00-05:00") == at(2027, 1, 1) * 1000 and cli._utc_ms("2027-01-01") == at(2027, 1, 1) * 1000
+
+
+@pytest.mark.parametrize("closed", [(), ((60, 70),), ((60, 70), (140, 150)), ((60, 70), (140, 150), (200, 210))], ids=["none", "one", "two", "three"])
+def test_the_second_look_at_the_newest_days_leaves_out_no_minute_between_two_closed_intervals(tmp_path, closed):
+    """`--check-days 1`, with closed intervals given in minutes before the end of the range, all inside one request's width: every
+    other minute of the day is asked for a second time, once, and none of an interval is."""
+    end, first = NOW // 60 * 60, NOW // 60 * 60 - 2 * DAY
+    spans = tuple(sorted(((end - b * 60) * 1000, (end - a * 60) * 1000) for a, b in closed))
+    open_ = [t for t in range(first, end, 60) if not any(a <= t * 1000 < b for a, b in spans)]
+    st, asked = store.MinuteStore(str(tmp_path / "spot-minutes.db")), []
+    st.put([[t, 89_995.0, 90_005.0, 89_999.0, 90_000.0] for t in open_], "rest", end + 5)
+    fill = backfill.Fill(st, types.SimpleNamespace(first_s=first, end_s=end, check_days=1), *([backfill.Around(spans)] if spans else []))
+    for now in range(end + 7_200, end + 7_300, 2):
+        fill.plan(now)
+        if (want := fill.request()) is None:
+            break
+        asked += range(*want, 60)
+        fill.on_answer(json.dumps({"asked": list(want), "candles": [[t, 89_995.0, 90_005.0, 89_999.0, 90_000.0, 1.5] for t in range(*want, 60)]}), now + 1)
+    assert fill.done() and sorted(asked) == [t for t in open_ if t >= end - DAY]
+    st.close()
 
 
 def test_two_processes_on_one_record_never_act_on_what_the_other_has_since_changed(tmp_path):

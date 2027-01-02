@@ -458,13 +458,13 @@ def test_whatever_ends_a_run_or_undoes_a_gate_ends_a_waiting_one_with_nothing_be
 
 
 def test_a_look_at_which_the_permissions_cannot_be_read_ends_no_wait(tmp_path, monkeypatch):
-    """`still_waits` looks every five seconds, and the second's own look at the same permissions comes before it. One look without
-    an answer says nothing of them: the run waits on, and the next look decides."""
+    """The wait looks every five seconds (`shadow.readiness`), and the second's own look at the same permissions comes before it. One
+    look without an answer says nothing of them: the run waits on, and the next look decides."""
     w, real, unread = AfterObserving(tmp_path, monkeypatch), permissions.require, []
     w.hand_over(hm(20, 10, 30))
 
     def require(control, uses):
-        if w.now() == hm(20, 10, 35) and sys._getframe(1).f_code.co_name == "still_waits":
+        if w.now() == hm(20, 10, 35) and sys._getframe(1).f_code.co_name == "readiness":
             unread.append(w.now())
             raise permissions.CannotTell("made up: this boot's own record could not be listed")
         return real(control, uses)
@@ -473,6 +473,18 @@ def test_a_look_at_which_the_permissions_cannot_be_read_ends_no_wait(tmp_path, m
     (over,) = w.journal("shadow_wait_over")
     assert unread == [hm(20, 10, 35)] and over["every_gate_met_at_s"] == hm(20, 10, 40) and st["ended"] == "stopped"      # (20:10:35 without it: the first test here)
     assert shadow.active(w.led) is not None and w.led.get_meta("shadow_ended") is None
+
+
+def test_a_start_is_refused_as_unread_only_when_nothing_else_is_in_its_way(tmp_path, monkeypatch):
+    w, what = AfterObserving(tmp_path, monkeypatch), []
+    monkeypatch.setattr(permissions, "require", lambda control, uses: (_ for _ in ()).throw(what[0]))
+    for e, art, kind in ((permissions.CannotTell("made up: unread"), w.art, permissions.CannotTell), (permissions.CannotTell("made up: unread"), str(tmp_path / "none"), shadow.ShadowBlocked),
+                         (permissions.NotPermitted("made up: shut"), w.art, shadow.ShadowBlocked)):
+        what[:] = [e]
+        with pytest.raises(guards.IsolationError, match="release: made up") as got:
+            shadow.require_ready(w.led, art, phase="observe")
+        assert type(got.value) is kind
+        assert shadow.readiness(w.led, art, phase="observe").get(shadow.UNREAD, False) is isinstance(e, permissions.CannotTell)
 
 
 def write_rows(path: str, rows: list) -> None:

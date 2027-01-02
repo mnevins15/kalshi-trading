@@ -380,7 +380,8 @@ with exit 0; if it says anything else, use `sudo kt-emergency-stop`.
 * **When the engine cannot read whether a permission stands** (a fault of the disk, a clock that runs behind), it opens
   nothing new, and a run's process stops with exit 3. That is no end: the run stays on record, and one that may resume is
   started again by the service after 30 seconds. If the fault lasts, that start is refused and the service stays stopped.
-  `kt permit status` says what cannot be read. Put it right, then `sudo systemctl start kt-shadow`. An armed pilot ends.
+  `kt permit status` says what cannot be read. Put it right, then `sudo systemctl start kt-shadow`. An armed pilot ends. (One
+  thing of a clock does end a run: one that falls back into a closed interval that was over.)
 * **Nothing starts again by itself.** After a restart of the machine, first the steps of "After a restart of the machine"
   below.
 * **Closed intervals:** `--closed <from> <to>`, as often as you need. They belong to this machine, not to the one permission:
@@ -390,7 +391,8 @@ with exit 0; if it says anything else, use `sudo kt-emergency-stop`.
   over. One whose process is down all through it goes on afterwards.
 * **Name a closed interval before its data comes in.** Minutes and markets already on record stay there, and the rule and
   the gates go on reading them. And **keep your own list:** a ledger put back from a backup knows only those named before it
-  was made. Name the others again, in the first permission you give, before anything else.
+  was made. Name the others again before anything else, in a permission that lasts beyond them: one that ends before a closed
+  interval does is refused.
 * **`blind`, `paper` and `pilot`** also want research's written statement named: `--research-file <its file's name>
   --research-sha256 <the 64 characters research sent>`. The engine records both and does not read the file.
 * **`blind` never stands beside `paper` or `pilot`.** Seeing the rule's results is what a blind observation excludes.

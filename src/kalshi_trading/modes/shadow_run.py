@@ -57,12 +57,6 @@ def still_waits(state_dir: str, artifacts_dir: str, now_s: int, permits: tuple |
     permits = shadow.permits_for("paper") if permits is None else permits
     control = L.Ledger(os.path.join(state_dir, "control.db"), readonly=True)
     try:
-        try:
-            permissions.require(control, permits)
-        except permissions.CannotTell:
-            raise
-        except guards.NotReleased:
-            pass                                                 # `require_ready` says it, beside whatever else is not met
         inputs = pilot_live.entry_inputs(state_dir, now_s)
         shadow.require_ready(control, artifacts_dir, inputs, phase="paper", permits=permits)
         return shadow.waits_for(inputs)

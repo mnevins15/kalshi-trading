@@ -39,7 +39,7 @@ from kalshi_trading.exchange import RateLimited
 from kalshi_trading.modes import feed_check as fc
 from kalshi_trading.modes import options_diagnostic as od
 from kalshi_trading.modes import series
-from kalshi_trading.strategy_a import deribit, pump, sources
+from kalshi_trading.strategy_a import deribit, live, pump, sources
 from kalshi_trading.strategy_a.wsclient import WsClient, WsClosed, WsRefused
 
 health = functools.partial(grant, uses=("health",))        # the owner's grant for this check's own use (made up)
@@ -1205,6 +1205,44 @@ def test_a_permission_or_a_stop_that_goes_while_it_runs_ends_it_within_a_second_
     assert outcomes(rep) == (od.UNDETERMINED, od.UNDETERMINED) and rep["diagnostic_result"]["success"] is False
 
 
+@pytest.mark.parametrize("nth", [1, 2, 3, 4, 20, 21])
+def test_one_moment_at_which_its_own_permission_cannot_be_read_costs_a_request_and_is_named(world, monkeypatch, nth):
+    """At the history poller's look number `nth` at its gates, which each request passes twice: the instrument list's (1 and 2), a
+    window's (the others). The same request is made after a wait, the whole time is run, and what the report then says is not the
+    venue's fault."""
+    v, real, n = Venue(Sim()), live.gates_open, []
+
+    def gates(control_path, check=None, permits=()):
+        if v.sim.poll_ns is not None:                           # the poller's turn, not the stream's
+            n.append(nth)
+            if len(n) == nth:
+                raise permissions.CannotTell("made up: this boot's own record could not be listed")
+        return real(control_path, check, permits)
+    monkeypatch.setattr(live, "gates_open", gates)
+    rep = check(world, v)
+    assert len(v.history()) >= 29 and rep["ended"] == od.TIME_UP and rep["ran_its_whole_time"] is True
+    assert outcomes(rep) == (od.USABLE, od.UNDETERMINED) and rep["diagnostic_result"]["success"] is False
+    assert rep["history"]["why"] == ("1 request(s) were not made, because this engine could not read its own permission at that moment: what it lacks shows "
+                                     "nothing of the venue")
+
+
+def test_a_moment_at_which_it_cannot_tell_whether_it_is_still_permitted_ends_it_and_is_not_called_a_revocation(world, monkeypatch):
+    v, real = Venue(Sim()), series.options_route_check
+
+    def route_check(*a, **kw):
+        holds = real(*a, **kw)
+
+        def asked():
+            if v.sim() >= T0 + 8 * MIN:
+                raise permissions.CannotTell("made up: this boot's own record could not be listed")
+            return holds()
+        return asked
+    monkeypatch.setattr(series, "options_route_check", route_check)
+    rep = check(world, v)
+    assert rep["ended"].startswith("whether its permission still stands could not be read while it ran (") and rep["seconds_run"] <= 8 * 60 + 2
+    assert outcomes(rep) == (od.UNDETERMINED, od.UNDETERMINED) and rep["diagnostic_result"]["success"] is False
+
+
 def test_no_other_permission_opens_it_and_it_opens_nothing_else(world):
     """Its result is read by nothing: the paper and pilot gates still see no options input, and the adapter's own lock
     refuses a run."""
@@ -1510,7 +1548,7 @@ def test_the_engine_s_own_websocket_client_brings_the_server_s_words_to_the_outc
 BOTH = dict(ended=od.TIME_UP, offset=(-40, 40), answers=29, last=T0 + 14 * MIN, refusal=None, failures=Counter(), bad=Counter())
 STREAM = dict(BOTH, trades=40, expected=40, compared=T0 + 14 * MIN, missed=0, late=0, tried=1, opened=1, confirmed=1, drops=0, future=0)
 HIST = {**dict(BOTH, trades=4000, asked=28, spent=0, loaded=True, absent=0, quiet_minutes=3, open_faults=0, iv=Counter({"5 to 500": 4000}), subscribed=True, pages=27,
-               splits=0, full=0, due=3, late=0, on_screen=3900, kept=3800, numbers=4000, numbers_missing=0, unsettled=0, healthy=True), "held up": 0}
+               splits=0, full=0, due=3, late=0, on_screen=3900, kept=3800, numbers=4000, numbers_missing=0, unsettled=0, healthy=True, unread=0), "held up": 0}
 DOWN, APART = Counter({od.Said(od.OUTAGE, "HTTP 503"): 2}), (3000, 3100)
 REDIRECTS, PLACED, ODD = Counter({od.Said(od.UNDETERMINED, "HTTP 302"): 1}), od.Said(od.PLACE, "x"), Counter(iv=1)
 
@@ -1535,6 +1573,8 @@ def test_the_stream_s_outcome_is_the_first_its_facts_show(change, outcome):
     ({"trades": 0, "absent": 2}, od.HISTORY), ({"quiet_minutes": 60}, od.HISTORY), ({"quiet_minutes": 59}, od.USABLE), ({"absent": 1}, od.HISTORY),
     ({"full": 1}, od.UNDETERMINED), ({"spent": 1, "ended": "x"}, od.HISTORY), ({"open_faults": 1}, od.HISTORY), ({"failures": DOWN}, od.OUTAGE),
     ({"failures": DOWN, "late": 1}, od.OUTAGE), ({"failures": DOWN, "pages": 0}, od.OUTAGE), ({"failures": REDIRECTS, "pages": 0}, od.UNDETERMINED),
+    ({"unread": 1}, od.UNDETERMINED), ({"unread": 1, "late": 1}, od.UNDETERMINED), ({"unread": 1, "loaded": False, "due": 0}, od.UNDETERMINED),
+    ({"unread": 1, "failures": DOWN}, od.OUTAGE), ({"unread": 1, "bad": ODD}, od.INCOMPATIBLE), ({"unread": 1, "refusal": PLACED}, od.PLACE),
     ({"asked": 0, "pages": 0, "loaded": False, "subscribed": False}, od.UNDETERMINED), ({"bad": ODD, "late": 1}, od.INCOMPATIBLE),
     ({"offset": APART, "late": 1}, od.UNDETERMINED), ({"iv": Counter({"zero or less": 10})}, od.UNDETERMINED),
     ({"iv": Counter({"1 to 5": 6, "5 to 500": 5})}, od.UNDETERMINED), ({"iv": Counter({"1 to 5": 4, "5 to 500": 5})}, od.USABLE),

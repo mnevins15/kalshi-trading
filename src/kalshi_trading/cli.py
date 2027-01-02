@@ -799,9 +799,12 @@ def _permit_revoke(a, cfg) -> int:
         if control is not None:
             control.close()
     if done["this_boot"] and done["ledger"]:
-        print(f"revoked: {name}. Every new connection and request it stood behind is refused from now on. A run under it ends at its next "
-              "second, for good, and so does an armed pilot. A run whose process is down cannot go on either: given again, the permission is "
-              "another one, and the run needs a new preview.")
+        print(f"revoked: {name}. Every new connection and request it stood behind is refused from now on. " + {
+            "diagnostic": "A feed check that is going ends at its next second.",
+            "history": "A backfill that is going ends within seconds. Its own authorization stays: with this permission given again, `kt backfill "
+                       "run` goes on where it stopped. `kt disarm` ends it.",
+        }.get(a.use, "A run under it ends at its next second, for good, and so does an armed pilot. A run whose process is down cannot go on "
+                     "either: given again, the permission is another one, and the run needs a new preview."))
         return 0
     if done["this_boot"]:
         print(f"{name}: CLOSED ON THIS BOOT, as a revocation is, and a restart of this machine ends it too. But the control ledger could "
@@ -820,9 +823,12 @@ def cmd_permit(a, cfg):
     shown on the owner's own terminal, and recorded only when the line shown there is typed back (echo off). Nothing is
     started, armed or sent by any of these, and no venue is contacted."""
     if a.pm_cmd == "status":
-        control = _db(cfg, "control.db", readonly=True) if os.path.exists(os.path.join(cfg["state_dir"], "control.db")) else None
+        path = os.path.join(cfg["state_dir"], "control.db")
+        control = _db(cfg, "control.db", readonly=True) if os.path.exists(path) else None
         try:
-            _p(dict(permissions.state(control), closed_intervals_every_permission_keeps=permissions.closed_intervals(control)))
+            _p(dict(permissions.state(control), closed_intervals_every_permission_keeps=permissions.closed_intervals(control),
+                    **({} if control is not None else {"control_ledger": f"NOT THERE ({path}): no permission and no closed interval can be read. If "
+                                                                         "anything was ever given on this machine, look at the disk first"})))
         finally:
             if control is not None:
                 control.close()

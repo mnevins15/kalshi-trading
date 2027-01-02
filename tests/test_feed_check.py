@@ -293,6 +293,25 @@ def test_a_run_counts_every_source_and_leaves_nothing_a_gate_reads(tmp_path, gat
     lock.close()
 
 
+def test_a_ledger_that_cannot_be_read_ends_the_check_and_what_it_measured_is_reported_all_the_same(tmp_path, gates, monkeypatch):
+    """The control ledger is away from the third second on: nothing says whether the permission still stands, so the check is over.
+    It says that much, and looks for no grant that was withdrawn."""
+    monkeypatch.setattr(fc, "MIN_SECONDS", 3)
+    w, seen = World(tmp_path), []
+    control = os.path.join(w.state_dir, "control.db")
+
+    def away(second):
+        seen.append(second)
+        if len(seen) == 3:
+            os.rename(control, control + ".away")
+    rep = start(w, seconds=8, on_ready_extra=lambda a: a.run.after.append(away))
+    os.rename(control + ".away", control)
+    assert rep["ended"].startswith("whether its permission still stands could not be read") and "withdrawn" not in rep["ended"] and len(seen) in (3, 4)
+    assert rep["diagnostic_result"]["success"] is False and rep["sources"]
+    assert fc.paper_phase_blockers(str(tmp_path / "none"), w.art, w.clock() // 1000) == [
+        "the control ledger cannot be read at this moment (LedgerError): what blocks the paper phase is not known"]
+
+
 def test_a_silent_venue_is_the_first_feed_fault_and_its_silence_is_counted(tmp_path, gates, monkeypatch):
     monkeypatch.setattr(fc, "MIN_SECONDS", 3)
     monkeypatch.setattr(fc, "GRACE_S", 1)

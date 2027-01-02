@@ -122,6 +122,15 @@ def test_a_closed_interval_named_for_the_recent_past_costs_a_going_run_those_min
     assert on_record(s) == (True, None)
 
 
+def test_a_closed_interval_named_while_a_request_for_strike_candles_is_planned_ends_no_source(server):  # noqa: F811
+    """20:17:00: the request for the market of 20:15 is planned, and the poller makes it at 20:17:20. In between the owner names a
+    minute of that market. It is never compared, and the one of 20:30 is."""
+    s, when = server(blind_run=False, until="2027-06-15T06:00"), T0 + 19 * MIN + 5
+    name = at(when, lambda: s.boot.give(s.control, "diagnostic", clock=s.vt, closed=[((T0 + 7 * MIN) * 1000, (T0 + 8 * MIN) * 1000)]))
+    assert s.run(T0 + 34 * MIN + 30, each=name) == 0
+    assert s.status["pump"]["ended"] == {} and compared(s) == {"20:00": BEFORE, "20:15": "a closed interval: never asked", "20:30": "answered"}
+
+
 def stuck_for(s, seconds):
     """The run's own thread hangs (a slow answer of the strategy process) while everything beside it goes on."""
     for _ in range(4 * seconds):
@@ -166,6 +175,26 @@ def test_a_run_that_was_down_while_its_permission_was_given_again_is_over(server
     assert s.run(T0 + 200) == 2 and f"{ANOTHER}. This run is over: preview again" in s.seen[-1][3]         # exit 2: the unit does not try again
     assert len(s.world.sockets) == sockets and on_record(s) == (False, f"start ({ANOTHER})")
     assert s.run(T0 + 200) == 2 and "no shadow run is authorized on this ledger" in s.seen[-1][3]
+
+
+@pytest.mark.parametrize("blind_run", [True, False], ids=["blind", "visible"])
+@pytest.mark.parametrize("revoked", [True, False], ids=["revoked", "not revoked"])
+def test_a_restart_of_the_machine_does_not_undo_a_revocation(server, blind_run, revoked):  # noqa: F811
+    """A restart ends every permission, and a run that may resume goes on under the one given next: unless the owner had taken back
+    the one it stood on. That was said to end it for good, and the process was not there to see it. One it never stood on ends nothing."""
+    s, use, why = server(blind_run=blind_run), "blind" if blind_run else "paper", "a permission it stood on was revoked before this machine last started"
+    assert s.run(T0 + 100) == 0
+    s.here()
+    s.boot.give(s.control, "diagnostic", clock=s.vt)
+    for taken in ("diagnostic", use) if revoked else ("diagnostic",):
+        s.boot.revoke(s.control, taken, clock=s.vt)
+    s.vt.set((T0 + 160) * NS)
+    the_machine_starts_again(s)
+    s.boot.give(s.control, use, clock=s.vt)
+    sockets = len(s.world.sockets)
+    assert s.run(T0 + 220) == (2 if revoked else 0) and (len(s.world.sockets) == sockets) is revoked
+    assert on_record(s) == ((False, f"start ({why})") if revoked else (True, None))
+    assert (f"{why}. This run is over: preview again" in s.seen[-1][3]) is revoked
 
 
 @pytest.mark.parametrize("blind_run", [True, False], ids=["blind", "visible"])
@@ -216,7 +245,7 @@ def clock_back(s):
 
 
 UNREAD = {"no free descriptor": (no_descriptor, "this boot's own record of it cannot be read"), "the ledger is away": (ledger_away, "no control ledger to read"),
-          "the clock stepped back": (clock_back, "it begins at 2027-06-14 19:58:00 UTC")}
+          "the clock stepped back": (clock_back, "it was given at 2027-06-14 19:58:00 UTC, and this machine's clock is behind that")}
 
 
 @pytest.mark.parametrize("blind_run", [True, False], ids=["blind", "visible"])
@@ -231,7 +260,7 @@ def test_one_moment_at_which_the_permission_cannot_be_read_stops_the_process_and
     assert s.vt() // 1000 <= T0 + 62 and on_record(s) == (True, None)
     if blind_run:
         assert said.strip() == ("SHADOW RUN FAILED: BlindFault: the blind observation ended on GateUnread: whether its permission still stands could not be read "
-                                "at that moment (`kt permit status`). Nobody ended the run: it may be started again")
+                                "at that moment (`kt permit status`). Nobody ended the run: one whose preview lets it resume may be started again")
         last = s.records(keys)[-1]
         assert last["kind"] == "end" and last["failure"][0] == "CannotTell" and why in last["failure"][1]        # the whole of it is in the sealed record
     else:

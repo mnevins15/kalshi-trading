@@ -76,7 +76,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from .. import fivepm, guards, permissions, stopping
-from ..ledger import Ledger
+from ..ledger import Ledger, LedgerError
 from ..strategy_a import live, pump, roll, sources, store
 from . import series, shadow
 
@@ -782,7 +782,7 @@ def run(*, state_dir: str, artifacts_dir: str, connect_api, stop_files, seconds:
                                                   "its permission ended, was revoked or came to a closed interval") + " while it ran, and it stopped at once"
             else:
                 held["ended"] = f"a data grant was withdrawn or expired while it ran, and it stopped at once ({redact(e)})"
-            held["lost"] = grants_lost(control_path, attach, options_route)
+            held["lost"] = None if isinstance(e, permissions.CannotTell) else grants_lost(control_path, attach, options_route)
             with open(os.path.join(tmp, FOLDER, "status.json")) as fh:
                 status = json.load(fh)
         finally:
@@ -822,7 +822,10 @@ def paper_phase_blockers(state_dir: str, artifacts_dir: str, now_s: int) -> list
     own records (`pilot_live.entry_inputs`, files only). This check's observations are not among them. An input the paper
     process could be let in without, to wait for it, is named last: until it is there no market is begun either."""
     from . import pilot_live
-    control = Ledger(os.path.join(state_dir, "control.db"), readonly=True)
+    try:
+        control = Ledger(os.path.join(state_dir, "control.db"), readonly=True)
+    except (LedgerError, sqlite3.Error) as e:                    # what the check measured is reported all the same
+        return [f"the control ledger cannot be read at this moment ({type(e).__name__}): what blocks the paper phase is not known"]
     try:
         r = shadow.readiness(control, artifacts_dir, pilot_live.entry_inputs(state_dir, now_s), phase="paper")
         return [redact(b) for b in r["blockers"] + [f"input {i['input']}: {i['detail']}" for i in r["inputs"] if "the_process_waits_for" in i]]

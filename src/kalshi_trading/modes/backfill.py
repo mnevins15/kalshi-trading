@@ -507,8 +507,8 @@ class Fill:
             parts = self.held.parts(a, b)
             if parts:
                 self.want, self.kind = parts[-1], "check"
-                if len(parts) > 1:                                      # a chunk across the window: its older part is asked next
-                    self.checked_down_to = parts[0][1]
+                if len(parts) > 1:                                      # a chunk across the window or a closed interval: its older parts are asked next
+                    self.checked_down_to = parts[-2][1]
                 return
         waiting = [asked for t, asked in self.st.asked_once(self.first, self.end) if not self._skip(t) and self.held.holds(t)]
         if waiting:                                                     # asked once, not yet due: wait, then ask once more

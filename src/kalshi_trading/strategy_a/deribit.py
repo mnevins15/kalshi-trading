@@ -97,7 +97,7 @@ import re
 import time
 from collections import deque
 
-from .. import guards, option_record
+from .. import guards, option_record, permissions
 from ..engine import Health
 from ..exchange import RateLimited
 from . import sources
@@ -124,6 +124,7 @@ MAX_REQUESTS = 600                    # PROVISIONAL: the whole warm-up, and afte
 MAX_WINDOW_MS = 3_600_000             # PROVISIONAL: a read is cut into windows of at most an hour before any split
 MIN_START_GAP_S = 0.25                # research's spacing of request starts
 MIN_WARMUP_S = (MAX_REQUESTS - 1) * MIN_START_GAP_S   # 149.75 s: the least time the ceiling's requests take, first start to last
+GATE_UNREAD = "not asked: this engine could not read its own permission"     # no fault of the venue's (`permissions.CannotTell`)
 
 # Derived from the frozen code (e018/options.py; checked against its text by a private test): GRID_MS, MARGIN_MS,
 # WINDOWS_MIN, AHEAD_MS. A value at grid time g serves the seconds [g, g + 5 min) and reads the usable screen trades
@@ -327,7 +328,7 @@ class History:
     `gate()` runs before each and refuses by raising (the release, read afresh: `guards.IsolationError`); `sleep` and
     `now` (seconds) are the caller's. A refusal and a rate limit (`RateLimited`) end the read and the poller; any other
     failure of a request (a network error, an exception of the transport, a status or body that cannot be used) fails
-    the window."""
+    the window. So does a gate that could not be read at that moment (`GATE_UNREAD`): nothing was asked."""
 
     def __init__(self, ask, gate, *, sleep=time.sleep, now=time.monotonic, max_requests: int = MAX_REQUESTS):
         self.ask, self.gate, self.sleep, self.now, self.max_requests = ask, gate, sleep, now, max_requests
@@ -346,12 +347,17 @@ class History:
             gap = MIN_START_GAP_S - (self.now() - self._last)
             if gap > 0:
                 self.sleep(gap)
-        self.gate()
+        try:
+            self.gate()
+        except permissions.CannotTell:
+            raise ValueError(GATE_UNREAD) from None
         self._last = self.now()
         self.starts.append(self._last)
         self.requests += 1
         try:
             status, body = self.ask(params)
+        except permissions.CannotTell:                      # `ask` looks at the gate once more, right before it asks: counted, and not asked
+            raise ValueError(GATE_UNREAD) from None
         except (guards.IsolationError, RateLimited):
             raise
         except Exception as e:                              # the request's outcome is unknown: the window is not confirmed
@@ -654,11 +660,13 @@ class OptionFeed:
             out = {"number": number, "purpose": purpose, "asked": [list(w) for w in windows], "answers": [], "failed": [], "requests": 0,
                    "splits": 0}
             if purpose == "instruments":
-                gate()
-                out["requests"] = 1
                 try:
+                    gate()
+                    out["requests"] = 1
                     status, body = ask_instruments(instruments_params())
                     out["listed"] = {str(k): v for k, v in listed_expiries(status, body).items()}
+                except permissions.CannotTell:
+                    out["failed"].append([None, None, f"{GATE_UNREAD} (the instrument list)"])
                 except (guards.IsolationError, RateLimited):
                     raise
                 except Exception as e:                      # a transport's text can hold the venue's words: its type alone

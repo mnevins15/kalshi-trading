@@ -143,11 +143,12 @@ def readiness(control_ledger, artifacts_dir: str, feed_status: dict | None = Non
     a third item, shown here as `the_process_waits_for`. `permits` are the permissions the caller needs; by default the
     phase's own (`permits_for`)."""
     permits = permits_for(phase) if permits is None else permits     # (an unknown phase is refused there)
-    blockers = []
+    blockers, unread = [], {}
     try:
         permissions.require(control_ledger, permits)
     except guards.NotReleased as e:
         blockers.append(f"release: {e}")
+        unread = {UNREAD: True} if isinstance(e, permissions.CannotTell) else {}
     pin = approved_pin(artifacts_dir)
     scope = approval_scope(artifacts_dir)
     if pin is None:
@@ -163,7 +164,7 @@ def readiness(control_ledger, artifacts_dir: str, feed_status: dict | None = Non
         inputs.append(dict(input=name, carries=carries, ready=bool(ok), detail=detail, **({"the_process_waits_for": wait[0]} if wait else {})))
         if not ok and phase == "paper":
             blockers.append(f"input {name}: {detail}")
-    return dict(ready=not blockers, blockers=blockers, inputs=inputs, model_pin=pin, approval_scope=list(scope), can_send_orders=False, phase=phase)
+    return dict(ready=not blockers, blockers=blockers, inputs=inputs, model_pin=pin, approval_scope=list(scope), can_send_orders=False, phase=phase, **unread)
 
 
 def waits_for(feed_status: dict | None) -> dict | None:
@@ -173,9 +174,12 @@ def waits_for(feed_status: dict | None) -> dict | None:
 
 
 def require_ready(control_ledger, artifacts_dir: str, feed_status: dict | None = None, *, phase: str = "paper", permits: tuple | None = None) -> dict:
+    """`readiness`, or `ShadowBlocked` with every blocker; `permissions.CannotTell` when the only one is that whether the
+    permissions stand cannot be read at this moment, which says nothing of them."""
     r = readiness(control_ledger, artifacts_dir, feed_status, phase=phase, permits=permits)
     if not r["ready"]:
-        raise ShadowBlocked(f"shadow mode blocked ({phase} phase):\n  - " + "\n  - ".join(r["blockers"]))
+        kind = permissions.CannotTell if r.get(UNREAD) and len(r["blockers"]) == 1 else ShadowBlocked
+        raise kind(f"shadow mode blocked ({phase} phase):\n  - " + "\n  - ".join(r["blockers"]))
     return r
 
 
@@ -199,6 +203,8 @@ def stands(control_ledger, shadow_ledger: L.Ledger, permit: ShadowPermit) -> per
         why = "nothing on record says which permission it was armed under"
     elif last["boot"] == guards.boot_id() and last["given"] != _given(opened):
         why = "a permission it stood on was revoked, and given again: that is another one"
+    elif permissions.taken_back(control_ledger) & {permit_id for _use, permit_id, _digest in last["given"]}:
+        why = "a permission it stood on was revoked before this machine last started"        # which does not undo that
     else:
         return opened
     end(shadow_ledger, f"start ({why})")
@@ -398,6 +404,7 @@ def arm(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, run_id: 
 
 
 STANDS_ON = "shadow_stands_on"
+UNREAD = "the_permissions_could_not_be_read"                 # in `readiness`, when that is why the gate is shut
 RUN_MARKERS = ("shadow_ended", "shadow_started", STANDS_ON)   # written for one run (`end`; a process's first start; `stands_on`): dropped when the next is armed
 
 

@@ -521,6 +521,28 @@ def test_a_market_read_beside_a_closed_interval_is_settled_and_never_asked_for(t
     st.close()
 
 
+def test_a_closed_interval_named_after_a_request_was_planned_drops_it_and_settles_its_market(tmp_path):
+    """Up to twenty seconds lie between the plan and the poller that makes the request. Refused there, it would end its source for
+    good; it is dropped at the next second, and the next market's turn comes."""
+    st, shut = ladder.QuoteStore(str(tmp_path / "ladder.db")), []
+    for market, e in ((A, E), (B, E + 600)):
+        st.put_read({"market": market, "minute": e, "hour": E + 3600, "strike": 50100.0, "event": "E", "read": [["E-T1", 50000.0]], "below": 1, "whole": True, "unknown": {},
+                     "young": [], "problem": None})
+    back = ladder.Backcheck(st, withheld=lambda first, end: any(a < end and first < b for a, b in shut))
+    back.closed(A, E + 120, "yes")
+    back.closed(B, E + 660, "no")
+    back.plan(E + 900)
+    back.plan(E + 901)
+    assert back.request()["market"] == A and back.counts["markets_never_asked_as_a_closed_interval"] == 0
+    shut.append((E - 30, E))                                                      # named now, for the recent past
+    back.plan(E + 902)                                                            # looked at every second, not only when a request is due
+    assert back.request() is None and back.counts["markets_never_asked_as_a_closed_interval"] == 1
+    assert (st.markets()[A]["note"], st.markets()[A]["last_answered_s"]) == ("a closed interval: never asked", None)
+    back.plan(E + 905)
+    assert back.request()["market"] == B and back.counts["requests_planned"] == 2
+    st.close()
+
+
 def test_a_market_read_before_the_first_second_a_run_may_ask_for_is_settled_whole_and_never_asked_for(tmp_path):
     """`earliest_s`: the record outlives a run and its permission, and the request begins with the minute before the first read."""
     def read(st, market, *ends):

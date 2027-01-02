@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from kalshi_trading import guards
+from kalshi_trading import guards, permissions
 from kalshi_trading import option_record as orec
 from kalshi_trading.exchange import RateLimited
 from kalshi_trading.strategy_a import deribit, live, pump, sources
@@ -607,6 +607,38 @@ def test_the_gate_runs_before_every_request_and_a_refusal_stops_the_read_at_once
     with pytest.raises(guards.NotReleased):
         r.fetch()
     assert r.gates == 4 and len(v.asked) == 2                      # two requests made, the third refused before it went
+
+
+@pytest.mark.parametrize("look", ["the adapter's", "the transport's"])
+def test_a_gate_that_cannot_be_read_costs_its_own_request_and_not_the_history(look):
+    """`permissions.CannotTell` says nothing of the permission: nothing is asked at that moment, and the poller asks again after its
+    usual wait, as after any read that failed. (It is no fault of the venue's, and is counted under a name of its own.) Each request
+    passes its gates twice: the adapter asks them, and the transport does once more, right before it asks the venue."""
+    v, n, unread = Venue(steady(START, G - 10 * MIN)), [], {1, 5}
+
+    def gate(*_):
+        n.append(1)
+        if len(n) in unread:
+            raise permissions.CannotTell("made up: too many open files")
+    r = Rig(v, gate=gate if look == "the adapter's" else None)
+    if look == "the transport's":
+        r.fetch = r.feed.fetch_with(lambda params: (gate(), v(params))[1], lambda params: (gate(), v.instruments(params))[1], lambda: None,
+                                    sleep=lambda s: None, now=lambda: 0.0)
+    counted = int(look == "the transport's")                       # that one had begun: it counts under the ceiling, and was not asked
+    r.subscribed(1, G - 10 * MIN)
+    got = r.cycle(G - 9 * MIN)                                     # look 1: the instrument list
+    assert got["failed"] == [[None, None, f"{deribit.GATE_UNREAD} (the instrument list)"]] and (got["requests"], v.listed_asked, v.asked) == (counted, 0, [])
+    assert r.cycle(r.feed.retry_ms - 1_000) is None                # not before the wait is over
+    assert r.cycle(r.feed.retry_ms)["purpose"] == "instruments" and v.listed_asked == 1                 # look 2
+    got = r.cycle(G - 8 * MIN)                                     # looks 3 and 4: two windows; look 5: none
+    assert got["purpose"] == "start-up" and [why for _a, _b, why in got["failed"]] == [deribit.GATE_UNREAD]
+    assert (got["requests"], len(got["answers"]), len(v.asked)) == (2 + counted, 2, 2)
+    assert r.feed.report()["failed_reads"] == {deribit.GATE_UNREAD: 2} and r.feed.report()["history requests"] == 3 + 2 * counted
+    edge = v.asked[-1][1]
+    got = r.cycle(r.feed.retry_ms)
+    assert got["failed"] == [] and v.asked[2][0] <= edge + 1       # it goes on from what it had, with no hole
+    r.cycle(G - 29_000)
+    assert r.feed.health(G).ok
 
 
 def test_no_window_that_touches_the_protected_window_is_ever_asked():
