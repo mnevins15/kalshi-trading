@@ -1873,6 +1873,9 @@ def test_a_backfill_fetches_everything_but_the_closed_intervals_named_before_or_
     led.close()
     first, second = (t(31, 10) * 1000, t(31, 11) * 1000), (t(30, 5, 30) * 1000 + 1, t(30, 6, 10) * 1000 + 1)      # the second ends a thousandth into the minute 06:10
     this_boot.give(path, "history", clock=w.clock, closed=[first])
+    p = w.preview(days=5, check_days=3, open_hours=6)                             # from 28 December on: two days of the protected window, and the interval
+    assert (p["minutes_of_the_protected_window_stepped_around"], p["minutes_of_closed_intervals_stepped_around"]) == (2 * 1440, 60)
+    assert p["minutes_to_ask_a_second_time_for_revisions"] == 3 * 1440 - 60       # those of the last three days, without the interval's
     p = w.preview(days=3, open_hours=6)
     assert p["ranges_asked"] == [[t(30), t(31, 10)], [t(31, 11), tb.at(2027, 1, 2, 11)]] and p["minutes_of_closed_intervals_stepped_around"] == 60
     w.arm(p)

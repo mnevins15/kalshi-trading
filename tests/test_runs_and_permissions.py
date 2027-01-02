@@ -100,6 +100,18 @@ def test_no_published_candle_from_before_its_permission_is_asked_for(server, how
                                                                           "21:00": "answered", "21:15": "answered"}}[how]
 
 
+def test_a_later_beginning_of_the_spot_history_costs_no_market_its_comparison(server):  # noqa: F811
+    """`--history-from` is about Coinbase's minutes alone. A market that an earlier run read under the same permission is compared
+    like any other, and nobody asks for its strikes' candles but the run that goes on now."""
+    s = server(blind_run=False, given_before_s=2 * MIN)
+    assert s.run(T0 + 18 * MIN) == 0 and compared(s) == {"20:00": "answered", "20:15": None}                      # 20:16:00: a minute too early
+    s.vt.set((T0 + 18 * MIN + 20) * NS)
+    s.preview, _note = preview_of_a_run(s, "--history-from", "2027-06-14T20:16")
+    s.run_id = s.preview["run_id"]
+    assert s.preview["candle_history_from_s"] == T0 + 18 * MIN > first_second(s) and s.arm() == 0 and s.run(T0 + 20 * MIN) == 0
+    assert compared(s)["20:15"] == "answered"
+
+
 def test_a_closed_interval_named_for_the_recent_past_costs_a_going_run_those_minutes_alone(server):  # noqa: F811
     """20:03: the owner names 19:59 to 20:01, with another permission. The poller that asks Coinbase for the minutes goes on,
     and asks for every later one."""
@@ -229,11 +241,11 @@ def test_one_moment_at_which_the_permission_cannot_be_read_stops_the_process_and
     assert json.loads(L.Ledger(os.path.join(s.state, "shadow.db"), readonly=True).get_meta("shadow_run"))["run_id"] == s.run_id
 
 
-def preview_of_a_run(s) -> tuple[dict, str]:
+def preview_of_a_run(s, *more) -> tuple[dict, str]:
     """(the preview of a new observation, the note under it, in one line)."""
-    use = [] if s.preview["blind"] is False else ["--blind"]
+    use = ["--blind"] if s.preview.get("blind") else []
     assert s.kt("disarm") == 0 and s.kt("resume", "--confirm", "REMOVE-STOP") == 0
-    assert s.kt("shadow", "preview", "--phase", "observe", *use, "--until", "2027-06-15T06:00", "--resume-after-restart") == 0, s.seen[-1]
+    assert s.kt("shadow", "preview", "--phase", "observe", *use, "--until", "2027-06-15T06:00", "--resume-after-restart", *more) == 0, s.seen[-1]
     out = s.seen[-1][2]
     return json.JSONDecoder().raw_decode(out)[0], " ".join(out[out.index("\nNOTE, before you arm this") :].split()) if "\nNOTE, before you arm this" in out else ""
 
