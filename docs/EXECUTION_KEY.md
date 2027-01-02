@@ -875,8 +875,8 @@ needs (its result, payout, counts, fee and cost): a damaged reading after that t
 shows two of this market that do not say the same, neither counts, nor do two that say the same while any other
 reading says otherwise; and where it could not be read to its end, nothing of it does. **Once this record was shown
 two settlements that differ, on whatever list, the one listed now counts only beside the market's own record,** which
-says which result is right: `recheck` reads that one, the pilot's own check does not, and until it has been read both
-say `incomplete`. A settlement that is listed no more leaves every later check `incomplete`, whatever the archive
+says which result is right: `recheck` reads that one, the pilot's own check does not, and until it has given a result
+neither says `valid`. A settlement that is listed no more leaves every later check `incomplete`, whatever the archive
 says, until you separately decide otherwise. That holds as well where nothing of it could be kept: once this record
 saw the market settled, a position that still shows is an earlier state and counts no more. While the attempt is not
 proven (its answer was lost, say) the same command keeps the settlement too and judges nothing (`no_proof`):
@@ -913,8 +913,8 @@ Reinstating is yours alone. `kt prodcheck review-proof` (read-only) shows what a
 and why it cannot be. It can be only when the order's own records agree with each other (its fills add up to its
 filled count, fees and cost, each within its terms and limit, the total within its reservation, no fill the record holds
 changed), the settlement or the position matches them, and the market's own record shows no other result than its settlement (now, or
-when this record last kept it; where it was read neither now nor before, nothing is reinstated on a settlement that this record
-was ever shown differently). **Do it the day the
+when this record last kept it; where it has given no result, now or before, nothing is reinstated on a settlement that this
+record was ever shown differently). **Do it the day the
 invalidation is found:** once the market has settled it can be only while Kalshi lists the settlement, and Kalshi does not say for
 how long. `kt prodcheck reinstate-proof` (no argument: it asks for the phrase review-proof showed on your terminal, echo off) then
 writes exactly that in one transaction, if a new read still shows the same records; the halt stays for you to clear.

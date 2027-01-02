@@ -1254,7 +1254,7 @@ def _own_record(c: dict, ledger: L.Ledger, ticker: str, seen=None) -> None:
     """The market's settlement beside the result of the market's own record. What that field means is documented, so a
     difference to what it says now (in the reads `seen`; the pilot's own check does not ask for it) is a contradiction. Where it
     was not read now, what this record kept of it earlier may not be its last word: then a difference concludes nothing, and the
-    owner's check reads it again. Where it was never read, a settlement counts only while nothing that was ever shown here of it
+    owner's check reads it again. Where it never gave a result, a settlement counts only while nothing that was ever shown here of it
     says otherwise, on a list that was read to its end or not: which of two is right, the market's own record alone can say."""
     said, now = (c["settlement"] or {}).get("result"), None if seen is None else seen.result(ticker)
     result = now or stage_b_evidence.market_result(ledger, ticker)
@@ -1267,7 +1267,7 @@ def _own_record(c: dict, ledger: L.Ledger, ticker: str, seen=None) -> None:
     elif said and not result and stage_b_evidence.said_otherwise(
             ledger, ticker, dict(market_result=said, revenue_dollars=c["payout"]), () if seen is None else seen.settlements(ticker)):
         c["incomplete"].append(f"this record was shown another settlement of {ticker} than this one, and the market's own record, which says which result is "
-                               "right, was read neither now nor before. `prodcheck recheck` reads it: run it, or run it again in a minute")
+                               "right, has given no result yet, now or before. `prodcheck recheck` reads it: run it, or run it again later")
 
 
 def _while_listed(api, ledger: L.Ledger, ticker: str, seen, c: dict, *, proven: bool = True) -> list[str]:
