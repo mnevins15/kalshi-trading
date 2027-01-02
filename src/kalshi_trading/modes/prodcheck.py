@@ -400,13 +400,14 @@ def _execute(api, ledger: L.Ledger, fees: FeeBook, *, run_id: str, approval: str
     def last_look(_sig, _intent_id):
         # At the transport, after the reservation, the durable SENT marker and the signature, once the connection is
         # open and before one byte of the order is written: a STOP switch set or Stage B switched off since refuses,
-        # and the order is proven unsent (`exchange.NotSent`). This attempt is then used, unsent; nothing is resent.
+        # and the order is proven unsent (`exchange.NotSent`). This attempt is then used, unsent; nothing is resent. The
+        # switch's own record comes first, because it takes longest: a STOP that comes while it is read counts as well.
+        stage_b_switch.require(ledger, generation=gen)
         for p in stops:
             if guards.stop_set(p):
                 raise stage_b_switch.SwitchError(f"the STOP switch {p} was set before the order was written")
         if interrupted():
             raise stage_b_switch.SwitchError("a signal had stopped this command before the order was written")
-        stage_b_switch.require(ledger, generation=gen)
     permit = WritePermit(api.env, account, "prodcheck", frozenset([stored["ticker"]]), max_orders=1,
                          authorization_run_id=run_id)
     if hasattr(api, "bind_permit"):

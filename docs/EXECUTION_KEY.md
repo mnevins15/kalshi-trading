@@ -1340,8 +1340,9 @@ cannot be caught, so the guarantee is detection plus revocation, not prevention.
 1. STOP is checked, then the Stage B switch. Either refuses with no intent and no witness line, so the attempt is
    not spent and a fresh preview is needed.
 2. The witness line is written, then the reservation is made, then the SENT marker, then the signature.
-3. At the transport, the last look (`prodcheck.py` 308–315, `https_pool.py` 323) checks each STOP file and the switch
-   once more. A refusal there means the order is proven unsent; the attempt is used, and nothing is resent.
+3. At the transport, the last look (`last_look` in `prodcheck.py`, called by `https_pool.py`) checks the switch once more,
+   then each STOP file, then whether a signal has come to stop the command. A refusal there means the order is proven
+   unsent; the attempt is used, and nothing is resent.
 
 Once the last look passes, nothing local can stop that order. `auto_open = 0` and the connection's alive check come
 next, then the first byte. The pool now reports that window as `checked_to_write_ms`: about 0.03 ms on loopback,

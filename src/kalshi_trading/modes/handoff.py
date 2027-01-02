@@ -7,7 +7,9 @@ reservation and the durable SENT marker, the signature, and the opening of the c
 all of them, inside the transport, with the connection open and not one byte of the order written
 (`kalshi_client.https_transport`). In this order:
 
-  stop           the STOP switch is set                                    refused; not a fault (the switch stops the pilot)
+  stop           the STOP switch is set, or this process was told to stop  refused; not a fault (either stops the pilot)
+                 (a signal); both once more right before `late`, since
+                 all that lies between takes about a millisecond
   permission     one the pilot stands on was revoked or has ended, or a    refused; not a fault (the sender's loop stops the pilot)
                  closed interval began (`permissions.Pass.ended`)
   break          a market-data connection broke inside the market's life  refused; a fault (halts)
@@ -98,12 +100,15 @@ class Handoff:
             for k in sorted(self.deadlines)[:1000]:
                 del self.deadlines[k]
 
-    def _check(self, sig) -> None:
+    def _stopped(self) -> None:
         for path in self.stop_files:
             if stop_set(path):
                 raise Refused("stop", "the STOP switch is set" if path == self.stop_file else f"a STOP switch is set ({os.path.basename(os.path.dirname(path)) or path})")
         if self.asked is not None and (told := self.asked()):
             raise Refused("stop", f"this process was told to stop ({told})")
+
+    def _check(self, sig) -> None:
+        self._stopped()
         over = None if self.ended is None else self.ended(self.clock())
         if over is not None:
             raise Refused("permission", over)
@@ -132,6 +137,7 @@ class Handoff:
                 self.guard.check()
             except Exception as e:  # noqa: BLE001 - the binding is not shown: refused
                 raise Refused("key", str(e)[:300]) from e
+        self._stopped()                                          # again: what came while the rest was looked at stops this order too
         late = self.clock() - sig.decision_ts
         if late > self.ceiling_ms:
             raise Refused("late", f"handed over {late} ms after its second; the ceiling is {self.ceiling_ms} ms")

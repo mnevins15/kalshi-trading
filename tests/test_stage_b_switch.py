@@ -347,6 +347,27 @@ def test_off_or_stop_after_the_reservation_is_seen_at_the_handoff_and_the_order_
         preview(ex, led, book)                                      # one attempt: used, unsent; no second one
 
 
+@pytest.mark.parametrize("what", ["a STOP switch set", "a signal"])
+def test_a_stop_that_comes_while_the_last_look_reads_the_switch_stops_that_order_too(tmp_path, monkeypatch, what):
+    """Reading the switch's record takes longest of the three: what comes meanwhile is asked for after it."""
+    ex, led, book, clock, cfg = rig(tmp_path)
+    p, real, told, at = preview(ex, led, book), sw.require, [], []
+
+    def while_it_is_read(ledger, **kw):
+        out = real(ledger, **kw)
+        if stage_b_record.witness_entries(str(tmp_path)) and "db" not in kw:     # the order is on record: this is the last look
+            at.append(led.intents()[0]["status"])
+            told.append("signal") if what == "a signal" else (tmp_path / "STOP").touch()
+        return out
+    monkeypatch.setattr(sw, "require", while_it_is_read)
+    r = prodcheck.execute(ex, led, book, run_id=p["run_id"], approval=p["approval_phrase"], account="acct",
+                          stop_file=str(tmp_path / "STOP"), interrupted=lambda: bool(told))
+    assert len(at) == 1 and r["submitted"] is False and r["status"] == L.UNSENT and ex.create_calls == 0
+    (it,) = led.intents()
+    assert it["status"] == L.UNSENT and (D(it["charged"]), D(it["filled_count"])) == (0, 0) and led.halted() is None
+    assert [b["reason"] for b in led.blocked()] == ["handoff_stage_b_switch"]
+
+
 def test_off_after_the_handoff_is_too_late_the_order_is_sent_once_and_its_evidence_kept(tmp_path, monkeypatch):
     """The send becomes irreversible once the handoff check has passed and the transport begins to write. Switched off
     from then on, the order is sent exactly once and recorded; nothing is resent; the switch-off is recorded and revokes

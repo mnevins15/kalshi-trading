@@ -24,7 +24,7 @@ from kalshi_trading import ledger as L
 from kalshi_trading.engine import NotYet
 from kalshi_trading.kalshi_client import BalanceSpacing
 from kalshi_trading.modes import evaluator as evm
-from kalshi_trading.modes import handoff, link, pilot, pilot_live, prodcheck, sender, shadow
+from kalshi_trading.modes import handoff, link, pilot, pilot_keys, pilot_live, prodcheck, sender, shadow
 from kalshi_trading.strategy_a import lookback
 
 BTC = tpl.BTC
@@ -724,18 +724,22 @@ def test_a_signal_stops_the_order_that_was_read_in_the_same_turn(tmp_path, gates
 
 
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP], ids=lambda s: s.name)
-@pytest.mark.parametrize("where", ["before the reservation", "once it is reserved", "as the order's last check begins"])
+@pytest.mark.parametrize("where", ["before the reservation", "once it is reserved", "as the order's last check begins", "as that check reads the keys' records"])
 def test_a_signal_that_comes_after_the_sender_s_look_at_it_stops_that_order_too(tmp_path, gates, handlers, monkeypatch, where, sig):
-    """The loop looked before it came, and the order is under way: its last check, with nothing written yet, asks again."""
+    """The loop looked before it came, and the order is under way: its last check, with nothing written yet, asks again, first and
+    last."""
     w = World(tmp_path)
-    p, came = w.preview(), []
+    p, came, checking = w.preview(), [], []
 
     def fire():
         if not came and threading.current_thread() is threading.main_thread():
             came.append(w.ex.create_calls)
             signal.raise_signal(sig)
+    check = handoff.Handoff._check
+    monkeypatch.setattr(handoff.Handoff, "_check", lambda self, sig: (checking.append(sig), check(self, sig))[1])
     cls, name, here = {"before the reservation": (L.Ledger, "reserve", lambda *a: True), "once it is reserved": (E.Engine, "_stage", lambda *a: a[1:] == ("reserved",)),
-                       "as the order's last check begins": (handoff.Handoff, "_check", lambda *a: True)}[where]
+                       "as the order's last check begins": (handoff.Handoff, "_check", lambda *a: True),
+                       "as that check reads the keys' records": (pilot_keys, "records", lambda *a: bool(checking))}[where]
     real = getattr(cls, name)
     monkeypatch.setattr(cls, name, lambda *a, **k: (fire() if here(*a) else None, real(*a, **k))[1])
     out = in_the_main_thread(w, p, Peer(w, hold=True), second_s=w.open_s + 1)

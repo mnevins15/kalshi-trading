@@ -6,6 +6,7 @@ import http.client
 import os
 import threading
 from decimal import Decimal as D
+from types import SimpleNamespace
 
 import pytest
 
@@ -414,6 +415,37 @@ def test_a_signal_that_came_after_the_sender_s_own_look_is_seen_at_the_hand_over
     out = w.order(20)
     assert out.status == L.UNSENT and w.rig.ex.create_calls == 1 and not w.rig.ledger.halted() and not w.rig.ledger.unresolved()
     assert w.h.counts["refused_stop"] == 1 and "told to stop (stopped by a signal)" in str(out)
+
+
+@pytest.mark.parametrize("what", ["a STOP switch", "a signal"])
+@pytest.mark.parametrize("during", ["the permissions", "the connections", "the feed", "the ledger", "the permit", "the keys"])
+def test_a_stop_that_comes_while_the_last_check_looks_at_the_rest_stops_that_order_too(tmp_path, monkeypatch, during, what):
+    """That check takes about a millisecond, nearly all of it after its look at the switches and the signals: it looks at
+    both once more at its end."""
+    w = World(tmp_path, ms=10)
+    looks, came = [], []
+
+    def asked():
+        looks.append(bool(came))
+        return "stopped by a signal" if came and what == "a signal" else None
+
+    def and_then_it_comes(look):
+        def looked(*a, **k):
+            got = look(*a, **k)
+            if looks and not came:
+                came.append(during)
+                if what == "a STOP switch":
+                    open(w.rig.stop_file, "w").close()
+            return got
+        return looked
+    w.h.asked, w.h.ended, w.h.guard = asked, lambda now_ms: None, SimpleNamespace(check=lambda: None)
+    of, name = {"the permissions": (w.h, "ended"), "the connections": (w.latch, "first_within"), "the feed": (w.h, "health"), "the ledger": (w.rig.ledger, "get_meta"),
+                "the permit": (w.rig.permit, "check"), "the keys": (w.h.guard, "check")}[during]
+    monkeypatch.setattr(of, name, and_then_it_comes(getattr(of, name)))
+    out = w.order(20)
+    assert came == [during] and looks[0] is False                               # nothing was there yet at the first look
+    assert out.status == L.UNSENT and w.rig.ex.create_calls == 0 and w.h.counts["refused_stop"] == 1
+    assert not w.rig.ledger.halted() and not w.rig.ledger.unresolved() and w.rig.ledger.charged("total") == 0
 
 
 def test_every_stop_switch_named_is_checked_at_the_hand_over(tmp_path):
