@@ -382,7 +382,8 @@ with exit 0; if it says anything else, use `sudo kt-emergency-stop`.
   nothing new, and a run's process stops with exit 3. That is no end: the run stays on record, and one that may resume is
   started again by the service after 30 seconds. If the fault lasts, that start is refused and the service stays stopped.
   `kt permit status` says what cannot be read. Put it right, then `sudo systemctl start kt-shadow`. An armed pilot ends. (A
-  clock does end a run for good when it jumps into a closed interval, ahead or back, or ahead past the permission's end.)
+  clock does end a run for good when it jumps into a closed interval, ahead or back, or ahead over a whole one, or past the
+  permission's end.)
 * **Nothing starts again by itself.** After a restart of the machine, first the steps of "After a restart of the machine"
   below.
 * **Closed intervals:** `--closed <from> <to>`, as often as you need. They belong to this machine, not to the one permission:
