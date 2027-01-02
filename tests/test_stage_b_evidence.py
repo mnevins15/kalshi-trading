@@ -25,8 +25,8 @@ import pytest
 
 from strict_kalshi import ABSENT, StrictKalshi
 from test_prodcheck_review import DATA, EXEC, EXEC_NAME, Host
-from kalshi_trading import kalshi_client as kc, keyscope, ledger as L, stage_b_evidence as ev, stage_b_record as sbr
-from kalshi_trading.exchange import ExchangeError
+from kalshi_trading import cli, kalshi_client as kc, keyscope, ledger as L, stage_b_evidence as ev, stage_b_record as sbr
+from kalshi_trading.exchange import ExchangeError, RateLimited
 from kalshi_trading.modes import prodcheck, stage_b_recovery as rec
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1717,6 +1717,40 @@ def test_with_stage_b_on_a_follow_up_whose_read_fails_asks_for_nothing_more(tmp_
     n = len(h.k.log)
     rc, out, err = h.run("kt-exec", "prodcheck", "status", "--order-id", h.k.orders[-1]["order_id"])
     assert rc == 2 and h.k.log[-1][2].endswith(SETTLED) and [x[5] for x in h.k.log[n:]].count(status) == 1, out + err
+
+
+@pytest.mark.parametrize("fault", [503, 429])
+@pytest.mark.parametrize("on", [True, False], ids=["Stage B on", "Stage B off"])
+def test_a_follow_up_whose_read_fails_says_that_nothing_of_it_is_kept_and_which_command_keeps_it(tmp_path, monkeypatch, on, fault):
+    """Its list of settlements showed the market's on the first page, and the second page failed: there is no answer, nothing is on
+    record, and the exchange does not list it for ever. The owner is not left with the error alone."""
+    h = Host(tmp_path, monkeypatch)
+    assert h.attempt()[0] == 0
+    h.k.settled[h.T] = "yes"
+    h.switch(on)
+    good, before = h.k._settlement(h.k.keys[DATA], 0, h.T, "yes"), on_record(h)
+    h.k.raw[("GET", SETTLED)] = lambda q: (fault, b"{}") if q.get("cursor") else (200, json.dumps(dict(settlements=[good], cursor="more")).encode())
+    rc, out, err = h.run("kt-exec", "prodcheck", "status", "--order-id", h.k.orders[-1]["order_id"])
+    assert rc == 2 and out == ("This read of the exchange failed: count on NOTHING of it being kept. If this is Stage B's order and its market may have settled, "
+                               "run this TODAY: sudo kt-exec-run prodcheck recheck\n") and ("503" if fault == 503 else "rate limited") in err and on_record(h) == before, out + err
+    h.k.raw.clear()
+    h.switch(False)
+    assert h.run("kt-exec", "prodcheck", "recheck")[0] == 0 and ("owner: kt prodcheck recheck", ev.SETTLEMENT) in on_record(h)
+    rc, out, err = h.run("kt-exec", "prodcheck", "status", "--order-id", h.k.orders[-1]["order_id"])
+    assert rc == 0 and json.loads(out)["settled"] is True, err       # an answer, and then nothing but the answer
+
+
+def test_the_command_that_keeps_a_settlement_is_named_as_this_machine_runs_it_and_only_where_a_read_failed(capsys):
+    for cfg, run in ((dict(pilot=dict(sender_state_dir="/made/up")), "sudo kt-exec-run prodcheck recheck"), (dict(pilot={}), "kt prodcheck recheck")):
+        for why in (ExchangeError("made up"), RateLimited(429, "made up")):
+            with pytest.raises(ExchangeError), cli._or_says_what_keeps_it(cfg):
+                raise why
+            assert capsys.readouterr().out.endswith("run this TODAY: " + run + "\n")
+        with pytest.raises(prodcheck.CheckRefused), cli._or_says_what_keeps_it(cfg):
+            raise prodcheck.CheckRefused("another order of the account")
+        with cli._or_says_what_keeps_it(cfg):
+            pass
+        assert capsys.readouterr().out == ""
 
 
 def test_with_stage_b_on_a_follow_up_of_an_attempt_that_is_not_proven_says_that_it_keeps_nothing(tmp_path, monkeypatch):

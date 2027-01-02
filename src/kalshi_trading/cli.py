@@ -1261,6 +1261,18 @@ def _unusable(e: Exception) -> str:
     return f"this machine's own record of Stage B cannot be read ({type(e).__name__}). Do not edit, move or delete it"
 
 
+@contextmanager
+def _or_says_what_keeps_it(cfg):
+    """Around the reads of a follow-up: one that fails ends it, and what came before it is kept nowhere. That may be the settlement
+    of Stage B's market, which the exchange does not list for ever: the owner is told which command keeps it, and when to run it."""
+    try:
+        yield
+    except ExchangeError:
+        print("This read of the exchange failed: count on NOTHING of it being kept. If this is Stage B's order and its market may have settled, run this "
+              "TODAY: " + ("sudo kt-exec-run prodcheck" if cfg["pilot"].get("sender_state_dir") else "kt prodcheck") + " recheck")
+        raise
+
+
 def _nothing_kept(cfg, r: dict) -> dict:
     """A follow-up whose answer is kept nowhere, with its last words: that nothing of it is kept and, where it may be of Stage
     B's order, which command keeps the settlement, and when it is to be run, or that the very settlement it was shown is on record
@@ -1892,7 +1904,9 @@ def _prodcheck(a, cfg, attempt: dict | None = None):
         if not cfg["production"].get("read_enabled") and not cfg["prodcheck"].get("enabled"):
             print("REFUSED: production access is disabled in config.")
             return 2
-        _p(_nothing_kept(cfg, prodcheck.follow_up_exchange_only(_connect(cfg, "prod"), a.order_id)))     # read-only, on the data key
+        with _or_says_what_keeps_it(cfg):
+            r = prodcheck.follow_up_exchange_only(_connect(cfg, "prod"), a.order_id)     # read-only, on the data key
+        _p(_nothing_kept(cfg, r))
         return 0
     if not cfg["prodcheck"].get("enabled"):
         print("REFUSED: the Stage B production order test is disabled (prodcheck.enabled is false in config).")
@@ -1983,18 +1997,19 @@ def _prodcheck(a, cfg, attempt: dict | None = None):
                   "\"stage_b_proof\" above says which). Nothing is sent again. Look again, read-only: this same command with `prodcheck recover`")
             return 3
     else:
-        try:
-            led = _db(cfg, "prodcheck.db", writer=True)      # its check of the proof may record an invalidation
-            r = prodcheck.follow_up(api, led, a.order_id)
-        except SingleWriterError:
-            print("REFUSED: another kt command holds Stage B's record (its writer lock): run this again once it has ended")
-            return 2
-        except ExchangeError:
-            raise                                            # nothing more is asked after a read that failed or was refused
-        except prodcheck.CheckRefused:                       # another order of the account: the exchange alone knows of it
-            r = prodcheck.follow_up_exchange_only(api, a.order_id)
-        except Exception as e:  # noqa: BLE001 - a record that is damaged inside: what the exchange shows is the answer all the same
-            r = dict(prodcheck.follow_up_exchange_only(api, a.order_id), RECORD=_unusable(e))
+        with _or_says_what_keeps_it(cfg):
+            try:
+                led = _db(cfg, "prodcheck.db", writer=True)      # its check of the proof may record an invalidation
+                r = prodcheck.follow_up(api, led, a.order_id)
+            except SingleWriterError:
+                print("REFUSED: another kt command holds Stage B's record (its writer lock): run this again once it has ended")
+                return 2
+            except ExchangeError:
+                raise                                            # nothing more is asked after a read that failed or was refused
+            except prodcheck.CheckRefused:                       # another order of the account: the exchange alone knows of it
+                r = prodcheck.follow_up_exchange_only(api, a.order_id)
+            except Exception as e:  # noqa: BLE001 - a record that is damaged inside: what the exchange shows is the answer all the same
+                r = dict(prodcheck.follow_up_exchange_only(api, a.order_id), RECORD=_unusable(e))
         _p(r if "proof_recheck" in r else _nothing_kept(cfg, r))      # not proven: nothing was held against the record, and nothing was kept
     return 0
 
