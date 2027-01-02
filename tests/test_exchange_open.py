@@ -237,8 +237,25 @@ def test_an_execute_refuses_before_its_approval_is_used_and_once_it_is_over_the_
     assert [x[2] for x in writes(host, n)] == ["/portfolio/events/orders"]
 
 
-def test_the_exchange_is_asked_right_before_the_money_and_the_review_says_what_was_checked(host):
-    closes(host, 61)                                                          # the first second that is more than a minute away
+def closes_beside_the_look(monkeypatch, host, more: bool):
+    """The market closes at the first whole second that is `more` than a minute after the very reading of the clock that the look is
+    given, or at the second before that one: how fast this machine is decides nothing."""
+    real = prodcheck._terms
+
+    def look(api, fees, ticker, side, count, limit, now_ms):
+        host.k.market["close_time"] = iso((now_ms + prodcheck.CLOSING_WITHIN_MS) // 1000 * 1000 + 1000 * more)
+        return real(api, fees, ticker, side, count, limit, now_ms)
+    monkeypatch.setattr(prodcheck, "_terms", look)
+
+
+def test_a_review_refuses_a_close_one_second_nearer_than_one_it_accepts(host, monkeypatch):
+    closes_beside_the_look(monkeypatch, host, False)
+    rc, out, err = host.review()
+    assert rc == 2 and "has passed, or comes within a minute" in out, out + err
+
+
+def test_the_exchange_is_asked_right_before_the_money_and_the_review_says_what_was_checked(host, monkeypatch):
+    closes_beside_the_look(monkeypatch, host, True)
     n = len(host.k.log)
     rc, out, err = host.review()
     assert rc == 0, out + err
