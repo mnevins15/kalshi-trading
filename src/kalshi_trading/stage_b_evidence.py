@@ -157,9 +157,10 @@ def keep(ledger: L.Ledger, new: list[dict]) -> None:
 
 
 def _which(what: str, tier: str, row) -> tuple:
-    """Which of the exchange's records a row is a reading of: an order and a fill by its id, the others by their market."""
+    """Which of the exchange's records a row is a reading of: an order and a fill by its id, the others by their market. The market's
+    own record is one, whichever list answered, the live one or the archive's: what it said last is what counts (`market_result`)."""
     name = row.get({ORDER: "order_id", FILL: "fill_id"}.get(what, "ticker")) if isinstance(row, dict) else None
-    return what, tier, name if isinstance(name, str) else None
+    return what, None if what == MARKET else tier, name if isinstance(name, str) else None
 
 
 def entries(ledger: L.Ledger, what: str | None = None) -> list[dict]:

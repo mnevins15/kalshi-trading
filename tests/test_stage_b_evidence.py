@@ -713,21 +713,25 @@ def listed(w, how, own):
         assert own == "yes"
 
 
+KEPT_BY_ITSELF, NONE_KEPT = "one of the two was kept by itself, and the other is a contradiction", "none of them was"
+
+
 @pytest.mark.parametrize("who", ["the owner, the market's own record not readable", "the owner", "the pilot"])
-@pytest.mark.parametrize("days", [("no x2", "yes x2", "no"), ("yes x2", "no x2", "yes"), ("yes x2", "unlike", "no"), ("no x2", "yes"), ("no, unfinished", "yes"),
-                                  ("yes, half of it paid, unfinished", "yes"), ("no, no payout", "yes"), ("unlike", "yes"), ("unlike", "no")], ids=" / ".join)
-def test_once_two_settlements_differ_the_one_listed_counts_only_beside_the_markets_own_record(after, days, who):
+@pytest.mark.parametrize("days, before", [
+    (("no x2", "yes x2", "no"), NONE_KEPT), (("yes x2", "no x2", "yes"), NONE_KEPT), (("yes x2", "unlike", "no"), NONE_KEPT), (("no x2", "yes"), KEPT_BY_ITSELF),
+    (("no, unfinished", "yes"), NONE_KEPT), (("no, unfinished", "yes x2", "no"), NONE_KEPT), (("yes, half of it paid, unfinished", "yes"), NONE_KEPT),
+    (("no, no payout", "yes"), NONE_KEPT), (("unlike", "yes"), NONE_KEPT), (("unlike", "no"), NONE_KEPT)], ids=lambda x: " / ".join(x) if isinstance(x, tuple) else "")
+def test_once_two_settlements_differ_the_one_listed_counts_only_beside_the_markets_own_record(after, days, before, who):
     """The market settled yes, and the attempt bought yes: a settlement of no that pays nothing fits its fills as well. Whatever came
     first, and on whatever list, no check calls the one listed now right while nothing says which of the two is: the pilot's own
     never reads that record, and the owner's says so where it could not. Once it is read, it decides, for the pilot as well."""
     w = after("open")
     w.settle("yes")
-    own, last = "yes" if who == "the owner" else None, days[-1]
+    own, last, contradicts = "yes" if who == "the owner" else None, days[-1], before == KEPT_BY_ITSELF
     for how in days[:-1]:
         listed(w, how, None)
-        assert w.pilot() != "valid" if who == "the pilot" else w.check()["verdict"] in ("incomplete", "invalid")
-    held = rec._held_against(w.led, T)
-    contradicts = held is not None and held["result"] != last        # one reading alone was kept, and another is listed now
+        assert ": " in w.pilot() if who == "the pilot" else w.check()["verdict"] == "incomplete"
+        assert not w.led.halted()
     listed(w, last, own)
     if who == "the pilot":
         said = w.pilot()
@@ -738,11 +742,32 @@ def test_once_two_settlements_differ_the_one_listed_counts_only_beside_the_marke
         if r["verdict"] == "incomplete":
             assert len(r["incomplete"]) == 1 and "this record was shown another settlement of" in r["incomplete"][0] and r["material"] == []
             assert [x.split(" record: ")[0] for x in r["could_not_be_kept"]] == ["the market"]
+    assert bool(w.led.halted()) is (contradicts or (own, last) == ("yes", "no"))
     if not w.led.halted():                                           # the owner's check, where that record can be read: it decides, either way
         listed(w, last, "yes")
         assert w.check()["verdict"] == ("valid" if last == "yes" else "invalid")
         listed(w, last, None)
         assert (w.pilot() == "valid") is (last == "yes")
+
+
+def test_what_the_markets_own_record_said_last_counts_whichever_of_its_two_lists_answered(after):
+    """Day one: valid, by the live market's record. Day two that one is not found, the archive's says another result, and the list of
+    settlements breaks off. Day three is as the first: what the live record says is on record as the last reading again, and not taken for
+    known, so that the pilot's own check, which never reads it, goes by it too."""
+    w = after("open")
+    w.settle("yes")
+    market = lambda: [(e["tier"], e["record"]["result"]) for e in ev.entries(w.led, ev.MARKET)]  # noqa: E731
+    assert w.check()["verdict"] == "valid" and w.pilot() == "valid" and market() == [("live", "yes")]
+    row = dict(w.k._market_now(w.k.market), result="no")
+    unfinished(w, 503)
+    w.k.faults[("*", "GET", f"/markets/{T}")] = 404
+    w.k.raw[("GET", f"/historical/markets/{T}")] = lambda q: (200, json.dumps(dict(market=row)).encode())
+    assert w.check()["verdict"] == "incomplete" and market() == [("live", "yes"), ("archive", "no")]
+    w.k.raw.clear()
+    w.k.faults.clear()
+    assert "said no when this record last kept it" in w.pilot()      # which concludes nothing, and names the owner's check
+    for _ in range(2):
+        assert w.check()["verdict"] == "valid" and w.pilot() == "valid" and market() == [("live", "yes"), ("archive", "no"), ("live", "yes")]
 
 
 @pytest.mark.parametrize("again", [("no x3",), ("no x2, a field more",), ("no x2", "no x3"), ("no, damaged, x2", "no x2"), ("unlike", "no x2"), ("no x2", "no, no payout", "no x2")], ids=" / ".join)
