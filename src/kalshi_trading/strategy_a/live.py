@@ -30,7 +30,6 @@ from .. import guards, permissions
 from ..engine import Health
 from ..exchange import ExchangeError, RateLimited
 from ..feeds import ClockDriftMonitor
-from ..ledger import Ledger, LedgerError
 from ..money import ONE
 from . import sources, store
 
@@ -81,15 +80,9 @@ def opener(name: str, control_path: str, *, tickers=None, headers=None, connect=
     def open_():
         if check is not None:
             check()
-        try:
-            control = Ledger(control_path, readonly=True)
-        except LedgerError as e:
-            raise guards.NotReleased(f"BTC modes are sealed: no control ledger to read an acknowledgment or a permission from ({e})") from e
-        try:
-            return open_source(name, control, tickers=tickers() if callable(tickers) else tickers,
-                               headers=headers() if callable(headers) else headers, connect=connect, permits=permits)
-        finally:
-            control.close()
+        return permissions.read_file(control_path, lambda control: open_source(
+            name, control, tickers=tickers() if callable(tickers) else tickers, headers=headers() if callable(headers) else headers,
+            connect=connect, permits=permits))
     return open_
 
 

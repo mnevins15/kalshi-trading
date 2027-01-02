@@ -254,7 +254,7 @@ def test_every_request_passes_the_gates_again(tmp_path, online, monkeypatch):
             if name.startswith("control.db"):
                 os.rename(os.path.join(w.state, name), os.path.join(w.state, "away-" + name))
     rep = w.run(on_request=after(2, lose_the_record))
-    assert rep["ended"] == "refused" and "NotReleased" in rep["why"] and rep["requests_sent"] == 7 == w.venue.requests and not os.path.exists(control)
+    assert rep["ended"] == "refused" and "no control ledger to read" in rep["why"] and rep["requests_sent"] == 7 == w.venue.requests and not os.path.exists(control)
     with pytest.raises(L.LedgerError):
         w.run()                                                                      # no control ledger: the run does not begin
     for name in os.listdir(w.state):

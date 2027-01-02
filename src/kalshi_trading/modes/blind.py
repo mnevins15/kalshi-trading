@@ -232,7 +232,10 @@ def closed(e: BaseException, sealer: Sealer) -> Exception:
     or, when that one could not be written, nowhere."""
     kind = next((k for k in (shadow.ShadowBlocked, guards.NotReleased, guards.IsolationError, PermitError) if isinstance(e, k)), BlindFault)
     look = "Look at the disk (df -h) and at who owns the state folder"
-    if isinstance(e, (blind_log.SealError, OSError, sqlite3.Error)):
+    if isinstance(e, shadow.GateUnread):
+        why = (": whether its permission still stands could not be read at that moment (`kt permit status`). Nobody ended the run: it may be "
+               "started again") + ("" if sealer.ended else f". The end of this process's sealed log is missing. {look}")
+    elif isinstance(e, (blind_log.SealError, OSError, sqlite3.Error)):
         why = f": a file of its own could not be written. {look}" + ("" if sealer.ended else ". The end of its sealed log is missing")
     else:
         why = "; what it said is in the sealed record only" if sealer.ended else f"; what it said is lost, and so is the end of its sealed log. {look}"

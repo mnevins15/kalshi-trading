@@ -488,16 +488,11 @@ def grants_hold(control_path: str, subjects, uses, permits=()) -> None:
     what a connection or request asks first, in any thread. The permissions are asked first so that a closed gate is
     refused as such (NotReleased), whatever the grants say."""
     from . import permissions
-    from .ledger import Ledger, LedgerError
-    try:
-        control = Ledger(control_path, readonly=True)
-    except LedgerError as e:
-        raise NotReleased(f"BTC modes are sealed: no control ledger to read an acknowledgment or a permission from ({e})") from e
-    try:
+
+    def look(control) -> None:
         permissions.require(control, permits)
         require_grants(control, subjects, uses)
-    finally:
-        control.close()
+    permissions.read_file(control_path, look)
 
 
 def require_route(control_ledger, subject: str, use: str, server_region: str) -> None:
@@ -517,16 +512,11 @@ def route_holds(control_path: str, subject: str, use: str, server_region: str, p
     if subject not in ROUTE_SUBJECTS:
         raise DataNotGranted(f"{subject} is not a route's source")
     from . import permissions
-    from .ledger import Ledger, LedgerError
-    try:
-        control = Ledger(control_path, readonly=True)
-    except LedgerError as e:
-        raise NotReleased(f"BTC modes are sealed: no control ledger to read an acknowledgment or a permission from ({e})") from e
-    try:
+
+    def look(control) -> None:
         permissions.require(control, permits)
         require_route(control, subject, use, server_region)
-    finally:
-        control.close()
+    permissions.read_file(control_path, look)
 
 
 def grants_state(control_ledger) -> dict:

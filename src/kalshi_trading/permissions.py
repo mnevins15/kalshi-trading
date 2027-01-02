@@ -23,7 +23,12 @@ build that words a permission differently closes the earlier ones, and the owner
 WHAT CLOSES ONE. Its end, which every permission has. A revocation. A restart of the machine (the owner, 24 December 2026:
 "a reboot should end an approval"). And, for as long as it lasts, a closed interval. From that moment every new connection
 and every request is refused, and a run that is going ends at its next second, for good (while its strategy process is slow
-to answer, when it has answered: `client.Core` waits 120 s at most). An armed pilot looks for itself (`Pass.ended`).
+to answer, when it has answered: `client.Core` waits 120 s at most). It does so too when the permission was given again
+meanwhile, or the closed interval has passed by then (`Pass.follows`). An armed pilot looks for itself (`Pass.ended`).
+
+CLOSED FOR A MOMENT IS NOT THE END OF ONE. When the records cannot be read, or the machine's clock stands before the
+permission's beginning, nothing is open at that moment, as ever; but nobody took the permission back. Then the refusal is
+`CannotTell`: a run stops as for a fault and may be started again, and a source asks once more at its next turn.
 
 A CLOSED INTERVAL BELONGS TO THE MACHINE, NOT TO ONE PERMISSION. The owner names it when giving one (`--closed`). It goes on
 ONE list in the control ledger (`CLOSED`), written with that permission, and every permission keeps it, those given later too:
@@ -99,6 +104,11 @@ ALWAYS_CLOSED = ("whatever this says: 7 to 29 December 2026 (the protected windo
 
 class NotPermitted(guards.NotReleased):
     """No permission for this use is in force, and no release acknowledgment opens the gate. Nothing was opened or asked."""
+
+
+class CannotTell(NotPermitted):
+    """The gate is closed at this moment because what would open it cannot be read, or the machine's clock stands before its
+    beginning. Nobody ended it: whoever asks again later may find it open."""
 
 
 def _utc(ms: int) -> str:
@@ -339,7 +349,7 @@ def _around(control, now_ms: int | None = None) -> tuple:
 
 def _look(control, use: str, around: tuple) -> tuple[dict | None, str, str]:
     """(the record, its state, why it is not open). The state is `open`; `later` or `interval` (given and alive, and
-    not open at this moment); or `shut`."""
+    not open at this moment); `unread` (what would show whether it is open cannot be read); or `shut`."""
     raw = control.get_meta(_key(use)) if control is not None else None
     if not raw:
         return None, "shut", "none is on record"
@@ -355,22 +365,22 @@ def _look(control, use: str, around: tuple) -> tuple[dict | None, str, str]:
         return rec, "shut", "it was revoked"
     boot = guards.boot_id()
     if boot is None:
-        return rec, "shut", "this boot of the machine cannot be identified"
+        return rec, "unread", "this boot of the machine cannot be identified"
     if rec.get("boot") != boot:
         return rec, "shut", "it was given before this machine last started, or on another one: a restart ends a permission"
     if files is None:
-        return rec, "shut", f"this boot's own record of it cannot be read ({RUN_DIR})"
+        return rec, "unread", f"this boot's own record of it cannot be read ({RUN_DIR})"
     given, revoked = files.get(rec["id"], (None, False))
     if revoked:
         return rec, "shut", "it was revoked on this boot"
     if _unreadable(files):
-        return rec, "shut", f"a file of this boot's own record cannot be read ({RUN_DIR}): `kt permit revoke {use}` closes it, and so does a restart"
+        return rec, "unread", f"a file of this boot's own record cannot be read ({RUN_DIR}): `kt permit revoke {use}` closes it, and so does a restart"
     if given is None or (given["digest"], given["use"]) != (rec["digest"], use):
         return rec, "shut", "this boot has no record of it being given here: a restored or copied ledger opens nothing"
     if now >= rec["until_ts"]:
         return rec, "shut", f"it ended at {_utc(rec['until_ts'])}"
     if closed is None:
-        return rec, "shut", "the list of closed intervals on record cannot be read, so nothing is open"
+        return rec, "unread", "the list of closed intervals on record cannot be read, so nothing is open"
     other = _beside(use, files, now)
     if other is not None:
         return rec, "shut", f"{NAMES[other]} was given on this boot too, and each excludes the other: revoke one of them"
@@ -431,6 +441,15 @@ class Pass:
         now = self.at if now_ms is None else now_ms
         return max(-(-t // 1000) for t in (self.ts, *(b for a, b in self.closed if a <= now)))
 
+    def follows(self, last: "Pass") -> str | None:
+        """Why what was going at the look `last` does not go on under this one, or None when it does. The gate was open at
+        both. But a permission that was taken back and given again in between is another one, and a closed interval may be
+        shorter than the second a run was busy with."""
+        if self.given != last.given:
+            return "a permission it stood on was revoked, and given again: that is another one"
+        gone = next((c for c in self.closed if last.at < c[1] <= self.at), None)
+        return None if gone is None else f"a closed interval has passed since it last looked, {_span(*gone)}"
+
     def ended(self, now_ms: int) -> str | None:
         """Why what this pass stands on is over, or None while it stands. Read from this boot's record alone: no ledger is
         opened, so it is quick, and it finds a revocation whatever became of the ledger. An armed pilot asks it at every turn
@@ -453,7 +472,7 @@ class Pass:
         if now_ms >= self.until:
             return f"the {self.words()} ended at {_utc(self.until)}"
         for a, b in _merged(self.closed, *(f["closed"] for f, _revoked in files.values() if f is not None)):
-            if a <= now_ms < b:
+            if a <= now_ms and self.at < b:                      # over again by now, perhaps: the sender waits seconds for an order's answer
                 return f"a closed interval began at {_utc(a)}"
         return None
 
@@ -465,7 +484,8 @@ def require(control, uses=()) -> Pass:
     """THE GATE OF EVERY BTC ACTIVITY, read afresh at every call (every connection, request, start, preview and arming, and
     every second of a run). Open when the release acknowledgment is on record and meets every rule, which no machine that
     can reach a venue can show today, or when a permission is in force for EACH of `uses`. A caller that names no use is
-    opened by the acknowledgment alone. Raises `guards.NotReleased` (`NotPermitted`)."""
+    opened by the acknowledgment alone. Raises `guards.NotReleased`: `NotPermitted`, or `CannotTell` where nothing but a record
+    that cannot be read, or the clock, keeps it closed at this moment."""
     uses = named(uses)
     try:
         return Pass(_MADE_HERE, uses, guards.require_release(control)["ts"], True, at=control.now())
@@ -478,7 +498,8 @@ def require(control, uses=()) -> Pass:
     shut = [f"{NAMES[u]}: {why}" for u, (_rec, state, why) in seen.items() if state != "open"]
     if shut:
         blind = "blind" in _standing(files or {}, now) and any(_excludes("blind", u) for u in uses)
-        raise NotPermitted(f"{sealed} permission is in force for it (kt permit status): " + "; ".join(shut) + (
+        nobodys = all(state in ("open", "unread", "later") for _rec, state, _why in seen.values())
+        raise (CannotTell if nobodys else NotPermitted)(f"{sealed} permission is in force for it (kt permit status): " + "; ".join(shut) + (
             ". Blind observation was given on this boot: nothing whose results can be read runs beside it. A blind run is the "
             "observe run previewed with --blind" if blind else ""))
     recs = [(u, rec) for u, (rec, _state, _why) in seen.items()]
@@ -486,17 +507,24 @@ def require(control, uses=()) -> Pass:
                 tuple((u, r["id"], r["digest"]) for u, r in recs))
 
 
-def require_file(control_path: str, uses=()) -> Pass:
-    """`require`, read from the control ledger's FILE: for any thread, at any moment."""
+def read_file(control_path: str, look):
+    """`look(control)` on the control ledger's FILE, opened for this one look: for any thread, at any moment (a ledger object
+    belongs to the thread that made it). A file that is not there, or cannot be read at this moment, opens nothing and ends
+    nothing (`CannotTell`)."""
     from .ledger import Ledger, LedgerError
     try:
         control = Ledger(control_path, readonly=True)
-    except LedgerError as e:
-        raise guards.NotReleased(f"BTC modes are sealed: no control ledger to read an acknowledgment or a permission from ({e})") from e
-    try:
-        return require(control, uses)
-    finally:
-        control.close()
+        try:
+            return look(control)
+        finally:
+            control.close()
+    except (LedgerError, sqlite3.Error) as e:
+        raise CannotTell(f"BTC modes are sealed: no control ledger to read an acknowledgment or a permission from ({type(e).__name__}: {e})") from e
+
+
+def require_file(control_path: str, uses=()) -> Pass:
+    """`require`, read from the control ledger's FILE (`read_file`)."""
+    return read_file(control_path, lambda control: require(control, uses))
 
 
 def shown(by) -> None:
@@ -623,7 +651,8 @@ def give(control, rec: dict, typed: str) -> None:
 def revoke(control, use: str, *, by: str, why: str) -> dict:
     """Close one, now: the next connection, request, preview or arming it stood behind is refused, a run under it ends at its
     next second, and an armed pilot ends. Every one of this use that was given on this boot is closed, whichever ledger it was
-    written into, and every file of this boot's record that cannot be read.
+    written into, and every file of this boot's record that cannot be read. Where the folder of that record is there and cannot
+    be looked at, another ledger's may stand in it: it is not said to be closed.
 
     {"this_boot": closed on this boot, which is what an armed pilot sees, "ledger": written there}. Where `this_boot` is False,
     an armed pilot is NOT ended by this; where `ledger` is False, this boot's record closes it and a restart ends it."""
@@ -637,12 +666,16 @@ def revoke(control, use: str, *, by: str, why: str) -> dict:
         rec = json.loads(raw) if raw else None
     except (TypeError, ValueError, sqlite3.Error):
         pass
-    ids = {i for i, (f, _revoked) in (_this_boot() or {}).items() if f is None or f["use"] == use}
+    files = _this_boot()
+    ids = {i for i, (f, _revoked) in (files or {}).items() if f is None or f["use"] == use}
     if isinstance(rec, dict) and _FILE.fullmatch(f"given-{rec.get('id')}"):
         ids.add(rec["id"])
+    unseen = files is None and os.path.lexists(run_dir())
     if not raw and not ids:
-        raise NotPermitted(f"{NAMES[use]}: none is on record, so there is nothing to revoke")
-    here = all([_shut_here(i) for i in sorted(ids)])           # each of them, whatever became of the one before
+        raise NotPermitted(f"{NAMES[use]}: none is on record" + (
+            f" in this ledger, and this boot's own record cannot be looked at ({RUN_DIR}): one of another ledger may stand there. "
+            "A restart of this machine ends it" if unseen else ", so there is nothing to revoke"))
+    here = all([_shut_here(i) for i in sorted(ids)]) and not unseen         # each of them, whatever became of the one before
     if control is None:
         return {"this_boot": here, "ledger": False}
     done = {"ts": control.now(), "by": who, "why": said}
@@ -683,16 +716,21 @@ def state(control) -> dict:
     return out
 
 
-def closed_intervals(control) -> list[str]:
-    """Every closed interval on record, which every permission keeps, in words."""
+def closed_spans(control) -> tuple | None:
+    """Every closed interval on record, which every permission keeps ([from, until) in milliseconds); None: it cannot be read."""
     held = _held(control)
-    if held is None:
-        return ["the list on record cannot be read, so nothing is open"]
-    return [_span(a, b) for a, b in _merged(held, *(f["closed"] for f, _revoked in (_this_boot() or {}).values() if f is not None))]
+    return None if held is None else _merged(held, *(f["closed"] for f, _revoked in (_this_boot() or {}).values() if f is not None))
+
+
+def closed_intervals(control) -> list[str]:
+    """`closed_spans`, in words."""
+    spans = closed_spans(control)
+    return ["the list on record cannot be read, so nothing is open"] if spans is None else [_span(a, b) for a, b in spans]
 
 
 CLOSED_MEANS = ("In a closed time nothing of BTC runs on this machine under any permission, and no candle or market of it is asked for, "
-                "then or later. Every later permission keeps it, and no command takes it back.")
+                "then or later. Every later permission keeps it, and no command takes it back. What is on record here already stays, and the "
+                "rule goes on reading it: name a closed time before its data comes in.")
 CLOSED_COSTS = ("What it costs: the rule has no value until seven days after a closed time ends, and no market counts for the launch until "
                 "about 64 days after it.")
 

@@ -521,6 +521,40 @@ def test_a_market_read_beside_a_closed_interval_is_settled_and_never_asked_for(t
     st.close()
 
 
+def test_a_market_read_before_the_first_second_a_run_may_ask_for_is_settled_whole_and_never_asked_for(tmp_path):
+    """`earliest_s`: the record outlives a run and its permission, and the request begins with the minute before the first read."""
+    def read(st, market, *ends):
+        for e in ends:
+            st.put_read({"market": market, "minute": e, "hour": E + 3600, "strike": 50100.0, "event": "E", "read": [["E-T1", 50000.0]], "below": 1, "whole": True,
+                         "unknown": {}, "young": [], "problem": None})
+    st = ladder.QuoteStore(str(tmp_path / "ladder.db"))
+    read(st, A, E, E + 60, E + 120)
+    read(st, B, E + 600)
+    back = ladder.Backcheck(st, earliest_s=E - 119)                                # one second too late for the candle of E - 60
+    back.closed(A, E + 180, "yes")
+    back.closed(B, E + 660, "no")
+    back.plan(E + 900)
+    note = "from before this run's permission: never asked"
+    kept = st.markets()[A]
+    assert (kept["answered"], kept["asked"], kept["last_asked_s"], kept["last_answered_s"], kept["note"]) == (2, 0, None, None, note)
+    assert back.request()["market"] == B and back.request()["start_ts"] == E + 540 and back.report() == {
+        **dict.fromkeys(back.counts, 0), "requests_planned": 1, "markets_never_asked_as_from_before_the_permission": 1, "waiting_for_an_answer": True}
+    back.want = None
+    for s in range(E + 905, E + 20_000, 5):
+        back.plan(s)
+        assert back.want is None or back.want["market"] == B, s                    # not later either, and not its later minutes alone
+        back.want = None
+    st.close()
+    for earliest in (E - 120, None):                                               # from that second on, or where nothing limits it: asked
+        st = ladder.QuoteStore(str(tmp_path / f"ladder-{earliest}.db"))
+        read(st, A, E, E + 60, E + 120)
+        back = ladder.Backcheck(st, earliest_s=earliest)
+        back.closed(A, E + 180, "yes")
+        back.plan(E + 900)
+        assert back.request()["market"] == A and back.request()["start_ts"] == E - 60 and st.markets()[A]["note"] is None
+        st.close()
+
+
 def test_the_candle_read_is_refused_before_anything_is_sent(tmp_path):
     class Transport:
         def __init__(self, *answers):

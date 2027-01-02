@@ -800,7 +800,8 @@ def _permit_revoke(a, cfg) -> int:
             control.close()
     if done["this_boot"] and done["ledger"]:
         print(f"revoked: {name}. Every new connection and request it stood behind is refused from now on. A run under it ends at its next "
-              "second, for good, and so does an armed pilot.")
+              "second, for good, and so does an armed pilot. A run whose process is down cannot go on either: given again, the permission is "
+              "another one, and the run needs a new preview.")
         return 0
     if done["this_boot"]:
         print(f"{name}: CLOSED ON THIS BOOT, as a revocation is, and a restart of this machine ends it too. But the control ledger could "
@@ -2063,12 +2064,14 @@ def cmd_shadow(a, cfg):
               "and then start the run itself with:  kt --config <cfg> shadow run")
         lacks = p.get("spot_minutes_nobody_asks_for")
         if lacks:                                                # last, just above the prompt
+            never = [(lacks.get("of_those_in_the_protected_window", 0), "the protected window"), (lacks.get("of_those_in_a_closed_interval", 0), "a closed interval")]
             print(f"\nNOTE, before you arm this: {lacks['minutes']} minutes of the rule's last seven days ({lacks['first']} to {lacks['last']}) are\n"
-                  f"on no record, and this run never asks for them: the rule would have no value before {lacks['the_rule_has_no_value_before']}.\n"
-                  "Only  kt backfill  asks for them, from an hour and two minutes after this run's permission began. Run it first, then preview this again.")
-            sealed = lacks.get("of_those_in_the_protected_window")
-            if sealed:
-                print(f"{sealed} of them lie in the protected window: nothing ever asks for those, and the rule waits until seven days after its end.")
+                  f"on no record, and this run never asks for them: the rule would have no value before {lacks['the_rule_has_no_value_before']}.")
+            if lacks["minutes"] > sum(n for n, _where in never):
+                print("Only  kt backfill  asks for them, from an hour and two minutes after this run's permission began. Run it first, then preview this again.")
+            for n, where in never:
+                if n:
+                    print(f"{n} of them lie in {where}: nothing ever asks for those, and the rule waits until seven days after its end.")
     else:
         permit = shadow.arm(control, led, cfg["artifacts_dir"], run_id=a.run_id, approval=a.approve, env=api.env, account=api.account,
                             feed_status=fs, seal_key=seal_key)
@@ -2116,7 +2119,15 @@ def cmd_backfill(a, cfg):
                 control.close()
             _p(backfill.plan(os.path.join(cfg["state_dir"], warmup.STORE), int(time.time()), check_days=a.check_days, lift=lift))
         else:
-            _p(backfill.plan(spot, int(time.time()), **span))
+            control = _db(cfg, "control.db", readonly=True) if os.path.exists(os.path.join(cfg["state_dir"], "control.db")) else None
+            try:
+                closed = permissions.closed_spans(control)
+            finally:
+                if control is not None:
+                    control.close()
+            if closed is None:
+                raise backfill.BackfillBlocked("the list of closed intervals on record cannot be read (kt permit status), and no request is planned without it")
+            _p(backfill.plan(spot, int(time.time()), closed=closed, **span))
         print("A plan only: nothing was asked of any host, and nothing can be before the owner's permission for history (kt permit status).")
         return 0
     if a.bf_cmd == "run":
@@ -2512,14 +2523,15 @@ def parser() -> argparse.ArgumentParser:
                                                   "blind, paper: 31). A restart of this machine ends it too")
     o.add_argument("--from", dest="begin", help="when it begins, UTC (default: the moment its terms are shown)")
     o.add_argument("--closed", nargs=2, action="append", metavar=("FROM", "TO"),
-                   help="a time in which nothing of BTC runs on this machine and whose candles and markets are never asked for, UTC; repeat for more. "
-                        "PERMANENT: every later permission keeps it and no command takes it back. The rule has no value until seven days after it")
+                   help="a time in which nothing of BTC runs on this machine and whose candles and markets are not asked for, then or later, UTC; repeat "
+                        "for more. PERMANENT: every later permission keeps it and no command takes it back. The rule has no value until seven days "
+                        "after it. Name it before its data comes in: what is on record already stays and goes on being read")
     o.add_argument("--basis", required=True, help="why you give it, in your own words: what you read or were told, by whom and when")
     o.add_argument("--by", required=True)
     o.add_argument("--research-file", help="blind, paper, pilot: the name of research's statement this rests on (this engine does not read it)")
     o.add_argument("--research-sha256", help="blind, paper, pilot: that statement's SHA-256, as research sent it to you")
-    o = d.add_parser("revoke", help="close one now: every new connection and request is refused, a run under it ends at its next second and an "
-                                    "armed pilot ends (exit 0 only when that is so and it is in the ledger)")
+    o = d.add_parser("revoke", help="close one now: every new connection and request is refused, a run under it ends at its next second (one whose "
+                                    "process is down cannot go on) and an armed pilot ends (exit 0 only when that is so and it is in the ledger)")
     o.add_argument("use", choices=permissions.USES)
     o.add_argument("--by", required=True)
     o.add_argument("--why", required=True)

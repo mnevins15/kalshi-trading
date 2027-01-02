@@ -123,7 +123,9 @@ POLLED = ("kalshi_rest", "kalshi_hourly_rest", "kalshi_hourly_candles", "coinbas
 # is no request, no answer and no evidence.
 ASKED_WHEN_DUE = ("kalshi_hourly_candles", "coinbase_candles", "deribit_history")
 DENIED_STATUS = (401, 403, 451)
-_LOCAL = re.compile(r"^(?:DataNotGranted|NotReleased|SourceBlocked|IsolationError|AdapterDisabled|OfflineError|ShadowBlocked|PermitError)\b")
+# What this engine's own guards raise, by the names their messages begin with in a source's event: every `guards.IsolationError`, and the two others.
+_LOCAL = re.compile(r"^(?:IsolationError|DataNotGranted|NotReleased|NotPermitted|CannotTell|Excluded|SourceBlocked|AdapterDisabled|ShadowBlocked|BackfillBlocked|"
+                    r"WarmupBlocked|CheckOver|OfflineError|PermitError)\b")
 _HTTP = re.compile(r"\bHTTP(?:/\d(?:\.\d)?)? (\d{3})\b")
 _TICKER = re.compile(r"\b[A-Z][A-Z0-9]*-[A-Z0-9][A-Z0-9.\-]*")
 _DIGITS = re.compile(r"\d+")
@@ -776,7 +778,8 @@ def run(*, state_dir: str, artifacts_dir: str, connect_api, stop_files, seconds:
             if held["a"] is None:
                 raise                                            # refused before anything ran: the whole answer
             if isinstance(e, guards.NotReleased):
-                held["ended"] = held["closed"] = "its permission ended, was revoked or came to a closed interval while it ran, and it stopped at once"
+                held["ended"] = held["closed"] = ("whether its permission still stands could not be read" if isinstance(e, permissions.CannotTell) else
+                                                  "its permission ended, was revoked or came to a closed interval") + " while it ran, and it stopped at once"
             else:
                 held["ended"] = f"a data grant was withdrawn or expired while it ran, and it stopped at once ({redact(e)})"
             held["lost"] = grants_lost(control_path, attach, options_route)

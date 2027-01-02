@@ -67,6 +67,11 @@ class ShadowBlocked(guards.IsolationError):
     pass
 
 
+class GateUnread(RuntimeError):
+    """Whether the permission of a run still stands could not be read (`permissions.CannotTell`). The run stopped there, as it
+    does at a closed gate. But nobody ended the permission, so this is a fault of the process and not the end of the run."""
+
+
 @dataclass(frozen=True)
 class ShadowPermit:
     """Permission to observe and to paper-trade. It carries nothing an order needs and nothing accepts it for one."""
@@ -183,13 +188,40 @@ def _reaches(control_ledger, permits: tuple, now_ms: int, end_ms: int) -> permis
     return opened
 
 
-def left_out(spot_record: str, from_s: int, now_s: int) -> dict | None:
+def stands(control_ledger, shadow_ledger: L.Ledger, permit: ShadowPermit) -> permissions.Pass:
+    """The permissions this run goes on under, asked at every start of it. They are the ones it was armed or last started under:
+    one that was revoked and given again is another, and ends a run that is not going at that moment as it ends one that is
+    (`permissions.Pass.follows`). A restart of the machine ended them all, and then the ones given since take their place. A run
+    that was armed without this record (`STANDS_ON`) is over."""
+    opened = permissions.require(control_ledger, permits_for(permit.phase, evaluator=permit.evaluator, blind=permit.blind))
+    last = json.loads(shadow_ledger.get_meta(STANDS_ON) or "{}")
+    if last.get("run_id") != permit.run_id:
+        why = "nothing on record says which permission it was armed under"
+    elif last["boot"] == guards.boot_id() and last["given"] != _given(opened):
+        why = "a permission it stood on was revoked, and given again: that is another one"
+    else:
+        return opened
+    end(shadow_ledger, f"start ({why})")
+    raise ShadowBlocked(f"{why}. This run is over: preview again")
+
+
+def stands_on(shadow_ledger: L.Ledger, run_id: str, opened: permissions.Pass) -> None:
+    """Put on record which permissions the run stands on from now on (`stands`)."""
+    shadow_ledger.set_meta(STANDS_ON, json.dumps(dict(run_id=run_id, boot=guards.boot_id(), given=_given(opened))))
+
+
+def _given(opened: permissions.Pass) -> list:
+    return [list(g) for g in opened.given]
+
+
+def left_out(spot_record: str, from_s: int, now_s: int, closed=()) -> dict | None:
     """The minutes of the rule's last seven days that are on no record and that a run which may ask from `from_s` on will never ask
     for (`permissions.Pass.first_s`: none from before its permission began); None when there are none. Files only.
 
     One such minute leaves the rule without a value until seven days and two minutes after it began. What asks for earlier minutes
     is `kt backfill`, before the run is started: a running process does not read what is fetched meanwhile. Nothing ever asks for
-    those of the protected window, which the last seven days reach until 6 January 2027: they are counted apart."""
+    those of the protected window, which the last seven days reach until 6 January 2027, nor for those of the `closed` intervals
+    on record (`permissions.Pass.closed`): each are counted apart."""
     from ..strategy_a import store
     first, end = (now_s // 60 - store.WEEK_MIN - 1) * 60, -(-int(from_s) // 60) * 60
     if os.path.exists(spot_record):
@@ -203,12 +235,16 @@ def left_out(spot_record: str, from_s: int, now_s: int) -> dict | None:
     if not runs:
         return None
     last, edge = runs[-1][1] - 60, guards.PROTECTED_END_MS // 1000
-    sealed = sum((min(b, edge) - a) // 60 for a, b in runs if a < edge)
-    return dict(minutes=sum((b - a) // 60 for a, b in runs), first=permissions._utc(runs[0][0] * 1000), last=permissions._utc(last * 1000),
-                **({"of_those_in_the_protected_window": sealed} if sealed else {}),
+    count = lambda spans: sum((b - a) // 60 for a, b in spans)   # noqa: E731
+    later = [(max(a, edge), b) for a, b in runs if b > edge]     # what does not lie in the protected window
+    minutes, sealed, shut = count(runs), count(runs) - count(later), count(later) - count(store.without_closed(later, closed))
+    places = (["the protected window"] if sealed else []) + (["a closed interval"] if shut else [])
+    return dict(minutes=minutes, first=permissions._utc(runs[0][0] * 1000), last=permissions._utc(last * 1000),
+                **({"of_those_in_the_protected_window": sealed} if sealed else {}), **({"of_those_in_a_closed_interval": shut} if shut else {}),
                 the_rule_has_no_value_before=permissions._utc((last + store.WEEK_MIN * 60 + 120) * 1000),
-                note="on no record, and this run never asks for them: `kt backfill` does, before the run is started"
-                     + (", except for those of the protected window, which nothing ever asks for" if sealed else ""))
+                note="on no record, and nothing ever asks for them: they lie in " + " or in ".join(places) if sealed + shut == minutes else
+                     "on no record, and this run never asks for them: `kt backfill` does, before the run is started"
+                     + (", except for those of " + " and of ".join(places) + ", which nothing ever asks for" if places else ""))
 
 
 def _hash(p: dict) -> str:
@@ -296,7 +332,7 @@ def preview(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, env:
                  candle_history_from_s=first,
                  candle_history_note="minutes before this second are never asked of the venue; minutes of the protected window are never "
                                      "asked or stored whatever this says")
-        lacks = None if spot_record is None else left_out(spot_record, first, now // 1000)
+        lacks = None if spot_record is None else left_out(spot_record, first, now // 1000, opened.closed)
         if lacks is not None:
             p["spot_minutes_nobody_asks_for"] = lacks
     if blind:
@@ -332,7 +368,7 @@ def arm(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, run_id: 
         if blinded.usable(seal_key) != sealed_to:
             raise ShadowBlocked("the configuration names another sealing key than this preview showed: preview again")
     require_ready(control_ledger, artifacts_dir, feed_status, phase=phase, permits=permits)
-    _reaches(control_ledger, permits, shadow_ledger.now(), stored["window_end_ts"])
+    opened = _reaches(control_ledger, permits, shadow_ledger.now(), stored["window_end_ts"])
     try:
         shadow_ledger.consume_authorization(run_id=run_id, kind=KIND, preview_hash=row["preview_hash"], account=account, env=env)
     except L.AuthorizationError as e:
@@ -350,6 +386,7 @@ def arm(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, run_id: 
     # The two fields of a blind observation are written for one only: any other run stays readable by the build before this.
     record = {k: v for k, v in asdict(permit).items() if permit.blind or k not in ("blind", "seal_key")}
     shadow_ledger.set_meta_dropping("shadow_run", json.dumps(record, sort_keys=True), RUN_MARKERS)
+    stands_on(shadow_ledger, run_id, opened)                     # beside the record, never in it: a build before this one still reads that
     if stored.get("candle_history_from_s") is not None:
         shadow_ledger.set_meta("candle_history_from_s", int(stored["candle_history_from_s"]))
     shadow_ledger.journal("shadow_armed", {"run_id": run_id, "end_ts": permit.end_ts, "phase": permit.phase,
@@ -360,7 +397,8 @@ def arm(control_ledger, shadow_ledger: L.Ledger, artifacts_dir: str, *, run_id: 
     return permit
 
 
-RUN_MARKERS = ("shadow_ended", "shadow_started")   # written for one run (`end`; a process's first start): dropped when the next is armed
+STANDS_ON = "shadow_stands_on"
+RUN_MARKERS = ("shadow_ended", "shadow_started", STANDS_ON)   # written for one run (`end`; a process's first start; `stands_on`): dropped when the next is armed
 
 
 def active(shadow_ledger: L.Ledger) -> ShadowPermit | None:

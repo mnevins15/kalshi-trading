@@ -112,6 +112,20 @@ class BackfillPermit:
     CAN_SEND_ORDERS = False
 
 
+class Around(store.Held):
+    """What a backfill may ask for and keep in the ordinary record: nothing of the protected window, and nothing of the `closed`
+    intervals on record (`permissions.Pass.closed`). It steps around both."""
+
+    def __init__(self, closed=()):
+        self.closed = tuple(closed)
+
+    def holds(self, t: int) -> bool:
+        return bool(self.parts(t, t + 60))
+
+    def parts(self, a: int, b: int) -> list[tuple[int, int]]:
+        return store.without_closed(super().parts(a, b), self.closed)
+
+
 def _utc(s: int) -> str:
     return datetime.fromtimestamp(s, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
@@ -134,10 +148,11 @@ def _requests(ranges) -> int:
 
 # ----------------------------------------------------------------------------------- what would be asked
 def plan(store_path: str, now_s: int, *, days: int = store.LOAD_DAYS, from_s: int | None = None, until_s: int | None = None,
-         check_days: int = 0, lift: "warmup.Lift | None" = None) -> dict:
+         check_days: int = 0, lift: "warmup.Lift | None" = None, closed=()) -> dict:
     """What a backfill authorized now would ask for. Arithmetic on dates and a read of this engine's own record: no
-    network, and nothing of the protected window (its minutes are not counted as missing, because they are never
-    asked for). Usable without a permission, when it shows what is not on hand and why it cannot yet be asked for.
+    network, and nothing of the protected window or of a `closed` interval on record (`permissions.closed_spans`): their
+    minutes are not counted as missing, because they are never asked for. Usable without a permission, when it shows what
+    is not on hand and why it cannot yet be asked for.
 
     With `lift` (the warm-up exception in force): the minutes it holds and nothing else, from ITS record (`store_path`
     is then that record); no range can be named."""
@@ -159,12 +174,13 @@ def plan(store_path: str, now_s: int, *, days: int = store.LOAD_DAYS, from_s: in
         raise BackfillBlocked(f"only minutes that ended {SETTLED_S} s ago or more are asked for (until {_utc(latest)}): the present belongs to the live record")
     if first >= end:
         raise BackfillBlocked("the range is empty")
-    ranges = store.outside_window(first, end)
+    held, unsealed = Around(closed), _minutes(store.outside_window(first, end))
+    ranges = held.parts(first, end)
     if os.path.exists(store_path):
         st = store.MinuteStore(store_path, readonly=True)
         try:
-            missing = [g for a, b in st.missing(first, end) for g in store.outside_window(a, b)]
-            again = [g for a, b in st.unconfirmed_absent(first, end, store.NEVER) for g in store.outside_window(a, b)]
+            missing = [g for a, b in st.missing(first, end) for g in held.parts(a, b)]
+            again = [g for a, b in st.unconfirmed_absent(first, end, store.NEVER) for g in held.parts(a, b)]
             history = st.history(now_s)
         finally:
             st.close()
@@ -172,11 +188,12 @@ def plan(store_path: str, now_s: int, *, days: int = store.LOAD_DAYS, from_s: in
         missing, again = list(ranges), []
         history = dict(days_the_clock_reads=store.CLOCK_DAYS, days_on_hand=0, complete=False, note="no record yet")
     check_from = max(first, end - int(check_days) * DAY_S)
-    checks = store.outside_window(check_from, end) if check_days else []
+    checks = held.parts(check_from, end) if check_days else []
     requests = _requests(missing) + _requests(again) + _requests(checks)
     return dict(first_minute_s=first, end_minute_s=end, first_minute=_utc(first), end_of_the_last_minute=_utc(end),
                 ranges_asked=[[a, b] for a, b in ranges], minutes_in_the_ranges=_minutes(ranges),
-                minutes_of_the_protected_window_stepped_around=(end - first) // 60 - _minutes(ranges),
+                minutes_of_the_protected_window_stepped_around=(end - first) // 60 - unsealed,
+                minutes_of_closed_intervals_stepped_around=unsealed - _minutes(ranges),
                 minutes_missing_from_the_record=_minutes(missing), minutes_to_ask_once_more=_minutes(again),
                 minutes_to_ask_a_second_time_for_revisions=_minutes(checks), requests_expected=requests,
                 the_history_now=history)
@@ -206,6 +223,7 @@ def _plan_lifted(store_path: str, now_s: int, lift: "warmup.Lift", *, check_days
     requests = _requests(missing) + _requests(again) + _requests(checks)
     return dict(first_minute_s=first, end_minute_s=end, first_minute=_utc(first), end_of_the_last_minute=_utc(end),
                 ranges_asked=[[a, b] for a, b in ranges], minutes_in_the_ranges=_minutes(ranges), minutes_of_the_protected_window_stepped_around=0,
+                minutes_of_closed_intervals_stepped_around=0,
                 minutes_held_under_the_warm_up_exception=_minutes(ranges), warm_up_exception=lift.run_id,
                 forward_start=_utc(lift.forward_start_s), minutes_missing_from_the_record=_minutes(missing), minutes_to_ask_once_more=_minutes(again),
                 minutes_to_ask_a_second_time_for_revisions=_minutes(checks), requests_expected=requests,
@@ -267,11 +285,11 @@ def preview(control_ledger, led: L.Ledger, store_path: str, *, enabled: bool, pe
         raise BackfillBlocked(f"an authorization stays open 1 to {MAX_OPEN_HOURS} hours")
     if active(led) is not None:
         raise BackfillBlocked("a backfill is already authorized on this ledger; end it with `kt disarm` first")
-    pl = plan(store_path, now // 1000, days=days, from_s=from_s, until_s=until_s, check_days=check_days, lift=lift)
+    pl = plan(store_path, now // 1000, days=days, from_s=from_s, until_s=until_s, check_days=check_days, lift=lift, closed=opened.closed)
     if not pl["ranges_asked"]:
-        raise BackfillBlocked("every minute of that range lies inside the protected window: nothing can be asked")
-    if any(opened.touches_closed(a, b) for a, b in pl["ranges_asked"]):
-        raise BackfillBlocked("that range touches a closed interval of the permission for history: name one that does not (--from, --until)")
+        raise BackfillBlocked("every minute of that range lies inside the protected window or a closed interval on record: nothing can be asked")
+    if any(opened.touches_closed(a, b) for a, b in pl["ranges_asked"]):      # only the exception's: any other range is asked for around them
+        raise BackfillBlocked("the minutes that the exception's forward start needs touch a closed interval on record: nothing can be asked")
     _reaches(opened, now, now + int(open_hours) * 3_600_000)
     spec = sources.SOURCES[SOURCE]
     run_id = "backfill-" + uuid.uuid4().hex[:16]
@@ -293,6 +311,7 @@ def preview(control_ledger, led: L.Ledger, store_path: str, *, enabled: bool, pe
              first_minute_s=pl["first_minute_s"], end_minute_s=pl["end_minute_s"], first_minute=pl["first_minute"],
              end_of_the_last_minute=pl["end_of_the_last_minute"], ranges_asked=pl["ranges_asked"],
              minutes_of_the_protected_window_stepped_around=pl["minutes_of_the_protected_window_stepped_around"],
+             minutes_of_closed_intervals_stepped_around=pl["minutes_of_closed_intervals_stepped_around"],
              minutes_missing_from_the_record=pl["minutes_missing_from_the_record"], check_days=int(check_days),
              minutes_to_ask_a_second_time_for_revisions=pl["minutes_to_ask_a_second_time_for_revisions"],
              requests_expected=pl["requests_expected"], requests_at_most=max_requests, pace_ms=int(pace_ms),
@@ -673,7 +692,7 @@ def run(*, state_dir: str, enabled, stop_file: str | None = None, get=live.https
             raise BackfillBlocked("no backfill authorization is armed and open (kt backfill preview, then arm)")
         control = L.Ledger(control_path, readonly=True)
         try:
-            _require(control, switch(), led.now())
+            opened = _require(control, switch(), led.now())
             lift = _lift_in_force(control, permit, now_ms=led.now()) if permit.lift_run_id else None
         finally:
             control.close()
@@ -681,7 +700,7 @@ def run(*, state_dir: str, enabled, stop_file: str | None = None, get=live.https
             st = store.MinuteStore(os.path.join(state_dir, "spot-minutes.db"))
         else:
             st = warmup.open_record(os.path.join(state_dir, warmup.STORE), lift)
-        job = Fill(st, permit, lift or store.OUTSIDE)
+        job = Fill(st, permit, lift or Around(opened.closed))            # an interval named since the preview is stepped around as well
         key = REQUESTS + permit.run_id
         sent = {"n": int(led.get_meta(key) or 0)}
         host = sources.SOURCES[SOURCE]["host"]

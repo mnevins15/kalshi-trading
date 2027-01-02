@@ -88,6 +88,16 @@ def outside_window(a: int, b: int) -> list[tuple[int, int]]:
     return [(x, y) for x, y in ((a, min(b, lo)), (max(a, hi), b)) if x < y]
 
 
+def without_closed(runs, closed) -> list[tuple[int, int]]:
+    """The minutes of `runs` ([a, b), whole minutes) that touch none of the intervals `closed` ([from, until) in milliseconds,
+    `permissions.Pass.closed`): nothing of one is asked for, nor of the minute it begins or ends in."""
+    out = list(runs)
+    for x, y in closed:
+        lo, hi = x // 60_000 * 60, -(-y // 60_000) * 60
+        out = [(p, q) for a, b in out for p, q in ((a, min(b, lo)), (max(a, hi), b)) if p < q]
+    return out
+
+
 class Held:
     """Which minutes a record may hold, and so which may be asked for, kept from an answer or stored. The default,
     `OUTSIDE`, is the owner's date policy: every minute outside the protected window, none inside it. Every record,
@@ -523,7 +533,8 @@ class Backfill:
     minutes the stream could not vouch for), then once more for minutes it did not return, and last for the minutes
     the stream did build, so that the record kept for later processes is the venue's own. One request at a time.
     `plan` and `on_answer` run in the pump's thread; `request` is all the poller's thread reads. The newest gap is
-    filled first: the short windows come back before the week does."""
+    filled first: the short windows come back before the week does. `closed()` gives the closed intervals on record at that
+    moment: no minute of one is asked for, and one named while the run is going is stepped around from then on."""
 
     CHUNK = 299                      # minutes asked at once: the venue returns at most 300 candles, and how it reads the end of a
                                      # range is not known here (`live.candle_fetch` names the range's last second); 299 fits any reading
@@ -534,8 +545,8 @@ class Backfill:
     CHECK_BATCH = 30                 # once this many are waiting,
     CHECK_AT_LATEST_S = 3_600        # or the oldest has waited this long
 
-    def __init__(self, store: MinuteStore, hub, *, earliest_s: int):
-        self.store, self.hub, self.earliest_s = store, hub, int(earliest_s)
+    def __init__(self, store: MinuteStore, hub, *, earliest_s: int, closed=lambda: ()):
+        self.store, self.hub, self.earliest_s, self.closed = store, hub, int(earliest_s), closed
         self.want: tuple[int, int] | None = None
         self.solid_to = 0                                   # nothing is missing before this minute (and nothing is ever removed)
         self.asked_at: dict[int, int] = {}                  # minute -> second it was last asked for, while still unanswered
@@ -552,18 +563,21 @@ class Backfill:
         return True
 
     def plan(self, now_s: int) -> None:
+        closed = self.closed()
+        if self.want is not None and without_closed([self.want], closed) != [self.want]:
+            self.want = None                                            # named since it was planned: the request would be refused
         if self.want is not None:
             return
         first = max(self.earliest_s, MinuteStore.load_from(now_s))
-        gaps = [g for a, b in self.store.missing(max(first, self.solid_to), now_s - self.SETTLE_S) for g in outside_window(a, b)]
+        gaps = without_closed([g for a, b in self.store.missing(max(first, self.solid_to), now_s - self.SETTLE_S) for g in outside_window(a, b)], closed)
         self.solid_to = gaps[0][0] if gaps else max(first, self.solid_to, (now_s - self.SETTLE_S) // 60 * 60)
         for a, b in reversed(gaps):
             if self._ask(max(a, b - self.CHUNK * 60), b, now_s):
                 return
-        for a, b in reversed(self.store.due_again(first, now_s)):
+        for a, b in reversed(without_closed(self.store.due_again(first, now_s), closed)):
             if self._ask(max(a, b - self.CHUNK * 60), b, now_s):
                 return
-        runs = self.store.unchecked(first, now_s - self.CHECK_AFTER_S)
+        runs = without_closed(self.store.unchecked(first, now_s - self.CHECK_AFTER_S), closed)
         if runs and (sum(b - a for a, b in runs) >= self.CHECK_BATCH * 60 or runs[0][0] + 60 <= now_s - self.CHECK_AT_LATEST_S):
             a, b = runs[0]
             self._ask(a, min(b, a + self.CHUNK * 60), now_s)

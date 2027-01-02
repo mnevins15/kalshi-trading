@@ -358,7 +358,10 @@ class SeriesRun:
         if self.permit is not None:
             self.permit.require_live(now_ms)                     # the window is over: the run ends here
         if self.watch_permits:                                   # a permission ended, revoked or in a closed interval: the run ends here. Read
-            self.opened = permissions.require_file(self.control_ledger.path, self.permits)     # by its path: a ledger put in this one's place counts
+            last, self.opened = self.opened, permissions.require_file(self.control_ledger.path, self.permits)     # by its path: a ledger put in
+            why = None if last is None else self.opened.follows(last)                                            # this one's place counts
+            if why is not None:                                  # open again by now: what ran under the last look is over all the same
+                raise permissions.NotPermitted(why)
         if self.data_rights is not None:                         # a grant withdrawn: the run ends here, within a second
             guards.require_grants(self.control_ledger, *self.data_rights)
         if self.route_rights is not None:                        # the options route's grant withdrawn, expired or out of region: the same
@@ -778,7 +781,7 @@ class Assembly:
 
 
 def assemble(run: SeriesRun, clock, *, openers: dict, fetchers: dict, ladder_series: str | None = None, minute_store: store.MinuteStore | None = None,
-             earliest_minute_s: int | None = None, listing_ms: int = 15_000, ladder_listing_ms: int = 60_000, candles_ms: int = 2_000,
+             earliest_minute_s: int | None = None, earliest_ladder_s: int | None = None, listing_ms: int = 15_000, ladder_listing_ms: int = 60_000, candles_ms: int = 2_000,
              status_path: str | None = None, lag_ms: int = 300, listing_silence_ms: int | None = None,
              ladder_store: ladder.QuoteStore | None = None, ladder_candles_ms: int = 20_000, policy: fivepm.Policy | None = None,
              options: dict | None = None, look_backs: dict | None = None) -> Assembly:
@@ -789,7 +792,8 @@ def assemble(run: SeriesRun, clock, *, openers: dict, fetchers: dict, ladder_ser
     `fetch` (the ones given are attached). Only sources named are attached: a run without a ladder, venues or a spot
     record is a smaller run, and the hub's own silence rules say what is missing. With a `ladder_store` the hourly
     ladder's reads are kept on disk, and with "kalshi_hourly_candles" as well the candles the exchange publishes for
-    them are fetched after each market's close, for comparison only.
+    them are fetched after each market's close, for comparison only. `earliest_minute_s` is the first second whose spot
+    candle may be asked for, and `earliest_ladder_s` the first whose hourly strikes' candles may be (None: no bound).
 
     THE 5 PM POLICY (`fivepm.py`) is attached to every Kalshi source here, always: each of their messages and answers
     passes its screen in the source's own thread before anything else sees it, the subscribers withhold its names,
@@ -859,7 +863,7 @@ def assemble(run: SeriesRun, clock, *, openers: dict, fetchers: dict, ladder_ser
         if "coinbase_candles" in fetchers:
             if earliest_minute_s is None:
                 raise ValueError("the candle history needs the second it may begin at")
-            a.backfill = store.Backfill(minute_store, hub, earliest_s=earliest_minute_s)
+            a.backfill = store.Backfill(minute_store, hub, earliest_s=earliest_minute_s, closed=lambda: () if run.opened is None else run.opened.closed)
             p.add_poller("coinbase_candles", fetchers["coinbase_candles"], candles_ms, handler=a.backfill.on_answer)
             p.before_tick.append(a.backfill.plan)
 
@@ -914,7 +918,8 @@ def assemble(run: SeriesRun, clock, *, openers: dict, fetchers: dict, ladder_ser
         p.before_tick.append(follow)
         p.before_tick.append(a.ladder_reader)
         if ladder_store is not None:
-            a.backcheck = ladder.Backcheck(ladder_store, withheld=lambda first, end: run.opened is not None and run.opened.touches_closed(first, end))
+            a.backcheck = ladder.Backcheck(ladder_store, withheld=lambda first, end: run.opened is not None and run.opened.touches_closed(first, end),
+                                           earliest_s=earliest_ladder_s)
             told = run.sink
 
             def sink(rep):                                       # a market reported: its strikes' published candles are due
@@ -1435,7 +1440,8 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
         openers = {n: o for n, o in openers.items() if n in attach}          # a source without its grant is never attached
         fetchers = {n: f for n, f in fetchers.items() if n in attach}
         a = holder["a"] = assemble(run, clock, options=options, openers=openers, fetchers=fetchers, ladder_series=shadow.LADDER_SERIES, minute_store=minutes,
-                                   earliest_minute_s=earliest, status_path=os.path.join(folder, "status.json"), ladder_store=quotes, policy=five_pm)
+                                   earliest_minute_s=earliest, earliest_ladder_s=None if opened.released else begins,
+                                   status_path=os.path.join(folder, "status.json"), ladder_store=quotes, policy=five_pm)
         a.options_route = route_said
         a.spot_minutes_handed_over_at_start = handed
         a.warm_up_exception_at_start = lift_id                   # the approval whose minutes were handed over, or None

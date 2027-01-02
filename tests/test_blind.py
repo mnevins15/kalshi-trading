@@ -152,11 +152,11 @@ class Server:
     """A made-up server on a timeline of its own, whose owner gave one permission and types the commands. `seen` is every
     command typed with all it printed; `visible` is that and everything else there is to see."""
 
-    def __init__(self, folder, mp, capsys, keys, kind=LOUD, *, blind_run=True, until="2027-06-14T22:00"):
+    def __init__(self, folder, mp, capsys, keys, kind=LOUD, *, blind_run=True, until="2027-06-14T22:00", given_before_s=0):
         folder.mkdir()
         self.folder, self.state, self.art, self.mp, self.capsys = str(folder), str(folder / "state"), str(folder / "artifacts"), mp, capsys
         world, self.core, self.reader, self.failing_reader = copy.deepcopy(kind)
-        self.vt, self.ids = VTime(T0 * NS), itertools.count(1)
+        self.vt, self.ids = VTime((T0 - given_before_s) * NS), itertools.count(1)
         (folder / "boot").mkdir()
         self.boot, self.world, self.told, self.seen = ThisBoot(folder / "boot", mp), world(self.vt), [], []
         self.moments: list = []                                  # of everything that can be seen from outside, in ns of the timeline
@@ -173,6 +173,7 @@ class Server:
         grant_all(led)
         self.boot.give(led, "blind" if blind_run else "paper")
         led.close()
+        self.vt.set(T0 * NS)
         said = self.kt("shadow", "preview", "--phase", "observe", "--until", until, "--resume-after-restart", *(["--blind"] if blind_run else []))
         assert said == 0, self.seen[-1]
         self.preview = json.JSONDecoder().raw_decode(self.seen[-1][2])[0]
@@ -348,8 +349,8 @@ def same(one: Server, other: Server) -> dict:
 
 # ------------------------------------------------------------------------------------------------ non-interference
 def test_nothing_visible_tells_what_the_rule_answered_or_how_a_market_ended_and_the_key_opens_all_of_it(server, keys):
-    loud, quiet, open_one = server(), server(QUIET), server(blind_run=False)
-    for s in (loud, quiet, open_one):
+    loud, quiet, open_one = (server(kind, blind_run=b, given_before_s=120) for kind, b in ((LOUD, True), (QUIET, True), (LOUD, False)))
+    for s in (loud, quiet, open_one):                            # (each permission two minutes old, so that the open run's first market can be compared)
         assert s.run(A_WHOLE_ONE) == 0 and s.ended() == "stopped", s.seen[-1]
     same(loud, quiet)
     with open(os.path.join(loud.state, "shadow", "status.json")) as fh:
@@ -510,8 +511,7 @@ def its_permission_is_revoked(s):
 
 def its_permission_comes_to_a_closed_interval(s):
     s.here()
-    s.boot.revoke(s.control, "blind", clock=s.vt)
-    s.boot.give(s.control, "blind", clock=s.vt, closed=[(END_OF_ONE * 1000, (END_OF_ONE + 3600) * 1000)])
+    s.boot.give(s.control, "diagnostic", clock=s.vt, closed=[(END_OF_ONE * 1000, (END_OF_ONE + 3600) * 1000)])           # (an interval named with any permission shuts all)
     assert s.run(END_OF_ONE + 60) == 0
     assert s.ended() == blind.PERMISSION_OVER and s.vt() // 1000 - END_OF_ONE <= 1
     return ["NotPermitted"]

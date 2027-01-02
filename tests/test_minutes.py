@@ -320,6 +320,57 @@ def test_the_history_is_never_asked_about_the_protected_window(tmp_path):
     s.close()
 
 
+def test_the_history_is_asked_about_every_minute_but_those_of_a_closed_interval(tmp_path):
+    """`closed()`: the closed intervals on record at that moment, in milliseconds. One that begins or ends inside a minute
+    shuts the whole minute. One named while a request waits takes that request back: it would be refused, and its source end."""
+    s, hub, closed = store.MinuteStore(str(tmp_path / "minutes.db")), Hub(), []
+    f = store.Backfill(s, hub, earliest_s=M - 200 * 60, closed=lambda: tuple(closed))
+    shut = ((M - 90 * 60) * 1000 + 59_999, (M - 60 * 60) * 1000 + 1)                   # the last millisecond of one minute to the first of another: 31 minutes
+    lo, hi = M - 90 * 60, M - 59 * 60
+    now = M + 30
+    f.plan(now)
+    assert f.request() == (M - 200 * 60, M)                                            # all of it, before anything is closed
+    closed.append(shut)
+    f.plan(now + 1)
+    assert f.request() is None                                                         # taken back; and no minute is asked for twice within fifteen seconds
+    asked = []
+    for k in range(2, 35):                                                             # (then the next minute has ended)
+        f.plan(now + k)
+        if f.request() is not None:
+            asked.append((k, *f.request()))
+            answer(f, *f.request(), at_s=now + k)
+    assert asked == [(15, hi, M), (16, M - 200 * 60, lo)] and s.missing(M - 200 * 60, M) == [(lo, hi)]        # and nothing keeps asking for what is left
+    s.close()
+
+
+@pytest.mark.parametrize("closed", [(), ((M * 1000, (M + 600) * 1000),), (((M + 300) * 1000, (M + 360) * 1000),)], ids=["nothing closed", "all of it", "one minute"])
+def test_nothing_of_a_closed_interval_is_asked_about_a_second_time(tmp_path, closed):
+    """Two kinds of minute are asked about again: one the history did not return, and one the stream built here. Here are ten of
+    each kind, on records of their own; a closed interval is stepped around in both."""
+    def asked_for(s, now):
+        f, got = store.Backfill(s, Hub(), earliest_s=M - 60, closed=lambda: closed), []
+        for k in range(8):
+            f.plan(now + k)
+            if f.request() is not None:
+                got.append(f.request())
+                answer(f, *f.request(), at_s=now + k)
+        return sorted(got)
+    want = {(): [(M, M + 600)], ((M * 1000, (M + 600) * 1000),): []}.get(closed, [(M, M + 300), (M + 360, M + 600)])
+    now = M + 2 * 3_600
+    for kind in ("not returned", "built by the stream"):
+        s = store.MinuteStore(str(tmp_path / f"{kind}.db"))
+        ten = list(range(M, M + 600, 60))
+        s.put([candle(t) for t in range(M - 60, now, 60) if t not in ten], "rest", now)
+        if kind == "not returned":
+            s.not_in_the_history(ten, M + 700)
+            assert s.due_again(0, now) == [(M, M + 600)]
+        else:
+            s.put([candle(t) for t in ten], "stream", M + 700)
+            assert s.unchecked(0, now) == [(M, M + 600)]
+        assert asked_for(s, now) == want, kind
+        s.close()
+
+
 def test_a_minute_the_history_lacks_is_asked_for_again_and_not_given_up_lightly(tmp_path):
     s, hub = store.MinuteStore(str(tmp_path / "minutes.db")), Hub()
     f = store.Backfill(s, hub, earliest_s=M)

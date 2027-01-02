@@ -15,6 +15,7 @@ import glob
 import json
 import os
 import sqlite3
+import sys
 import time
 
 import pytest
@@ -25,7 +26,7 @@ from test_series import Approved, ApprovedView
 from test_vtime_run import DIGEST, utc, write
 from vtime import NS, Halt, VTime, attach
 
-from kalshi_trading import guards
+from kalshi_trading import guards, permissions
 from kalshi_trading import ledger as L
 from kalshi_trading.modes import feed_check, pilot_live, series, shadow, shadow_run
 from kalshi_trading.modes import series_rehearsal as sr
@@ -454,6 +455,24 @@ def test_whatever_ends_a_run_or_undoes_a_gate_ends_a_waiting_one_with_nothing_be
     assert w.seconds[-1][0] <= hm(20, 11, 1) and w.decided == {} and w.reported() == [] and w.paper_ledgers() == [] and w.journal("shadow_wait_over") == []
     for_good = what in ("disarm", "the window over", "parity lost", "an observed report changed")
     assert (shadow.active(w.led) is None) is for_good                                     # STOP ends the process and leaves the authorization, as for any run
+
+
+def test_a_look_at_which_the_permissions_cannot_be_read_ends_no_wait(tmp_path, monkeypatch):
+    """`still_waits` looks every five seconds, and the second's own look at the same permissions comes before it. One look without
+    an answer says nothing of them: the run waits on, and the next look decides."""
+    w, real, unread = AfterObserving(tmp_path, monkeypatch), permissions.require, []
+    w.hand_over(hm(20, 10, 30))
+
+    def require(control, uses):
+        if w.now() == hm(20, 10, 35) and sys._getframe(1).f_code.co_name == "still_waits":
+            unread.append(w.now())
+            raise permissions.CannotTell("made up: this boot's own record could not be listed")
+        return real(control, uses)
+    monkeypatch.setattr(permissions, "require", require)
+    st = w.run(hm(20, 11, 30))
+    (over,) = w.journal("shadow_wait_over")
+    assert unread == [hm(20, 10, 35)] and over["every_gate_met_at_s"] == hm(20, 10, 40) and st["ended"] == "stopped"      # (20:10:35 without it: the first test here)
+    assert shadow.active(w.led) is not None and w.led.get_meta("shadow_ended") is None
 
 
 def write_rows(path: str, rows: list) -> None:

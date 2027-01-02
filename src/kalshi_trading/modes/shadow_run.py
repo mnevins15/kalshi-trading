@@ -28,7 +28,7 @@ import signal
 import threading
 import time
 
-from .. import fivepm, guards, stopping
+from .. import fivepm, guards, permissions, stopping
 from .. import ledger as L
 from . import blind, series, shadow
 
@@ -49,12 +49,20 @@ def _line(a, second: int) -> str:
 
 def still_waits(state_dir: str, artifacts_dir: str, now_s: int, permits: tuple | None = None) -> dict | None:
     """What a paper run in the waiting state still waits for at `now_s`; None: nothing, every gate is met. Raises
-    `shadow.ShadowBlocked` when any gate is not met for another reason. The whole gate the process was let in by, on
-    files as they are now: the permissions, the approval, parity, and every input from the shadow runs' own records with
+    `shadow.ShadowBlocked` when any gate is not met for another reason; and `permissions.CannotTell` when whether the
+    permissions stand cannot be read at this moment, which says nothing of them. The whole gate the process was let in by,
+    on files as they are now: the permissions, the approval, parity, and every input from the shadow runs' own records with
     their own validity (`pilot_live.HEALTHY_WITHIN_S`)."""
     from . import pilot_live
+    permits = shadow.permits_for("paper") if permits is None else permits
     control = L.Ledger(os.path.join(state_dir, "control.db"), readonly=True)
     try:
+        try:
+            permissions.require(control, permits)
+        except permissions.CannotTell:
+            raise
+        except guards.NotReleased:
+            pass                                                 # `require_ready` says it, beside whatever else is not met
         inputs = pilot_live.entry_inputs(state_dir, now_s)
         shadow.require_ready(control, artifacts_dir, inputs, phase="paper", permits=permits)
         return shadow.waits_for(inputs)
@@ -113,6 +121,7 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
         else:
             shadow.require_ready(control, artifacts_dir, observed, phase=permit.phase,
                                  permits=shadow.permits_for(permit.phase, evaluator=permit.evaluator, blind=permit.blind))
+        opened = shadow.stands(control, led, permit)             # the permissions themselves: others than it was armed or last ran under end it
         api = connect_api()
         if (api.env, getattr(api, "account", None)) != (permit.env, permit.account):
             raise shadow.ShadowBlocked("the authorization is bound to another key, subaccount or environment: after a credential change "
@@ -127,10 +136,15 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
             # assembly) and the sources are about to be attached. A start that failed before this point connected
             # to nothing and read nothing, so it is not the run's one beginning and may be tried again.
             begun["assembly"] = a
+            gone = a.run.opened.follows(opened)
+            if gone is not None:
+                raise permissions.NotPermitted(gone)
+            shadow.stands_on(led, permit.run_id, a.run.opened)
             if not restart:
                 led.set_meta("shadow_started", led.now())
             waiting = {} if waits_for is None else {"waiting_for": waits_for}
-            lacks = None if a.backfill is None else shadow.left_out(os.path.join(state_dir, "spot-minutes.db"), a.backfill.earliest_s, led.now() // 1000)
+            lacks = None if a.backfill is None else shadow.left_out(os.path.join(state_dir, "spot-minutes.db"), a.backfill.earliest_s, led.now() // 1000,
+                                                                    a.run.opened.closed)
             if lacks is not None:                                # said at once: the rule is without a value for a week after the last of them
                 waiting["spot_minutes_nobody_asks_for"] = lacks
             if waits_for is not None:
@@ -161,6 +175,8 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
             def wait_on(second: int) -> None:
                 try:
                     left = still_waits(state_dir, artifacts_dir, second, a.run.permits)
+                except permissions.CannotTell:                   # it says nothing of them: looked at again in a few seconds
+                    return
                 except shadow.ShadowBlocked as e:                # for good: what the paper phase rests on does not hold any more
                     why["ended"] = f"the wait for the newest spot minutes is over: {e}"
                     shadow.end(led, why["ended"])
@@ -198,6 +214,8 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
         except guards.NotReleased as e:
             if led.get_meta("shadow_started") is None:           # refused before the run began: the whole answer
                 raise
+            if isinstance(e, permissions.CannotTell):            # nobody ended it: the run stays on record, and may be started again
+                raise shadow.GateUnread(f"{e}"[:300]) from None
             # Its permission ended, was revoked or came to a closed interval: the run is over for good. Another permission, or
             # the end of the interval, never brings it back: that takes a new preview and a new arm.
             why["ended"] = blind.PERMISSION_OVER if permit.blind else f"its permission closed: {e}"[:300]

@@ -598,18 +598,21 @@ class Backcheck:
     was given, and the strategy process ignores a later copy in any case.
 
     `withheld(first_s, end_s)` says whether candles of that time are never to be asked for (the closed intervals on record,
-    `permissions.Pass.touches_closed`): such a market is settled here, as one of the protected window is."""
+    `permissions.Pass.touches_closed`): such a market is settled here, as one of the protected window is. So is one that was
+    read before `earliest_s`, the first second this run may ask for (`Pass.first_s`): the record outlives a run and its
+    permission. It is settled whole: half of its minutes would read as candles the exchange does not have."""
 
     MOST_TICKERS = 100                                           # the documented limit of one request
 
     def __init__(self, store: QuoteStore, *, first_s: int = FIRST_ASK_S, second_s: int = SECOND_ASK_S, give_up_s: int = GIVE_UP_S, again_s: int = 60,
-                 withheld=None):
+                 withheld=None, earliest_s: int | None = None):
         self.store, self.first_s, self.second_s, self.give_up_s, self.again_s = store, first_s, second_s, give_up_s, again_s
-        self.withheld = withheld
+        self.withheld, self.earliest_s = withheld, earliest_s
         self.want: dict | None = None
         self.counts = {"requests_planned": 0, "requests_answered": 0, "candles_stored": 0, "candles_seen_again": 0, "candles_seen_again_and_different": 0,
                        "candles_refused_as_protected": 0, "candles_unreadable": 0, "unreadable_answers": 0, "markets_given_up": 0, "markets_without_a_read": 0,
-                       "markets_never_asked_as_protected": 0, "markets_never_asked_as_a_closed_interval": 0, "markets_with_more_strikes_than_one_request_takes": 0}
+                       "markets_never_asked_as_protected": 0, "markets_never_asked_as_a_closed_interval": 0,
+                       "markets_never_asked_as_from_before_the_permission": 0, "markets_with_more_strikes_than_one_request_takes": 0}
 
     def closed(self, market: str, close_s: int, result: str | None) -> None:
         self.store.put_market(market, close_s, result)
@@ -643,6 +646,10 @@ class Backcheck:
             if self.withheld is not None and self.withheld(first - 120, last + 60):          # the range as the request's own check reads it
                 self.store.settle(market, "a closed interval: never asked")
                 self.counts["markets_never_asked_as_a_closed_interval"] += 1
+                continue
+            if self.earliest_s is not None and first - 120 < self.earliest_s:
+                self.store.settle(market, "from before this run's permission: never asked")
+                self.counts["markets_never_asked_as_from_before_the_permission"] += 1
                 continue
             tickers = sorted(tickers)
             if len(tickers) > self.MOST_TICKERS:

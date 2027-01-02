@@ -19,7 +19,7 @@ from decimal import Decimal
 import pytest
 from conftest import grant_all
 
-from kalshi_trading import guards
+from kalshi_trading import guards, permissions
 from kalshi_trading import ledger as L
 from kalshi_trading.exchange import ExchangeError, OfflineError, RateLimited
 from kalshi_trading.feeds import Backoff
@@ -391,6 +391,22 @@ def test_a_refusal_is_never_asked_again(tmp_path, monkeypatch):
     ok.close()
 
 
+def test_a_gate_that_could_not_be_read_is_an_attempt_that_failed_and_no_refusal():
+    """Nobody closed it: the source asks again after its usual wait, as after any failure, and gives up after as many."""
+    unread = lambda: permissions.CannotTell("made up: the folder could not be listed")     # noqa: E731
+    r, inbox, waits, _ = reader([unread(), unread(), FakeWs("x")])
+    r._loop()
+    assert said(inbox) == [("failed", 0, "CannotTell"), ("failed", 0, "CannotTell"), ("connected", 1, None), ("raw", 1, "x"), ("closed", 1, "WsClosed: the connection ended")]
+    assert waits == [2.0, 4.0, 8.0]
+    r, inbox, _, _ = reader([unread()] * 9, max_failures=3)
+    r._loop()
+    assert said(inbox) == [*[("failed", 0, "CannotTell")] * 3, ("gave_up", 0, "3 attempts in a row without a lasting connection")]
+    for final in (permissions.NotPermitted("revoked"), guards.NotReleased("sealed"), guards.DataNotGranted("withdrawn")):       # what somebody decided stays one
+        r, inbox, waits, _ = reader([final, FakeWs("never opened")])
+        r._loop()
+        assert said(inbox) == [("refused", 0, f"{type(final).__name__}: {final}")] and waits == []
+
+
 def test_a_source_never_ends_in_silence():
     r, inbox, _, _ = reader([RuntimeError("something nobody expected")])
     r.run()                                                      # the thread's own entry point, called here directly
@@ -459,9 +475,10 @@ def test_a_poller_keeps_its_interval_backs_off_on_failures_and_stops_on_a_rate_l
         p, inbox, waits = poller([refusal, "never asked"])
         p._loop()
         assert said(inbox) == [("connected", 1, None), ("refused", 1, text)] and waits == []
-    p, inbox, waits = poller([ExchangeError("x")] * 9, max_failures=3)
-    p._loop()
-    assert said(inbox)[-1] == ("gave_up", 1, "3 failed requests in a row") and waits == [0.5, 1.0]
+    for failure in (ExchangeError("x"), permissions.CannotTell("made up: a gate that could not be read at that moment")):
+        p, inbox, waits = poller([failure] * 9, max_failures=3)
+        p._loop()
+        assert said(inbox) == [("connected", 1, None), *[("failed", 1, type(failure).__name__)] * 3, ("gave_up", 1, "3 failed requests in a row")] and waits == [0.5, 1.0]
 
 
 # ------------------------------------------------------------------------------------------ real sockets, real threads

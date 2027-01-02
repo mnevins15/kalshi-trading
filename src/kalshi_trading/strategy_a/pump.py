@@ -56,7 +56,7 @@ import threading
 import time
 from collections import deque
 
-from .. import guards
+from .. import guards, permissions
 from ..engine import Health
 from ..exchange import ExchangeError, OfflineError, RateLimited
 from ..feeds import Backoff
@@ -301,6 +301,10 @@ class Reader(_Source):
                     return
             try:
                 ws = self.opener()
+            except permissions.CannotTell as e:          # not opened; but nobody closed the gate: it is asked again at the next attempt
+                failures += 1
+                self._emit("failed", type(e).__name__)
+                continue
             except guards.IsolationError as e:           # sealed window, blocked host, offline, authorization over
                 self._emit("refused", f"{type(e).__name__}: {e}")
                 return
@@ -395,7 +399,7 @@ class Reader(_Source):
 
 class Poller(_Source):
     """A source that is asked at a fixed interval. One failure waits at least the interval, then longer; a rate
-    limit or a refusal ends it."""
+    limit or a refusal ends it. A gate that could not be read (`permissions.CannotTell`) is a failure: nothing was asked."""
 
     def __init__(self, name, index, inbox, clock, fetch, interval_ms: int, **kw):
         super().__init__(name, index, inbox, clock, **kw)
@@ -409,13 +413,13 @@ class Poller(_Source):
             pause = self.interval_ms
             try:
                 text = self.fetch()
-            except (guards.IsolationError, OfflineError) as e:
-                self._emit("refused", f"{type(e).__name__}: {e}")
-                return
-            except RateLimited as e:
-                self._emit("refused", f"rate limited: {e}")
-                return
-            except (ExchangeError, OSError) as e:
+            except (guards.IsolationError, OfflineError, RateLimited, ExchangeError, OSError) as e:
+                if isinstance(e, (guards.IsolationError, OfflineError)) and not isinstance(e, permissions.CannotTell):
+                    self._emit("refused", f"{type(e).__name__}: {e}")
+                    return
+                if isinstance(e, RateLimited):
+                    self._emit("refused", f"rate limited: {e}")
+                    return
                 failures += 1
                 self._emit("failed", _failure(e))
                 if failures >= self.max_failures:

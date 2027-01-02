@@ -4,6 +4,7 @@ market, strike, key or account, and runs only while every STOP switch is set (Pr
 tests of that rule, of the book text's counts and of the frozen reader's reading). `World` sets both switches."""
 from __future__ import annotations
 
+import ast
 import fcntl
 import hashlib
 import json
@@ -483,6 +484,26 @@ def test_a_signal_ends_a_strategy_process_that_is_busy_with_the_question(monkeyp
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, was)
         theirs.close()
+
+
+def test_every_refusal_of_this_engine_s_own_is_told_as_one_and_not_as_a_venue_that_gave_no_answer():
+    """A source whose gate the engine itself kept shut was reported as "no answer (NotPermitted)", as if its venue had been asked.
+    Every class of refusal in the package is known by its name, whichever is added next."""
+    parents, package = {}, os.path.dirname(guards.__file__)
+    for folder, _dirs, names in os.walk(package):
+        for name in names:
+            if name.endswith(".py"):
+                with open(os.path.join(folder, name), encoding="utf-8") as fh:
+                    for node in ast.walk(ast.parse(fh.read())):
+                        if isinstance(node, ast.ClassDef):
+                            parents[node.name] = {ast.unparse(b).split(".")[-1] for b in node.bases}
+    kinds = {"IsolationError"}
+    while more := {n for n, b in parents.items() if b & kinds} - kinds:
+        kinds |= more
+    assert {"NotReleased", "NotPermitted", "CannotTell", "DataNotGranted", "SourceBlocked", "Excluded", "CheckOver"} <= kinds and len(kinds) >= 12
+    for kind in kinds | {"OfflineError", "PermitError"}:
+        assert fc.why_kind(f"{kind}: made up, with a HTTP 403 in it") == f"refused by this engine ({kind})"
+    assert fc.why_kind("SomethingElse: made up") == "no answer (SomethingElse)"
 
 
 def test_redaction_replaces_every_market_and_strike_name():
