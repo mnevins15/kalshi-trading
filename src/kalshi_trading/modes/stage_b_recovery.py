@@ -1267,7 +1267,8 @@ def _own_record(c: dict, ledger: L.Ledger, ticker: str, seen=None) -> None:
     elif said and not result and stage_b_evidence.said_otherwise(
             ledger, ticker, dict(market_result=said, revenue_dollars=c["payout"]), () if seen is None else seen.settlements(ticker)):
         c["incomplete"].append(f"this record was shown another settlement of {ticker} than this one, and the market's own record, which says which result is "
-                               "right, has given no result yet, now or before. `prodcheck recheck` reads it: run it, or run it again later")
+                               "right, has given this record no result yet. `prodcheck recheck` reads it: run it TODAY, and every day until it has. This "
+                               "settlement counts only while the exchange lists it")
 
 
 def _while_listed(api, ledger: L.Ledger, ticker: str, seen, c: dict, *, proven: bool = True) -> list[str]:

@@ -591,6 +591,11 @@ def test_nothing_is_reinstated_while_the_markets_own_record_says_another_result(
     assert w.check()["verdict"] == "valid"
 
 
+# waiting could cost the proof: the settlement may leave the exchange's list, and then it counts no more
+NO_RESULT_YET = ("has given this record no result yet. `prodcheck recheck` reads it: run it TODAY, and every day until it has. This settlement counts only while "
+                 "the exchange lists it")
+
+
 @pytest.mark.parametrize("fault", [503, 429])
 def test_a_settlement_is_not_replaced_while_the_markets_own_record_says_nothing(after, fault):
     """Day one: yes, 1.0000, and valid, the market's own record not readable. Day two the list shows no, 0.0000. Which of the two is
@@ -602,7 +607,7 @@ def test_a_settlement_is_not_replaced_while_the_markets_own_record_says_nothing(
     w.k.view = lambda route, rows: other(rows) if route == "/portfolio/settlements" else rows
     assert w.check()["verdict"] == "invalid"
     shown = rec.review(w.api, w.led)
-    assert len(shown["cannot_reinstate"]) == 1 and "has given no result yet, now or before" in shown["cannot_reinstate"][0] and "approval_phrase" not in shown
+    assert len(shown["cannot_reinstate"]) == 1 and NO_RESULT_YET in shown["cannot_reinstate"][0] and "approval_phrase" not in shown
     assert [x.split(" record: ")[0] for x in shown["now"]["could_not_be_read"]] == ["the market"]
     w.k.faults.clear()
     shown = rec.review(w.api, w.led)                                 # it says yes, and the settlement listed now no
@@ -842,7 +847,7 @@ def test_over_another_settlement_that_only_the_evidence_holds_a_reinstatement_ne
     assert w.check()["verdict"] == "invalid" and [s["result"] for s in w.led.settlements()] == ["no"]
     w.k.view = lambda route, rows: no(rows) if route == "/portfolio/settlements" else rows
     shown = rec.review(w.api, w.led)
-    assert len(shown["cannot_reinstate"]) == 1 and "has given no result yet, now or before" in shown["cannot_reinstate"][0] and "approval_phrase" not in shown
+    assert len(shown["cannot_reinstate"]) == 1 and NO_RESULT_YET in shown["cannot_reinstate"][0] and "approval_phrase" not in shown
     w.k.faults.clear()
     shown = rec.review(w.api, w.led)
     assert shown["cannot_reinstate"] == [f"{T} settled no in its settlement, and the exchange's own record of the market says yes"] and "approval_phrase" not in shown
