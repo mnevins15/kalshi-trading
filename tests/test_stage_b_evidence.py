@@ -1789,6 +1789,22 @@ def test_a_follow_up_of_an_order_that_the_exchange_does_not_show_names_the_comma
     assert h.run("kt-exec", "prodcheck", "recheck")[0] == 0 and ("owner: kt prodcheck recheck", ev.SETTLEMENT) in on_record(h)
 
 
+@pytest.mark.parametrize("fault", [404, 503, 429])
+def test_with_stage_b_on_a_damaged_record_is_named_also_where_the_exchange_gives_no_answer_to_say_it_beside(tmp_path, monkeypatch, fault):
+    """Stage B's own order is not shown any more (404), or its read fails: what is wrong with the record, and that it is to be left as
+    it is, is said all the same."""
+    h = Host(tmp_path, monkeypatch)
+    assert h.attempt()[0] == 0
+    h.switch(True)
+    gc.collect()
+    _sql(h.new_db, "UPDATE intents SET filled_count = 'x'")
+    mine = h.k.orders[-1]["order_id"]
+    h.k.faults[("*", "GET", f"/portfolio/orders/{mine}")] = fault
+    rc, out, err = h.run("kt-exec", "prodcheck", "status", "--order-id", mine)
+    assert rc == 2 and out.startswith("RECORD: this machine's own record of Stage B cannot be read (MoneyError). Do not edit, move or delete it\n" +
+                                      ("The exchange shows no order of this id now" if fault == 404 else "This read of the exchange failed") + ": count on NOTHING"), out + err
+
+
 def test_the_command_that_keeps_a_settlement_is_named_as_this_machine_runs_it_and_only_where_a_read_failed(capsys):
     for cfg, run in ((dict(pilot=dict(sender_state_dir="/made/up")), "sudo kt-exec-run prodcheck recheck"), (dict(pilot={}), "kt prodcheck recheck")):
         for why in (ExchangeError("made up"), RateLimited(429, "made up"), prodcheck.OrderNotShown("made up")):

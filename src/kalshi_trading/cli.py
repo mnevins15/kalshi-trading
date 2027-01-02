@@ -2012,7 +2012,12 @@ def _prodcheck(a, cfg, attempt: dict | None = None):
             except prodcheck.CheckRefused:                       # another order of the account: the exchange alone knows of it
                 r = prodcheck.follow_up_exchange_only(api, a.order_id)
             except Exception as e:  # noqa: BLE001 - a record that is damaged inside: what the exchange shows is the answer all the same
-                r = dict(prodcheck.follow_up_exchange_only(api, a.order_id), RECORD=_unusable(e))
+                damaged = _unusable(e)
+                try:
+                    r = dict(prodcheck.follow_up_exchange_only(api, a.order_id), RECORD=damaged)
+                except Exception:                                    # no answer to say it beside: it is said all the same
+                    print("RECORD: " + damaged)
+                    raise
         _p(r if "proof_recheck" in r else _nothing_kept(cfg, r))      # not proven: nothing was held against the record, and nothing was kept
     return 0
 
