@@ -101,6 +101,10 @@ class Seen:
         end did."""
         return bool(self._of(SETTLEMENT, ticker, whole))
 
+    def settlements(self, ticker: str) -> list[dict]:
+        """The rows of this market that the settlement list showed in these reads, also where it was not read to its end."""
+        return self._of(SETTLEMENT, ticker)
+
     def result(self, ticker: str) -> str | None:
         """The result that the market's own record showed in these reads, or None."""
         return next((row["result"] for row in reversed(self._of(MARKET, ticker)) if row.get("result")), None)
@@ -197,18 +201,31 @@ def _settlements(ledger: L.Ledger, ticker: str) -> list[list[dict]]:
     return out
 
 
+def _apart(rows: list[dict]) -> bool:
+    """Whether these rows of one market's settlement differ in how it ended, each as far as it says: its result, or what it paid."""
+    return any(len({v for v in said if v is not None}) > 1 for said in zip(*(
+        (r["market_result"] if _states(r, "market_result") else None, _n(r, "revenue_dollars")) for r in rows)))
+
+
+def _shown(ledger: L.Ledger, ticker: str) -> list[dict]:
+    """Every row of a settlement of this market that is on record, also of a list that was not read to its end."""
+    return [r for reading in _settlements(ledger, ticker) for r in reading] + [
+        e["record"] for e in entries(ledger, SETTLEMENT) if e.get("part") and isinstance(e["record"], dict) and e["record"].get("ticker") == ticker]
+
+
 def settlement_kept(ledger: L.Ledger, ticker: str) -> tuple[dict | None, bool]:
     """The market's settlement as this record keeps it, and whether it can name none because the last reading that said anything
-    showed several that do not say the same, or not what the record held before (several of one market are no answer, so they
-    replace none). Of the readings that give the result and the payout the last one counts (what is shown first may not be the
-    last word), and of the rows that say the same as it the one that gives the most of what a settlement must, of equals the
-    last. Where no reading gives both, the fullest row there is, for what it lacks."""
-    said, last, split = [], None, False
+    showed several. Several of one market are no answer: they count only where they, and every other row on record, say the
+    same, and where they do not, they replace none and leave none standing. Of the readings that give the result and the payout
+    the last one counts (what is shown first may not be the last word), and of the rows that say the same as it the one that
+    gives the most of what a settlement must, of equals the last. Where no reading gives both, the fullest row there is, for what
+    it lacks."""
+    said, last, split, apart = [], None, False, _apart(_shown(ledger, ticker))
     for rows in _settlements(ledger, ticker):
         each = [words(r) for r in rows]
         said += zip(rows, each)
-        if len(set(each)) > 1 or (len(each) > 1 and None not in (last, each[0]) and each[0] != last):
-            last, split = None, True
+        if len(set(each)) > 1 or (len(each) > 1 and each[0] is not None and apart):
+            split = True
         elif each[0] is not None:
             last, split = each[0], False
     rows = [] if split else [r for r, w in said if w == last]
@@ -236,11 +253,10 @@ def settlement_is(ledger: L.Ledger, ticker: str, row) -> bool:
     return s is not None and isinstance(row, dict) and _sha(s) == _sha(row)
 
 
-def said_otherwise(ledger: L.Ledger, ticker: str, result, payout: Decimal) -> bool:
-    """Whether any row on record, also one of a list that was not read to its end, says that the market ended in another way."""
-    rows = [r for reading in _settlements(ledger, ticker) for r in reading] + [
-        e["record"] for e in entries(ledger, SETTLEMENT) if e.get("part") and isinstance(e["record"], dict) and e["record"].get("ticker") == ticker]
-    return any(w is not None and w != (result, payout) for w in map(words, rows))
+def said_otherwise(ledger: L.Ledger, ticker: str, row: dict, also=()) -> bool:
+    """Whether any row on record, or any of those `also` read just now, says that the market ended in another way than this `row` of
+    its settlement, also where its list was not read to its end."""
+    return _apart([row, *_shown(ledger, ticker), *also])
 
 
 def market_result(ledger: L.Ledger, ticker: str) -> str | None:
@@ -265,8 +281,8 @@ def held(ledger: L.Ledger, row) -> list[dict]:
     """What the record holds of the attempt `row`, item by item, for the owner: kept or not, when it was read, from which
     tier, and the start of its fingerprint. No id and no figure is in it. A settlement is kept once one reading of it says all
     that the proof needs of it, so that it can be used; what it does not give is named (`lacks`), and then the line does not say
-    "kept". Where the list last showed several that do not say the same, or not what it showed before, or could not be read to
-    its end, none is (`why`)."""
+    "kept". Where the list last showed several that do not say the same, or while another reading says otherwise, or could not be
+    read to its end, none is (`why`)."""
     out, by = [], {}
     fills = ledger.fills("intent_id=?", (row["intent_id"],))
     for e in entries(ledger):
@@ -291,7 +307,7 @@ def held(ledger: L.Ledger, row) -> list[dict]:
             if s is not None and not got:
                 d.update(note=earlier, sha256=_sha(s)[:12])
             if split:
-                d.update(kept=False, why="its list showed more than one settlement of this market, and they do not say the same, or not what it showed before")
+                d.update(kept=False, why="its list showed more than one settlement of this market, and they do not say the same, or another reading says otherwise")
             elif s is not None:
                 lacks = _lacks(s)
                 d.update(kept=not lacks, **(dict(lacks=lacks) if lacks else {}))

@@ -872,12 +872,15 @@ against what was kept: a contradiction is not lost with the day. Ctrl-C, a stop 
 it again. The code changes with every record that is kept: write down each new one with its date; a record restored
 from an older copy shows an older one. The settlement counts as kept once one reading of it gave all that the proof
 needs (its result, payout, counts, fee and cost): a damaged reading after that takes nothing from it. Where the list
-shows two of this market that do not say the same, neither counts, nor do two that say the same, but not what it
-showed before; and where it could not be read to its end, nothing of it does. A settlement that is listed no more
-leaves every later check `incomplete`, whatever the archive says, until you separately decide otherwise. That holds as
-well where nothing of it could be kept: once this record saw the market settled, a position that still shows is an
-earlier state and counts no more. While the attempt is not proven (its answer was lost, say) the same command keeps
-the settlement too and judges nothing (`no_proof`): `prodcheck recover` does, and is run the same day.
+shows two of this market that do not say the same, neither counts, nor do two that say the same while any other
+reading says otherwise; and where it could not be read to its end, nothing of it does. **Once this record was shown
+two settlements that differ, on whatever list, the one listed now counts only beside the market's own record,** which
+says which result is right: `recheck` reads that one, the pilot's own check does not, and until it has been read both
+say `incomplete`. A settlement that is listed no more leaves every later check `incomplete`, whatever the archive
+says, until you separately decide otherwise. That holds as well where nothing of it could be kept: once this record
+saw the market settled, a position that still shows is an earlier state and counts no more. While the attempt is not
+proven (its answer was lost, say) the same command keeps the settlement too and judges nothing (`no_proof`):
+`prodcheck recover` does, and is run the same day.
 
 | when it reads the exchange | what follows |
 |---|---|
