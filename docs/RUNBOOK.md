@@ -374,29 +374,45 @@ with exit 0; if it says anything else, use `sudo kt-emergency-stop`.
   give it again. A ledger from a backup, or a machine started from a disk snapshot, opens nothing.
 * **A run under it ends with it,** for good. From that moment every new connection and every request is refused, and the run
   ends at its next second. Only if its strategy process is slow to answer just then does it end later: when it has answered,
-  two minutes at most. An armed pilot ends too, and sends nothing more.
+  two minutes at most. An armed pilot ends too, and sends nothing more. A run whose process is down just then cannot go on
+  either: its next start is refused. A permission given again is another one, and the run needs a new preview. (Only a
+  restart of the machine is different: see below.)
+* **When the engine cannot read whether a permission stands** (a fault of the disk, a clock that runs behind), it opens
+  nothing new, and a run's process stops with exit 3. That is no end: the run stays on record, and one that may resume is
+  started again by the service after 30 seconds. If the fault lasts, that start is refused and the service stays stopped.
+  `kt permit status` says what cannot be read. Put it right, then `sudo systemctl start kt-shadow`. An armed pilot ends.
 * **Nothing starts again by itself.** After a restart of the machine, first the steps of "After a restart of the machine"
   below.
 * **Closed intervals:** `--closed <from> <to>`, as often as you need. They belong to this machine, not to the one permission:
-  nothing of BTC runs here in one, and no candle and no market of one is ever asked for, under this permission or any later
-  one. No command takes one back. `kt permit status` lists them. **What one costs:** the rule has no value until seven days
-  after it, and no market counts for the launch until about 64 days after it.
+  nothing of BTC runs here in one, and no candle and no market of one is asked for, then or later, under this permission or
+  any other. No command takes one back. `kt permit status` lists them. **What one costs:** the rule has no value until seven
+  days after it, and no market counts for the launch until about 64 days after it. A run that is going when one begins is
+  over. One whose process is down all through it goes on afterwards.
+* **Name a closed interval before its data comes in.** Minutes and markets already on record stay there, and the rule and
+  the gates go on reading them. And **keep your own list:** a ledger put back from a backup knows only those named before it
+  was made. Name the others again, in the first permission you give, before anything else.
 * **`blind`, `paper` and `pilot`** also want research's written statement named: `--research-file <its file's name>
   --research-sha256 <the 64 characters research sent>`. The engine records both and does not read the file.
 * **`blind` never stands beside `paper` or `pilot`.** Seeing the rule's results is what a blind observation excludes.
 * **It begins now, or up to 7 days ahead** (`--from <UTC>`). A run asks for no minute from before its permission began;
   only `kt backfill` asks for earlier ones. The options venue's history is the other exception, in both checks that may
   open it: it starts 24 hours back, whenever the permission began (and never inside 7 to 29 December).
-* **For an observation, give its permission first.** Wait an hour and two minutes, then preview and run the backfill, then
-  preview the run. The backfill's newest minute is an hour old, so the other order leaves minutes between the two that
-  nobody asks for, and one missing minute leaves the rule without a value for a week. If the run's preview shows
-  `spot_minutes_nobody_asks_for`, run the backfill once more before you arm it. (Minutes of 7 to 29 December are counted
-  apart there. Nothing ever asks for those.)
+* **Nor does a run ask for Kalshi's hourly strike candles from before that.** A 15-minute market read earlier, or in the
+  permission's first two minutes, is never compared with them, and so never counts. In the order below this loses nothing:
+  such a market has less than an hour of the index before it, or a restart of the machine after it, and would not count
+  anyway.
+* **For an observation, give its permission first,** with one for `history` that lasts two days or more (the backfill's own
+  authorization lasts 24 hours and is refused when the permission ends sooner). Wait an hour and two minutes, then preview
+  and run the backfill, then preview the run. The backfill's newest minute is an hour old, so the other order leaves minutes
+  between the two that nobody asks for, and one missing minute leaves the rule without a value for a week. If the run's
+  preview shows `spot_minutes_nobody_asks_for`, run the backfill once more before you arm it. (Minutes of 7 to 29 December
+  and of a closed interval are counted apart there. Nothing ever asks for those.)
 
 **After a restart of the machine** every permission is closed, and nobody recorded the minutes in between. A run that may
 resume (`--resume-after-restart`) is refused until its permission is given again. In this order:
 
-1. `kt permit give` for `history` and for the run (`blind` or `paper`, and `pilot` if its preview showed the evaluator).
+1. `kt permit give` for `history` (two days or more) and for the run (`blind` or `paper`, and `pilot` if its preview showed
+   the evaluator).
 2. Wait an hour and two minutes.
 3. `kt backfill preview`, `arm`, `run` ("The spot history" below).
 4. `sudo systemctl start kt-shadow`.
@@ -553,6 +569,9 @@ run holds the exchange client through a facade that passes reads on and refuses 
 - It prints one line when the run begins and one every ten minutes (counts, the markets running,
   whether the feed is healthy, sources that ended), and a summary when it ends. On the server these
   are the journal (`journalctl -u kt-shadow`); the detail is always in `shadow/status.json`.
+- A source under `sources_ended` in that line was refused, told that it asks too often, or gave up after
+  many failures. This process does not ask it again, and no market counts without it. Find out why before
+  anything else. A new process asks again: `sudo systemctl restart kt-shadow`, for a run that may resume.
 
 On disk, under the state folder: `shadow/status.json` (rewritten each minute),
 `shadow/<run id>.markets.jsonl` (one line per market, written when the market's result is known or
@@ -911,6 +930,7 @@ its SHA-256. The private half never comes to this server, to this repository or 
 | "a file of its own could not be written", or `a_record_could_not_be_sealed: true` | The disk is full, or the folder is not the service's. The run ended: it never goes on unrecorded, and what it had not sealed yet is lost. Look at `df -h` and at who owns `/var/lib/kt/state/shadow`. Then type `kt disarm`, and preview again when there is room: a full disk may also have kept the run's own end from being recorded. |
 | "what it said is in the sealed record only" | A fault of another kind, named by its type. The service starts the run again if its preview said `--resume-after-restart`. |
 | "what it said is lost" | The same, and the end of the sealed log could not be written either. Look at the disk. |
+| "whether its permission still stands could not be read" | Nobody ended the run. See "When the engine cannot read whether a permission stands", above. |
 | `"source": "clock"` for longer than a minute | The machine's clock was stepped. Every second counts as unhealthy until the service is restarted: `sudo systemctl restart kt-shadow`. |
 | The run does not begin, or ends on `SeriesFault` | The reason is in `journalctl -u kt-shadow`. If it is the strategy process: `sudo kt-offline model-check` (files only), then tell the engineer. What the frozen code printed is kept nowhere, for any run. Do not run `parity` to find out: one that fails withdraws the verified parity, and then no BTC run starts. |
 | "does not name the key this blind observation was approved with" | `[blind]` was changed. Put the approved key back, or preview again. |
@@ -920,16 +940,25 @@ process. Every file is exactly 1 MiB whatever it holds, so neither a name nor a 
 in 31 days. Never delete, rename or edit one. It is the only copy. Each names the one before it. Whoever opens the log is told
 what is missing or altered, and where a process was stopped without its last record.
 
+**Write one number down when the observation is over,** and hand it over with the files: `records_sealed`, from
+`kt shadow status`. If the last files of a log are gone, nothing in the others shows it. Only this number does.
+
 **What a hard stop costs** (power, a kill, a full disk): every market not sealed yet, whole. A market is sealed when its result
 is known, a few minutes after its close, at most fifteen.
 
 **What it earns here:** nothing. None of its markets counts toward the eight observed ones, and no gate can read it. Whether
 the interval was blind, and what it may be used for, is Research's to say.
 
-**What it does not hide:** the memory of the process, the strategy process's temporary files (the received messages of finished
-markets) and how long it works each second, from someone who is root on this server; how a market ended, from whoever reads the
-spot minutes in `spot-minutes.db`, which are public prices and stand there in clear; anything from someone who runs the same
-rule on the same data elsewhere.
+**What it does not hide:**
+
+* from anyone with a login on this server: how much computing time and memory its processes use, which tells whether the rule
+  had values for a market;
+* from someone who is root here: also what is in that memory, and in the strategy process's temporary files (the received
+  messages of finished markets). A crash leaves no copy of it: both processes are started without core files. A crash
+  collector that pays no heed to that could still keep the strategy process's;
+* from whoever reads the spot minutes in `spot-minutes.db`: how a market ended. They are public prices and stand there in
+  clear;
+* from someone who runs the same rule on the same data elsewhere: anything.
 
 **Before an older build is put back:** `kt disarm` first. A build from before this one cannot read the record of a blind run
 that is still open: its `kt status` lists `shadow.db` as unreadable and its `kt disarm` says INCOMPLETE. Once the run is
@@ -955,13 +984,14 @@ kt --config $CFG backfill run                     # THE ONLY COMMAND HERE THAT A
 
 (On the server the demonstration runs the frozen code and so goes through `sudo kt-offline backfill demo`.)
 
-- The preview asks nothing. It shows the first and last minute, the ranges (the protected window is stepped
-  around whatever you name), the number of requests expected and the most the authorization allows, the pace
-  (one request every two seconds by default; about ten minutes for 64 days), and your statement as it will
-  be recorded. Arming asks nothing either. Only `run` makes requests, and before each one it checks again:
-  your permission in force, enabled, not offline, the authorization it was started under still open, STOP switch not
-  set, requests not used up. While it waits it makes the same checks every five seconds, so `kt stop`,
-  `kt disarm` or `enabled = false` ends a run within seconds, not at its next request.
+- The preview asks nothing. It shows the first and last minute, the ranges (the protected window and every
+  closed interval on record are stepped around, whatever you name), the number of requests expected and the
+  most the authorization allows, the pace (one request every two seconds by default; about ten minutes for
+  64 days), and your statement as it will be recorded. Arming asks nothing either. Only `run` makes requests,
+  and before each one it checks again: your permission in force, enabled, not offline, the authorization it
+  was started under still open, STOP switch not set, requests not used up. While it waits it makes the same
+  checks every five seconds, so `kt stop`, `kt disarm` or `enabled = false` ends a run within seconds, not at
+  its next request.
 - `enabled` must be the word `true` without quotes. `"true"`, `1` or `yes` is an error and no command runs
   until the file is corrected (the same holds for every on/off setting in the file). A run reads the file again
   before every request: setting `enabled = false` ends it.
