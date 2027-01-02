@@ -1347,6 +1347,20 @@ def test_with_stage_b_on_a_follow_up_of_another_order_of_the_account_says_nothin
     assert "RECORD" not in f and "TO_DO" not in f and on_record(h) == before
 
 
+def test_with_stage_b_on_a_follow_up_neither_uses_nor_writes_a_ledger_that_is_not_the_record(tmp_path, monkeypatch):
+    """The pointer names the other user's ledger, as after a migration that was taken back. This one then is a copy of the record."""
+    h = Host(tmp_path, monkeypatch)
+    assert h.attempt()[0] == 0
+    h.switch(True)
+    h.k.settled[h.T] = "yes"
+    h.pointer.write_text(json.dumps(dict(authoritative=str(h.old_db), id="r-1", by="test", ts=1)) + "\n")
+    before = on_record(h)
+    rc, out, err = h.run("kt-exec", "prodcheck", "status", "--order-id", h.k.orders[-1]["order_id"])
+    f = json.loads(out)
+    assert rc == 0 and f["settled"] is True and f["KEPT"].startswith("NOTHING of this: it read the exchange alone"), err
+    assert "proof_recheck" not in f and "RECORD" not in f and on_record(h) == before
+
+
 @pytest.mark.parametrize("status", [503, 429])
 def test_with_stage_b_on_a_follow_up_whose_read_fails_asks_for_nothing_more(tmp_path, monkeypatch, status):
     """Its second look, at the exchange alone, is for a record that is broken here, and not for an exchange that does not answer."""
