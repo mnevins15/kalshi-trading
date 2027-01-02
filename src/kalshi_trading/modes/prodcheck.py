@@ -47,6 +47,10 @@ class CheckRefused(Exception):
     pass
 
 
+class OrderNotShown(CheckRefused):
+    """The exchange shows no order of this id: a slip in the id, or an order that has left its lists."""
+
+
 class _Held(NamedTuple):
     """A fill of the record, as `stage_b_recovery.pays_for` reads one."""
     side: str
@@ -503,7 +507,7 @@ def follow_up_exchange_only(api, order_id: str) -> dict:
     lists it, for the caller, who holds it against the one on record and shows it to nobody."""
     o = api.get_order(order_id)
     if o is None:
-        raise CheckRefused("order not found on the exchange")
+        raise OrderNotShown("order not found on the exchange")
     if guards.is_crypto_ticker(o.ticker):
         raise CheckRefused("that order is on a crypto market; this command only reports the connectivity check")
     fills, cursor, seen = {}, None, set()

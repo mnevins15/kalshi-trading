@@ -1263,12 +1263,15 @@ def _unusable(e: Exception) -> str:
 
 @contextmanager
 def _or_says_what_keeps_it(cfg):
-    """Around the reads of a follow-up: one that fails ends it, and what came before it is kept nowhere. That may be the settlement
-    of Stage B's market, which the exchange does not list for ever: the owner is told which command keeps it, and when to run it."""
+    """Around the reads of a follow-up: one that fails, or that shows no such order, ends it, and what came before it is kept nowhere.
+    That may be the settlement of Stage B's market, which the exchange does not list for ever: the owner is told which command
+    keeps it (that one needs no order id), and when to run it."""
+    from .modes import prodcheck
     try:
         yield
-    except ExchangeError:
-        print("This read of the exchange failed: count on NOTHING of it being kept. If this is Stage B's order and its market may have settled, run this "
+    except (ExchangeError, prodcheck.OrderNotShown) as e:
+        print(("The exchange shows no order of this id now" if isinstance(e, prodcheck.OrderNotShown) else "This read of the exchange failed") +
+              ": count on NOTHING of it being kept. If this is Stage B's order and its market may have settled, run this "
               "TODAY: " + ("sudo kt-exec-run prodcheck" if cfg["pilot"].get("sender_state_dir") else "kt prodcheck") + " recheck")
         raise
 

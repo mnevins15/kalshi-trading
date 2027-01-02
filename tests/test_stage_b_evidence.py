@@ -1502,10 +1502,11 @@ def less(*fields):
     (dict(view=only(SETTLED, less("yes_count_fp", "no_count_fp", "fee_cost"))), "NOT KEPT WHOLE", TODAY),
     (dict(view=only(SETTLED, less("no_total_cost_dollars"))), "NOT KEPT WHOLE", TODAY),
     (dict(view=only(SETTLED, lambda r: dict(r, fee_cost="0.5000"))), "kept      ", TODAY),                            # whole, and not as it is listed now
+    (dict(later=only(SETTLED, lambda r: dict(r, fee_cost="0.5000"))), "kept      ", TODAY),                           # as the order's fills make it, and not as it is listed now
     (dict(faults={("*", "GET", "/historical/fills"): 503}), "kept      ", "nothing: this settlement is kept whole"),
     (dict(result="no"), "kept      ", AGAIN),                                                                         # the market's own record said otherwise that day
     (dict(view=only(SETTLED, lambda r: dict(r, market_result="no", revenue_dollars="0.0000", revenue=0)), result="no"), "kept      ", TODAY),      # it read `valid`, and was corrected since
-    ({}, "kept      ", "nothing: this settlement is kept whole")], ids=["another", "no counts", "no cost", "another fee", "a list failed", "the market said no", "corrected since", "the same"])
+    ({}, "kept      ", "nothing: this settlement is kept whole")], ids=["another", "no counts", "no cost", "another fee", "another fee now", "a list failed", "the market said no", "corrected since", "the same"])
 def test_a_follow_up_says_nothing_is_to_be_done_only_where_that_is_true(tmp_path, monkeypatch, day_one, kept, then):
     """Day one: the owner's check. Another day, Stage B off as the guides leave it: the follow-up, which shows the settlement as it
     is listed now. What it says of the record, it holds against that very settlement."""
@@ -1519,7 +1520,7 @@ def test_a_follow_up_says_nothing_is_to_be_done_only_where_that_is_true(tmp_path
     out = h.run("kt-exec", "prodcheck", "recheck")[1]
     [line] = [x for x in out.splitlines() if x.startswith("  settlement ")]
     assert line.split("settlement       ")[1].startswith(kept), line
-    h.k.view, h.k._market_now = None, real
+    h.k.view, h.k._market_now = day_one.get("later"), real
     h.k.faults.clear()
     rc, out, err = h.run("kt-exec", "prodcheck", "status", "--order-id", h.k.orders[-1]["order_id"])
     f = json.loads(out)
@@ -1675,14 +1676,18 @@ def test_with_stage_b_still_on_a_damaged_record_costs_the_follow_up_nothing_eith
     assert "Run this TODAY: sudo kt-exec-run prodcheck recheck" in f["TO_DO"] and ("RECORD" in f) is (state != "gone")
 
 
-def test_with_stage_b_on_a_figure_in_the_record_that_is_none_costs_the_follow_up_nothing_either(tmp_path, monkeypatch):
-    """Damage that no look at the record as a whole finds: it shows once the follow-up reckons with it."""
+@pytest.mark.parametrize("column, kept", [("fills SET count", False), ("intents SET filled_count", True)])
+def test_with_stage_b_on_a_figure_in_the_record_that_is_none_costs_the_follow_up_nothing_either(tmp_path, monkeypatch, column, kept):
+    """Damage that no look at the record as a whole finds: it shows once the follow-up reckons with it. `kept`: the very settlement it
+    shows is on record whole, and fits the order's fills: of a damaged record it is not said all the same that nothing is to be done."""
     h = Host(tmp_path, monkeypatch)
     assert h.attempt()[0] == 0
     h.k.settled[h.T] = "yes"
+    if kept:
+        assert h.run("kt-exec", "prodcheck", "recheck")[0] == 0
     h.switch(True)
     gc.collect()
-    _sql(h.new_db, "UPDATE fills SET count = 'x'")
+    _sql(h.new_db, f"UPDATE {column} = 'x'")
     rc, out, err = h.run("kt-exec", "prodcheck", "status", "--order-id", h.k.orders[-1]["order_id"])
     f = json.loads(out)
     assert rc == 0 and (f["ticker"], f["filled"], f["settled"]) == (h.T, "1.00", True) and f["KEPT"] == "NOTHING of this", err
@@ -1765,10 +1770,24 @@ def test_a_follow_up_whose_read_fails_says_that_nothing_of_it_is_kept_and_which_
     assert rc == 0 and json.loads(out)["settled"] is True, err       # an answer, and then nothing but the answer
 
 
+@pytest.mark.parametrize("on", [True, False], ids=["Stage B on", "Stage B off"])
+def test_a_follow_up_of_an_order_that_the_exchange_does_not_show_names_the_command_that_needs_no_order_id(tmp_path, monkeypatch, on):
+    """A slip in the id, or an order that has left its list: the settlement of its market may be listed, and is not for ever."""
+    h = Host(tmp_path, monkeypatch)
+    assert h.attempt()[0] == 0
+    h.k.settled[h.T] = "yes"
+    h.switch(on)
+    rc, out, err = h.run("kt-exec", "prodcheck", "status", "--order-id", "an-order-of-nobody")
+    assert rc == 2 and out.startswith("The exchange shows no order of this id now: count on NOTHING of it being kept. If this is Stage B's order and its market "
+                                      "may have settled, run this TODAY: sudo kt-exec-run prodcheck recheck\n") and "order not found on the exchange" in out + err
+    h.switch(False)
+    assert h.run("kt-exec", "prodcheck", "recheck")[0] == 0 and ("owner: kt prodcheck recheck", ev.SETTLEMENT) in on_record(h)
+
+
 def test_the_command_that_keeps_a_settlement_is_named_as_this_machine_runs_it_and_only_where_a_read_failed(capsys):
     for cfg, run in ((dict(pilot=dict(sender_state_dir="/made/up")), "sudo kt-exec-run prodcheck recheck"), (dict(pilot={}), "kt prodcheck recheck")):
-        for why in (ExchangeError("made up"), RateLimited(429, "made up")):
-            with pytest.raises(ExchangeError), cli._or_says_what_keeps_it(cfg):
+        for why in (ExchangeError("made up"), RateLimited(429, "made up"), prodcheck.OrderNotShown("made up")):
+            with pytest.raises(type(why)), cli._or_says_what_keeps_it(cfg):
                 raise why
             assert capsys.readouterr().out.endswith("run this TODAY: " + run + "\n")
         with pytest.raises(prodcheck.CheckRefused), cli._or_says_what_keeps_it(cfg):
