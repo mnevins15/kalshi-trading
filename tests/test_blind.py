@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import copy
 import errno
+import gc
 import hashlib
 import itertools
 import json
@@ -249,6 +250,7 @@ class Server:
 
     def run(self, until_s: int, *, core=None, reader=None, each=None) -> int:
         """`kt shadow run` in this process, to `until_s` of the timeline (the harness stops it then, as SIGTERM would)."""
+        gc.collect()                                             # the ledgers this harness left open are closed now and not by chance later: the size of a `-wal` is compared
         halt, core = Halt(self.vt), core or self.core()
         self.last_core, core.spend = core, self.spend
 
@@ -912,6 +914,22 @@ def test_a_record_is_on_the_disk_before_it_has_its_name_and_its_name_before_it_c
     monkeypatch.setattr(os, "fsync", fsync)
     put(made[0], "end")
     assert [r and (r["kind"], r["n"]) for _n, r, _why in blind_log.read_log(str(folder), keys.private)] == [("start", 1), ("end", 2), ("market", 3), ("end", 4), None]
+
+
+def test_a_record_whose_folder_cannot_be_flushed_ends_the_run_and_is_sealed_once(server, keys, monkeypatch):
+    """It has its name by then, and counts. The process ends over it, and its end record follows: not the same market once more."""
+    s, real, fails = server(), blind_log._flush, []
+
+    def flush(folder):
+        if fails and folder.endswith(".sealed"):
+            fails.clear()
+            raise OSError(errno.EIO, "Input/output error", folder)
+        return real(folder)
+    monkeypatch.setattr(blind_log, "_flush", flush)
+    assert s.run(A_WHOLE_ONE, each=at(END_OF_ONE - 30, lambda: fails.append(1))) == 3 and "a file of its own could not be written" in s.seen[-1][3]
+    got = s.records(keys)
+    assert [(r["kind"], r.get("cut_short")) for r in got] == [("start", None), ("market", False), *[("market", True)] * 3, ("end", None)]      # (three more were followed)
+    assert len({r["ticker"] for r in got[1:-1]}) == 4 and len(got[1]["seconds"]) > 100 and got[-1]["failure"][0] == "SealError"
 
 
 def test_a_wrong_key_and_an_altered_missing_moved_or_foreign_record_are_each_named(log, tmp_path, keys):

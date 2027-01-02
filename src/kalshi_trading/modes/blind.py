@@ -140,8 +140,12 @@ class Sealer:
     def write(self, _second: int | None = None) -> None:
         """Everything made so far, on the disk. Raises `SealError` when it cannot be: the run ends, and never goes on unrecorded."""
         while self.made:
-            self.log.add(self.made[0])
-            del self.made[0]
+            there = self.log.count
+            try:
+                self.log.add(self.made[0])
+            finally:
+                if self.log.count > there:                       # it has its name, whatever failed after that: it is not sealed a second time
+                    del self.made[0]
 
     def start(self, **about) -> None:
         """Before a source is opened: what runs, and the proof that this folder and this key can be written to."""
