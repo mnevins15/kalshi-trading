@@ -268,8 +268,10 @@ journal, and tries again every ten seconds. `kt status` names such a file under 
 not in it, and money it shows as unspent may be spent. Never arm anything on a restored machine until the
 ledger's own report (`kt reconcile --db /var/lib/kt/state/prodcheck.db`, and the same for any other ledger
 that `kt status` lists) matches the orders, fills and positions the Kalshi app shows. The engine halts on
-activity it has no record of, but do not rely on that alone. It has also forgotten every closed interval of
-the BTC permissions that you named since: name them again before anything else (`RUNBOOK.md`, "Permissions").
+activity it has no record of, but do not rely on that alone. It has also forgotten what you revoked or ended
+since, and every closed interval of the BTC permissions that you named since. So run `kt disarm` before you give
+a permission again (a run that you had stopped could go on under it), and name those intervals again in the first
+one that you give (`RUNBOOK.md`, "Permissions").
 
 ---
 

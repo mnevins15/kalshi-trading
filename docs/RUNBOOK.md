@@ -371,17 +371,18 @@ with exit 0; if it says anything else, use `sudo kt-emergency-stop`.
   eligibility. It is no right to anyone's data either: your data grants are asked beside it, with every other check.
 * **What ends it:** its end, `revoke`, or a restart of the machine. After a restart you give it again. A service that
   restarts keeps it. So does an update of the engine, unless it changes a word of what you confirmed: then you read it and
-  give it again. A ledger from a backup, or a machine started from a disk snapshot, opens nothing.
+  give it again. A ledger from a backup, or a machine started from a disk snapshot, opens nothing. But it has forgotten what
+  you revoked since: run `kt disarm` before you give anything again, or a run that you had stopped could go on.
 * **A run under it ends with it,** for good. From that moment every new connection and every request is refused, and the run
   ends at its next second. Only if its strategy process is slow to answer just then does it end later: when it has answered,
   two minutes at most. An armed pilot ends too, and sends nothing more. A run whose process is down just then cannot go on
-  either: its next start is refused. A permission given again is another one, and the run needs a new preview. (Only a
-  restart of the machine is different: see below.)
+  either: its next start is refused. A permission given again is another one, and the run needs a new preview. (One that
+  ended only because the machine was started again is different: see below.)
 * **When the engine cannot read whether a permission stands** (a fault of the disk, a clock that runs behind), it opens
   nothing new, and a run's process stops with exit 3. That is no end: the run stays on record, and one that may resume is
   started again by the service after 30 seconds. If the fault lasts, that start is refused and the service stays stopped.
-  `kt permit status` says what cannot be read. Put it right, then `sudo systemctl start kt-shadow`. An armed pilot ends. (One
-  thing of a clock does end a run: one that falls back into a closed interval that was over.)
+  `kt permit status` says what cannot be read. Put it right, then `sudo systemctl start kt-shadow`. An armed pilot ends. (A
+  clock does end a run for good when it jumps into a closed interval, ahead or back, or ahead past the permission's end.)
 * **Nothing starts again by itself.** After a restart of the machine, first the steps of "After a restart of the machine"
   below.
 * **Closed intervals:** `--closed <from> <to>`, as often as you need. They belong to this machine, not to the one permission:
@@ -411,7 +412,8 @@ with exit 0; if it says anything else, use `sudo kt-emergency-stop`.
   and of a closed interval are counted apart there. Nothing ever asks for those.)
 
 **After a restart of the machine** every permission is closed, and nobody recorded the minutes in between. A run that may
-resume (`--resume-after-restart`) is refused until its permission is given again. In this order:
+resume (`--resume-after-restart`) is refused until its permission is given again. One whose permission you had revoked before
+the restart stays over and needs a new preview. In this order:
 
 1. `kt permit give` for `history` (two days or more) and for the run (`blind` or `paper`, and `pilot` if its preview showed
    the evaluator).

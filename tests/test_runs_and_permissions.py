@@ -361,6 +361,30 @@ def test_a_ledger_from_a_backup_has_forgotten_the_closed_intervals_named_since(s
     assert json.JSONDecoder().raw_decode(s.seen[-1][2])[0]["minutes_of_closed_intervals_stepped_around"] == 60
 
 
+@pytest.mark.parametrize("disarmed", [True, False], ids=["disarmed first, as the guide says", "not disarmed"])
+def test_a_ledger_from_a_backup_has_forgotten_a_revocation_since(server, disarmed):  # noqa: F811
+    """Why the guide puts `kt disarm` before the next permission: the run that the revocation had ended would go on under it. (No
+    order can come of a run, and none runs without a permission that is in force.)"""
+    s = server(blind_run=False)
+    assert s.run(T0 + 100) == 0
+    s.here()
+    src, dst = sqlite3.connect(s.control), sqlite3.connect(s.control + ".bak")
+    src.backup(dst)
+    src.close(), dst.close()
+    s.boot.revoke(s.control, "paper", clock=s.vt)
+    the_machine_starts_again(s)
+    for end in ("-wal", "-shm"):
+        if os.path.exists(s.control + end):
+            os.unlink(s.control + end)
+    os.replace(s.control + ".bak", s.control)
+    if disarmed:
+        assert s.kt("disarm") == 0
+    s.boot.give(s.control, "paper", clock=s.vt)
+    sockets = len(s.world.sockets)
+    assert s.run(T0 + 220) == (2 if disarmed else 0) and (len(s.world.sockets) == sockets) is disarmed
+    assert on_record(s) == ((False, "disarm") if disarmed else (True, None))
+
+
 def test_the_note_of_a_market_never_asked_for_is_the_one_the_record_keeps():
     """(What the tests above read is a sentence of the code's own.)"""
     import inspect

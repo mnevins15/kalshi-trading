@@ -2229,6 +2229,7 @@ def test_the_revoke_command_says_what_it_closed_and_ends_0_only_when_that_is_eve
     assert not [x for x in os.listdir(this_boot.run) if x.startswith("revoked-") and len(os.listdir(this_boot.run)) == 1]
     rc, out = revoke()
     assert rc == 1 and "the pilot: CLOSED ON THIS BOOT, as a revocation is" in out and "`kt permit status`" in out
+    assert "run `kt disarm` before you give any permission: a run that stood on this one could go on under a new one" in out
     (given, done) = (sorted(x for x in os.listdir(this_boot.run) if x.startswith(w)) for w in ("given-", "revoked-"))
     assert {x[6:] for x in given} == {x[8:] for x in done}                        # every one of them, in this boot's own record
 

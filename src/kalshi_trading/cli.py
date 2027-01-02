@@ -809,7 +809,8 @@ def _permit_revoke(a, cfg) -> int:
         return 0
     if done["this_boot"]:
         print(f"{name}: CLOSED ON THIS BOOT, as a revocation is, and a restart of this machine ends it too. But the control ledger could "
-              "not be written: it does not show the revocation. Run `kt permit status`, and look at the disk before anything else")
+              "not be written: it does not show the revocation. Run `kt permit status`, and look at the disk before anything else. When it can "
+              "be written again, run `kt disarm` before you give any permission: a run that stood on this one could go on under a new one")
     elif done["ledger"]:
         print(f"{name}: revoked in the ledger, so every new connection, request, preview and run is refused. But this boot's own record could not "
               "be changed: an armed pilot is NOT ended by this. Use the emergency stop (sudo kt-emergency-stop)")
