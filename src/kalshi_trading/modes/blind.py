@@ -49,8 +49,9 @@ VISIBLE = ("whether the process runs; how many seconds it handled, how many of t
            "made it so; when each source last gave data, how often it connected, whether it ended; whether the options input is current and the "
            "hourly ladder connected; how many markets were begun, on how many the second strategy process failed, and how many records were "
            "sealed; the minutes in the spot record; the number of events the 5 pm policy left out. Also what ended the run or a process of it, an "
-           "error by its type alone; the second each record was written in; and the spot minutes themselves: public prices, from which anyone can "
-           "work out how a market ended")
+           "error by its type alone; the second each record was written in; the computing time and memory its processes use, which everyone with a "
+           "login on this machine can read and which tell whether the rule had values for a market; and the spot minutes themselves: public prices, "
+           "from which anyone can work out how a market ended")
 SEALED = ("every second's answer of the rule (value, side, limit and what led to them), the quotes of the hourly strikes it read, every market's "
           "result, settlement value, strike, counts, look-backs and evidence, the check of the strike and the settlement value, the messages of "
           "errors, and the run's full status")
@@ -62,6 +63,16 @@ NAMES = ("kalshi", "kalshi_index", "kalshi_rest", "kalshi_hourly", "kalshi_hourl
 
 class BlindFault(RuntimeError):
     """A fault of a blind run, told by its type alone."""
+
+
+def keep_in_memory() -> None:
+    """No core dump of this process, and no look into its memory by another of the same user (`guards.undumpable`); refused where
+    the system does not take it. The strategy process is the frozen one and is started as it is: its unit forbids it a core file."""
+    try:
+        guards.undumpable()
+    except OSError as e:
+        raise shadow.ShadowBlocked(f"this process could not be kept from leaving its memory on the disk ({type(e).__name__}): a blind "
+                                   "observation does not start without that. Nothing was started, opened or asked") from None
 
 
 def pause(clock) -> None:

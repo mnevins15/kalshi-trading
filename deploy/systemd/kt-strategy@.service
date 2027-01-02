@@ -24,6 +24,8 @@ StandardOutput=socket
 # kept nowhere, for any run: a blind observation would be read in the journal otherwise. That the process ended is in the
 # engine's own line. Whether its files are as approved: `sudo kt-offline model-check`.
 StandardError=null
+# No core file either, of a crash: its memory holds the rule's own numbers.
+LimitCORE=0
 TimeoutStopSec=10
 MemoryMax=1G
 TasksMax=64

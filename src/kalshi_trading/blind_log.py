@@ -23,8 +23,9 @@ it (`blind.Sealer.write`, at the start of the next second). The file's own times
 THE CHAIN. Each header names the file before it, across restarts too: a record altered, taken out of the middle, put in
 another place or brought from another run or key is named when the log is read. So is a process that began although the one
 before it had recorded no end (stopped hard, or its last records are missing), and one that found fewer records than the run's
-last status had counted. WHAT THE CHAIN CANNOT SHOW: how many records are missing at the very end of a log (the last status
-counts them), and a log rewritten as a whole by someone who can write here: a public key seals, it does not sign.
+last status had counted. WHAT THE CHAIN CANNOT SHOW: whether records are missing at the very end of a log (the run's last
+status counts them, and `read_log` always closes with the number to hold against it), and a log rewritten as a whole by
+someone who can write here: a public key seals, it does not sign.
 
 WRITTEN WHOLE OR NOT AT ALL: under another name, flushed to the disk, then renamed. A failure raises `SealError`, and the
 run ends: it never goes on unrecorded."""
@@ -177,9 +178,10 @@ class SealedLog:
         whole = head + _cipher(shared, ephemeral, self._public).encrypt(NONCE, body, head)
         try:
             self._write(f"{number:06d}.sealed", whole)
+            self.count, self.previous = number, hashlib.sha256(whole).hexdigest()     # it has its name: the next one takes the next
+            _flush(self.folder)
         except OSError as e:
             raise SealError(f"a sealed record could not be written ({type(e).__name__})") from None
-        self.count, self.previous = number, hashlib.sha256(whole).hexdigest()
 
     def _write(self, name: str, whole: bytes) -> None:
         path, tmp = os.path.join(self.folder, name), os.path.join(self.folder, UNFINISHED)
@@ -198,7 +200,6 @@ class SealedLog:
             if os.path.lexists(tmp):
                 os.unlink(tmp)
             raise
-        _flush(self.folder)
 
 
 def _unpack(body: bytes) -> dict:
@@ -216,7 +217,8 @@ def _unpack(body: bytes) -> dict:
 def read_log(folder: str, private_hex: str, run_id: str | None = None):
     """Open a sealed log with the private key: yields (name, record or None, problem or None) in the order of the numbers,
     and names what is missing, altered, out of its place, of another run or key, or foreign to the folder, and where a process
-    ended without its last record. FOR THE COMPARISON AFTER RESEARCH'S READ, on another machine: no command calls this, and the
+    ended without its last record. Last, always, the number of its last record: records taken away from the end leave no gap, and
+    only that number, held against the one the run's own status gave, shows them. FOR THE COMPARISON AFTER RESEARCH'S READ, on another machine: no command calls this, and the
     key has no place on the server. `run_id`: default, the folder's own name."""
     from cryptography.exceptions import InvalidTag
     from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
@@ -272,5 +274,6 @@ def read_log(folder: str, private_hex: str, run_id: str | None = None):
                 problems.append("no process had begun here: a beginning is missing")
         running = None if record is None else record.get("kind") != "end"
         yield name, record, "; ".join(problems) or None
-    if running is not False or not found:
-        yield "the end of the log", None, "the last record is no end record: the process was stopped hard, or what came after is missing"
+    yield "the end of the log", None, (
+        "the last record is no end record: the process was stopped hard, or what came after is missing. " if running is not False or not found else "") + (
+        f"The last record here is number {last}: compare it with `records_sealed`, as `kt shadow status` gave it when the run was over")

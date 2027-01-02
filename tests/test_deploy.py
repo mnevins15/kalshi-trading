@@ -289,6 +289,14 @@ def test_the_shadow_unit_runs_the_read_only_command_is_never_started_for_the_own
         assert uses and all("systemctl stop kt-shadow.service" in x or "is-active kt-shadow.service" in x for x in uses), (name, uses)
 
 
+def test_a_process_that_holds_what_is_sealed_or_the_order_key_leaves_no_core_file():
+    """systemd ends one that hangs (`WatchdogSec`) by SIGABRT, whose default is a core file with all its memory in it."""
+    for name in ("kt-shadow.service", "kt-strategy@.service", "kt-exec-sender@.service"):
+        assert unit(name)["Service"]["LimitCORE"] == ["0"], name
+    with open(os.path.join(DEPLOY, "bin", "kt-exec-run"), encoding="utf-8") as fh:
+        assert "LimitCORE=0" in fh.read()
+
+
 def test_a_read_only_system_holds_run_too():
     """`ProtectSystem=strict` alone makes /run read-only. Beside any option that brings the API file systems with it, systemd 255
     leaves /run out, and the engine's own service could write into this boot's record of permissions: CI's machine showed it

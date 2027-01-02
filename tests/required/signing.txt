@@ -7,6 +7,7 @@
 # was inverted on purpose: test_a_lock_the_exchange_does_not_report_is_recorded_as_such (an absent lock was
 # installed and recorded) is now test_a_lock_the_exchange_does_not_report_is_refused_not_recorded.
 
+tests/test_blind.py::test_a_blind_run_s_process_leaves_no_memory_on_the_disk_or_does_not_start
 tests/test_blind.py::test_a_last_status_that_cannot_be_written_is_a_failure_when_nothing_else_ended_the_run[blind]
 tests/test_blind.py::test_a_last_status_that_cannot_be_written_is_a_failure_when_nothing_else_ended_the_run[visible]
 tests/test_blind.py::test_a_log_that_cannot_be_written_is_no_beginning_and_asks_nothing_of_any_source[the first record]

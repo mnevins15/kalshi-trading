@@ -23,6 +23,7 @@ import hashlib
 import itertools
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -160,6 +161,7 @@ class Server:
         (folder / "boot").mkdir()
         self.boot, self.world, self.told, self.seen = ThisBoot(folder / "boot", mp), world(self.vt), [], []
         self.moments: list = []                                  # of everything that can be seen from outside, in ns of the timeline
+        self.undumped: list = []                                 # each time the process asked to leave no memory on the disk: what was there by then
         mp.delenv("KT_OFFLINE", raising=False)                   # conftest still forbids every socket: the transports are fakes
         self.here()
         os.makedirs(self.state)
@@ -188,6 +190,7 @@ class Server:
         set_(uuid, "uuid4", lambda: uuid.UUID(int=(n := next(self.ids)) << 64 | n))         # the same ids on both: nothing has to be replaced before comparing
         set_(time, "time", self.vt.time)
         set_(guards, "BOOT_ID_PATH", self.boot.id_path)
+        set_(guards, "undumpable", lambda: self.undumped.append(sorted(os.listdir(os.path.join(self.state, "shadow"))) if os.path.isdir(os.path.join(self.state, "shadow")) else []))
         set_(permissions, "RUN_DIR", self.boot.run)
         set_(cli, "_connect", lambda cfg, env, **kw: self.world)
         set_(cli, "_sd_notify", lambda said: (self.told.append(said), self.moment(said)))
@@ -296,9 +299,18 @@ class Server:
     def records(self, keys, *, wrong: dict | None = None) -> list[dict]:
         """The sealed log, opened with the private key: every record in order, and nothing wrong in it but `wrong` (where -> what it begins with)."""
         got = list(blind_log.read_log(self.sealed(), keys.private))
-        said = {n: why for n, _r, why in got if why is not None}
+        said = but_for_the_count({n: why for n, _r, why in got if why is not None}, self.sealed())
         assert set(said) == set(wrong or {}) and all(said[n].startswith(w) for n, w in (wrong or {}).items()), said
         return [r for _n, r, _why in got if r is not None]
+
+
+def but_for_the_count(said: dict, folder) -> dict:
+    """What the reader of a sealed log names, without the number of its last record, which it gives every time: here, the right one."""
+    numbers = [int(n[:6]) for n in os.listdir(folder) if re.fullmatch(r"[0-9]{6}\.sealed", n)]
+    why = said.pop("the end of the log").removesuffix(f"The last record here is number {max(numbers, default=0)}: compare it with `records_sealed`, as "
+                                                      "`kt shadow status` gave it when the run was over")
+    assert why == "" or why.endswith(". "), why
+    return dict(said, **({"the end of the log": why[:-2]} if why else {}))
 
 
 def content(path: str):
@@ -611,6 +623,29 @@ def test_nothing_tells_them_apart_when(play, server, keys):
     same(*both)
 
 
+def test_a_blind_run_s_process_leaves_no_memory_on_the_disk_or_does_not_start(server):
+    """Before it has made, opened or asked anything, and in every process of the run. Its strategy process is the frozen one, whose
+    unit says it (tests/test_deploy.py)."""
+    s, open_one = server(), server(blind_run=False)
+    for until in (T0 + 20, T0 + 60):
+        assert s.run(until) == 0 and open_one.run(until) == 0
+        s.vt.set((until + 20) * NS)
+        open_one.vt.set((until + 20) * NS)
+    assert len(s.undumped) == 2 and s.undumped[0] == [] and open_one.undumped == []                     # an open run shows all it has anyway
+    refused = server()
+
+    def not_taken():
+        raise OSError(errno.EPERM, "SENTINEL")
+    with refused.mp.context() as mp:
+        refused.here()
+        mp.setattr(guards, "undumpable", not_taken)
+        assert refused.run(T0 + 20) == 2
+    assert refused.seen[-1][3] == ("REFUSED/ERROR: ShadowBlocked: this process could not be kept from leaving its memory on the disk (PermissionError): a blind "
+                                   "observation does not start without that. Nothing was started, opened or asked\n")
+    assert refused.world.sockets == [] and refused.world.listings == [] and not os.path.exists(refused.sealed())
+    assert refused.run(T0 + 20) == 0 and refused.ended() == "stopped"                                    # the run is still on record
+
+
 @pytest.mark.parametrize("blind_run", [True, False], ids=["blind", "visible"])
 def test_a_permission_that_closes_ends_the_run_for_good_on_a_full_disk_too(server, blind_run):
     """The last status cannot be written then. That never takes the place of the reason the run is over for, which is on record;
@@ -823,7 +858,7 @@ NO_END_BEFORE = ("a process began here, and the one before it recorded no end: i
 
 
 def problems(folder, keys, **kw):
-    return {n: why for n, _r, why in blind_log.read_log(str(folder), keys.private, **kw) if why is not None}
+    return but_for_the_count({n: why for n, _r, why in blind_log.read_log(str(folder), keys.private, **kw) if why is not None}, folder)
 
 
 def test_every_record_has_the_same_size_and_one_too_large_says_so_only_inside(log, tmp_path, keys):
@@ -852,8 +887,8 @@ def test_a_record_is_on_the_disk_before_it_has_its_name_and_its_name_before_it_c
     monkeypatch.setattr(os, "fsync", flush)
     made.append(log())
     put(made[0], "start", "end")
-    assert seen == [(tmp_path.name, [], None), ("next.tmp", ["next.tmp"], 0), ("run-1.sealed", ["000001.sealed"], 0),
-                    ("next.tmp", ["000001.sealed", "next.tmp"], 1), ("run-1.sealed", ["000001.sealed", "000002.sealed"], 1)]
+    assert seen == [(tmp_path.name, [], None), ("next.tmp", ["next.tmp"], 0), ("run-1.sealed", ["000001.sealed"], 1),
+                    ("next.tmp", ["000001.sealed", "next.tmp"], 1), ("run-1.sealed", ["000001.sealed", "000002.sealed"], 2)]
     heads = [json.loads((folder / f"00000{n}.sealed").read_bytes()[:blind_log.HEADER_BYTES]) for n in (1, 2)]
     assert heads[0]["ephemeral"] != heads[1]["ephemeral"]        # a key of its own for each record
     assert set(heads[0]) == {"form", "run_id", "number", "written_at_s", "key_sha256", "ephemeral", "previous"}         # all that is in the clear
@@ -865,9 +900,18 @@ def test_a_record_is_on_the_disk_before_it_has_its_name_and_its_name_before_it_c
     with pytest.raises(blind_log.SealError, match=r"^a sealed record could not be written \(OSError\)$"):           # the kind of error, and no path
         put(made[0], "late")
     assert sorted(os.listdir(folder)) == ["000001.sealed", "000002.sealed"] and made[0].count == 2                  # nothing half written stays
+
+    def the_folder_fails(fd):                                    # the record is whole and has its name; whether the name would outlast a power cut is not known
+        if os.path.isdir(f"/proc/self/fd/{fd}"):
+            raise OSError(errno.EIO, "Input/output error", str(folder))
+        fsync(fd)
+    monkeypatch.setattr(os, "fsync", the_folder_fails)
+    with pytest.raises(blind_log.SealError, match=r"^a sealed record could not be written \(OSError\)$"):
+        put(made[0], "market")
+    assert sorted(os.listdir(folder))[-1] == "000003.sealed" and made[0].count == 3                                # so it counts, and the next one does not meet its name
     monkeypatch.setattr(os, "fsync", fsync)
     put(made[0], "end")
-    assert [r["kind"] for _n, r, _why in blind_log.read_log(str(folder), keys.private)] == ["start", "end", "end"]
+    assert [r and (r["kind"], r["n"]) for _n, r, _why in blind_log.read_log(str(folder), keys.private)] == [("start", 1), ("end", 2), ("market", 3), ("end", 4), None]
 
 
 def test_a_wrong_key_and_an_altered_missing_moved_or_foreign_record_are_each_named(log, tmp_path, keys):
@@ -904,7 +948,7 @@ def test_a_wrong_key_and_an_altered_missing_moved_or_foreign_record_are_each_nam
     why = problems(folder, keys)
     assert why["000002.sealed"].startswith("out of its place: it was sealed as record 3") and why["000003.sealed"].startswith("out of its place: it was sealed as record 2")
     back()
-    os.unlink(folder / "000004.sealed")                          # the last ones: the chain cannot show it, the missing end record does
+    os.unlink(folder / "000004.sealed")                          # the last one: the chain cannot show it, the missing end record does
     assert problems(folder, keys) == {"the end of the log": "the last record is no end record: the process was stopped hard, or what came after is missing"}
     back()
     put(log("run-2"), "start", "end")
@@ -944,6 +988,17 @@ def test_what_is_lost_between_two_processes_is_named_where_the_second_began(log,
     assert problems(folder, keys) == {"000003.sealed": f"the run had sealed 5 records before this process began, and 2 were here; {NO_END_BEFORE}",
                                       "000005.sealed": "no process had begun here: a beginning is missing",
                                       "the end of the log": "the last record is no end record: the process was stopped hard, or what came after is missing"}
+    # The same loss when nobody began again after it: the log ends well, two records early. Only its last number tells.
+    t = log("run-8")
+    began(t, counted=None, found=0)
+    put(t, "market", "end")
+    began(t, counted=3, found=3)
+    put(t, "end")
+    for n in (4, 5):
+        os.unlink(tmp_path / "run-8.sealed" / f"00000{n}.sealed")
+    *_, (where, record, said) = blind_log.read_log(t.folder, keys.private)
+    assert problems(t.folder, keys) == {} and (where, record) == ("the end of the log", None)
+    assert said == "The last record here is number 3: compare it with `records_sealed`, as `kt shadow status` gave it when the run was over"
     for before in ([5], 5, "5", {"counted": "5"}, {}, None):     # of someone else's making: read without a fault
         t = log(f"run-9{len(str(before))}")
         began(t) if before is None else t.add(blind_log.pack(json.dumps({"kind": "start", "records_before": before}), {}))
@@ -1011,7 +1066,7 @@ def test_it_goes_on_after_its_last_record_and_never_on_another_log(log, tmp_path
     assert problems(folder, keys) == {"000003.sealed": NO_END_BEFORE}       # the reader is told what was stopped, and nothing else is wrong
     raw = bytes.fromhex(keys.private)                            # a private key is as good in the form in which some programs write it
     unclamped = bytes([raw[0] | 7]) + raw[1:31] + bytes([raw[31] | 0x80])
-    assert [why for _n, _r, why in blind_log.read_log(str(folder), unclamped.hex())] == [None, None, NO_END_BEFORE, None]
+    assert problems(folder, SimpleNamespace(private=unclamped.hex())) == {"000003.sealed": NO_END_BEFORE}
     with pytest.raises(blind_log.SealError, match="of another run or key"):
         log(key=X25519PrivateKey.generate().public_key().public_bytes_raw().hex())
     with pytest.raises(blind_log.SealError, match="of another run or key"):

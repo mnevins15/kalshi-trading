@@ -110,6 +110,8 @@ def start(*, state_dir: str, artifacts_dir: str, connect_api, fees, stop_file: s
             raise shadow.ShadowBlocked("the configuration asks for the pilot's evaluator, and this run's authorization did not show one: "
                                        "preview again")
         blind.agreed(permit, seal_key)
+        if permit.blind:                                         # before it holds anything the rule answers: systemd ends a process that hangs in a
+            blind.keep_in_memory()                               # way that would otherwise leave its memory on the disk, in clear
         restart = led.get_meta("shadow_started") is not None
         observed = None
         if permit.phase == "paper":                              # what the observe phase's own record shows, files only
