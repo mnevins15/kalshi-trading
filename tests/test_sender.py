@@ -18,6 +18,7 @@ import pytest
 import test_pilot_live as tpl
 from kit import MS, Interrupted, signal_that_can_start_no_thread
 
+from kalshi_trading import engine as E
 from kalshi_trading import guards, stopping
 from kalshi_trading import ledger as L
 from kalshi_trading.engine import NotYet
@@ -720,6 +721,31 @@ def test_a_signal_stops_the_order_that_was_read_in_the_same_turn(tmp_path, gates
     out = in_the_main_thread(w, p, peer, second_s=w.open_s + 1)
     assert sent == [0] and out["ended"] == "stopped by a signal" and out["orders_sent"] == 0 and w.ex.create_calls == 0 and not out["unresolved"]
     assert blocks(w) == [("pilot_stopped:sender", "stopped by a signal")]
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP], ids=lambda s: s.name)
+@pytest.mark.parametrize("where", ["before the reservation", "once it is reserved", "as the order's last check begins"])
+def test_a_signal_that_comes_after_the_sender_s_look_at_it_stops_that_order_too(tmp_path, gates, handlers, monkeypatch, where, sig):
+    """The loop looked before it came, and the order is under way: its last check, with nothing written yet, asks again."""
+    w = World(tmp_path)
+    p, came = w.preview(), []
+
+    def fire():
+        if not came and threading.current_thread() is threading.main_thread():
+            came.append(w.ex.create_calls)
+            signal.raise_signal(sig)
+    cls, name, here = {"before the reservation": (L.Ledger, "reserve", lambda *a: True), "once it is reserved": (E.Engine, "_stage", lambda *a: a[1:] == ("reserved",)),
+                       "as the order's last check begins": (handoff.Handoff, "_check", lambda *a: True)}[where]
+    real = getattr(cls, name)
+    monkeypatch.setattr(cls, name, lambda *a, **k: (fire() if here(*a) else None, real(*a, **k))[1])
+    out = in_the_main_thread(w, p, Peer(w, hold=True), second_s=w.open_s + 1)
+    assert came == [0] and w.ex.create_calls == 0 and out["orders_sent"] == 0 and out["ended"] == "stopped by a signal" and not out["unresolved"]
+    led = L.Ledger(os.path.join(w.state, "pilot.db"), readonly=True)
+    try:
+        assert [i["status"] for i in led.intents()] == [L.UNSENT] and not led.halted() and "handoff_stop" in [b["reason"] for b in led.blocked()]
+    finally:
+        led.close()
+    assert all(D(b["charged"]) == 0 for b in out["budgets"].values())          # nothing of either budget is spent
 
 
 def test_a_signal_during_the_order_s_answer_costs_neither_the_answer_nor_its_booking(tmp_path, gates, handlers):

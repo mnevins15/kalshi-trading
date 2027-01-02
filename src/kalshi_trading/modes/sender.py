@@ -555,7 +555,7 @@ def run(*, state_dir: str, feed_state_dir: str, published_dir: str, artifacts_di
                                 required_margin=pilot.REQUIRED_MARGIN, expected_user_id=again["user_id"], pre_send=guard)
         view = FeedView(mono)
         view.last_ns = mono()                                    # the evaluator's first health line is due within the stale limit
-        hand = handoff.Handoff(clock=clock, stop_file=own_stop, stop_files=stops, ended=stands.ended, ledger=led, permit=permit, env=api.env, account=api.account,
+        hand = handoff.Handoff(clock=clock, stop_file=own_stop, stop_files=stops, ended=stands.ended, asked=lambda: st["why"], ledger=led, permit=permit, env=api.env, account=api.account,
                                ticker=ticker, open_ms=open_ms, close_ms=close_ms, guard=guard, health=view.status, latch=view, mono=mono)
         session.engine.handoff = hand
         st["session"], st["handoff"] = session, hand

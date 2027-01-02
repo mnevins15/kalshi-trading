@@ -404,6 +404,18 @@ def test_the_deadline_anchored_to_its_second_on_the_monotonic_clock_refuses_at_t
     assert ok.status == L.FILLED and w.rig.ex.create_calls == 1
 
 
+def test_a_signal_that_came_after_the_sender_s_own_look_is_seen_at_the_hand_over(tmp_path):
+    """Nothing is written, nothing is reserved any more, and nothing is halted: being told to stop is no fault."""
+    w = World(tmp_path, ms=10)
+    told = []
+    w.h.asked = lambda: told[-1] if told else None
+    assert w.order(20).status == L.FILLED and w.rig.ex.create_calls == 1
+    told.append("stopped by a signal")
+    out = w.order(20)
+    assert out.status == L.UNSENT and w.rig.ex.create_calls == 1 and not w.rig.ledger.halted() and not w.rig.ledger.unresolved()
+    assert w.h.counts["refused_stop"] == 1 and "told to stop (stopped by a signal)" in str(out)
+
+
 def test_every_stop_switch_named_is_checked_at_the_hand_over(tmp_path):
     w = World(tmp_path, ms=10)
     other = tmp_path / "feed-STOP"

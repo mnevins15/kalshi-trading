@@ -69,10 +69,12 @@ class Handoff:
     monotonic deadline anchored to the scheduled second. Every other input is read, never changed."""
 
     def __init__(self, *, clock, stop_file: str, ledger, permit, env: str, account: str, ticker: str, open_ms: int, close_ms: int,
-                 ceiling_ms: int = HANDOFF_CEILING_MS, guard=None, health=None, latch=None, stop_files=(), ended=None, mono=time.monotonic_ns):
+                 ceiling_ms: int = HANDOFF_CEILING_MS, guard=None, health=None, latch=None, stop_files=(), ended=None, asked=None,
+                 mono=time.monotonic_ns):
         self.clock, self.stop_file, self.ledger, self.permit = clock, stop_file, ledger, permit
         self.stop_files = (stop_file, *[p for p in stop_files if p != stop_file])
         self.ended, self.mono = ended, mono          # `ended(now_ms)`: why the owner's permissions are over, or None
+        self.asked = asked                           # `asked()`: that this process was told to stop (a signal), or nothing
         self.deadlines: dict[int, int] = {}          # decision second (ms) -> its deadline on CLOCK_MONOTONIC (ns)
         self.env, self.account, self.ticker, self.open_ms, self.close_ms = env, account, ticker, open_ms, close_ms
         self.ceiling_ms, self.guard, self.health, self.latch = int(ceiling_ms), guard, health, latch
@@ -100,6 +102,8 @@ class Handoff:
         for path in self.stop_files:
             if stop_set(path):
                 raise Refused("stop", "the STOP switch is set" if path == self.stop_file else f"a STOP switch is set ({os.path.basename(os.path.dirname(path)) or path})")
+        if self.asked is not None and (told := self.asked()):
+            raise Refused("stop", f"this process was told to stop ({told})")
         over = None if self.ended is None else self.ended(self.clock())
         if over is not None:
             raise Refused("permission", over)
