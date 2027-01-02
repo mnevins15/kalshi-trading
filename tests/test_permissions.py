@@ -1297,14 +1297,14 @@ def test_a_closed_interval_is_refused_at_every_gate_and_no_candle_of_one_is_aske
         asked.append(path)
         return 200, b"[]"
     for first, end, ok in ((jan(15, 30), jan(16), True), (jan(15, 30), jan(16, 1), False), (jan(16, 59), jan(17, 5), False), (jan(17), jan(17, 5), True)):
-        fetch = live.candle_fetch(gates.path, lambda f=first, e=end: (f, e), earliest_s=0, get=get, permits=("history",))
+        fetch, of_a_run = [live.candle_fetch(gates.path, lambda f=first, e=end: (f, e), earliest_s=0, get=get, permits=("history",), steps_around=x) for x in (False, True)]
         if ok:
-            assert json.loads(fetch())["asked"] == [first, end]
+            assert json.loads(fetch())["asked"] == json.loads(of_a_run())["asked"] == [first, end]
         else:
             n = len(asked)
             with pytest.raises(live.SourceBlocked, match="touches a closed interval"):
                 fetch()
-            assert len(asked) == n
+            assert of_a_run() == "{}" and len(asked) == n       # a run's plan leaves it out from its next second on: no source ends over it
     strikes, told = [], []
 
     class Api:
@@ -1318,9 +1318,7 @@ def test_a_closed_interval_is_refused_at_every_gate_and_no_candle_of_one_is_aske
         if ok:
             assert json.loads(fetch())["asked"]["start_ts"] == first and strikes[n:] == [(first, end)]
         else:
-            with pytest.raises(live.SourceBlocked, match="touches a closed interval"):
-                fetch()
-            assert len(strikes) == n
+            assert fetch() == "{}" and len(strikes) == n
     clock.t = jan(18, 30) * 1000
     for first, end, asked, around in ((jan(15), jan(16), [[jan(15), jan(16)]], 0), (jan(15), jan(16, 1), [[jan(15), jan(16)]], 1), (jan(16, 59), jan(17, 5), [[jan(17), jan(17, 5)]], 1),
                                       (jan(17), jan(17, 5), [[jan(17), jan(17, 5)]], 0), (jan(15), jan(17, 5), [[jan(15), jan(16)], [jan(17), jan(17, 5)]], 60), (jan(16), jan(17), None, 60)):

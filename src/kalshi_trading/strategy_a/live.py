@@ -125,7 +125,7 @@ def _iso(s: int) -> str:
     return datetime.fromtimestamp(s, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def candle_fetch(control_path: str, want, *, earliest_s: int, get=https_get, check=None, timeout: float = 10.0, held=None, permits=()):
+def candle_fetch(control_path: str, want, *, earliest_s: int, get=https_get, check=None, timeout: float = 10.0, held=None, permits=(), steps_around=False):
     """`fetch()` for the poller of Coinbase's public one-minute candle history (`pump.Poller`). `want()` gives the
     minutes [a, b) the record lacks (`store.Backfill.request`) or None. The answer is the text
     `{"asked": [a, b], "candles": [[time, low, high, open, close, volume], ...]}`, or `{}` when nothing was wanted.
@@ -135,6 +135,9 @@ def candle_fetch(control_path: str, want, *, earliest_s: int, get=https_get, che
     protected window, whatever was asked, nor inside a closed interval of the permissions in force. A rate limit ends
     the poller (`RateLimited`), as everywhere in this engine.
     With `held` (only the warm-up exception's own run passes one, `modes/backfill.py`): nothing but minutes it holds.
+    With `steps_around` (a run, whose plan leaves a closed interval out from its next second on, `store.Backfill`): a range
+    that touches one is answered as if nothing had been wanted, since the interval was named after the range was planned. A
+    refusal would end this source for the rest of the run.
 
     The request names the range's first second and its LAST second: `end` is one second before `b`. Research's reader
     (operational handoff, coinbase.py `CoinbaseTape.candles`) named instead the START of the last minute wanted
@@ -161,6 +164,8 @@ def candle_fetch(control_path: str, want, *, earliest_s: int, get=https_get, che
         if a < earliest_s:
             raise SourceBlocked("candles: the range begins before the history is allowed to begin")
         if opened.touches_closed(a, b):
+            if steps_around:
+                return "{}"
             raise SourceBlocked("candles: the range touches a closed interval on record; nothing is asked")
         if held is None and store.outside_window(a, b) != [(a, b)]:
             raise SourceBlocked("candles: the range touches the protected window; nothing is asked")
@@ -281,7 +286,9 @@ def ladder_candle_fetch(control_path: str, api, want, *, check=None, policy=None
     `{"asked": {...}, "answer": <the exchange's own JSON>}`, or `{}` when nothing was due. The gates of `gates_open`
     are passed at every call and the pass they give is shown to the client, which refuses the request
     without it, refuses a ticker or a minute of the protected window, and refuses a request beyond the documented
-    limits. These candles are for comparison with what this engine read from the books; they never reach the rule.
+    limits. A range that touches a closed interval on record is answered as if nothing had been due: the interval was named
+    after the range was planned, and the plan settles that market at its next second. A refusal would end this source for
+    the rest of the run. These candles are for comparison with what this engine read from the books; they never reach the rule.
     NEVER SENT TO THE HOST by this engine."""
     def fetch() -> str:
         shown = gates_open(control_path, check, permits)
@@ -291,7 +298,7 @@ def ladder_candle_fetch(control_path: str, api, want, *, check=None, policy=None
         if policy is not None and any(policy.names_protected(t) for t in asked["tickers"]):
             raise guards.IsolationError("5 pm policy: a protected strike's candles are never asked for")
         if shown.touches_closed(int(asked["start_ts"]) - 60, int(asked["end_ts"])):
-            raise SourceBlocked("ladder candles: the range touches a closed interval on record; nothing is asked")
+            return "{}"
         text = api.candles_text(asked["tickers"], asked["start_ts"], asked["end_ts"], control_ledger=shown)
         try:
             answer = json.loads(text)

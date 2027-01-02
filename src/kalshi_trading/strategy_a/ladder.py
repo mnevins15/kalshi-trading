@@ -623,7 +623,7 @@ class Backcheck:
 
     def plan(self, now_s: int) -> None:
         if self.want is not None and self._shut(self.want["first"], self.want["last"]):
-            self._closed_interval(self.want["market"])           # named since it was planned: the request would be refused
+            self._closed_interval(self.want["market"])           # named since it was planned: never asked (`live.ladder_candle_fetch`)
             self.want = None
         if self.want is not None or now_s % 5:                   # one request at a time; looked at every five seconds: nothing here is urgent
             return

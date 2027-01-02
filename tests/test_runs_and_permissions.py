@@ -112,20 +112,22 @@ def test_a_later_beginning_of_the_spot_history_costs_no_market_its_comparison(se
     assert compared(s)["20:15"] == "answered"
 
 
-def test_a_closed_interval_named_for_the_recent_past_costs_a_going_run_those_minutes_alone(server):  # noqa: F811
-    """20:03: the owner names 19:59 to 20:01, with another permission. The poller that asks Coinbase for the minutes goes on,
-    and asks for every later one."""
+@pytest.mark.parametrize("named_s", [5 * MIN, 36 * MIN, 36 * MIN + 1], ids=["long before they are asked for", "as they are planned", "between the plan and the request"])
+def test_a_closed_interval_named_for_the_recent_past_costs_a_going_run_those_minutes_alone(server, named_s):  # noqa: F811
+    """The owner names 19:59 to 20:01, with another permission, at 20:03 or in the two seconds before a request for those minutes
+    goes out at 20:34:02. The poller that asks Coinbase for the minutes goes on, and asks for every later one."""
     s, a, b = server(blind_run=False), T0 + MIN, T0 + 3 * MIN
-    assert s.run(T0 + 45 * MIN, each=at(T0 + 5 * MIN, lambda: s.boot.give(s.control, "diagnostic", clock=s.vt, closed=[(a * 1000, b * 1000)]))) == 0
+    assert s.run(T0 + 45 * MIN, each=at(T0 + named_s, lambda: s.boot.give(s.control, "diagnostic", clock=s.vt, closed=[(a * 1000, b * 1000)]))) == 0
     assert s.status["pump"]["ended"] == {} and s.ended() == "stopped"
     assert [(x, y) for x, y, when in s.world.coinbase_gets if when > T0 + 5 * MIN] == [(b, b + 30 * MIN - 1)]       # half an hour of stream-built minutes, checked
     assert on_record(s) == (True, None)
 
 
-def test_a_closed_interval_named_while_a_request_for_strike_candles_is_planned_ends_no_source(server):  # noqa: F811
-    """20:17:00: the request for the market of 20:15 is planned, and the poller makes it at 20:17:20. In between the owner names a
-    minute of that market. It is never compared, and the one of 20:30 is."""
-    s, when = server(blind_run=False, until="2027-06-15T06:00"), T0 + 19 * MIN + 5
+@pytest.mark.parametrize("named_s", [5, 18, 19])
+def test_a_closed_interval_named_while_a_request_for_strike_candles_is_planned_ends_no_source(server, named_s):  # noqa: F811
+    """20:17:00: the request for the market of 20:15 is planned, and the poller makes it at 20:17:20. In between, as late as in the
+    last second, the owner names a minute of that market. It is never compared, and the one of 20:30 is."""
+    s, when = server(blind_run=False, until="2027-06-15T06:00"), T0 + 19 * MIN + named_s
     name = at(when, lambda: s.boot.give(s.control, "diagnostic", clock=s.vt, closed=[((T0 + 7 * MIN) * 1000, (T0 + 8 * MIN) * 1000)]))
     assert s.run(T0 + 34 * MIN + 30, each=name) == 0
     assert s.status["pump"]["ended"] == {} and compared(s) == {"20:00": BEFORE, "20:15": "a closed interval: never asked", "20:30": "answered"}

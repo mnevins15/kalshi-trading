@@ -314,6 +314,16 @@ def test_its_backfill_asks_only_for_the_window_minutes_it_holds_and_keeps_them_i
     assert [(e["start_ts"], e["end_ts"]) for e in ex] == [(W0 * 1000, W1 * 1000)] and "under the warm-up exception" in ex[0]["scope"]
 
 
+def test_a_closed_interval_on_record_anywhere_in_its_range_ends_it_at_the_preview(tmp_path, adopted, online, this_boot):
+    """Its range is asked for whole or not at all: no preview is made, and nothing is left to approve."""
+    w = this_boot.from_before(lambda: World(tmp_path))
+    w.with_control(this_boot.give, "history", closed=[((W1 - 60) * 1000, (W1 + 3600) * 1000)])
+    w.approve()
+    with pytest.raises(backfill.BackfillBlocked, match="the minutes that the exception's forward start needs touch a closed interval on record: nothing can be asked"):
+        w.backfill()
+    assert w._bf(lambda c, led: led.db.execute("SELECT count(*) FROM authorizations").fetchone()[0]) == 0 and w.venue.requests == 0
+
+
 @pytest.mark.parametrize("reading", backfill_demo.Venue.READINGS)
 def test_its_requests_end_where_the_window_ends_however_the_venue_reads_the_end_and_partial_answers_change_nothing(tmp_path, adopted, online, reading):
     from urllib.parse import parse_qs, urlsplit

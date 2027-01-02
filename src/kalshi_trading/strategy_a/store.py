@@ -565,7 +565,7 @@ class Backfill:
     def plan(self, now_s: int) -> None:
         closed = self.closed()
         if self.want is not None and without_closed([self.want], closed) != [self.want]:
-            self.want = None                                            # named since it was planned: the request would be refused
+            self.want = None                                            # named since it was planned: never asked (`live.candle_fetch`)
         if self.want is not None:
             return
         first = max(self.earliest_s, MinuteStore.load_from(now_s))

@@ -1436,7 +1436,7 @@ def live_run(*, permit, control_path: str, shadow_ledger, artifacts_dir: str, st
                     "kalshi_hourly_candles": live.ladder_candle_fetch(control_path, api, lambda: holder["a"].backcheck.request(),
                                                                       check=check_for("kalshi_hourly_candles"), policy=five_pm, permits=permits),
                     "coinbase_candles": live.candle_fetch(control_path, lambda: holder["a"].backfill.request(), earliest_s=earliest, get=get,
-                                                          check=check_for("coinbase_candles"), permits=permits)}
+                                                          check=check_for("coinbase_candles"), permits=permits, steps_around=True)}
         openers = {n: o for n, o in openers.items() if n in attach}          # a source without its grant is never attached
         fetchers = {n: f for n, f in fetchers.items() if n in attach}
         a = holder["a"] = assemble(run, clock, options=options, openers=openers, fetchers=fetchers, ladder_series=shadow.LADDER_SERIES, minute_store=minutes,
